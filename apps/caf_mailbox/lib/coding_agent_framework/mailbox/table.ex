@@ -304,7 +304,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   @doc """
   The rows that a word from another host may still change (F-929, `HostMail.tla`), in the order of
   `open_rows/1`: each `sending` or `unknown` by `via` `host`, and each `queued` or `undelivered` that
-  was on its way to a host before.
+  was on its way to a host before. The list only grows, so the mail reads it once, at its start.
   """
   @spec host_rows(db) :: [map]
   # Each side of the OR is one partial index's condition, word for word, as in `open_rows/1`.
@@ -313,6 +313,20 @@ defmodule CodingAgentFramework.Mailbox.Table do
       "(status IN ('queued', 'sending', 'unknown') OR status = 'undelivered') AND " <>
         "host IS NOT NULL AND (via = 'host' OR status IN ('queued', 'undelivered')) " <>
         "ORDER BY again DESC, id"
+
+    select(db, where, [])
+  end
+
+  @doc """
+  Those of `host_rows/1` that each pass looks at (F-972): the `queued` and `sending` ones. A fence that
+  moved, or an order that was not written, changes such a row with no new word.
+  """
+  @spec host_due(db) :: [map]
+  # The first term is `messages_open`'s own, as in `open_rows/1`.
+  def host_due(db) do
+    where =
+      "status IN ('queued', 'sending', 'unknown') AND host IS NOT NULL AND " <>
+        "(status = 'queued' OR (status = 'sending' AND via = 'host')) ORDER BY again DESC, id"
 
     select(db, where, [])
   end

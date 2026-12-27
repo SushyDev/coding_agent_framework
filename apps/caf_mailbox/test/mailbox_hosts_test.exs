@@ -165,8 +165,15 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     Mailbox.cue(ctx.mailbox, %{topic: "host_agents:box", ids: ["d1"]})
   end
 
+  # The mail logs each streak of skipped ticks, in its own process: the test gets `:skipped` then.
+  defp skips(ctx) do
+    config = %{test: self(), mailbox: ctx.mailbox}
+    :ok = :logger.add_handler(ctx.test, __MODULE__, %{config: config})
+    on_exit(fn -> :logger.remove_handler(ctx.test) end)
+  end
+
   @doc false
-  # The handler of `:logger` for the test of a busy store.
+  # The handler of `:logger` for the tests of a busy store.
   def log(%{level: :warning, meta: %{pid: pid}}, %{config: %{mailbox: pid, test: test}}),
     do: send(test, :skipped)
 
@@ -397,6 +404,125 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     refute_received {:asked, _, _}
   end
 
+  # `HostMail.tla`, rules 10 to 12.
+  describe "a word on a settled row" do
+    test "is found by its number, and at a start whatever number it has", ctx do
+      {m, _} = unknown(ctx, "one")
+      # The pass that wrote the row may still look at the word it wrote it for.
+      passed(ctx)
+
+      # As a build from before the numbers writes it, after a step back: the row's number is gone.
+      Store.query(
+        ctx.hosts,
+        "INSERT OR REPLACE INTO host_messages (message, host, agent, word, at, hand) " <>
+          "VALUES (?1, 'box', 'd1', 'late', 1, 1)",
+        [m.uuid]
+      )
+
+      # A pass reads no word of a row that is settled, unless the word is new.
+      passed(ctx)
+      assert %{status: "unknown"} = Table.get(ctx.table, m.id)
+      ctx = restarted(ctx)
+      becomes(ctx, m, "delivered")
+      assert [_unknown, late] = notices(ctx)
+      assert late =~ "was read after all"
+
+      # The highest number is gone too, and the next word is new all the same.
+      {next, _} = unknown(ctx, "two")
+      fact(ctx, "late", %{"message" => next.uuid})
+      becomes(ctx, next, "delivered")
+      ctx = restarted(ctx)
+      passed(ctx)
+      assert length(notices(ctx)) == 4
+    end
+
+    test "that is undelivered is told once, and so is one that came while the mail was down",
+         ctx do
+      {m, order} = unknown(ctx, "one")
+      said(ctx, order, "refused", "no_process")
+      becomes(ctx, m, "undelivered")
+      fact(ctx, "late", %{"message" => m.uuid})
+      becomes(ctx, m, "delivered")
+      assert length(notices(ctx)) == 3
+
+      {next, _} = unknown(ctx, "two")
+      stop_supervised!(:mailbox)
+      fact(%{ctx | mailbox: nil}, "late", %{"message" => next.uuid})
+      ctx = %{ctx | mailbox: start(ctx)}
+      becomes(ctx, next, "delivered")
+      passed(ctx)
+      assert length(notices(ctx)) == 5
+    end
+
+    test "comes behind more words than a pass takes, on messages that are not here", ctx do
+      {m, _} = unknown(ctx, "one")
+      away = %{ctx | mailbox: nil}
+      for n <- 1..250, do: fact(away, "late", %{"message" => "other-#{n}"})
+      fact(ctx, "late", %{"message" => m.uuid})
+      becomes(ctx, m, "delivered")
+    end
+
+    test "is not passed while the store is busy", ctx do
+      [{one, _}, {two, _}, {three, _}] = for text <- ~w(one two three), do: unknown(ctx, text)
+
+      Store.query(
+        ctx.table,
+        "CREATE TRIGGER cut BEFORE UPDATE ON messages WHEN NEW.id = #{two.id} " <>
+          "BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
+        []
+      )
+
+      skips(ctx)
+      away = %{ctx | mailbox: nil}
+      for m <- [one, two], do: fact(away, "late", %{"message" => m.uuid})
+      fact(ctx, "late", %{"message" => three.uuid})
+      assert_receive :skipped, scaled(10_000)
+      statuses = for m <- [one, two, three], do: Table.get(ctx.table, m.id).status
+      assert statuses == ["delivered", "unknown", "unknown"]
+
+      Store.query(ctx.table, "DROP TRIGGER cut", [])
+      Mailbox.cue(ctx.mailbox, %{topic: "host_agents:box", ids: ["d1"]})
+      for m <- [two, three], do: becomes(ctx, m, "delivered")
+      assert length(notices(ctx)) == 6
+    end
+
+    test "that comes while a start looks at the rows is not lost", ctx do
+      {first, _} = unknown(ctx, "one")
+      {second, _} = unknown(ctx, "two")
+      stop_supervised!(:mailbox)
+      away = %{ctx | mailbox: nil}
+      fact(away, "late", %{"message" => second.uuid})
+
+      # The mail announces its write of the second row in its own process, so the word on the first
+      # comes after the look at the first and before the end of the start.
+      test = self()
+
+      notify = fn cue ->
+        if Table.get(ctx.table, second.id).status == "delivered" and Process.put(:once, 1) == nil,
+          do: fact(away, "late", %{"message" => first.uuid})
+
+        send(test, {:cue, cue})
+      end
+
+      ctx = %{ctx | mailbox: start(ctx, notify: notify)}
+      becomes(ctx, second, "delivered")
+      becomes(ctx, first, "delivered")
+    end
+
+    # A message whose host could not tell, with its order.
+    defp unknown(ctx, text) do
+      m = send_to(ctx, text)
+      order = ordered()
+      said(ctx, order, "unknown", "power_lost")
+      {becomes(ctx, m, "unknown"), order}
+    end
+
+    defp restarted(ctx) do
+      stop_supervised!(:mailbox)
+      %{ctx | mailbox: start(ctx)}
+    end
+  end
+
   test "a give-up makes a written order unknown, and one never written due again", ctx do
     m = send_to(ctx, "one")
     ordered()
@@ -605,10 +731,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
         []
       )
 
-      # The mail logs each streak of skipped ticks, in its own process.
-      config = %{test: self(), mailbox: ctx.mailbox}
-      :ok = :logger.add_handler(ctx.test, __MODULE__, %{config: config})
-      on_exit(fn -> :logger.remove_handler(ctx.test) end)
+      skips(ctx)
       turn(ctx, 1, [m.uuid])
       assert_receive :skipped, scaled(10_000)
       assert {replies(ctx), cursor(ctx)} == {[], 0}

@@ -179,6 +179,10 @@ defmodule CodingAgentFramework.Mailbox do
   that comes later still settles it, and is told too. Each row `sending` for `held_bound:` with no
   word tells its sender once that it is on its way.
 
+  A pass looks at the rows that are due or `sending`, and at those with a word past its cursor
+  (F-972): a row that is settled costs nothing until its host says more. The cursor is in memory. A
+  start takes the highest number first and then looks at every row once.
+
   Its answer is the report of the turn that names it (F-931, `HostReply.tla`), stored as any reply
   is, for each message that went in that text. A pass reads the turns that its cursor has not passed,
   in the order they came. It passes a turn that answers no message, as one of the agent's own, and
@@ -231,6 +235,8 @@ defmodule CodingAgentFramework.Mailbox do
   # was away for a night has many, and a call waits for no more than these.
   @turns 20
   @host_turns "host_turns"
+  # The words of other hosts that one pass takes (F-972), each two reads of a row.
+  @words 100
   # A pass's reads (F-835): each row's evidence and each addressee's look is its own task, at
   # most `@readers` at once. Each call in it has its own `@step`, and a look or a `now` row's
   # evidence makes at most two calls in sequence, so a read is killed only once it ran past
@@ -1265,6 +1271,9 @@ defmodule CodingAgentFramework.Mailbox do
       # `pass`: the reader task of the settle under way; `again`: nil, or a pass is due after
       # it (true when it reads waiter rows); `first`: the first pass reads Stream's logs first.
       s = Map.merge(s, %{pass: nil, again: nil, first: true})
+      # `host_word`: the number of the last word of another host that was looked at, nil until the
+      # start has looked at every row (F-972).
+      s = Map.put(s, :host_word, nil)
       # `repay_timer`: the `:repay` timer armed while a message is owed (F-810).
       # `operators`: the rows to the operator an earlier build stored are not yet kept (F-810).
       # `pass_timer`: the `:pass` timer, armed once after a pass that must be made again.
@@ -2833,17 +2842,42 @@ defmodule CodingAgentFramework.Mailbox do
 
   defp hosted(s) do
     handing = handing(s)
-    rows = Enum.reject(Table.host_rows(s.db), &MapSet.member?(handing, &1.id))
+    # The number before the rows: a word that comes between the two is past it (NumberLast).
+    word = s.host_word || Hosts.last_word(s.hosts.db)
+    rows = if s.host_word, do: Table.host_due(s.db), else: Table.host_rows(s.db)
+    rows = Enum.reject(rows, &MapSet.member?(handing, &1.id))
 
-    settled =
-      steps(s, rows, fn m, s ->
-        # The fence first: see `Transport.Host.settle/3`.
-        agent = Hosts.agent(s.hosts.db, m.host, m.to_agent)
-        host_settled(s, m, Transport.Host.settle(m, words(s, m), agent && agent.fence))
-      end)
-
-    with {:ok, s} <- settled, do: host_answers(s)
+    with {:ok, s} <- steps(s, rows, &host_row(&2, &1)),
+         {:ok, s} <- host_words(%{s | host_word: word}),
+         do: host_answers(s)
   end
+
+  defp host_row(s, m) do
+    # The fence first: see `Transport.Host.settle/3`.
+    agent = Hosts.agent(s.hosts.db, m.host, m.to_agent)
+    host_settled(s, m, Transport.Host.settle(m, words(s, m), agent && agent.fence))
+  end
+
+  # The rows of the words past the cursor. The cursor passes a word whatever its row became, and also
+  # one with no row here, or one bad word would hold up all behind it. Only a busy store stops it.
+  defp host_words(s) do
+    news = Hosts.words_after(s.hosts.db, s.host_word, @words)
+
+    with {:ok, s} <- steps(s, news, &host_word(&2, &1)) do
+      # More may be left: the next pass, at once.
+      {:ok, if(length(news) == @words, do: %{s | again: more(s.again, false)}, else: s)}
+    end
+  end
+
+  defp host_word(s, %{n: n, message: uuid}) do
+    rows = Enum.filter(Table.by_uuids(s.db, [uuid]), &follows?/1)
+    %{Enum.reduce(rows, s, &host_row(&2, &1)) | host_word: n}
+  end
+
+  # Not a row that is `sending`: each pass looks at it, and its call may be under way.
+  defp follows?(%{host: nil}), do: false
+  defp follows?(%{status: "unknown", via: via}), do: via == "host"
+  defp follows?(%{status: status}), do: status in ["queued", "undelivered"]
 
   # `HostReply.tla`. First which runs are over, and only then the turns: a run's turns are told before
   # its end, so one that is not there by then was not told. The other way round, a turn and the end
@@ -3812,7 +3846,7 @@ defmodule CodingAgentFramework.Mailbox do
     host_told(s, m, "out", text <> "host #{m.host}, which takes #{most}. Send a shorter one.")
     write(s, m, status: "undelivered", attempt: refused)
     back = [status: "queued", via: nil, at: nil, sent_at: nil, run: nil, attempt: :carrier]
-    for r <- Table.host_rows(s.db), r.via == "host" and r.at == m.id, do: write(s, r, back)
+    for %{status: "sending"} = r <- Table.host_riders(s.db, m.id), do: write(s, r, back)
   end
 
   defp ordered(s, m, {_refused_or_unknown, why}), do: tried(s, m, why)
