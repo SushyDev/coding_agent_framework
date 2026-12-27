@@ -286,7 +286,7 @@ defmodule CodingAgentFramework.RecordsEventsTest do
         end)
 
       cue(r)
-      assert {:ok, _} = Task.await(hand)
+      assert {:ok, _} = Task.await(hand, scaled(5_000))
 
       {:ok, history} = Records.history(r, f)
       moves = Enum.filter(history, &(&1.fact == "moved"))

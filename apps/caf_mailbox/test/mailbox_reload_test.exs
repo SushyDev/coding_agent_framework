@@ -105,7 +105,7 @@ defmodule CodingAgentFramework.MailboxReloadTest do
     assert {:ok, true} = await_waiter(ctx, main, true)
 
     assert {:ok, :reloaded} = Mailbox.reload_plugins(m, "main")
-    assert {0, ""} = Task.await(hook, 10_000)
+    assert {0, ""} = Task.await(hook, scaled(10_000))
     assert ScreenStandIn.submitted(ctx.dir) == ["/reload-plugins"]
     assert {:ok, false} = Intake.waiter?(ctx.intake, "work", main.sid)
 
@@ -268,7 +268,7 @@ defmodule CodingAgentFramework.MailboxReloadTest do
         lines = ScreenStandIn.submitted(ctx.dir)
         if length(lines) >= n, do: {:ok, lines}, else: lines
       end,
-      10_000
+      scaled(10_000)
     )
   end
 
@@ -280,7 +280,7 @@ defmodule CodingAgentFramework.MailboxReloadTest do
         row = Table.get(ctx.mtable, id)
         if ready?.(row), do: {:ok, row}, else: row
       end,
-      10_000
+      scaled(10_000)
     )
   end
 end

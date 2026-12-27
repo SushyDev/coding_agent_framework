@@ -83,7 +83,7 @@ defmodule CodingAgentFramework.SessionsStatusLineTest do
       assert {:ok, _} = Registry.read(ctx.registry)
       db = Path.join(ctx.dir, "caf.db")
       # The hold tries once, and a part may be writing the file just then.
-      assert {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(db) end, 10_000)
+      assert {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(db) end, scaled(10_000))
       cue = %{topic: "registry:test:work", ids: []}
 
       log =

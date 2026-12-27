@@ -187,7 +187,7 @@ defmodule CodingAgentFramework.Services.FollowTest do
     :ok = :sys.resume(services)
 
     assert text =~ "swap to #{second} answered {:unknown, {:services,"
-    assert {:unknown, {:services, _}} = Task.await(task, 30_000)
+    assert {:unknown, {:services, _}} = Task.await(task, scaled(30_000))
 
     assert %{state: "running", served: ^first, pid: ^pid, claim: nil} =
              Enum.find(Services.list(c.services), &(&1.name == "demo"))
@@ -210,7 +210,7 @@ defmodule CodingAgentFramework.Services.FollowTest do
     services = c.services
     task = Task.async(fn -> Services.follow(services, "demo", timeout: 60_000) end)
     demo = fn -> {:ok, Enum.find(Services.list(services), &(&1.name == "demo"))} end
-    assert {:ok, _} = await(demo, &match?(%{state: "restarting"}, &1), 30_000)
+    assert {:ok, _} = await(demo, &match?(%{state: "restarting"}, &1), scaled(30_000))
 
     true = :erlang.suspend_process(task.pid)
     {_, 0} = System.cmd(program!(:kill), ["-KILL", "#{pid}"])
@@ -219,7 +219,7 @@ defmodule CodingAgentFramework.Services.FollowTest do
     true = :erlang.resume_process(task.pid)
 
     assert {:ok, %{state: "running", served: ^second, owner: "web-a"}} =
-             Task.await(task, 30_000)
+             Task.await(task, scaled(30_000))
 
     assert_received {:told, "web-a", "Service demo now serves " <> _}
   end
@@ -253,7 +253,7 @@ defmodule CodingAgentFramework.Services.FollowTest do
     assert text =~ "still serves #{first}" and text =~ broken
 
     {:ok, [act]} =
-      await(fn -> Acts.rows(c.acts, act: "follow") end, &match?([_], &1), 30_000)
+      await(fn -> Acts.rows(c.acts, act: "follow") end, &match?([_], &1), scaled(30_000))
 
     assert %{actor: "services", target: "service:demo", outcome: "failed"} = act
     assert act.reason =~ "prepare" and act.reason =~ broken
@@ -270,6 +270,6 @@ defmodule CodingAgentFramework.Services.FollowTest do
     assert {:refused, {:following, _}} = Services.follow(c.services, "demo")
     assert %{served: ^first} = Enum.find(Services.list(c.services), &(&1.name == "demo"))
     File.rm!(Path.join(c.dir, "hold"))
-    assert {:ok, %{served: ^second}} = Task.await(task, 30_000)
+    assert {:ok, %{served: ^second}} = Task.await(task, scaled(30_000))
   end
 end

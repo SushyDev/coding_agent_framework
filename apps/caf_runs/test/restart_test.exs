@@ -54,7 +54,9 @@ defmodule CodingAgentFramework.RunsRestartTest do
   defp listen(spec, 0), do: start_supervised!(spec)
 
   defp listen(spec, _port) do
-    {:ok, server} = CodingAgentFramework.TestHost.await(fn -> start_supervised(spec) end, 10_000)
+    {:ok, server} =
+      CodingAgentFramework.TestHost.await(fn -> start_supervised(spec) end, scaled(10_000))
+
     server
   end
 
@@ -118,8 +120,8 @@ defmodule CodingAgentFramework.RunsRestartTest do
     {:ok, 1} = waiting(s2, 1)
 
     File.write!(gate, "go\n")
-    assert {:ok, %{status: 0, output: "go\n"}} = Task.await(h, 40_000)
-    assert {:ok, %{status: 0, output: "second\n"}} = Task.await(b, 40_000)
+    assert {:ok, %{status: 0, output: "go\n"}} = Task.await(h, scaled(40_000))
+    assert {:ok, %{status: 0, output: "second\n"}} = Task.await(b, scaled(40_000))
 
     assert File.read!(err) =~
              ~r/\Acaf-run: queued \(position 1\)\ncaf-run: not granted yet \(stopping\); asking again for up to \d+ s\n\z/
@@ -143,9 +145,9 @@ defmodule CodingAgentFramework.RunsRestartTest do
     {:ok, 2} = waiting(s2, 2)
 
     File.write!(gate, "go\n")
-    assert {:ok, %{status: 0}} = Task.await(h, 40_000)
-    assert {:ok, %{status: 0}} = Task.await(a, 40_000)
-    assert {:ok, %{status: 0}} = Task.await(b, 40_000)
+    assert {:ok, %{status: 0}} = Task.await(h, scaled(40_000))
+    assert {:ok, %{status: 0}} = Task.await(a, scaled(40_000))
+    assert {:ok, %{status: 0}} = Task.await(b, scaled(40_000))
     assert File.read!(order) == "a\nb\n"
     assert [%{id: first}] = granted(s2, "toolu_a")
     assert [%{id: second}] = granted(s2, "toolu_b")
@@ -164,7 +166,7 @@ defmodule CodingAgentFramework.RunsRestartTest do
     {:ok, _} = read_when(a1_err, "caf-run: queued (position 1)\n")
     {b, b_err} = wrapper(ctx, "toolu_b", "echo b >> #{order}")
     {:ok, _} = read_when(b_err, "caf-run: queued (position 2)\n")
-    assert {:ok, %{status: 75}} = Task.await(a1, 40_000)
+    assert {:ok, %{status: 75}} = Task.await(a1, scaled(40_000))
     assert File.read!(a1_err) =~ "caf-run: its place is kept until "
 
     {a2, a2_err} = wrapper(ctx, "toolu_a2", "echo a2 >> #{order}", place)
@@ -175,9 +177,9 @@ defmodule CodingAgentFramework.RunsRestartTest do
     {:ok, 2} = waiting(s2, 2)
 
     File.write!(gate, "go\n")
-    assert {:ok, %{status: 0}} = Task.await(h, 40_000)
-    assert {:ok, %{status: 0}} = Task.await(a2, 40_000)
-    assert {:ok, %{status: 0}} = Task.await(b, 40_000)
+    assert {:ok, %{status: 0}} = Task.await(h, scaled(40_000))
+    assert {:ok, %{status: 0}} = Task.await(a2, scaled(40_000))
+    assert {:ok, %{status: 0}} = Task.await(b, scaled(40_000))
     assert File.read!(order) == "a2\nb\n"
     assert [%{id: first}] = granted(s2, "toolu_a2")
     assert [%{id: second}] = granted(s2, "toolu_b")
@@ -192,13 +194,13 @@ defmodule CodingAgentFramework.RunsRestartTest do
     {:ok, _} = read_when(err, "caf-run: queued (position 1)\n")
     down(ctx, 1, s1, [err])
 
-    assert {:ok, %{status: 75, output: ""}} = Task.await(b, 40_000)
+    assert {:ok, %{status: 75, output: ""}} = Task.await(b, scaled(40_000))
 
     assert File.read!(err) =~
              ~r/\Acaf-run: queued \(position 1\)\ncaf-run: not granted yet \(stopping\); asking again for up to \d s\ncaf-run: not run: the lease was refused \(caller_gone\); its place was not kept \(no --place\); try again after \S+\ncaf-run: waited \d+ s; the last reason: the framework did not answer\n\z/
 
     File.write!(gate, "go\n")
-    assert {:ok, %{status: 0}} = Task.await(h, 40_000)
+    assert {:ok, %{status: 0}} = Task.await(h, scaled(40_000))
   end
 
   # A key granted before the stop, its command running, asked again: its grant while its
@@ -251,5 +253,5 @@ defmodule CodingAgentFramework.RunsRestartTest do
     assert [_one] = granted(s2, "toolu_a")
   end
 
-  defp await(fun), do: CodingAgentFramework.TestHost.await(fun, 20_000)
+  defp await(fun), do: CodingAgentFramework.TestHost.await(fun, scaled(20_000))
 end

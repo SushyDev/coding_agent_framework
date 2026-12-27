@@ -46,7 +46,7 @@ defmodule CodingAgentFramework.TestPostgres do
     File.write!(published, "#{run}\t#{@port}\t#{TestHost.program!(:psql)}\n")
     pg = %{pid: pid, data: data, run: run, port: @port, published: published}
     on_exit(fn -> stop(pg) end)
-    {:ok, _} = TestHost.await(fn -> query(pg, "SELECT 1") end, 30_000)
+    {:ok, _} = TestHost.await(fn -> query(pg, "SELECT 1") end, TestHost.scaled(30_000))
     pg
   end
 
@@ -72,7 +72,12 @@ defmodule CodingAgentFramework.TestPostgres do
   def stop(%{pid: pid, data: data}) do
     System.cmd(TestHost.program!(:kill), ["-INT", Integer.to_string(pid)], stderr_to_stdout: true)
     pidfile = Path.join(data, "postmaster.pid")
-    TestHost.await(fn -> if File.exists?(pidfile), do: :running, else: {:ok, :gone} end, 10_000)
+
+    TestHost.await(
+      fn -> if File.exists?(pidfile), do: :running, else: {:ok, :gone} end,
+      TestHost.scaled(10_000)
+    )
+
     :ok
   end
 end

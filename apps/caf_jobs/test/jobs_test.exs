@@ -168,7 +168,7 @@ defmodule CodingAgentFramework.JobsTest do
       jobs,
       cue,
       fn -> receive(do: ({:late, e} -> {:ok, e}), after: (0 -> nil)) end,
-      10_000
+      scaled(10_000)
     )
   end
 
@@ -354,7 +354,7 @@ defmodule CodingAgentFramework.JobsTest do
 
     test "a released copy is free, once no other process works for its run", c do
       assert {:ok, "+copy-1"} = Jobs.hold(c.jobs, "r", @box, [])
-      Task.await(Task.async(fn -> Jobs.release(c.jobs, "r") end))
+      Task.await(Task.async(fn -> Jobs.release(c.jobs, "r") end), scaled(5_000))
       # This process still works for the run.
       assert {:ok, "+copy-2"} = Jobs.hold(c.jobs, "q", @box, ["+copy-1"])
       :ok = Jobs.release(c.jobs, "r")

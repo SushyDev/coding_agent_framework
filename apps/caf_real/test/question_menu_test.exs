@@ -48,7 +48,7 @@ defmodule CodingAgentFramework.Real.QuestionMenuTest do
                 do: {:ok, true},
                 else: {:not_yet, nil}
             end,
-            180_000
+            TestHost.scaled(180_000)
           )
 
         note = "the dialog as it first showed: #{inspect(shown)}"

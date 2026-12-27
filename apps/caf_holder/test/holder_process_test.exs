@@ -208,7 +208,7 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
     refute Holder.Process.dead?(r)
     waiter = Task.async(fn -> Holder.Process.await_dead(p, "waited", scaled(5_000)) end)
     kill(pid)
-    assert {:ok, r} = Task.await(waiter, 10_000)
+    assert {:ok, r} = Task.await(waiter, scaled(10_000))
     assert Holder.Process.dead?(r)
   end
 
@@ -346,7 +346,7 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
       Task.async(fn -> Holder.Process.await_dead(p, "alpha", scaled(5_000), group: true) end)
 
     kill(child, "-KILL")
-    assert {:ok, %{group: :gone} = r} = Task.await(waiter, 10_000)
+    assert {:ok, %{group: :gone} = r} = Task.await(waiter, scaled(10_000))
     assert Holder.Process.dead?(r)
   end
 

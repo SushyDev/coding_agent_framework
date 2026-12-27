@@ -99,7 +99,7 @@ defmodule CodingAgentFramework.TestDbsTest do
 
     sql = "SELECT count(*) FROM pg_stat_activity WHERE datname = '#{name}'"
 
-    {:ok, _} = await(fn -> TestPostgres.query(pg, sql) end, &(&1 == "1\n"), 10_000)
+    {:ok, _} = await(fn -> TestPostgres.query(pg, sql) end, &(&1 == "1\n"), scaled(10_000))
 
     assert TestDbs.reset(t, "app-fix", name) == {:refused, {:in_use, 1}}
     assert table?(pg, name)

@@ -196,7 +196,7 @@ defmodule CodingAgentFramework.JobQueueTest do
       end
 
     Enum.each(pids, &send(&1, :go))
-    answers = Task.await_many(claimers)
+    answers = Task.await_many(claimers, TestHost.scaled(5_000))
 
     assert Enum.sort(Enum.map(answers, &elem(&1, 1))) == [{:ok, :running}, {:refused, :stale}]
     {winner, _} = Enum.find(answers, &match?({_, {:ok, _}}, &1))

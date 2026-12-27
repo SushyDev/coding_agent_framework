@@ -59,7 +59,10 @@ defmodule CodingAgentFramework.Example.TreeMainTest do
 
     # Runs `act` until the output shows `text`.
     see = fn act, text ->
-      case await_or_timeout(fn -> (act.() && out.() =~ text && {:ok, text}) || nil end, 30_000) do
+      case await_or_timeout(
+             fn -> (act.() && out.() =~ text && {:ok, text}) || nil end,
+             scaled(30_000)
+           ) do
         {:ok, _} -> :ok
         _ -> flunk("no #{inspect(text)} in:\n" <> out.())
       end
@@ -197,7 +200,10 @@ defmodule CodingAgentFramework.Example.TreeMainTest do
     sessions = Path.join(ctx.config.home, "accounts/one/claude/sessions")
     assert [path] = Path.wildcard(Path.join(sessions, "*.json"))
     assert {:ok, [_]} = await(fn -> nonempty(ScreenStandIn.prompts(ctx.dir)) end)
-    assert {:ok, "idle"} = await(fn -> status(sessions, Path.basename(path), "idle") end, 30_000)
+
+    assert {:ok, "idle"} =
+             await(fn -> status(sessions, Path.basename(path), "idle") end, scaled(30_000))
+
     # A loaded host's room past the bound; the interval alone would take a minute.
     see.(fn -> Console.agents(caf) end, "app-epic: main of app, on one, idle", 10_000)
   end

@@ -262,7 +262,10 @@ defmodule CodingAgentFramework.MailboxNowTest do
     %{uuid: uuid} = Table.get(ctx.mtable, one)
 
     turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
-    assert {2, "From d1 (message): Turn.\n\n[delivery " <> rest} = Task.await(turn, 10_000)
+
+    assert {2, "From d1 (message): Turn.\n\n[delivery " <> rest} =
+             Task.await(turn, scaled(10_000))
+
     assert rest == uuid <> "]"
     assert {:ok, %{via: "waiter"}} = until(ctx, one, &(&1.status == "delivered"))
     assert tool_call(ctx, main, "t1") == nil
@@ -279,7 +282,7 @@ defmodule CodingAgentFramework.MailboxNowTest do
       end)
 
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Idle.", mode: :now)
-    assert {2, "From d1 (message): Idle.\n\n[delivery " <> _} = Task.await(turn, 10_000)
+    assert {2, "From d1 (message): Idle.\n\n[delivery " <> _} = Task.await(turn, scaled(10_000))
     assert {:ok, %{via: "waiter"}} = until(ctx, one, &(&1.status == "delivered"))
   end
 
@@ -387,7 +390,7 @@ defmodule CodingAgentFramework.MailboxNowTest do
     :ok = :sys.suspend(ctx.mailbox)
     task = Task.async(fn -> tool_call(ctx, main, "t1") end)
     # The answer goes with no row, by the take's timeout or by the hold's deadline.
-    assert Task.await(task, 10_000) == nil
+    assert Task.await(task, scaled(10_000)) == nil
     assert_receive {:took, {:unknown, {:timeout, _}}}, scaled(5_000)
     :ok = :sys.resume(ctx.mailbox)
     _ = state_of(ctx.mailbox)
@@ -472,7 +475,7 @@ defmodule CodingAgentFramework.MailboxNowTest do
     assert %{status: "unknown"} = Table.get(ctx.mtable, one)
 
     turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
-    assert {2, "From d1 (message): Back.\n\n[delivery " <> _} = Task.await(turn, 10_000)
+    assert {2, "From d1 (message): Back.\n\n[delivery " <> _} = Task.await(turn, scaled(10_000))
     assert {:ok, %{via: "waiter", again: 1}} = until(ctx, one, &(&1.status == "delivered"))
   end
 
@@ -563,7 +566,7 @@ defmodule CodingAgentFramework.MailboxNowTest do
     assert {:ok, %{attempt: "tool_context_bound"}} = until(ctx, one, &(&1.status == "unknown"))
 
     turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
-    assert {2, "From d1 (message): Kept.\n\n[delivery " <> _} = Task.await(turn, 10_000)
+    assert {2, "From d1 (message): Kept.\n\n[delivery " <> _} = Task.await(turn, scaled(10_000))
     assert {:ok, %{via: "waiter"}} = until(ctx, one, &(&1.status == "delivered"))
   end
 
@@ -726,7 +729,7 @@ defmodule CodingAgentFramework.MailboxNowTest do
         row = Table.get(ctx.mtable, id)
         if ready?.(row), do: {:ok, row}, else: row
       end,
-      10_000
+      scaled(10_000)
     )
   end
 

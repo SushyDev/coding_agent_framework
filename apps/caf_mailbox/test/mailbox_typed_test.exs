@@ -230,7 +230,7 @@ defmodule CodingAgentFramework.MailboxTypedTest do
 
     set_turn(ctx, main, "idle")
     assert {:ok, []} = Mailbox.awaited(ctx.mailbox, "main")
-    assert {:unknown, :turn_ended} = Task.await(wait)
+    assert {:unknown, :turn_ended} = Task.await(wait, scaled(5_000))
 
     # The report it waited for goes in as any row does.
     {:ok, {:queued, id}} = Mailbox.report(ctx.mailbox, "d1", "main", key, {:reply, "Done.", %{}})

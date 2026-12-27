@@ -814,7 +814,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     # The new process's turn ends, and its waiter takes the wake.
     settings = Path.join(ctx.dirs["work"], "framework/agents/main.settings.json")
     turn = WaiterStandIn.turn_end(settings, ctx.sid, transcript(ctx, "work"), :idle)
-    assert {2, text} = Task.await(turn, 10_000)
+    assert {2, text} = Task.await(turn, scaled(10_000))
     assert text =~ "t1 ended"
 
     taken = fn ->

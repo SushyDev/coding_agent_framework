@@ -90,7 +90,7 @@ defmodule CodingAgentFramework.SessionsStopNowTest do
     {:ok, _} = await(held, scaled(10_000))
 
     assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "d1", press: @press, for: :now)
-    assert {:refused, :stopped} = Task.await(stuck)
+    assert {:refused, :stopped} = Task.await(stuck, scaled(5_000))
     assert %{status: "refused", reason: "stopped"} = row(ctx)
   end
 

@@ -105,9 +105,9 @@ defmodule CodingAgentFramework.SurfaceTest do
            do: {:not_ready, r}
     end
 
-    assert {:ok, _} = await(ready, 20_000)
+    assert {:ok, _} = await(ready, scaled(20_000))
     # The tree's rows are read after its start (F-866).
-    assert {:ok, _} = await(fn -> Tracker.agents(parts.tracker) end, 20_000)
+    assert {:ok, _} = await(fn -> Tracker.agents(parts.tracker) end, scaled(20_000))
     parts
   end
 
@@ -123,7 +123,7 @@ defmodule CodingAgentFramework.SurfaceTest do
              Enum.all?(rows, &(&1.status == "running")),
            do: {:ok, tree}
       end,
-      20_000
+      scaled(20_000)
     )
   end
 
@@ -456,7 +456,7 @@ defmodule CodingAgentFramework.SurfaceTest do
                       %{background_open: [_ | _] = open} <- Enum.find(agents, &(&1.name == name)),
                       do: {:ok, open}
                end,
-               20_000
+               scaled(20_000)
              )
 
     assert until == at + 30_000
@@ -600,7 +600,7 @@ defmodule CodingAgentFramework.SurfaceTest do
             other -> {:no, other}
           end
         end,
-        20_000
+        scaled(20_000)
       )
 
     assert [%{file: :memory, line: :full, threshold: 0.05, asks: :severe} | _] = shares
@@ -652,7 +652,7 @@ defmodule CodingAgentFramework.SurfaceTest do
       end
     end
 
-    {:ok, holds} = await(started, 20_000)
+    {:ok, holds} = await(started, scaled(20_000))
     ws = Path.join(ctx.home, "ws")
 
     for {%{job: job} = l, n} <- Enum.zip(Enum.sort_by(holds.leases, & &1.job.id), ~w(one two)) do
@@ -674,7 +674,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert File.dir?(path)
 
     File.write!(gate, "")
-    assert [{:ok, %{exit: 0}}, {:ok, %{exit: 0}}] = Task.await_many(runs, 20_000)
+    assert [{:ok, %{exit: 0}}, {:ok, %{exit: 0}}] = Task.await_many(runs, scaled(20_000))
 
     # Each lease is released once its job's end is written: newest first, the last `ended:`.
     released = fn ->
@@ -684,7 +684,7 @@ defmodule CodingAgentFramework.SurfaceTest do
       end
     end
 
-    {:ok, %{leases: [last], resources: %{"slot" => %{held: 0}}}} = await(released, 20_000)
+    {:ok, %{leases: [last], resources: %{"slot" => %{held: 0}}}} = await(released, scaled(20_000))
     assert %{job: %{id: id, state: "exited", code: 0}, released_by: "monitor"} = last
     assert last.id == Enum.max(Enum.map(holds.leases, & &1.id)) and id in ~w(one two)
 
@@ -743,7 +743,7 @@ defmodule CodingAgentFramework.SurfaceTest do
             other -> {:not_yet, other}
           end
         end,
-        20_000
+        scaled(20_000)
       )
 
     refute_received {:DOWN, ^watch, _, _, _}
@@ -792,7 +792,7 @@ defmodule CodingAgentFramework.SurfaceTest do
                rows["kept"].owner == "app-main",
              do: {:ok, rows}
         end,
-        20_000
+        scaled(20_000)
       )
 
     assert %{state: "running"} = rows["kept"]
@@ -808,7 +808,7 @@ defmodule CodingAgentFramework.SurfaceTest do
             _ -> nil
           end
         end,
-        20_000
+        scaled(20_000)
       )
 
     assert %{outcome: "granted", class: "delegate", holder: {"delegate", "ws:" <> _}} = lease
@@ -899,7 +899,7 @@ defmodule CodingAgentFramework.SurfaceTest do
           plain = Enum.find(Services.list(parts.services), &(&1.name == "plain"))
           if plain && plain.state == "ended", do: {:ok, plain}
         end,
-        20_000
+        scaled(20_000)
       )
   end
 
@@ -1038,7 +1038,7 @@ defmodule CodingAgentFramework.SurfaceTest do
       await(
         fn -> Delegates.fix_state(parts.delegates, "app-main", "app-unit-one") end,
         &match?(%{held: [_]}, &1),
-        20_000
+        scaled(20_000)
       )
 
     # The row is marked from `Stream`'s replay, which may come after the request is read.
@@ -1046,7 +1046,7 @@ defmodule CodingAgentFramework.SurfaceTest do
       await(
         fn -> Mailbox.status(parts.mailbox, id) end,
         &match?(%{from: "operator", to: "app-unit-one", status: "delivered"}, &1),
-        20_000
+        scaled(20_000)
       )
 
     assert {:ok, %{claim: claim}} = Operator.interrupt(parts.mcp, "app-unit-one")
@@ -1062,7 +1062,9 @@ defmodule CodingAgentFramework.SurfaceTest do
     # The interrupted turn's reply goes to the delegate's main session, as every reply does.
     {:ok, messages} = Mailbox.Table.open(Path.join(ctx.home, "caf.db"))
     from = &Enum.find(Mailbox.Table.open_rows(messages), fn m -> m.from_agent == &1 end)
-    assert {:ok, %{to_agent: "app-main"}} = await(fn -> ok(from.("app-unit-one")) end, 20_000)
+
+    assert {:ok, %{to_agent: "app-main"}} =
+             await(fn -> ok(from.("app-unit-one")) end, scaled(20_000))
   end
 
   # F-138: a delegate asks through its tool, which answers at once; the app reads the open ask
@@ -1097,7 +1099,7 @@ defmodule CodingAgentFramework.SurfaceTest do
       await(
         fn -> Mailbox.asked(parts.mailbox, id) end,
         &match?(%{answer: %{status: "delivered"}}, &1),
-        20_000
+        scaled(20_000)
       )
 
     {:ok, messages} = Mailbox.Table.open(Path.join(ctx.home, "caf.db"))
@@ -1256,7 +1258,7 @@ defmodule CodingAgentFramework.SurfaceTest do
                    other -> {:held, other}
                  end
                end,
-               20_000
+               scaled(20_000)
              )
   end
 
@@ -1505,7 +1507,7 @@ defmodule CodingAgentFramework.SurfaceTest do
               _ -> nil
             end
           end,
-          20_000
+          scaled(20_000)
         )
 
       account
@@ -1562,7 +1564,7 @@ defmodule CodingAgentFramework.SurfaceTest do
             _ -> nil
           end
         end,
-        20_000
+        scaled(20_000)
       )
 
     assert {:ok, %{act: act}} = Operator.move(parts.mcp, "app-unit-four", "side")
@@ -1910,7 +1912,7 @@ defmodule CodingAgentFramework.SurfaceTest do
           if length(HeadlessStandIn.taken(ctx.dir)) >= n,
             do: ok(List.first(File.ls!(pids) -- killed))
         end,
-        20_000
+        scaled(20_000)
       )
 
     kill(pid)
@@ -1923,7 +1925,7 @@ defmodule CodingAgentFramework.SurfaceTest do
         row = List.last(Delegates.Table.rows(ddb, "ws"))
         if row && ok?.(row), do: {:ok, row}, else: row
       end,
-      20_000
+      scaled(20_000)
     )
   end
 
@@ -1937,7 +1939,9 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     name = started!(MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/one")))
 
-    {:ok, sid} = await(fn -> ok(Table.get(ctx.sessions, "ws", name).session_id) end, 20_000)
+    {:ok, sid} =
+      await(fn -> ok(Table.get(ctx.sessions, "ws", name).session_id) end, scaled(20_000))
+
     tool = %{"tool_use_id" => "t1", "tool_name" => "Bash", "tool_input" => %{"command" => "ls"}}
     hook = %{"hook_event_name" => "PermissionRequest", "session_id" => sid}
     body = JSON.encode!(Map.merge(hook, tool))
@@ -1974,7 +1978,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert [%{from_agent: ^name, text: "waiting on permission: Bash ls (prompt " <> _}] = told
 
     assert {:ok, :sent} = CodingAgentFramework.answer(ctx.i, id, "allow", "sam")
-    assert Task.await(holder, 25_000) =~ ~s("behavior":"allow")
+    assert Task.await(holder, scaled(25_000)) =~ ~s("behavior":"allow")
     assert {:refused, :settled} = CodingAgentFramework.answer(ctx.i, id, "deny", "sam")
     assert_receive {:caf_cue, %{topic: "prompts", ids: [^id]}}, scaled(20_000)
     assert {:refused, :no_instance} = CodingAgentFramework.prompts("nope")
@@ -2009,7 +2013,7 @@ defmodule CodingAgentFramework.SurfaceTest do
             _ -> nil
           end
         end,
-        20_000
+        scaled(20_000)
       )
 
     name = p.agent
@@ -2171,7 +2175,7 @@ defmodule CodingAgentFramework.SurfaceTest do
           want = {:ok, [{"app-unit-one", "idle"}, {"app-unit-two", "working"}]}
           if turns.(meta: {"epic", 7}) == want, do: want
         end,
-        20_000
+        scaled(20_000)
       )
 
     # By session id: the one row, as `agent_rows/1` gives it, with its turn.
@@ -2203,7 +2207,9 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     # That call started a load, and the turn is read again.
     want = {:ok, [{"app-unit-two", "working"}]}
-    {:ok, _} = await(fn -> if turns.(session_id: two.session_id) == want, do: want end, 20_000)
+
+    {:ok, _} =
+      await(fn -> if turns.(session_id: two.session_id) == want, do: want end, scaled(20_000))
 
     # Ended: stopped once idle, then ended for good.
     {:ok, :stopped} =
@@ -2250,7 +2256,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     end
 
     want = {"logged_out", "logged_out"}
-    assert {:ok, ^want} = await(fn -> if read.() == want, do: {:ok, want} end, 20_000)
+    assert {:ok, ^want} = await(fn -> if read.() == want, do: {:ok, want} end, scaled(20_000))
 
     failed = fn ->
       case rows(ctx) do
@@ -2259,7 +2265,7 @@ defmodule CodingAgentFramework.SurfaceTest do
       end
     end
 
-    assert {:ok, ~s(["logged_out","logged_out"])} = await(failed, 20_000)
+    assert {:ok, ~s(["logged_out","logged_out"])} = await(failed, scaled(20_000))
 
     # The parent's end of the failed delegate: its process stopped, and its row done for good.
     assert {:ok, _} =
@@ -2269,11 +2275,11 @@ defmodule CodingAgentFramework.SurfaceTest do
              )
 
     free = fn -> Agents.free?(Table.get(ctx.sessions, "ws", "app-unit-one")) || nil end
-    assert {:ok, _} = await(fn -> ok(free.()) end, 20_000)
+    assert {:ok, _} = await(fn -> ok(free.()) end, scaled(20_000))
     assert {:ok, :ended} = CodingAgentFramework.Sessions.ended(parts.sessions, "app-unit-one")
 
     want = {"ended", "logged_out"}
-    assert {:ok, ^want} = await(fn -> if read.() == want, do: {:ok, want} end, 20_000)
+    assert {:ok, ^want} = await(fn -> if read.() == want, do: {:ok, want} end, scaled(20_000))
   end
 
   defp rows(ctx), do: CodingAgentFramework.agent_rows(ctx.config)
@@ -2436,12 +2442,12 @@ defmodule CodingAgentFramework.SurfaceTest do
             other -> {:none, other}
           end
         end,
-        20_000
+        scaled(20_000)
       )
 
     File.write!(gate, "go\n")
-    assert {:ok, %{status: 0, output: "go\n"}} = Task.await(first, 40_000)
-    assert {:ok, %{status: 0, output: "ran\n"}} = Task.await(second, 40_000)
+    assert {:ok, %{status: 0, output: "go\n"}} = Task.await(first, scaled(40_000))
+    assert {:ok, %{status: 0, output: "ran\n"}} = Task.await(second, scaled(40_000))
 
     assert File.read!(err) =~
              ~r/\Acaf-run: queued \(position 1\)\ncaf-run: not granted yet \(stopping\); asking again for up to \d+ s\n\z/
@@ -2455,7 +2461,7 @@ defmodule CodingAgentFramework.SurfaceTest do
             other -> {:held, other}
           end
         end,
-        20_000
+        scaled(20_000)
       )
 
     assert [%{outcome: "refused", reason: "stopping"}, %{outcome: "granted"}] =
@@ -2518,7 +2524,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     start_supervised!({CodingAgentFramework, config})
     File.write!(gate, "go\n")
 
-    assert {:ok, %{status: 3, output: ""}} = Task.await(run, 90_000)
+    assert {:ok, %{status: 3, output: ""}} = Task.await(run, scaled(90_000))
     assert File.read!(Path.join(wt, "out.txt")) == "result\n"
     assert File.read!(err) == started <> following <> "caf-run: fetch done\n"
   end

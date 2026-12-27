@@ -158,7 +158,7 @@ defmodule CodingAgentFramework.Runs.RemoteStopTest do
 
     took = stop_tree()
 
-    assert {:ok, %{status: 69, output: ""}} = Task.await(run, 30_000)
+    assert {:ok, %{status: 69, output: ""}} = Task.await(run, scaled(30_000))
 
     assert File.read!(err) ==
              "caf-run: started on box (job run-toolu_s1)\n" <>
@@ -191,7 +191,7 @@ defmodule CodingAgentFramework.Runs.RemoteStopTest do
                    other -> {:running, other}
                  end
                end,
-               20_000
+               scaled(20_000)
              )
 
     assert {:ok, %{released_at: at}} =
@@ -202,7 +202,7 @@ defmodule CodingAgentFramework.Runs.RemoteStopTest do
                    other -> {:held, other}
                  end
                end,
-               20_000
+               scaled(20_000)
              )
 
     assert is_integer(at)

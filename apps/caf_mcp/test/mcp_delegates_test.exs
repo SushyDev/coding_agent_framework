@@ -253,7 +253,9 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     args = Map.merge(start_args("unit/one"), %{"timeout" => 60_000, "effort" => "low"})
     call = Task.async(fn -> tool(ctx, "main", "run_delegate", args) end)
     {:ok, %{effort: "low"}} = cue_until(ctx, &(&1.report == "taken"))
-    assert %{"ok" => %{"delegate" => "app-unit-one", "status" => "finished"}} = Task.await(call)
+
+    assert %{"ok" => %{"delegate" => "app-unit-one", "status" => "finished"}} =
+             Task.await(call, scaled(5_000))
   end
 
   test "start_delegate is the main session's, by its token, and answers the name at once", ctx do
@@ -323,7 +325,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     {:ok, row} = cue_until(ctx, &(&1.report == "taken"))
 
     assert %{"ok" => %{"delegate" => "app-unit-one", "status" => "finished", "report" => text}} =
-             Task.await(call)
+             Task.await(call, scaled(5_000))
 
     assert text == "done #{row.brief_uuid}" and text == row.text
 
@@ -346,7 +348,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
       end)
 
     {:ok, _} = cue_until(ctx, &(&1.status == "finished"))
-    assert %ArgumentError{message: "closed"} = Task.await(call, 20_000)
+    assert %ArgumentError{message: "closed"} = Task.await(call, scaled(20_000))
 
     assert %{report: "taken", brief_uuid: u} =
              List.first(Table.with_status(ctx.dtable, "test", ~w(finished)))
@@ -366,7 +368,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     [%{name: name, brief_uuid: u}] = Table.with_status(ctx.dtable, "test", ~w(running finished))
     %{session_id: sid} = agent(ctx, name)
 
-    {:ok, _} = await(fn -> requested(ctx, sid, "req-" <> u) end, 10_000)
+    {:ok, _} = await(fn -> requested(ctx, sid, "req-" <> u) end, scaled(10_000))
     {:ok, _} = Stream.write(ctx.stream, sid, {:answer, "req-" <> u, :allow})
 
     {:ok, _} = cue_until(ctx, &(&1.status == "finished" and &1.report == "taken"))
@@ -528,7 +530,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     args = Map.put(start_args("unit/one"), "timeout", 60_000)
     call = Task.async(fn -> tool(ctx, "main", "run_delegate", args) end)
     {:ok, _} = cue_until(ctx, &(&1.report == "taken"))
-    assert %{"ok" => %{"status" => "finished"}} = Task.await(call)
+    assert %{"ok" => %{"status" => "finished"}} = Task.await(call, scaled(5_000))
 
     File.write!(Path.join(ctx.dir, "hold"), "")
     {req, _} = stuck(ctx, "unit/two")
@@ -623,7 +625,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     assert {:refused, :main_session_only} = start.("app-old")
     assert {:ok, %{delegate: "app-unit-one"}} = start.("main")
     {:ok, %{session_id: sid, brief_uuid: u}} = await(fn -> running(ctx, "app-unit-one") end)
-    {:ok, _} = await(fn -> requested(ctx, sid, "req-" <> u) end, 10_000)
+    {:ok, _} = await(fn -> requested(ctx, sid, "req-" <> u) end, scaled(10_000))
 
     # Its fix acts as the delegate's parent would, and the claim is under its own name.
     assert {:ok, %{claim: claim, settled: {:ok, _}}} =
@@ -677,7 +679,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     rows = Table.with_status(ctx.dtable, "test", ~w(running))
     %{brief_uuid: u} = Enum.find(rows, &(&1.name == name))
     %{session_id: sid} = agent(ctx, name)
-    {:ok, _} = await(fn -> requested(ctx, sid, "req-" <> u) end, 10_000)
+    {:ok, _} = await(fn -> requested(ctx, sid, "req-" <> u) end, scaled(10_000))
     {"req-" <> u, sid}
   end
 
@@ -726,7 +728,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
         row = Enum.find(Table.with_status(ctx.dtable, "test", ~w(running finished)), ready?)
         if row, do: {:ok, row}
       end,
-      20_000
+      scaled(20_000)
     )
   end
 
@@ -754,7 +756,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
         delegates = Enum.filter(tree.agents, &(&1.kind == "delegate"))
         if length(delegates) == count and Enum.all?(delegates, ready?), do: {:ok, tree}
       end,
-      20_000
+      scaled(20_000)
     )
   end
 

@@ -219,7 +219,7 @@ defmodule CodingAgentFramework.Cli.McpReconnectTest do
   defp called(ctx, prompt, done) do
     mcp_log()
     type!(ctx, ctx.main, prompt)
-    ended = TestHost.await_or_timeout(fn -> allowed(ctx, done) end, 120_000)
+    ended = TestHost.await_or_timeout(fn -> allowed(ctx, done) end, TestHost.scaled(120_000))
     %{ended: ended, tool_results: Enum.take(tool_results(ctx), -1), mcp: mcp_log()}
   end
 
@@ -254,10 +254,12 @@ defmodule CodingAgentFramework.Cli.McpReconnectTest do
 
           if length(answered) == 2, do: {:ok, answered}, else: {:not_yet, answered}
         end,
-        60_000
+        TestHost.scaled(60_000)
       )
 
-    ended = TestHost.await_or_timeout(fn -> allowed(ctx, ~r/Noted two/) end, 120_000)
+    ended =
+      TestHost.await_or_timeout(fn -> allowed(ctx, ~r/Noted two/) end, TestHost.scaled(120_000))
+
     record_screen!(ctx, ctx.main, "mcp-reconnect-open-calls-after")
 
     %{
@@ -303,7 +305,7 @@ defmodule CodingAgentFramework.Cli.McpReconnectTest do
           do: {:ok, a},
           else: {:not_yet, b}
       end,
-      60_000
+      TestHost.scaled(60_000)
     )
     |> case do
       {:ok, a} -> a

@@ -29,7 +29,7 @@ defmodule CodingAgentFramework.EndSessionsTest do
                    _ -> nil
                  end
                end,
-               30_000
+               scaled(30_000)
              )
 
     assert {:ok, %{name: main}} = Mains.start_main(mains, ctx.project, ctx.main, "Plan.")

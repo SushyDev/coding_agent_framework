@@ -300,7 +300,7 @@ defmodule CodingAgentFramework.HomeTest do
       # At most one kind wins, and the other is told which: SQLite's lock may also refuse a
       # first open that came at the same instant (`Store.open/3` has no retry), and then that
       # start did not go on. Never both.
-      case Task.await_many(tasks) do
+      case Task.await_many(tasks, scaled(5_000)) do
         [:ok, {:refused, {:home_kind, :agents}}] ->
           assert CodingAgentFramework.home_kind(full) == {:ok, :agents}
 

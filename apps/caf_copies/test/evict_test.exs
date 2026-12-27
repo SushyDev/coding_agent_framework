@@ -227,7 +227,7 @@ defmodule CodingAgentFramework.Copies.EvictTest do
              evict(c, copy(c, "q", "n"), %{max: 1, floor: 0})
 
     end_recorded(holder)
-    assert {{:ok, :taken}, {:ok, _}} = Task.await(sync, 30_000)
+    assert {{:ok, :taken}, {:ok, _}} = Task.await(sync, scaled(30_000))
     assert on_host?(a)
   end
 
@@ -323,7 +323,7 @@ defmodule CodingAgentFramework.Copies.EvictTest do
     assert {:refused, {:turn_held, "copies:remove", _}} = Copies.take(c.copies, a, "r2")
 
     File.write!(go, "go\n")
-    assert {:ok, %{evicted: [{"p", "a"}], stop: :within}} = Task.await(eviction, 30_000)
+    assert {:ok, %{evicted: [{"p", "a"}], stop: :within}} = Task.await(eviction, scaled(30_000))
     refute on_host?(a)
     assert {:ok, :taken} = Copies.take(c.copies, b, "r2")
   end

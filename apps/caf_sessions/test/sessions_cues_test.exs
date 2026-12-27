@@ -60,11 +60,11 @@ defmodule CodingAgentFramework.SessionsCuesTest do
     assert {:ok, :gone} =
              await(
                fn -> if Holder.state(ctx.holder, "d1") == {:ok, :absent}, do: {:ok, :gone} end,
-               10_000
+               scaled(10_000)
              )
 
     # The hold tries once, and another part of this test may be writing the file just then.
-    assert {:ok, held} = await(fn -> Store.hold(ctx.opts[:db]) end, 10_000)
+    assert {:ok, held} = await(fn -> Store.hold(ctx.opts[:db]) end, scaled(10_000))
 
     try do
       cue(ctx, "stream:test")
@@ -88,7 +88,7 @@ defmodule CodingAgentFramework.SessionsCuesTest do
       fn ->
         if Process.info(pid, :message_queue_len) == {:message_queue_len, count}, do: {:ok, count}
       end,
-      10_000
+      scaled(10_000)
     )
   end
 

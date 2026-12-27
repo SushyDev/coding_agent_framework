@@ -701,7 +701,7 @@ defmodule CodingAgentFramework.CopiesTest do
       end)
 
     end_recorded(holder)
-    assert {:ok, _} = Task.await(task, 15_000)
+    assert {:ok, _} = Task.await(task, scaled(15_000))
     assert "a.txt" in files(c.remote)
   end
 

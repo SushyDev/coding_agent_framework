@@ -47,7 +47,7 @@ defmodule CodingAgentFramework.StreamTakeBackTest do
 
     assert {"", 0} = sh(Spool.take_back(ctx.p, ctx.spool, :spooled))
     File.write!(go, "go\n")
-    assert {_, status} = Task.await(claim)
+    assert {_, status} = Task.await(claim, scaled(5_000))
     refute status in [0, 9, 10]
     refute File.exists?(ctx.pipe)
     # The next claim of the line, as a later read starts it, learns that it is back.
@@ -138,7 +138,7 @@ defmodule CodingAgentFramework.StreamTakeBackTest do
     ran =
       sides
       |> Enum.map(fn {side, command} -> {side, Task.async(fn -> sh(command) end)} end)
-      |> Map.new(fn {side, task} -> {side, Task.await(task)} end)
+      |> Map.new(fn {side, task} -> {side, Task.await(task, scaled(5_000))} end)
 
     case ran.back do
       {_, 0} ->

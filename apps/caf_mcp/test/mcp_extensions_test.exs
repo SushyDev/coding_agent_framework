@@ -378,7 +378,7 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
     call = Task.async(fn -> MCP.operate(mcp, "board_land", %{"column" => "done"}) end)
     assert_receive {:land, worker}, scaled(5_000)
     send(worker, {:go, {:ok, :landed}})
-    assert Task.await(call) == {:ok, :landed}
+    assert Task.await(call, scaled(5_000)) == {:ok, :landed}
   end
 
   defmodule Full do

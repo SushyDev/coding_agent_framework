@@ -345,7 +345,9 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
     # F-691: the agent repeats the call, it runs, and the closed prompt says so.
     ask = post(c, "PreToolUse", "toolu_7", "rm -f build/*.log")
 
-    assert JSON.decode!(Task.await(ask).resp_body)["hookSpecificOutput"]["permissionDecision"] ==
+    assert JSON.decode!(Task.await(ask, scaled(5_000)).resp_body)["hookSpecificOutput"][
+             "permissionDecision"
+           ] ==
              "ask"
 
     run = post(c, "PermissionRequest", "toolu_7", "rm -f build/*.log")

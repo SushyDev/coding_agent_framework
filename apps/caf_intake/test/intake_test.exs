@@ -48,7 +48,7 @@ defmodule CodingAgentFramework.IntakeTest do
     task = Task.async(fn -> :httpc.request(:post, held, [timeout: 5_000], []) end)
     assert_receive %{ids: [id]}, scaled(5_000)
     assert {:ok, :sent} = Intake.answer(intake, id, {:deny, "no"})
-    {:ok, {{_, 200, _}, _, answer}} = Task.await(task)
+    {:ok, {{_, 200, _}, _, answer}} = Task.await(task, scaled(5_000))
 
     assert %{"hookSpecificOutput" => %{"decision" => %{"behavior" => "deny", "message" => "no"}}} =
              JSON.decode!(to_string(answer))
@@ -70,7 +70,7 @@ defmodule CodingAgentFramework.IntakeTest do
     assert [%{hold: "held"}] = rows(intake, db)
     assert {:refused, {:bad_decision, :maybe}} = Intake.answer(intake, id, :maybe)
     assert {:ok, :sent} = Intake.answer(intake, id, :allow)
-    conn = Task.await(task)
+    conn = Task.await(task, scaled(5_000))
 
     assert JSON.decode!(conn.resp_body)["hookSpecificOutput"]["decision"] == %{
              "behavior" => "allow"
@@ -96,16 +96,18 @@ defmodule CodingAgentFramework.IntakeTest do
     # A permission's decision is not a denial's.
     assert {:refused, {:bad_decision, :allow}} = Intake.answer(intake, id, :allow)
     assert {:ok, :sent} = Intake.answer(intake, id, :retry, by: "sam")
-    output = JSON.decode!(Task.await(task).resp_body)["hookSpecificOutput"]
+    output = JSON.decode!(Task.await(task, scaled(5_000)).resp_body)["hookSpecificOutput"]
     assert output == %{"hookEventName" => "PermissionDenied", "retry" => true}
     assert {:refused, {:not_held, "answered"}} = Intake.answer(intake, id, :no_retry)
 
     {task, id} = denied.("t2", id)
     assert {:ok, :sent} = Intake.answer(intake, id, :no_retry, by: "sam")
-    assert JSON.decode!(Task.await(task).resp_body)["hookSpecificOutput"]["retry"] == false
+
+    assert JSON.decode!(Task.await(task, scaled(5_000)).resp_body)["hookSpecificOutput"]["retry"] ==
+             false
 
     {task, _id} = denied.("t3", id)
-    assert %{status: 200, resp_body: ""} = Task.await(task)
+    assert %{status: 200, resp_body: ""} = Task.await(task, scaled(5_000))
 
     assert [
              %{hold: "answered", actor: "sam"},
@@ -117,7 +119,7 @@ defmodule CodingAgentFramework.IntakeTest do
   test "a hold no one answers expires with an empty body", %{db: db, start: start} do
     intake = start.(deadline: 50)
     {task, id} = hold(intake)
-    assert %{status: 200, resp_body: ""} = Task.await(task)
+    assert %{status: 200, resp_body: ""} = Task.await(task, scaled(5_000))
     assert [%{hold: "expired"}] = rows(intake, db)
     assert {:refused, {:not_held, "expired"}} = Intake.answer(intake, id, :allow)
   end
@@ -139,7 +141,7 @@ defmodule CodingAgentFramework.IntakeTest do
     true = Table.move(other, id2, "held", "deciding", "{}", 1)
     stop_supervised!(Intake)
     # The Intake is gone, so the open request is let go with no decision.
-    assert %{status: 200, resp_body: ""} = Task.await(task)
+    assert %{status: 200, resp_body: ""} = Task.await(task, scaled(5_000))
 
     start.([])
     assert_receive %{topic: "intake:h:work", ids: ids}, scaled(5_000)

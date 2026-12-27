@@ -665,7 +665,9 @@ defmodule CodingAgentFramework.TranscriptsTest do
       File.write!(gate, "")
       File.write!(ctx.path, one, [:append])
       reading = Task.async(fn -> Transcripts.text(t, "a", "s1", 0, timeout: 60_000) end)
-      {:ok, _} = TestHost.await(fn -> if File.exists?(held), do: {:ok, true} end, 30_000)
+
+      {:ok, _} =
+        TestHost.await(fn -> if File.exists?(held), do: {:ok, true} end, TestHost.scaled(30_000))
 
       assert {:ok, byte_size(one)} == Transcripts.offset(t, "a", "s1")
       assert {:ok, 2 * byte_size(one)} == Transcripts.offset(u, "a", "s1")
@@ -673,7 +675,7 @@ defmodule CodingAgentFramework.TranscriptsTest do
       assert Task.yield(reading, 0) == nil
 
       File.rm!(gate)
-      assert {:ok, %{bytes: bytes, from: 0}} = Task.await(reading, 60_000)
+      assert {:ok, %{bytes: bytes, from: 0}} = Task.await(reading, TestHost.scaled(60_000))
       assert bytes == one <> one
 
       # A read moves it before it answers; a reader that ended leaves no offset behind.

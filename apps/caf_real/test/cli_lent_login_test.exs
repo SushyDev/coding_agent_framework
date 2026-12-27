@@ -119,7 +119,7 @@ defmodule CodingAgentFramework.Cli.LentLoginTest do
       end
     end
 
-    assert {:ok, {entry, new}} = TestHost.await_or_timeout(ended, 120_000)
+    assert {:ok, {entry, new}} = TestHost.await_or_timeout(ended, TestHost.scaled(120_000))
     requests = ctx.api |> ScriptedApi.requests() |> Enum.drop(asked)
 
     %{

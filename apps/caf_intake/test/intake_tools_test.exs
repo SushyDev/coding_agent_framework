@@ -231,7 +231,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     assert_receive {:asked, worker, _}, scaled(5_000)
     assert [%{hold: "held", held_at: held, written_at: held}] = rows(intake, db)
     assert is_integer(held)
-    assert %{status: 200, resp_body: ""} = Task.await(task)
+    assert %{status: 200, resp_body: ""} = Task.await(task, scaled(5_000))
 
     # Its settle moves `written_at`, never `held_at`, the hold's open (F-202).
     assert [%{hold: "expired", held_at: ^held, written_at: settled}] = rows(intake, db)
@@ -269,7 +269,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     assert %{"permissionDecision" => "allow"} = decision(post(intake, tool("PreToolUse", "t2")))
     assert {:ok, :stored} = Intake.post(intake, "work", body("Stop"))
     send(worker, {:answer, :allow})
-    assert %{"permissionDecision" => "allow"} = decision(Task.await(task))
+    assert %{"permissionDecision" => "allow"} = decision(Task.await(task, scaled(5_000)))
   end
 
   test "a restart ends the open request with no decision, and its row is lost",
@@ -279,7 +279,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     assert_receive {:asked, _, _}, scaled(5_000)
     assert [%{held_at: held}] = rows(intake, db)
     stop_supervised!(Intake)
-    assert %{status: 200, resp_body: ""} = Task.await(task)
+    assert %{status: 200, resp_body: ""} = Task.await(task, scaled(5_000))
     start.([])
     assert_receive %{topic: "intake:h:work", ids: [_]}, scaled(5_000)
     assert [%{hold: "lost", held_at: ^held}] = rows(db)
@@ -404,7 +404,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     intake = start.(post_tool_use: waiting(self()), tool_deadline: 50)
     task = Task.async(fn -> post(intake, ran("t1")) end)
     assert_receive {:asked, worker, _}, scaled(5_000)
-    assert %{status: 200, resp_body: ""} = Task.await(task)
+    assert %{status: 200, resp_body: ""} = Task.await(task, scaled(5_000))
 
     mon = Process.monitor(worker)
     send(worker, {:answer, {:replace, %{"stdout" => "late"}}})

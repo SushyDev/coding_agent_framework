@@ -124,7 +124,7 @@ defmodule CodingAgentFramework.RecordsTest do
         |> Enum.map(fn {a, b} ->
           Task.async(fn -> Records.link(r, "app-main", a, "contains", b) end)
         end)
-        |> Task.await_many()
+        |> Task.await_many(scaled(5_000))
 
       assert Enum.sort([elem(x, 0), elem(y, 0)]) == [:ok, :refused]
       GenServer.stop(r)

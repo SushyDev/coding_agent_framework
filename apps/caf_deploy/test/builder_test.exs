@@ -277,7 +277,9 @@ defmodule CodingAgentFramework.Deploy.BuilderTest do
     callers(c, 2)
 
     c = again(c)
-    assert [{:unknown, {:exit, _}}, {:unknown, {:exit, _}}] = Task.await_many(asked)
+
+    assert [{:unknown, {:exit, _}}, {:unknown, {:exit, _}}] =
+             Task.await_many(asked, scaled(5_000))
 
     third = Task.async(fn -> build(c, commit) end)
     callers(c, 1)

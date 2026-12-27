@@ -462,7 +462,7 @@ defmodule CodingAgentFramework.MainsTest do
     assert {:ok, ^state} = Mains.fix_state(mains, "app-epic")
 
     assert {:ok, :sent} = Mains.answer(mains, "app-epic", id, "allow", state: state)
-    assert {:decision, decision} = Task.await(hold)
+    assert {:decision, decision} = Task.await(hold, scaled(5_000))
     assert decision =~ "allow"
   end
 
@@ -789,7 +789,7 @@ defmodule CodingAgentFramework.MainsTest do
     Agent.update(ctx.clock, fn _ -> deadline - 60_000 end)
     :ok = :sys.resume(ctx.sessions)
 
-    assert {:refused, :caller_gone} = Task.await(late, 10_000)
+    assert {:refused, :caller_gone} = Task.await(late, scaled(10_000))
     assert {:ok, %{status: "refused"}} = await(fn -> start_row(ctx, id, "refused") end)
     assert %{status: "declared", pid: nil} = Agents.get(ctx.agents, "app-epic")
     assert ScreenStandIn.prompts(ctx.dir) == []
@@ -1089,7 +1089,7 @@ defmodule CodingAgentFramework.MainsTest do
     assert {:ok, :sent} = Mains.answer(mains, "app-main", id, "allow", state: state)
 
     assert %{"hookSpecificOutput" => %{"decision" => %{"behavior" => "allow"}}} =
-             Task.await(first)
+             Task.await(first, scaled(5_000))
 
     # The answer moved the state: the old one acts nothing, and a second request is its own.
     assert {:refused, {:moved, %{held: []}}} =
@@ -1101,7 +1101,7 @@ defmodule CodingAgentFramework.MainsTest do
     assert {:ok, :sent} = Mains.answer(mains, "app-main", two, "deny", state: state)
 
     assert %{"hookSpecificOutput" => %{"decision" => %{"behavior" => "deny", "message" => _}}} =
-             Task.await(second)
+             Task.await(second, scaled(5_000))
 
     # Without an Intake, Mains answers none.
     assert {:refused, :no_intake} = Mains.answer(mains(ctx), "app-main", two, "allow")
@@ -1152,7 +1152,7 @@ defmodule CodingAgentFramework.MainsTest do
 
     mains = mains(ctx)
     assert {:ok, _} = level(ctx, mains)
-    assert {:ok, _} = await(fn -> ready(mains, "web") end, 15_000)
+    assert {:ok, _} = await(fn -> ready(mains, "web") end, scaled(15_000))
 
     # The person's own config directory: two conversations under two old cwds, memory, settings
     # and a login that must stay behind.
@@ -1493,7 +1493,7 @@ defmodule CodingAgentFramework.MainsTest do
     projects = Map.put(projects, "web", Map.put(web, :dir, "web_origin"))
     mains = mains(%{ctx | mains_opts: Keyword.put(ctx.mains_opts, :projects, projects)})
     assert {:ok, _} = level(ctx, mains)
-    assert {:ok, %{path: path}} = await(fn -> ready(mains, "web") end, 15_000)
+    assert {:ok, %{path: path}} = await(fn -> ready(mains, "web") end, scaled(15_000))
     assert path == Checkout.path(ctx.dir, "web_origin")
     assert head(ctx, path) == head(ctx, web.origin)
   end
@@ -1518,7 +1518,7 @@ defmodule CodingAgentFramework.MainsTest do
     # Its own directory, by `dir:`, is its own; the earlier project's row stays its own too.
     opts = Keyword.put(opts, :projects, %{"fresh" => Map.put(fresh, :dir, "fresh_origin")})
     mains = mains(%{ctx | mains_opts: opts})
-    assert {:ok, %{path: path}} = await(fn -> ready(mains, "fresh") end, 15_000)
+    assert {:ok, %{path: path}} = await(fn -> ready(mains, "fresh") end, scaled(15_000))
     assert path == Checkout.path(ctx.dir, "fresh_origin")
     assert head(ctx, path) == head(ctx, fresh.origin)
     GenServer.stop(mains)
@@ -1571,13 +1571,13 @@ defmodule CodingAgentFramework.MainsTest do
     opts = Keyword.merge(ctx.mains_opts, projects: %{"web" => web}, mains: %{})
     mains = mains(%{ctx | mains_opts: opts})
 
-    assert {:ok, %{path: path}} = await(fn -> ready(mains, "web") end, 15_000)
+    assert {:ok, %{path: path}} = await(fn -> ready(mains, "web") end, scaled(15_000))
     assert head(ctx, path) == head(ctx, ctx.origin)
 
     commit!(ctx, ctx.origin, "one")
     HttpRemote.info!(Path.join(ctx.origin, ".git"))
     assert :ok = Mains.landed(mains, "web")
-    assert {:ok, _} = await(fn -> same_head(ctx, path, ctx.origin) end, 15_000)
+    assert {:ok, _} = await(fn -> same_head(ctx, path, ctx.origin) end, scaled(15_000))
     GenServer.stop(mains)
 
     # No credential: the pull at the start fails, and a new project's clone fails.
@@ -1590,7 +1590,9 @@ defmodule CodingAgentFramework.MainsTest do
 
     # A failed pull reads `failed`; a failed clone leaves the checkout `absent`, with its reason.
     for {project, state, step} <- [{"web", "failed", "pull"}, {"fresh", "absent", "clone"}] do
-      assert {:ok, %{reason: reason}} = await(fn -> reason(mains, project, state) end, 15_000)
+      assert {:ok, %{reason: reason}} =
+               await(fn -> reason(mains, project, state) end, scaled(15_000))
+
       assert reason =~ step
       assert reason =~ "could not read Username for 'http://127.0.0.1:"
       assert reason =~ "terminal prompts disabled"
@@ -1920,7 +1922,7 @@ defmodule CodingAgentFramework.MainsTest do
             {:not_ready, other}
         end
       end,
-      15_000
+      scaled(15_000)
     )
   end
 

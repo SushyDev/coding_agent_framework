@@ -173,7 +173,7 @@ defmodule CodingAgentFramework.MailboxAskTest do
           cue(ctx)
           "message #{u}" in HeadlessStandIn.taken(ctx.dir) && {:ok, 1}
         end,
-        10_000
+        scaled(10_000)
       )
 
     assert {:ok, _} = Stream.end_session(ctx.stream, sid)
@@ -305,7 +305,7 @@ defmodule CodingAgentFramework.MailboxAskTest do
                  cue(ctx)
                  Mailbox.reply(ctx.mailbox, id)
                end,
-               10_000
+               scaled(10_000)
              )
 
     # The reply's own text, as its row keeps it (F-146's new-4).
@@ -364,7 +364,7 @@ defmodule CodingAgentFramework.MailboxAskTest do
           cue(ctx)
           HeadlessStandIn.taken(ctx.dir) == taken && idle?.() && {:ok, 1}
         end,
-        10_000
+        scaled(10_000)
       )
   end
 
@@ -381,7 +381,7 @@ defmodule CodingAgentFramework.MailboxAskTest do
         cue(ctx)
         check.(Table.get(ctx.mtable, id))
       end,
-      10_000
+      scaled(10_000)
     )
   end
 
@@ -396,7 +396,7 @@ defmodule CodingAgentFramework.MailboxAskTest do
   # runs no pass: a cue that came during one starts the next before this one ends.
   defp cued(mailbox, cue) do
     Mailbox.cue(mailbox, cue)
-    {:ok, _} = await(fn -> if passed?(mailbox), do: {:ok, :passed} end, 10_000)
+    {:ok, _} = await(fn -> if passed?(mailbox), do: {:ok, :passed} end, scaled(10_000))
   end
 
   # A Mailbox the test stopped or restarted runs no pass of this cue: its successor settles on

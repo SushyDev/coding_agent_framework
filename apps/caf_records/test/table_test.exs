@@ -137,8 +137,8 @@ defmodule CodingAgentFramework.Records.TableTest do
 
       link = Task.async(fn -> Records.link(r, "app-main", parent, "contains", child) end)
       done = Task.async(fn -> move(r, parent, "done") end)
-      linked = Task.await(link)
-      closed = Task.await(done)
+      linked = Task.await(link, scaled(5_000))
+      closed = Task.await(done, scaled(5_000))
 
       # Both pass only when the move was written before the link; then the guard saw no child.
       assert {:ok, :written} = linked

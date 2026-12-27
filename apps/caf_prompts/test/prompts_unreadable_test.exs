@@ -207,7 +207,7 @@ defmodule CodingAgentFramework.PromptsUnreadableTest do
     assert {:refused, {:claimed, "sam"}} = Acts.claim(ctx.acts, "main", "d1", state, "resume")
 
     :ok = __MODULE__.Delegates.stopped(delegates, from)
-    assert {:ok, :stopped} = Task.await(first)
+    assert {:ok, :stopped} = Task.await(first, scaled(5_000))
     refute_received {:fixing, _, _}
 
     assert {:ok, [row]} = Acts.rows(ctx.acts, target: "d1", act: "end")

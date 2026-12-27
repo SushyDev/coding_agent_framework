@@ -299,7 +299,7 @@ defmodule CodingAgentFramework.ServicesTest do
                fn ->
                  with %{state: "ended"} = r <- row(%{c | services: services}, "db"), do: {:ok, r}
                end,
-               10_000
+               scaled(10_000)
              )
 
     assert {:ok, :gone} = gone(pid)
@@ -377,7 +377,7 @@ defmodule CodingAgentFramework.ServicesTest do
     # The settle's end of a restarting row it takes for one a restart cut.
     ended = %{state: "ended", pid: nil, started: nil, owner: nil}
     {:ok, _} = GenServer.call(c.services, {:put, "db", ended, %{state: "restarting"}})
-    assert {:refused, {:cut, %{state: "ended"}}} = Task.await(restart, 30_000)
+    assert {:refused, {:cut, %{state: "ended"}}} = Task.await(restart, scaled(30_000))
     assert %{state: "ended", owner: nil} = row(c, "db")
     assert {:ok, :gone} = gone(pid)
   end

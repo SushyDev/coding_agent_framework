@@ -128,7 +128,7 @@ defmodule CodingAgentFramework.ImportSettingsTest do
     assert {"ready\n", 0} = System.cmd(program!(:cat), [at_sh])
     {:ok, held} = await(fn -> Store.hold(db) end)
     {_, 0} = System.cmd(program!(:sh), ["-c", "echo go > #{go}"])
-    assert Task.await(running, 30_000) == {:refused, {:rows_not_written, db, :busy}}
+    assert Task.await(running, scaled(30_000)) == {:refused, {:rows_not_written, db, :busy}}
     Store.let_go(held)
 
     assert File.read!(ctx.to) == before

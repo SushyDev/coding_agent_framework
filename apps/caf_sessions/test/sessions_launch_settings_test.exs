@@ -81,7 +81,7 @@ defmodule CodingAgentFramework.SessionsLaunchSettingsTest do
              end)
 
     assert {:ok, :sent} = SessionsSetup.type(ctx, "m1", "go")
-    assert {:ok, _} = Task.await(start, 60_000)
+    assert {:ok, _} = Task.await(start, scaled(60_000))
   end
 
   test "a session's own keys are recorded by name alone, for each kind of start", ctx do

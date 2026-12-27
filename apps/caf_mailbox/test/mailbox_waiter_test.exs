@@ -116,7 +116,7 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
 
     # The first turn ends; its waiter comes, and both rows go to it, in one text.
     turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
-    assert {2, text} = Task.await(turn, 10_000)
+    assert {2, text} = Task.await(turn, scaled(10_000))
     [u1, u2] = Enum.map([one, two], &Table.get(ctx.mtable, &1).uuid)
 
     assert text ==
@@ -136,7 +136,10 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
     # The turn they started ends: the next waiter's cue settles them from their lines, and the
     # third goes, this time queued by Claude Code into a person's running turn.
     turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :busy)
-    assert {2, "From d1 (message): report three\n\n[delivery " <> _} = Task.await(turn, 10_000)
+
+    assert {2, "From d1 (message): report three\n\n[delivery " <> _} =
+             Task.await(turn, scaled(10_000))
+
     assert %{status: "delivered", attempt: nil, delivered_at: at} = Table.get(ctx.mtable, one)
     assert {:ok, %{status: "delivered"}} = until(ctx, two, &(&1.status == "delivered"))
     assert {:ok, %{status: "delivered"}} = until(ctx, three, &(&1.status == "delivered"))
@@ -173,7 +176,7 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
     assert %{status: "queued", via: nil} = Table.get(ctx.mtable, q2)
 
     {:ok, {:queued, go}} = Mailbox.message(m, "d1", "main", "go")
-    assert {2, text} = Task.await(turn, 10_000)
+    assert {2, text} = Task.await(turn, scaled(10_000))
     [u1, u2, ugo] = Enum.map([q1, q2, go], &Table.get(ctx.mtable, &1).uuid)
 
     assert text ==
@@ -212,7 +215,7 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
              Table.get(ctx.mtable, p)
 
     turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
-    assert {2, text} = Task.await(turn, 10_000)
+    assert {2, text} = Task.await(turn, scaled(10_000))
     refute text =~ "progress"
     assert text =~ ~r/another's.*Done\./s
 
@@ -232,7 +235,7 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
 
     # Written to a connection that had died unseen: no line, so past the bound it is due again.
     turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :lost)
-    assert {2, _} = Task.await(turn, 10_000)
+    assert {2, _} = Task.await(turn, scaled(10_000))
     %{uuid: u1} = Table.get(ctx.mtable, one)
     assert %{status: "sending"} = Table.get(ctx.mtable, one)
 
@@ -243,7 +246,7 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
     # uuid. Enqueued, it waits past the bound for its take, across a restart of Mailbox.
     {:ok, {:queued, two}} = Mailbox.message(mailbox(ctx), "d1", "main", "after it")
     turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :enqueued)
-    assert {2, text} = Task.await(turn, 10_000)
+    assert {2, text} = Task.await(turn, scaled(10_000))
     %{uuid: u2} = Table.get(ctx.mtable, two)
 
     assert text ==
@@ -273,7 +276,7 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
           Sessions.viewer_argv(ctx.waiting, "main")
           until_now(ctx, one, &(&1.status == "queued" and &1.again == 1))
         end,
-        10_000
+        scaled(10_000)
       )
   end
 
@@ -348,7 +351,7 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
     {:ok, {:queued, one}} = Mailbox.message(m, "d1", "main", quoting)
 
     turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
-    assert {2, text} = Task.await(turn, 10_000)
+    assert {2, text} = Task.await(turn, scaled(10_000))
     %{uuid: u1} = Table.get(ctx.mtable, one)
 
     assert text ==
@@ -388,7 +391,7 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
           Sessions.viewer_argv(ctx.waiting, "main")
           if Sessions.Table.get(ctx.table, "test", "main").status != "running", do: {:ok, 1}
         end,
-        10_000
+        scaled(10_000)
       )
 
     assert {:ok, [^one]} = Mailbox.ended_while_sending(m, "main")
@@ -478,7 +481,7 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
     cued(mailbox(ctx), %{topic: "transcripts:test:work", ids: []})
   end
 
-  defp until(ctx, id, ready?), do: await(fn -> until_now(ctx, id, ready?) end, 10_000)
+  defp until(ctx, id, ready?), do: await(fn -> until_now(ctx, id, ready?) end, scaled(10_000))
 
   defp until_now(ctx, id, ready?) do
     cue(ctx)
@@ -491,7 +494,7 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
   # runs no pass: a cue that came during one starts the next before this one ends.
   defp cued(mailbox, cue) do
     Mailbox.cue(mailbox, cue)
-    {:ok, _} = await(fn -> if passed?(mailbox), do: {:ok, :passed} end, 10_000)
+    {:ok, _} = await(fn -> if passed?(mailbox), do: {:ok, :passed} end, scaled(10_000))
   end
 
   # A Mailbox the test stopped or restarted runs no pass of this cue: its successor settles on

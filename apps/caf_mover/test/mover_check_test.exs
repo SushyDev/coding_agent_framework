@@ -38,7 +38,7 @@ defmodule CodingAgentFramework.MoverCheckTest do
     asker = Task.async(fn -> Check.ask(check, %{}, 30_000) end)
     assert_receive {:checking, pid}, scaled(5_000)
     Process.exit(pid, :kill)
-    assert Task.await(asker) == {:refused, {:exit, :killed}}
+    assert Task.await(asker, scaled(5_000)) == {:refused, {:exit, :killed}}
   end
 
   test "the check is given the request as it is" do

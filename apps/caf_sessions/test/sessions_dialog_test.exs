@@ -427,11 +427,11 @@ defmodule CodingAgentFramework.SessionsDialogTest do
 
     # A look a cue started before the mark may wait on the held Inlet first, up to 5 s.
     assert {:ok, %{answers: %{imports: %{mark: "pressing"}}}} =
-             await(fn -> marked(ctx, "pressing", :imports) end, 30_000)
+             await(fn -> marked(ctx, "pressing", :imports) end, scaled(30_000))
 
     assert {:ok, []} = Sessions.ends_owed(sessions)
     :sys.resume(ctx.inlet)
-    assert {:ok, :sent} = Task.await(answer, 30_000)
+    assert {:ok, :sent} = Task.await(answer, scaled(30_000))
     # The act is answered after the caller is told (F-792): a call to Sessions comes after it.
     _ = :sys.get_state(sessions, scaled(10_000))
 

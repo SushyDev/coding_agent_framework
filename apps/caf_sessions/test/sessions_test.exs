@@ -82,8 +82,8 @@ defmodule CodingAgentFramework.SessionsTest do
     assert {:ok, _} = row_when(ctx, "orphan", &(&1.viewer != nil))
     assert {:ok, _} = row_when(ctx, "dead", &(&1.viewer != nil))
     Process.exit(ctx.sessions, :kill)
-    assert {:unknown, {:exit, :killed}} = Task.await(orphan)
-    assert {:unknown, {:exit, :killed}} = Task.await(dead)
+    assert {:unknown, {:exit, :killed}} = Task.await(orphan, scaled(5_000))
+    assert {:unknown, {:exit, :killed}} = Task.await(dead, scaled(5_000))
     kill_held(ctx, dead_dir, "dead")
 
     advance(ctx)
@@ -109,7 +109,7 @@ defmodule CodingAgentFramework.SessionsTest do
     cut = start_task(ctx, "cut", launch(ctx, :never))
     assert {:ok, _} = row_when(ctx, "cut", &(&1.viewer != nil))
     Process.exit(sessions, :kill)
-    assert {:unknown, {:exit, :killed}} = Task.await(cut)
+    assert {:unknown, {:exit, :killed}} = Task.await(cut, scaled(5_000))
 
     child = {Sessions, Keyword.put(ctx.opts, :acts, acts)}
     again = start_supervised!(Supervisor.child_spec(child, id: :third, restart: :temporary))
@@ -158,8 +158,8 @@ defmodule CodingAgentFramework.SessionsTest do
     {lost_dir, launch} = own_dir(ctx, "lost", :never)
     late = Task.async(fn -> unknown_start(ctx, "late", launch(ctx, :on_go)) end)
     lost = Task.async(fn -> unknown_start(ctx, "lost", launch) end)
-    assert {:unknown, :no_session_file} = Task.await(late, 15_000)
-    assert {:unknown, :no_session_file} = Task.await(lost, 15_000)
+    assert {:unknown, :no_session_file} = Task.await(late, scaled(15_000))
+    assert {:unknown, :no_session_file} = Task.await(lost, scaled(15_000))
 
     assert {:ok, :sent} = SessionsSetup.type(ctx, "late", "go")
     assert {:ok, _} = file_written(ctx)
@@ -238,7 +238,7 @@ defmodule CodingAgentFramework.SessionsTest do
 
     # The row settles: the SIGTERM goes, with row 5 still queued.
     Agent.update(ctx.open, &Map.delete(&1, {"held", :sending}))
-    assert {:ok, :stopped} = Task.await(stop, 10_000)
+    assert {:ok, :stopped} = Task.await(stop, scaled(10_000))
     refute alive?(pid)
 
     # Past the stop's deadline with a row still sending: refused, nothing sent, running again.
@@ -249,7 +249,7 @@ defmodule CodingAgentFramework.SessionsTest do
     stop = Task.async(fn -> Sessions.stop(ctx.sessions, "held", press: @press) end)
     assert {:ok, _} = row_when(ctx, "held", &(&1.status == "stopping"))
     advance(ctx)
-    assert {:refused, {:sending, [6]}} = Task.await(stop, 10_000)
+    assert {:refused, {:sending, [6]}} = Task.await(stop, scaled(10_000))
     assert %{status: "running"} = Table.get(ctx.table, "test", "held")
     assert alive?(pid)
   end
@@ -263,7 +263,7 @@ defmodule CodingAgentFramework.SessionsTest do
     stop = Task.async(fn -> Sessions.stop(ctx.sessions, "deaf", press: @press) end)
     assert {:ok, _} = row_when(ctx, "deaf", &(&1.status == "stopping"))
     advance(ctx)
-    assert {:unknown, {:no_exit, {:ok, :sent}}} = Task.await(stop)
+    assert {:unknown, {:no_exit, {:ok, :sent}}} = Task.await(stop, scaled(5_000))
     assert %{reason: "no_exit", deadline: d} = Table.get(ctx.table, "test", "deaf")
     assert is_integer(d)
 
@@ -289,7 +289,7 @@ defmodule CodingAgentFramework.SessionsTest do
     assert {:ok, _} = row_when(ctx, "deaf", &(&1.status == "stopping"))
     assert is_integer(Table.get(ctx.table, "test", "deaf").end_asked)
     advance(ctx)
-    assert {:unknown, {:no_exit, {:ok, :sent}}} = Task.await(stop)
+    assert {:unknown, {:no_exit, {:ok, :sent}}} = Task.await(stop, scaled(5_000))
 
     sessions = restart(ctx, nil)
     state_of(sessions)
@@ -385,7 +385,7 @@ defmodule CodingAgentFramework.SessionsTest do
              await(fn -> if File.exists?(Path.join(dir, "exited")), do: {:ok, :exited} end)
 
     advance(ctx)
-    assert {:unknown, {:socket_live, {:ok, :sent}}} = Task.await(stop)
+    assert {:unknown, {:socket_live, {:ok, :sent}}} = Task.await(stop, scaled(5_000))
     assert %{status: "stopping", reason: "socket_live"} = Table.get(ctx.table, "test", "linger")
     assert {:ok, :live} = Holder.state(ctx.holder, "linger")
 
@@ -394,7 +394,7 @@ defmodule CodingAgentFramework.SessionsTest do
     state_of(ctx.sessions)
     assert %{status: "stopping"} = Table.get(ctx.table, "test", "linger")
     File.rm!(hold)
-    {:ok, :absent} = await(fn -> absent(Holder.state(ctx.holder, "linger")) end, 10_000)
+    {:ok, :absent} = await(fn -> absent(Holder.state(ctx.holder, "linger")) end, scaled(10_000))
     cue(ctx, ctx.sessions)
     assert {:ok, _} = row_when(ctx, "linger", &(&1.status == "stopped"))
 
@@ -427,7 +427,7 @@ defmodule CodingAgentFramework.SessionsTest do
     assert %{status: "running"} = Table.get(ctx.table, "test", "crashed")
 
     File.rm!(hold)
-    {:ok, :absent} = await(fn -> absent(Holder.state(ctx.holder, "crashed")) end, 10_000)
+    {:ok, :absent} = await(fn -> absent(Holder.state(ctx.holder, "crashed")) end, scaled(10_000))
 
     # A sample made while tmux ends its server can answer unknown ("no current target", F-482's
     # new-5), so it is taken again.
@@ -540,7 +540,7 @@ defmodule CodingAgentFramework.SessionsTest do
     task = start_task(ctx, name, launch)
     {:ok, _} = row_when(ctx, name, &(&1.viewer != nil))
     advance(ctx)
-    Task.await(task)
+    Task.await(task, scaled(5_000))
   end
 
   # Moves the test's clock past every deadline (30 s by default).
@@ -549,7 +549,7 @@ defmodule CodingAgentFramework.SessionsTest do
   # Kills this test's Sessions mid-call, then starts another on the same table.
   defp restart(ctx, call, opts \\ []) do
     if Process.alive?(ctx.sessions), do: Process.exit(ctx.sessions, :kill)
-    if call, do: {:unknown, {:exit, :killed}} = Task.await(call)
+    if call, do: {:unknown, {:exit, :killed}} = Task.await(call, scaled(5_000))
     child = {Sessions, Keyword.merge(ctx.opts, opts)}
     start_supervised!(Supervisor.child_spec(child, id: :again, restart: :temporary))
   end
@@ -571,7 +571,7 @@ defmodule CodingAgentFramework.SessionsTest do
       send_cue(sessions)
     end
 
-    await_cued(sessions, cue, fn -> row_ready(ctx, name, ready?) end, 10_000)
+    await_cued(sessions, cue, fn -> row_ready(ctx, name, ready?) end, scaled(10_000))
   end
 
   # A ps that exits 2 while `failing` exists, and is the real one after.
@@ -619,13 +619,14 @@ defmodule CodingAgentFramework.SessionsTest do
     pids = Path.join(dir, "pids")
     {:ok, _} = await(fn -> if File.ls!(pids) != [], do: {:ok, :recorded} end)
     ClaudeStandIn.kill_all(dir)
-    {:ok, :absent} = await(fn -> absent(Holder.state(ctx.holder, name)) end, 10_000)
+    {:ok, :absent} = await(fn -> absent(Holder.state(ctx.holder, name)) end, scaled(10_000))
   end
 
   defp absent({:ok, :absent}), do: {:ok, :absent}
   defp absent(other), do: {:not_yet, other}
 
-  defp row_when(ctx, name, ready?), do: await(fn -> row_ready(ctx, name, ready?) end, 10_000)
+  defp row_when(ctx, name, ready?),
+    do: await(fn -> row_ready(ctx, name, ready?) end, scaled(10_000))
 
   defp row_ready(ctx, name, ready?) do
     row = Table.get(ctx.table, "test", name)

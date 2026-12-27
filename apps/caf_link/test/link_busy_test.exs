@@ -60,7 +60,10 @@ defmodule CodingAgentFramework.LinkBusyTest do
     connect = Task.async(fn -> Link.connect(link, self()) end)
     asked(link, 6)
     :ok = :sys.resume(link)
-    assert Task.await_many(writes ++ [connect], 30_000) == List.duplicate(@busy, 6)
+
+    assert Task.await_many(writes ++ [connect], TestHost.scaled(30_000)) ==
+             List.duplicate(@busy, 6)
+
     :ok = Store.let_go(held)
   end
 

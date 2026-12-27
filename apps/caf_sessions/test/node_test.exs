@@ -509,7 +509,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
       assert %{outcome: {3, "unknown"}} = fact(facts_until(ctx, node, &fact(&1, 3)), 3)
 
       GenServer.reply(from, {:ok, :in})
-      assert Task.await(take) == {:refused, :late}
+      assert Task.await(take, scaled(5_000)) == {:refused, :late}
       # And a word that comes late changes nothing.
       before = facts(ctx)
       :ok = Sessions.Node.settle_tool_context(node, [3], :delivered)
@@ -861,7 +861,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     stop_supervised!(Sessions.Node)
 
     ctx = %{ctx | sessions: own_sessions(ctx)}
-    {:ok, _} = await(fn -> if row(ctx).status == "running", do: {:ok, :runs} end, 20_000)
+    {:ok, _} = await(fn -> if row(ctx).status == "running", do: {:ok, :runs} end, scaled(20_000))
     assert alive?(pid)
     # The rows alone say nothing of it any more. The stored outcome does.
     assert Sessions.ends_owed(ctx.sessions) == {:ok, []}

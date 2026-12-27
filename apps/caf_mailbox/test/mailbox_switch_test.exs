@@ -75,7 +75,7 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
     assert {:ok, true} = await_waiter(ctx, main)
 
     assert {:ok, %{effort: "high"}} = Mailbox.set_effort(m, "main", "high")
-    assert {0, ""} = Task.await(hook, 10_000)
+    assert {0, ""} = Task.await(hook, scaled(10_000))
     assert %{effort: "high", effort_source: "status_line", model: "opus"} = row(ctx)
 
     assert {:ok, %{model: "sonnet"}} = Mailbox.set_model(m, "main", "sonnet")
@@ -146,7 +146,7 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
 
     switch = Task.async(fn -> Mailbox.set_effort(m, "main", "low") end)
     assert {:ok, :sent} = Inlet.interrupt(ctx.inlet, "main", release: "2.1.322")
-    assert {:ok, %{effort: "low"}} = Task.await(switch, 30_000)
+    assert {:ok, %{effort: "low"}} = Task.await(switch, scaled(30_000))
     assert ScreenStandIn.submitted(ctx.dir) == ["/effort low"]
     assert %{effort: "low", effort_source: "status_line"} = row(ctx)
   end

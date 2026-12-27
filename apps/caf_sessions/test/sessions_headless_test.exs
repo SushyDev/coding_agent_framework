@@ -91,7 +91,7 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
 
     HeadlessStandIn.kill_all(ctx.dir)
     ended = System.monotonic_time(:millisecond)
-    {:ok, :absent} = await(fn -> absent(Holder.state(ctx.holder, "d1")) end, 10_000)
+    {:ok, :absent} = await(fn -> absent(Holder.state(ctx.holder, "d1")) end, scaled(10_000))
     gone = System.monotonic_time(:millisecond) - ended
 
     # One poll of the keeper (1 s), and its `ps` and the master's exit on a loaded host.
@@ -160,8 +160,8 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
     bare = Keyword.delete(headless(ctx, :on_message), :first)
     late = Task.async(fn -> unknown_start(ctx, "late", bare) end)
     gone = Task.async(fn -> unknown_start(ctx, "gone", never) end)
-    assert {:unknown, :no_first_event} = Task.await(late, 15_000)
-    assert {:unknown, :no_first_event} = Task.await(gone, 15_000)
+    assert {:unknown, :no_first_event} = Task.await(late, scaled(15_000))
+    assert {:unknown, :no_first_event} = Task.await(gone, scaled(15_000))
 
     assert %{status: "unknown", reason: "no_first_event", pid: nil, session_id: id} =
              Table.get(ctx.table, "test", "late")
@@ -262,7 +262,7 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
     assert {:ok, _} = row_when(ctx, "stuck", &(&1.viewer != nil))
 
     assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "stuck", press: @press)
-    assert {:refused, :stopped} = Task.await(stuck)
+    assert {:refused, :stopped} = Task.await(stuck, scaled(5_000))
     assert %{status: "refused", reason: "stopped"} = Table.get(ctx.table, "test", "stuck")
 
     assert {:refused, {:not_running, "refused"}} =
@@ -303,8 +303,8 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
     assert {:ok, _} = row_when(ctx, "orphan", &(&1.viewer != nil))
     assert {:ok, _} = row_when(ctx, "dead", &(&1.viewer != nil))
     Process.exit(ctx.sessions, :kill)
-    assert {:unknown, {:exit, :killed}} = Task.await(orphan)
-    assert {:unknown, {:exit, :killed}} = Task.await(dead)
+    assert {:unknown, {:exit, :killed}} = Task.await(orphan, scaled(5_000))
+    assert {:unknown, {:exit, :killed}} = Task.await(dead, scaled(5_000))
     kill_held(ctx, dead_dir, "dead")
 
     advance(ctx)
@@ -416,7 +416,7 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
     tasks = for name <- ~w(off old), do: start_task(ctx, name, launch)
     for name <- ~w(off old), do: assert({:ok, _} = row_when(ctx, name, &(&1.viewer != nil)))
     Process.exit(ctx.sessions, :kill)
-    for task <- tasks, do: assert({:unknown, {:exit, :killed}} = Task.await(task))
+    for task <- tasks, do: assert({:unknown, {:exit, :killed}} = Task.await(task, scaled(5_000)))
 
     # A row written before `expects` was kept has none.
     Table.update(ctx.table, Table.get(ctx.table, "test", "old").id, expects: nil)
@@ -478,7 +478,7 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
     task = start_task(ctx, name, launch)
     {:ok, _} = row_when(ctx, name, &(&1.viewer != nil))
     advance(ctx)
-    Task.await(task)
+    Task.await(task, scaled(5_000))
   end
 
   defp advance(ctx), do: Agent.update(ctx.clock, &(&1 + 60_000))
@@ -500,7 +500,7 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
   # Kills this test's Sessions mid-call, then starts another on the same table and Stream.
   defp restart(ctx, call) do
     if Process.alive?(ctx.sessions), do: Process.exit(ctx.sessions, :kill)
-    if call, do: {:unknown, {:exit, :killed}} = Task.await(call)
+    if call, do: {:unknown, {:exit, :killed}} = Task.await(call, scaled(5_000))
     child = {Sessions, ctx.opts}
     start_supervised!(Supervisor.child_spec(child, id: :again, restart: :temporary))
   end
@@ -522,7 +522,7 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
       send_cue(sessions)
     end
 
-    await_cued(sessions, cue, fn -> row_ready(ctx, name, ready?) end, 10_000)
+    await_cued(sessions, cue, fn -> row_ready(ctx, name, ready?) end, scaled(10_000))
   end
 
   # A stand-in in a directory of its own, so the test can end just it, by its pid.
@@ -537,13 +537,14 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
     pids = Path.join(dir, "pids")
     {:ok, _} = await(fn -> if File.ls!(pids) != [], do: {:ok, :recorded} end)
     HeadlessStandIn.kill_all(dir)
-    {:ok, :absent} = await(fn -> absent(Holder.state(ctx.holder, name)) end, 10_000)
+    {:ok, :absent} = await(fn -> absent(Holder.state(ctx.holder, name)) end, scaled(10_000))
   end
 
   defp absent({:ok, :absent}), do: {:ok, :absent}
   defp absent(other), do: {:not_yet, other}
 
-  defp row_when(ctx, name, ready?), do: await(fn -> row_ready(ctx, name, ready?) end, 10_000)
+  defp row_when(ctx, name, ready?),
+    do: await(fn -> row_ready(ctx, name, ready?) end, scaled(10_000))
 
   defp row_ready(ctx, name, ready?) do
     row = Table.get(ctx.table, "test", name)

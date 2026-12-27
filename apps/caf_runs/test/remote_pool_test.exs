@@ -349,7 +349,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     assert {:ok, %{units: %{"slot" => 1}}} = Scheduler.request(c.scheduler, local)
 
     File.write!(Path.join(c.dir, "go"), "")
-    assert {:ok, %{status: 0, output: out}} = Task.await(t, 60_000)
+    assert {:ok, %{status: 0, output: out}} = Task.await(t, scaled(60_000))
     assert out =~ "on #{c.dir}/a/"
   end
 
@@ -378,7 +378,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     assert %{host: "b", reason: "host_away"} = row(c, "run-toolu_p2-1")
     no_beat(c, "b")
 
-    assert {:ok, %{status: 0, output: out}} = Task.await(t, 60_000)
+    assert {:ok, %{status: 0, output: out}} = Task.await(t, scaled(60_000))
     # F-629: the stage and the host are said before the ask again.
     assert out =~ "caf-run: run-toolu_p2-1 on b: ssh failed (placement:host_away); wait\n"
     assert out =~ "caf-run: run-toolu_p2-1 placement host_away; asking the pool again\n"
@@ -405,7 +405,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     signal(c, "a", "STOP")
     expire_all_but(c, "b")
 
-    assert {:ok, %{status: 0, output: out}} = Task.await(t, 60_000)
+    assert {:ok, %{status: 0, output: out}} = Task.await(t, scaled(60_000))
     assert out =~ "caf-run: run-toolu_l1-1 lost on a; asking the pool again\n"
     assert out =~ "caf-run: started on b (job run-toolu_l1-2)\n"
     assert out =~ "on #{c.dir}/b/"
@@ -468,7 +468,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     end
 
     File.write!(Path.join(c.dir, "go"), "")
-    for t <- [whole, small], do: assert({:ok, %{status: 0}} = Task.await(t, 60_000))
+    for t <- [whole, small], do: assert({:ok, %{status: 0}} = Task.await(t, scaled(60_000)))
   end
 
   @tag pool_units: %{"slot" => 1}, say: 200
@@ -496,7 +496,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     assert is_integer(at)
     File.write!(Path.join(c.dir, "go"), "")
 
-    assert {:ok, %{status: 3}} = Task.await(t, 60_000)
+    assert {:ok, %{status: 3}} = Task.await(t, scaled(60_000))
     out = File.read!(said)
     assert times(out, "caf-run: #{job} lost on a; asking the pool again\n") == 1
     assert times(out, "caf-run: following #{job} on a again\n") == 1
@@ -531,7 +531,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     assert {:ok, %{job: ^job}} = Runs.Follow.row(c.follow, id)
     assert :ok = Runs.Follow.mark_cut(c.follow, [caller])
     File.write!(Path.join(c.dir, "go"), "")
-    assert {:ok, %{status: 3}} = Task.await(t, 60_000)
+    assert {:ok, %{status: 3}} = Task.await(t, scaled(60_000))
   end
 
   test "EndUnread: a lost job that ended while nobody listened gives its whole log and its exit",
@@ -547,7 +547,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     assert {:ok, true} = TestHost.await(ended, & &1, scaled(20_000))
     signal(c, "a", "CONT")
 
-    assert {:ok, %{status: 3, output: out}} = Task.await(t, 60_000)
+    assert {:ok, %{status: 3, output: out}} = Task.await(t, scaled(60_000))
     assert out =~ "caf-run: following #{job} on a again\n"
     assert {times(out, "first\n"), times(out, "on #{c.dir}/a/")} == {1, 1}
     refute out =~ "unread"
@@ -570,7 +570,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     signal(c, "a", "CONT")
     assert {:ok, _} = await_row(c, "run-toolu_g5-2", &(&1.reason == "withdrawn"))
     File.write!(Path.join(c.dir, "go"), "")
-    assert {:ok, %{status: 3, output: out}} = Task.await(t, 60_000)
+    assert {:ok, %{status: 3, output: out}} = Task.await(t, scaled(60_000))
     assert times(out, "caf-run: following #{job} on a again\n") == 1
   end
 
@@ -601,7 +601,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     assert {:ok, _} = await_row(c, "run-toolu_g3-3", &(&1.state == "asked"))
     beat(c, "b")
 
-    assert {:ok, %{status: 3, output: out}} = Task.await(t, 60_000)
+    assert {:ok, %{status: 3, output: out}} = Task.await(t, scaled(60_000))
     assert times(out, "caf-run: #{job} lost on a; asking the pool again\n") == 2
     assert times(out, "caf-run: following #{job} on a again\n") == 1
     assert out =~ "caf-run: started on b (job run-toolu_g3-3)\n"
@@ -629,7 +629,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     assert {:ok, :withdrawn} = Jobs.withdraw(c.jobs, "run-toolu_g7-2")
     beat(c, "b")
 
-    assert {:ok, %{status: 69, output: out}} = Task.await(t, 60_000)
+    assert {:ok, %{status: 69, output: out}} = Task.await(t, scaled(60_000))
     refute out =~ "started on b"
     assert out =~ "caf-run: the run on pool has no end (lost)"
     assert {:ok, %{late: "told"}} = await_row(c, job, &(&1.late == "told"))
@@ -672,7 +672,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
   defp goes_on_b(c, t, id) do
     assert %{state: "asked"} = row(c, "run-#{id}-2")
     beat(c, "b")
-    assert {:ok, %{status: 3, output: out}} = Task.await(t, 60_000)
+    assert {:ok, %{status: 3, output: out}} = Task.await(t, scaled(60_000))
     refute out =~ "caf-run: following"
     assert out =~ "caf-run: started on b (job run-#{id}-2)\n"
     %{lease: newer} = row(c, "run-#{id}-2")
@@ -680,6 +680,9 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     assert {:ok, %{id: last, code: 3}} = Jobs.result(c.jobs, "run-#{id}")
     assert last == "run-#{id}-2"
   end
+
+  # Far past the plug's away bound of 300 ms, at which nothing may end.
+  @subject_past_away 2_000
 
   test "a pool run is not ended at the away bound: it waits for its job's answer", c do
     no_beat(c, "b")
@@ -689,12 +692,12 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     TestSshd.stop(c.sshd["a"])
 
     # Its log reads fail far past the plug's 300 ms away bound, and its lease holds: no end.
-    assert Task.yield(t, 2_000) == nil
+    assert Task.yield(t, @subject_past_away) == nil
     assert %{state: "running"} = row(c, "run-toolu_w1-1")
 
     # Its lease lost, it is asked again on b, and the wrapper gets that end.
     expire_all_but(c, "b")
-    assert {:ok, %{status: 0, output: out}} = Task.await(t, 60_000)
+    assert {:ok, %{status: 0, output: out}} = Task.await(t, scaled(60_000))
     refute out =~ "host_away"
     assert out =~ "caf-run: run-toolu_w1-1 lost on a; asking the pool again\n"
     assert out =~ "caf-run: started on b (job run-toolu_w1-2)\n"
@@ -717,7 +720,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
              for(id <- ~w(run-toolu_w1-1 run-toolu_w2-1), do: row(c, id).copy) |> Enum.sort()
 
     File.write!(Path.join(c.dir, "go"), "")
-    for run <- runs, do: assert({:ok, %{status: 0}} = Task.await(run, 60_000))
+    for run <- runs, do: assert({:ok, %{status: 0}} = Task.await(run, scaled(60_000)))
   end
 
   # F-653, `Schedule.tla`'s shape "Pool" and `PooledKeepsPlace`: a pool run under a place key
@@ -775,9 +778,9 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     assert %{kept: 1, outcome: "granted"} = lease(c, "job:run-toolu_k3-1")
 
     File.write!(Path.join(c.dir, "go"), "")
-    assert {:ok, %{status: 0, output: first}} = Task.await(again, 60_000)
+    assert {:ok, %{status: 0, output: first}} = Task.await(again, scaled(60_000))
     assert first =~ "on #{c.dir}/a/"
-    assert {:ok, %{status: 0}} = Task.await(later, 60_000)
+    assert {:ok, %{status: 0}} = Task.await(later, scaled(60_000))
   end
 
   # F-653: the `Scheduler` ends a pool run's wait a little late, as under load, when its write
@@ -800,7 +803,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
              TestHost.await(
                fn -> {:ok, elem(Process.info(c.scheduler, :messages), 1)} end,
                fn m -> Enum.any?(m, &match?({:deadline, _}, &1)) end,
-               20_000
+               scaled(20_000)
              )
 
     # The wait is over and the `Scheduler` has not ended it. The hold is the lateness under
@@ -808,7 +811,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     Process.sleep(500)
     :ok = :sys.resume(c.scheduler)
 
-    assert {:ok, %{status: 75, output: out}} = Task.await(t, 60_000)
+    assert {:ok, %{status: 75, output: out}} = Task.await(t, scaled(60_000))
     assert out =~ "caf-run: not run: the lease was refused (caller_gone); try again after "
 
     assert out =~
@@ -830,7 +833,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     TestHost.await(
       fn -> {:ok, Enum.map(state_of(c.scheduler).entries, & &1.req.id)} end,
       fn queue -> Enum.all?(ids, &(&1 in queue)) end,
-      20_000
+      scaled(20_000)
     )
   end
 
@@ -843,7 +846,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     assert {:ok, _} = await_row(c, "run-toolu_h1-1", &(&1.state == "running"))
     assert {:ok, :held} = Scheduler.hold_host(c.scheduler, "a", "the operator's", end: true)
 
-    assert {:ok, %{status: 69, output: out}} = Task.await(t, 60_000)
+    assert {:ok, %{status: 69, output: out}} = Task.await(t, scaled(60_000))
     assert out =~ "(lost held)"
     refute out =~ "asking the pool again"
     assert {:ok, %{state: "canceled"}} = await_row(c, "run-toolu_h1-1", &(&1.state == "canceled"))
@@ -954,7 +957,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     assert {:ok, :waiting} = TestHost.await(waiting, scaled(20_000))
     assert {:ok, :given} = Copies.give_back(c.copies, ctx.copy, "hold")
 
-    assert {:ok, %{status: 0, output: out}} = Task.await(t, 60_000)
+    assert {:ok, %{status: 0, output: out}} = Task.await(t, scaled(60_000))
     assert out =~ "caf-run: run-toolu_f_turn-1 on b: sync failed (turn_held by hold); wait\n"
     assert out =~ "caf-run: run-toolu_f_turn-1 turn free; asking the pool again\n"
     assert out =~ "caf-run: started on b (job run-toolu_f_turn-2)\n"

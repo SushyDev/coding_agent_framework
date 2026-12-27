@@ -140,10 +140,10 @@ defmodule CodingAgentFramework.SessionsTreeTest do
         start_supervised!(Supervisor.child_spec({Sessions, opts}, id: :cut, restart: :temporary))
 
       start = Task.async(fn -> Sessions.start(cut, "w", ctx.account, launch(ctx)) end)
-      assert {:ok, _} = await(fn -> if File.exists?(at), do: {:ok, at} end, 10_000)
+      assert {:ok, _} = await(fn -> if File.exists?(at), do: {:ok, at} end, scaled(10_000))
 
       Process.exit(cut, :kill)
-      assert {:unknown, {:exit, :killed}} = Task.await(start)
+      assert {:unknown, {:exit, :killed}} = Task.await(start, scaled(5_000))
       assert marks(ctx) =~ "/made/unit/w"
 
       # Past the cut row's deadline.
@@ -154,7 +154,7 @@ defmodule CodingAgentFramework.SessionsTreeTest do
         with %{status: "refused"} = r <- Table.get(ctx.table, "test", "w"), do: {:ok, r}
       end
 
-      assert {:ok, _} = await(refused, 10_000)
+      assert {:ok, _} = await(refused, scaled(10_000))
 
       assert {:ok, _} = Sessions.start(again, "w", ctx.account, launch(ctx))
       assert %{worktree: "added" <> _, cwd: path} = Table.get(ctx.table, "test", "w")
@@ -162,7 +162,9 @@ defmodule CodingAgentFramework.SessionsTreeTest do
       assert marks(ctx) == ""
       # What was renamed is deleted with no one waiting for it.
       aside = Tree.aside(Path.join(physical!(ctx.dir), "worktrees"))
-      assert {:ok, _} = await(fn -> if File.ls(aside) == {:ok, []}, do: {:ok, :empty} end, 10_000)
+
+      assert {:ok, _} =
+               await(fn -> if File.ls(aside) == {:ok, []}, do: {:ok, :empty} end, scaled(10_000))
     end
   end
 

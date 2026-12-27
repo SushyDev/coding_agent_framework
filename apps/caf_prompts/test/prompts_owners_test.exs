@@ -86,7 +86,7 @@ defmodule CodingAgentFramework.PromptsOwnersTest do
     reader = Task.async(fn -> receive(do: (:go -> Prompts.list(s))) end)
     1 = :erlang.trace(reader.pid, true, [:call])
     send(reader.pid, :go)
-    {:ok, prompts} = Task.await(reader)
+    {:ok, prompts} = Task.await(reader, scaled(5_000))
 
     assert_receive {:trace, _, :call, {Agents, :live_and, [_, _names, sessions, _also]}}
     assert "s-asking" in sessions

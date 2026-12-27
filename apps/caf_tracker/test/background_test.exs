@@ -82,7 +82,7 @@ defmodule CodingAgentFramework.Tracker.BackgroundTest do
           a = agent(ctx, name)
           if a && ok?.(a), do: {:ok, a}, else: {:not_yet, a}
         end,
-        10_000
+        scaled(10_000)
       )
 
     a

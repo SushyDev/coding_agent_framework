@@ -187,14 +187,14 @@ defmodule CodingAgentFramework.MailboxBoundTest do
           cue(ctx)
           HeadlessStandIn.taken(ctx.dir) == taken && {:ok, 1}
         end,
-        10_000
+        scaled(10_000)
       )
   end
 
   defp cue(ctx) do
     {:ok, _} = Stream.read(ctx.stream)
     Mailbox.cue(ctx.mailbox, %{topic: "stream:test", ids: []})
-    {:ok, _} = await(fn -> if state_of(ctx.mailbox).pass == nil, do: {:ok, 1} end, 10_000)
+    {:ok, _} = await(fn -> if state_of(ctx.mailbox).pass == nil, do: {:ok, 1} end, scaled(10_000))
   end
 
   # The row once a second more than the bound has passed since it was stored, read by a pass.
@@ -209,7 +209,7 @@ defmodule CodingAgentFramework.MailboxBoundTest do
         row = Table.get(ctx.mtable, id)
         if ready?.(row), do: {:ok, row}, else: row
       end,
-      30_000
+      scaled(30_000)
     )
   end
 end

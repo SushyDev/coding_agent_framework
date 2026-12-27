@@ -5,6 +5,9 @@ defmodule CodingAgentFramework.TestHostTest do
 
   import CodingAgentFramework.TestHost
 
+  # A bound that is to pass: nothing the test waits for comes.
+  @subject_passes 50
+
   # A check that answers each of `answers` in turn, then the last one again.
   defp answering(answers) do
     {:ok, agent} = Agent.start_link(fn -> answers end)
@@ -27,7 +30,7 @@ defmodule CodingAgentFramework.TestHostTest do
     assert left(agent) == [{:ok, :wanted}]
 
     {check, _} = answering([{:ok, :wrong}, {:ok, :wanted}])
-    assert {:ok, :wanted} = await(check, &(&1 == :wanted), 5_000)
+    assert {:ok, :wanted} = await(check, &(&1 == :wanted), scaled(5_000))
   end
 
   # F-769: a wait that passes its bound fails the test, so an answer the caller drops never
@@ -36,27 +39,27 @@ defmodule CodingAgentFramework.TestHostTest do
     {check, _} = answering([{:ok, :wrong}])
 
     assert_raise ExUnit.AssertionError, ~r/not done within 50 ms.*\{:ok, :wrong\}/, fn ->
-      await(check, &(&1 == :wanted), 50)
+      await(check, &(&1 == :wanted), @subject_passes)
     end
 
     {check, _} = answering([{:ok, :wrong}, nil])
 
     assert_raise ExUnit.AssertionError, ~r/\{:ok, :wrong\}/, fn ->
-      await(check, &(&1 == :wanted), 50)
+      await(check, &(&1 == :wanted), @subject_passes)
     end
   end
 
   test "await_or_timeout answers the last answer at its bound, for what may not come" do
     {check, _} = answering([{:ok, :wrong}])
-    assert {:timeout, {:ok, :wrong}} = await_or_timeout(check, &(&1 == :wanted), 50)
-    assert {:timeout, :not_yet} = await_or_timeout(fn -> :not_yet end, 50)
+    assert {:timeout, {:ok, :wrong}} = await_or_timeout(check, &(&1 == :wanted), @subject_passes)
+    assert {:timeout, :not_yet} = await_or_timeout(fn -> :not_yet end, @subject_passes)
     {check, _} = answering([:not_yet, {:ok, :came}])
-    assert {:ok, :came} = await_or_timeout(check, 5_000)
+    assert {:ok, :came} = await_or_timeout(check, scaled(5_000))
   end
 
   # F-769: `true` is never done, so a check answering it could only pass its bound.
   test "a check that answers a bare true raises at once, and says what to answer" do
-    for wait <- [&await(&1, 5_000), &await_or_timeout(&1, 5_000)] do
+    for wait <- [&await(&1, scaled(5_000)), &await_or_timeout(&1, scaled(5_000))] do
       assert_raise ArgumentError, ~r/answer \{:ok, value\} when done/, fn ->
         wait.(fn -> true end)
       end
@@ -67,7 +70,7 @@ defmodule CodingAgentFramework.TestHostTest do
     {check, _} = answering([:not_yet, {:ok, :first}, {:ok, :second}])
     assert {:ok, :first} = await(check)
     {check, _} = answering([{:ok, :first}, {:ok, :second}])
-    assert {:ok, :first} = await(check, 5_000)
+    assert {:ok, :first} = await(check, scaled(5_000))
   end
 
   # F-955: a part busy past `:sys.get_state/1`'s own bound is not seen here, only that the state
@@ -90,10 +93,12 @@ defmodule CodingAgentFramework.TestHostTest do
     end
 
     assert {:ok, {:wanted, 3}} = await_cued(server, cue, check, &match?({:wanted, _}, &1))
-    assert {:ok, {:wrong, 4}} = await_cued(server, cue, fn -> {:ok, {:wrong, 4}} end, 1_000)
+
+    assert {:ok, {:wrong, 4}} =
+             await_cued(server, cue, fn -> {:ok, {:wrong, 4}} end, scaled(1_000))
 
     assert_raise ExUnit.AssertionError, ~r/not done within 50 ms/, fn ->
-      await_cued(server, cue, fn -> {:ok, :wrong} end, &(&1 == :wanted), 50)
+      await_cued(server, cue, fn -> {:ok, :wrong} end, &(&1 == :wanted), @subject_passes)
     end
   end
 
