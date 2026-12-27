@@ -3,7 +3,9 @@ defmodule CodingAgentFramework.Delegates.TurnTest do
   use ExUnit.Case, async: true
 
   alias CodingAgentFramework.Delegates.{Table, Turn}
+  alias CodingAgentFramework.Sessions.Hosts
   alias CodingAgentFramework.Stream.Fold
+  alias CodingAgentFramework.TestHost
 
   doctest Turn
   doctest Table
@@ -42,6 +44,80 @@ defmodule CodingAgentFramework.Delegates.TurnTest do
       done = %{"type" => "system", "subtype" => "task_notification", "task_id" => "t1"}
       fold = fold |> Fold.event(done) |> Fold.event(turn_result("Green.", "r3", []))
       assert {{:finished, %{text: "Green."}}, []} = Turn.ends(@row, fold, first, rows)
+    end
+  end
+
+  describe "the turns of an agent on another host" do
+    setup do
+      {:ok, db} = Hosts.open(Path.join(TestHost.test_dir(), "hosts.db"))
+      Hosts.fence(db, "mac", "a", 1)
+      %{db: db}
+    end
+
+    # The node tells a turn, as the link's `on_facts:` takes it.
+    defp tell(db, messages, more) do
+      n = System.unique_integer([:positive, :monotonic])
+
+      body = %{
+        "id" => hd(messages),
+        "turn" => n,
+        "messages" => messages,
+        "is_error" => false,
+        "offset" => n
+      }
+
+      fact = %{n: n, agent: "a", kind: "turn", fence: 1, body: Map.merge(body, more), order: nil}
+      {:ok, _, _} = Hosts.apply_fact(db, "ws", "mac", fact)
+    end
+
+    # What `Delegates` does with a fold, with the brief's own result to begin with.
+    defp ends(db, rows) do
+      fold = %{messages: db |> Hosts.turns("mac", "a", 0, 100) |> Hosts.messages()}
+      Turn.ends(@row, fold, fold.messages["b1"].result, rows)
+    end
+
+    defp ended(uuid), do: %{status: "delivered", marks: [uuid], later: true}
+
+    test "end as here: the report is the reply of the last turn that took an end", %{db: db} do
+      tell(db, ["b1"], %{"report" => "It runs."})
+      [one, two] = rows = [ended("e1"), ended("e2")]
+      assert {{:finished, %{text: "It runs."}}, ^rows} = ends(db, rows)
+      tell(db, ["e1"], %{"report" => "Red."})
+      assert {{:finished, %{text: "Red."}}, [^two]} = ends(db, rows)
+      # An empty reply leaves the one before.
+      tell(db, ["e2"], %{"report" => nil})
+      assert {{:finished, %{text: "Red."}}, []} = ends(db, rows)
+      assert {{:finished, %{text: "Red."}}, []} = ends(db, [one])
+    end
+
+    test "say another message's reply as `outside`, however it came in", %{db: db} do
+      tell(db, ["b1"], %{"report" => "It runs."})
+      # The end went into the turn of a message of someone else.
+      tell(db, ["e1", "m1"], %{"report" => "Hello."})
+      assert {{:finished, %{text: "It runs.", outside: "Hello."}}, []} = ends(db, [ended("e1")])
+      # That message's turn closed the chain of this one.
+      tell(db, ["e2"], %{"report" => "Green.", "outside" => "Hi."})
+      assert {{:finished, %{text: "Green.", outside: "Hi."}}, []} = ends(db, [ended("e2")])
+    end
+
+    test "are no report while a command is open, or when they stopped", %{db: db} do
+      tell(db, ["b1"], %{"report" => "It runs."})
+      tell(db, ["e1"], %{"report" => nil, "open" => ["the tests"]})
+
+      assert {{:open, %{work: work, reply: %{text: "It runs."}}}, []} = ends(db, [ended("e1")])
+      assert Map.values(work) == ["the tests"]
+
+      for {why, n} <- [{"limit", 2}, {"logged_out", 3}] do
+        tell(db, ["e#{n}"], %{"report" => "You've hit your limit", "stopped" => why})
+        rows = [ended("e#{n}")]
+        assert {{:finished, %{text: "It runs."}}, ^rows} = ends(db, rows)
+      end
+
+      # A turn of the fence before is another run's.
+      Hosts.fence(db, "mac", "a", 2)
+      tell(db, ["e4"], %{"report" => "Late."})
+      rows = [ended("e4")]
+      assert {{:finished, %{text: "It runs."}}, ^rows} = ends(db, rows)
     end
   end
 

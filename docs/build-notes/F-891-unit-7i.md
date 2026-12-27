@@ -17,6 +17,11 @@ have read "the tests run" as the report.
   an end will say so. Without it, the turn is told as it ends.
 - **`host_turns`** has the columns `outside`, `open` and `stopped`.
 
+- **`Sessions.Hosts.messages/1`** gives an agent's rows of `host_turns` the shape of a `Stream` fold's `messages`. So
+  `Delegates.Turn.ends/4` reads an agent on a host as it reads one here. A turn with `stopped` has no result there, and one
+  of an older fence is left out. One with `open` stays open for good, since the node tells a turn once: what to do then
+  is for `HostSeats.Reports`. It came as a unit of its own, after F-975. Nothing calls it yet.
+
 `gone` is still told after the turns. The agent's own turns are told as they end, so a held turn can have a higher
 number than a turn that ended after it. A reader goes by the messages that a turn names.
 
@@ -29,7 +34,6 @@ number than a turn that ended after it. A reader goes by the messages that a tur
 
 ## What is not there yet
 
-- The function that makes, of the rows of `host_turns`, what `Delegates.Turn.ends/4` reads. It needs F-975.
 - The instance's half of the model, rules 3 to 8 and what it does with `stopped`, which is for `HostSeats.Reports`. It counts an `owed` or `mail` row of
   `host_calls` as open work, and the message `mcp-call:<id>` as an end.
 
