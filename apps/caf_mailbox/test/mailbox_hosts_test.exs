@@ -716,8 +716,10 @@ defmodule CodingAgentFramework.MailboxHostsTest do
       set(ctx, %{home: {:unknown, :store_busy}})
       m = send_to(ctx, "Built.")
       report = report(ctx, "Built.")
-      set(ctx, %{home: {:host, "box", 1}})
+      # The end is stored before a pass can read where the agent lives, so no order goes.
       fact(ctx, "agent", %{"status" => "ended", "run" => "s:1:1", "reason" => "exit 0"})
+      set(ctx, %{home: {:host, "box", 1}})
+      passed(ctx)
       becomes(ctx, m, "ended")
       becomes(ctx, %{id: report}, "ended")
       assert [_] = notices(ctx)
