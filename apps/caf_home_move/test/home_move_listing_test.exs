@@ -13,7 +13,7 @@ defmodule CodingAgentFramework.HomeMoveListingTest do
   doctest Listing
 
   setup do
-    root = Path.join(test_dir(), "tree")
+    root = Path.join(disk_dir(), "tree")
     File.mkdir_p!(Path.join(root, "a"))
     File.write!(Path.join([root, "a", "one.txt"]), "one\n")
     File.write!(Path.join(root, "two.txt"), "two\n")
@@ -89,7 +89,7 @@ defmodule CodingAgentFramework.HomeMoveListingTest do
 
   test "before a clone on an allowed filesystem: the list, then one sync of the old one", c do
     {:ok, type} = Listing.filesystem(c.root, program!(:stat))
-    {sync, log} = noting_sync(test_dir())
+    {sync, log} = noting_sync(disk_dir())
     programs = %{find: program!(:find), stat: program!(:stat), sync: sync}
 
     assert {:ok, list} = Listing.before_clone(c.root, programs, [type])

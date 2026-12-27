@@ -10,7 +10,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
   alias Exqlite.Sqlite3
 
   import CodingAgentFramework.TestHost,
-    only: [program!: 1, test_dir: 0, test_timeout: 0, unseen: 2, user: 0]
+    only: [program!: 1, disk_dir: 0, test_timeout: 0, unseen: 2, user: 0]
 
   doctest HomeMove
   doctest Files
@@ -21,7 +21,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
   @git_env [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
 
   setup do
-    root = test_dir()
+    root = disk_dir()
     # A new file takes its folder's group on macOS, and the creator's primary group on Linux.
     # The root in the user's primary group gives every file under it that group on both, as a
     # home's files have once the move's chown ran.
@@ -1182,7 +1182,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
   # device read. `late: true`: the entry is on another device only from the delete on, as a
   # mount made after the remove's look.
   defp find_apart(apart, late \\ false) do
-    dir = test_dir()
+    dir = disk_dir()
     find = Path.join(dir, "find")
     mounted = Path.join(dir, "mounted")
     if not late, do: File.write!(mounted, "")
@@ -1264,7 +1264,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
   # tree reads as one to copy across filesystems: a test host makes no second filesystem
   # without root (F-939).
   defp stat_across(c) do
-    stat = Path.join(test_dir(), "stat")
+    stat = Path.join(disk_dir(), "stat")
     across = Path.join(c.root, "new/accounts")
 
     File.write!(stat, """
@@ -1316,7 +1316,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
   end
 
   test "a run holds both homes' locks from its check to its end", c do
-    dir = test_dir()
+    dir = disk_dir()
     {ready, go} = {Path.join(dir, "ready"), Path.join(dir, "go")}
     for fifo <- [ready, go], do: {_, 0} = System.cmd(program!(:mkfifo), [fifo])
 

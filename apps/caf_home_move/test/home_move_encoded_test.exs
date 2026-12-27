@@ -25,10 +25,10 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
   alias CodingAgentFramework.Store.Places
   alias Exqlite.Sqlite3
 
-  import CodingAgentFramework.TestHost, only: [program!: 1, test_dir: 0, user: 0]
+  import CodingAgentFramework.TestHost, only: [program!: 1, disk_dir: 0, user: 0]
 
   setup do
-    root = test_dir()
+    root = disk_dir()
     old = Path.join(root, "old/home")
     new = Path.join(root, "new/home")
     File.mkdir_p!(old)

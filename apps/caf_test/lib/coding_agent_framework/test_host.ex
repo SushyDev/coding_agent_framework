@@ -4,16 +4,46 @@ defmodule CodingAgentFramework.TestHost do
   bounded wait on an announced event.
   """
 
-  alias CodingAgentFramework.{Host, PhysicalPath, Programs, Shell}
+  alias CodingAgentFramework.{Host, PhysicalPath, Programs, Shell, TestFiles}
 
   @doc """
-  This VM's own directory, named with its OS pid. `test_helper.exs` makes and removes it.
+  This VM's own directory, named with its OS pid. `start_vm/0` makes it and `end_vm/0` removes it.
+  It is in memory on Linux, under `/dev/shm`, when `TestFiles.choose/1` found that fit as the VM
+  started, else under the system's temporary directory. `CAF_TEST_FILES=disk` keeps it there. A
+  test about the file system itself, such as a clone or a sync, uses `disk_dir/0`.
 
   It is in its physical form, each symlink on the way followed (F-457). A process reports its
   working directory that way, so a test's paths match what its stand-ins report on a host whose
   temporary directory is a symlink.
   """
-  def vm_dir, do: Path.join(physical!(System.tmp_dir!()), "caf-#{System.pid()}")
+  def vm_dir do
+    case :persistent_term.get({__MODULE__, :files}, nil) do
+      {:memory, root} -> own(root)
+      _ -> disk_vm_dir()
+    end
+  end
+
+  defp disk_vm_dir, do: own(physical!(System.tmp_dir!()))
+  defp own(root), do: Path.join(root, "caf-#{System.pid()}")
+
+  @doc """
+  Chooses where this VM keeps its files (`TestFiles.choose/1`) and makes `vm_dir/0`. First it
+  removes what killed VMs left in memory (`TestFiles.sweep/2`). Each `test_helper.exs` calls it
+  before its suite. A VM that goes to the disk because memory has too little room says so.
+  """
+  def start_vm do
+    if TestFiles.memory?(), do: TestFiles.sweep(TestFiles.memory())
+    files = TestFiles.choose()
+
+    with {:disk, {:little_room, free}} <- files do
+      IO.puts(
+        "test VM: files on the disk, #{TestFiles.memory()} has only #{div(free, 1_048_576)} MB free"
+      )
+    end
+
+    :persistent_term.put({__MODULE__, :files}, files)
+    File.mkdir_p!(vm_dir())
+  end
 
   @doc """
   `path` in its physical form, each symlink followed, through `PhysicalPath.resolve/1`. A test
@@ -30,8 +60,16 @@ defmodule CodingAgentFramework.TestHost do
   end
 
   @doc "A new directory of the calling test's own, inside `vm_dir/0`."
-  def test_dir do
-    dir = Path.join(vm_dir(), "t#{System.unique_integer([:positive])}")
+  def test_dir, do: new_dir(vm_dir())
+
+  @doc """
+  As `test_dir/0`, but always under the system's temporary directory, for a test about the file
+  system itself: a clone, a sync, a file's ctime. Files in memory have no clone, for one.
+  """
+  def disk_dir, do: new_dir(disk_vm_dir())
+
+  defp new_dir(root) do
+    dir = Path.join(root, "t#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)
     dir
   end
@@ -811,15 +849,19 @@ defmodule CodingAgentFramework.TestHost do
   end
 
   defp end_suite do
-    case end_recorded(vm_dir()) do
+    # The second is there when a test asked for `disk_dir/0`.
+    dirs = Enum.uniq([vm_dir(), disk_vm_dir()])
+
+    case Enum.flat_map(dirs, &end_recorded/1) do
       [] -> :ok
       left -> IO.puts(:stderr, "test VM ended what its tests left: #{Enum.join(left, " ")}")
     end
 
     if System.get_env("CAF_KEEP_SESSIONS", "") == "",
-      do: File.rm_rf(vm_dir()),
+      do: Enum.each(dirs, &File.rm_rf/1),
       else: IO.puts(:stderr, "CAF_KEEP_SESSIONS: kept #{vm_dir()}")
 
+    :persistent_term.erase({__MODULE__, :files})
     :persistent_term.erase({__MODULE__, :scale})
   end
 

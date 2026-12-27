@@ -8,7 +8,7 @@ defmodule CodingAgentFramework.HomeMoveWalkTest do
   alias CodingAgentFramework.HomeMove.{Encoded, Files}
   alias Exqlite.Sqlite3
 
-  import CodingAgentFramework.TestHost, only: [program!: 1, test_dir: 0]
+  import CodingAgentFramework.TestHost, only: [program!: 1, disk_dir: 0]
 
   @mapping [{"/o", "/n"}, {"/o/deep", "/d"}]
 
@@ -82,7 +82,7 @@ defmodule CodingAgentFramework.HomeMoveWalkTest do
   end
 
   setup do
-    root = test_dir()
+    root = disk_dir()
     # A new file takes its folder's group on macOS, and the creator's primary group on Linux:
     # the root in the user's primary group gives every file the group the owners walk expects.
     File.chgrp!(root, elem(ids(), 1))
@@ -109,7 +109,7 @@ defmodule CodingAgentFramework.HomeMoveWalkTest do
   defp new(c), do: elem(hd(c.mapping), 1)
 
   test "a live walk passes over an entry removed while it runs; a drained one raises" do
-    root = Path.join(test_dir(), "live")
+    root = Path.join(disk_dir(), "live")
     File.mkdir_p!(Path.join(root, "b"))
     File.write!(Path.join(root, "a"), "")
     File.write!(Path.join(root, "b/c"), "")

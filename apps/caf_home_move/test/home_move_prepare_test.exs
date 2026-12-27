@@ -10,12 +10,12 @@ defmodule CodingAgentFramework.HomeMovePrepareTest do
   alias CodingAgentFramework.HomeMove.{Journal, Listing, Prepare}
   alias Exqlite.Sqlite3
 
-  import CodingAgentFramework.TestHost, only: [program!: 1, test_dir: 0, user: 0]
+  import CodingAgentFramework.TestHost, only: [program!: 1, disk_dir: 0, user: 0]
 
   doctest Prepare
 
   setup do
-    root = test_dir()
+    root = disk_dir()
     old = Path.join(root, "old/agents")
     account = Path.join(root, "old/claude-a")
     new_account = Path.join(root, "new/accounts/a")
@@ -60,7 +60,7 @@ defmodule CodingAgentFramework.HomeMovePrepareTest do
   end
 
   defp programs(root) do
-    stat = Path.join(test_dir(), "stat")
+    stat = Path.join(disk_dir(), "stat")
 
     File.write!(stat, """
     #!#{program!(:sh)}
