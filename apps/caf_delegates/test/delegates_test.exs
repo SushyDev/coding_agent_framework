@@ -670,7 +670,8 @@ defmodule CodingAgentFramework.DelegatesTest do
   alias CodingAgentFramework.{Mailbox, Mover}
   alias CodingAgentFramework.{Scheduler, Sessions, SessionsSetup, Stream, Transcripts, Usage}
   alias CodingAgentFramework.ClaudeCLI.Options
-  alias CodingAgentFramework.Delegates.{Table, Turn, Work}
+  alias CodingAgentFramework.Delegates.{OnHost, Table, Turn, Work}
+  alias CodingAgentFramework.HostSeats
 
   # A start granted its seat goes on as a call of Sessions, a real start of the stand-in, which
   # Delegates bounds by its own `@call`, 30 s. Two tests waited 10 s for it, failed on a loaded
@@ -929,6 +930,322 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     assert {:refused, {:cap, 1, [%{name: "app-unit-one", why: :starting}]}} =
              start(ctx, "app", "unit/two")
+  end
+
+  @commit String.duplicate("a", 40)
+
+  # A Delegates that knows the host `mac`, which is as `more` says.
+  defp with_host(ctx, more \\ %{}, base \\ nil) do
+    mac = %{cap: 2, lend: ["work"], logged_in: ["work"], held: nil, quiet: nil}
+    mac = Map.merge(mac, %{permission_mode: "manual", viewer: {200, 50}})
+    mac = Map.merge(mac, more)
+    test = self()
+
+    on_host = %{
+      host: fn name -> if name == "mac", do: {:ok, mac}, else: {:refused, {:no_node, name}} end,
+      base:
+        base ||
+          fn "app" ->
+            send(test, {:base, self()})
+            {:ok, @commit}
+          end,
+      asked: &send(test, {:asked, &1})
+    }
+
+    Process.exit(current(ctx), :kill)
+    opts = ctx.dopts |> Keyword.put(:mailbox, mailbox(ctx)) |> Keyword.put(:on_host, on_host)
+    child = Supervisor.child_spec({Delegates, opts}, id: make_ref(), restart: :temporary)
+    Process.put(:delegates, start_supervised!(child))
+    {:ok, db} = HostSeats.open(ctx.dopts[:db])
+    db
+  end
+
+  # The agent's row here is over, so its name is free. `Sessions` settles the gone process first, or it
+  # would write its own status over this one.
+  defp ended_here(ctx, name, status \\ "ended") do
+    {:ok, id} =
+      await(fn ->
+        Sessions.cue(ctx.sessions, %{topic: "stream:test", ids: []})
+        row = session_row(ctx, name)
+        if Sessions.Agents.free?(row), do: {:ok, row.id}, else: {:not_yet, row.status}
+      end)
+
+    Store.update(ctx.table, "agents", id, status: status)
+  end
+
+  defp over(db, id), do: [] = Store.transaction(db, fn -> HostSeats.stop(db, id, :now) end)
+
+  @tag :on_host
+  test "a start on another host waits there as its order, and holds its parent's cap", ctx do
+    db = with_host(ctx)
+
+    assert {:ok, %{start_id: id, name: "app-unit-one", host: "mac", account: "work"} = started} =
+             start_with(ctx, host: "mac", effort: "high", meta: %{"role" => "build"})
+
+    # The commit was found by the caller, not by Delegates.
+    test = self()
+    assert_receive {:base, ^test}
+    assert_receive {:asked, "mac"}
+    assert %{state: "waiting", parent: "main", branch: "unit/one"} = HostSeats.get(db, id)
+    [[body]] = Store.query(db, "SELECT body FROM host_seats WHERE id = ?1", [id])
+    first = %{"uuid" => started.brief_uuid, "text" => "Go."}
+
+    assert %{"account" => "work", "model" => "opus", "effort" => "high", "first" => ^first} =
+             body = JSON.decode!(body)
+
+    assert %{"permission_mode" => "manual", "viewer" => [200, 50]} = body
+    assert %{"meta" => %{"role" => "build"}} = body
+
+    # It is no delegate of this host.
+    assert Table.latest_of(ctx.dtable, "test", "app-unit-one") == nil
+    assert session_row(ctx, "app-unit-one") == nil
+
+    # The same start again is that one, and another parent's is not.
+    assert {:ok, %{start_id: ^id, already: true}} = start_with(ctx, host: "mac")
+
+    assert {:refused, {:other_parent, "app-unit-one"}} =
+             Delegates.start_delegate(current(ctx), "x", "app", "unit/one", "opus", "Go.",
+               host: "mac"
+             )
+
+    # Both directions of the cap, and the name, here.
+    full = {:refused, {:cap, 1, [%{name: "app-unit-one", why: :waiting}]}}
+    assert start(ctx, "app", "unit/two") == full
+
+    assert Delegates.start_delegate(current(ctx), "main", "app", "unit/two", "opus", "Go.",
+             host: "mac"
+           ) == full
+
+    assert start(ctx, "app", "unit/one") == {:refused, {:taken, "mac"}}
+    assert Table.latest_of(ctx.dtable, "test", "app-unit-one") == nil
+
+    # Both are looked at before an account is, and before anything of an older start here ends.
+    none = Keyword.put(ctx.dopts, :usable, fn _ -> {:refused, :no_login} end)
+    with_host(%{ctx | dopts: none})
+    assert start(ctx, "app", "unit/two") == full
+    assert start(ctx, "app", "unit/one") == {:refused, {:taken, "mac"}}
+  end
+
+  # Its caller may have an unknown answer, and would read a refusal as "nothing started".
+  @tag :on_host
+  test "a repeated start on a host is the first one, whatever would refuse a new one", ctx do
+    with_host(ctx)
+    assert {:ok, %{start_id: id}} = start_with(ctx, host: "mac")
+    assert_receive {:base, _}
+
+    for more <- [
+          %{quiet: {:until, 9_000}},
+          %{held: "power off"},
+          %{cap: nil},
+          %{logged_in: []}
+        ] do
+      with_host(ctx, more)
+      assert {:ok, %{start_id: ^id, already: true}} = start_with(ctx, host: "mac")
+    end
+
+    with_host(ctx)
+    limit(ctx, 3_600)
+    assert {:ok, %{start_id: ^id, already: true}} = start_with(ctx, host: "mac")
+    refute_received {:base, _}
+  end
+
+  @tag :on_host
+  test "a start stored while the same one looks for its commit is the first one", ctx do
+    # The other call's start is stored meanwhile, and then the accounts reach their limit.
+    base = fn "app" ->
+      if Process.put(:looks, true) == nil do
+        send(self(), {:first, start_with(ctx, host: "mac")})
+        limit(ctx, 3_600)
+      end
+
+      {:ok, @commit}
+    end
+
+    db = with_host(ctx, %{}, base)
+    second = start_with(ctx, host: "mac")
+    assert_receive {:first, {:ok, %{start_id: id}}}
+    assert {:ok, %{start_id: ^id, already: true}} = second
+    assert %{state: "waiting"} = HostSeats.get(db, id)
+  end
+
+  @tag :on_host
+  test "a start on a host ends what an earlier agent of its name never took, a repeat does not",
+       ctx do
+    db = with_host(ctx)
+    left = fn text -> Mailbox.go_on(ctx.mailbox, "app-unit-one", text, Stream.uuid()) end
+    status = fn id -> Mailbox.Table.get(ctx.mtable, id).status end
+    {:ok, {:queued, old}} = left.("Of the agent before.")
+
+    # A start that is refused ends nothing.
+    two = [host: "mac"]
+
+    assert {:ok, %{start_id: id}} =
+             Delegates.start_delegate(current(ctx), "main", "app", "unit/two", "opus", "Go.", two)
+
+    assert {:refused, {:cap, 1, _}} = start_with(ctx, host: "mac")
+    assert status.(old) == "queued"
+    over(db, id)
+
+    assert {:ok, %{start_id: id}} = start_with(ctx, host: "mac")
+    assert status.(old) == "ended"
+
+    {:ok, {:queued, new}} = left.("Of this one.")
+    assert {:ok, %{start_id: ^id, already: true}} = start_with(ctx, host: "mac")
+    assert status.(new) == "queued"
+  end
+
+  # The agent ended here, so its name was free for a start on a host. Its row of `Delegates` may still
+  # ask for a resume, and nothing of one may be stored: its word would go to the agent on the host.
+  @tag :on_host
+  test "a killed delegate is not resumed here while a host has its name", ctx do
+    db = with_host(ctx)
+    hold(ctx)
+    assert {:ok, %{id: id, brief_uuid: u}} = start(ctx, "app", "unit/one")
+    stream_row(ctx, id, &(&1.messages[u].state == :delivered))
+    kill_delegate(ctx, id, [])
+
+    # A settle fails the row of an ended agent by itself. One whose last start was refused is free too.
+    ended_here(ctx, "app-unit-one", "refused")
+    assert {:ok, %{start_id: there}} = start_with(ctx, host: "mac")
+
+    assert {:ok, %{resumes: 0, text: text}} = cue_until(ctx, id, &(&1.status == "failed"))
+    assert text =~ ~s({:taken, "mac"})
+    assert [] = Enum.filter(rows(ctx), &(&1.kind == "resume"))
+    assert %{state: "waiting"} = HostSeats.get(db, there)
+  end
+
+  @tag :on_host
+  test "a delegate at a limit takes no word here while a host has its name", ctx do
+    with_host(ctx)
+    File.write!(Path.join(ctx.dir, "limit"), "1800000000")
+    assert {:ok, %{id: id, name: name}} = start(ctx, "app", "unit/one")
+    stream_row(ctx, id, &(&1.gone and &1.last_result.api_error == "usage_limit_reached"))
+    ended_here(ctx, name)
+    assert {:ok, %{start_id: _}} = start_with(ctx, host: "mac")
+
+    for resume <- [true, false] do
+      assert {:refused, {:taken, "mac"}} =
+               Delegates.go_on(current(ctx), name, "Go on.", "k", resume: resume)
+    end
+
+    assert [] = Enum.filter(rows(ctx), &(&1.kind == "resume"))
+    assert %{status: "running", resume_uuid: nil} = Table.get(ctx.dtable, id)
+  end
+
+  @tag :on_host
+  test "a parent resumes no delegate with a lost login here while a host has its name", ctx do
+    lost = Keyword.put(ctx.dopts, :logged_out, told_lost())
+    with_host(%{ctx | dopts: lost})
+    File.write!(Path.join(ctx.dir, "logged_out"), "expired")
+    assert {:ok, %{id: id, name: name}} = start(ctx, "app", "unit/one")
+    assert {:ok, _} = cue_until(ctx, id, &(&1.status == "failed"))
+    assert {:ok, %{logged_out: true}} = await(fn -> freed(ctx, name) end, 10_000)
+    ended_here(ctx, name)
+    assert {:ok, %{start_id: _}} = start_with(ctx, host: "mac")
+
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+
+    assert {:refused, {:taken, "mac"}} =
+             Delegates.fix(current(ctx), "main", name, :resume, state)
+
+    assert [] = Enum.filter(rows(ctx), &(&1.kind == "resume"))
+    assert %{status: "failed", resumes: 0} = Table.get(ctx.dtable, id)
+  end
+
+  @tag :on_host
+  test "a name goes to another host once it is free here, and comes back", ctx do
+    db = with_host(ctx)
+    assert {:ok, %{start_id: id}} = start_with(ctx, host: "mac")
+    over(db, id)
+    refute HostSeats.home(db, "app-unit-one") == :here
+
+    assert {:ok, %{id: row}} = start(ctx, "app", "unit/one")
+    assert HostSeats.home(db, "app-unit-one") == :here
+    assert {:refused, {:taken, :here}} = start_with(ctx, host: "mac")
+
+    assert %{name: "app-unit-one"} = get(ctx, row)
+  end
+
+  @tag :on_host
+  test "an agent here holds its name and its parent's cap for a start on another host", ctx do
+    with_host(ctx)
+    agent = %{host: "test", name: "app-unit-one", kind: "delegate", parent: "main"}
+    agent = Map.merge(agent, %{project: "app", role: "parent", account: "work", cwd: ctx.dir})
+    deadline = Agent.get(ctx.clock, & &1) + 3_600_000
+    agent = Map.merge(agent, %{session_id: nil, deadline: deadline, socket: "app-unit-one"})
+    Sessions.Table.starting(ctx.table, agent)
+
+    # No row of Delegates names it.
+    assert {:refused, {:taken, :here}} = start_with(ctx, host: "mac")
+
+    assert {:refused, {:cap, 1, [%{name: "app-unit-one", why: :starting}]}} =
+             Delegates.start_delegate(current(ctx), "main", "app", "unit/two", "opus", "Go.",
+               host: "mac"
+             )
+  end
+
+  @tag :on_host
+  test "a start that waits at a limit here makes the name one of here", ctx do
+    db = with_host(ctx)
+    assert {:ok, %{start_id: id}} = start_with(ctx, host: "mac")
+    over(db, id)
+    until = limit(ctx, 3_600)
+    assert {:ok, %{waiting: ^until}} = start(ctx, "app", "unit/one")
+    assert HostSeats.home(db, "app-unit-one") == :here
+    assert {:refused, {:taken, :here}} = start_with(ctx, host: "mac")
+
+    # The one account is at its limit on every host, and a start there does not wait for it.
+    assert {:refused, {:allowance, ^until}} =
+             Delegates.start_delegate(current(ctx), "y", "app", "unit/two", "opus", "Go.",
+               host: "mac"
+             )
+  end
+
+  @tag :on_host
+  test "a start on another host is refused by the reason, before its commit is fetched", ctx do
+    assert {:refused, {:no_node, "mac"}} = start_with(ctx, host: "mac")
+    with_host(ctx)
+    assert {:refused, {:no_node, "box"}} = start_with(ctx, host: "box")
+    refute_received {:base, _}
+
+    assert {:refused, {:not_on_a_host, :interactive}} =
+             start_with(ctx, host: "mac", interactive: true)
+
+    assert {:refused, {:not_on_a_host, :keep}} = start_with(ctx, host: "mac", keep: true)
+
+    assert {:refused, {:bad_option, :add_dirs, :not_on_a_host}} =
+             start_with(ctx, host: "mac", options: %{"add_dirs" => ["/a"]})
+
+    refute_received {:asked, _}
+
+    for {more, why} <- [
+          {%{cap: nil}, {:no_cap, "mac"}},
+          {%{held: "power off"}, {:host_held, "mac", "power off"}},
+          {%{quiet: {:until, 9_000}}, {:host_quiet, "mac", 9_000}},
+          {%{lend: []}, :no_account},
+          {%{logged_in: []}, {:none_usable, %{"work" => {:refused, {:not_logged_in, "mac"}}}}}
+        ] do
+      with_host(ctx, more)
+      assert {:refused, ^why} = start_with(ctx, host: "mac")
+    end
+  end
+
+  @tag :on_host
+  test "the claim of a start here counts the hosts' agents in its own transaction", ctx do
+    db = with_host(ctx)
+    assert {:ok, %{start_id: id}} = start_with(ctx, host: "mac")
+    who = {"app-unit-two", "main"}
+    here = [{"app-unit-two", :new}]
+    claim = fn cap -> Store.transaction(db, fn -> OnHost.claim(%{}, db, who, here, cap) end) end
+    assert {:refused, {:cap, 1, [%{name: "app-unit-one", why: :waiting}]}} = claim.(1)
+    assert claim.(2) == :ok
+    # A refused claim leaves no row of the start.
+    row = %{host: "test", name: "app-unit-two", branch: "unit/two", model: "opus", deadline: 0}
+    row = Map.put(row, :brief_uuid, "u")
+    assert Table.starting(db, row, fn _ -> {:refused, :no} end) == {:refused, :no}
+    assert Table.latest_of(db, "test", "app-unit-two") == nil
+    over(db, id)
+    assert claim.(1) == :ok
   end
 
   # F-511 (F-505's new-1): a start whose call to Sessions is under way holds its parent's seat

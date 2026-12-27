@@ -291,18 +291,13 @@ defmodule CodingAgentFramework.HostSeats do
   """
   @spec ask(db, map, keyword) :: {:ok, row} | {:refused, term}
   def ask(db, %{work: work} = ask, opts) do
-    [cap, taken, holding] = for key <- [:cap, :taken, :holding], do: Keyword.fetch!(opts, key)
     own = %{"project" => ask.project, "branch" => ask.branch, "parent" => ask.parent}
     body = Map.merge(work, own)
     whole = Map.merge(body, %{"commit" => "-", "start_id" => 1})
 
     with {:ok, _} <- Orders.read(%{kind: "start", body: whole}) do
       Store.transaction(db, fn ->
-        with nil <- Removals.at(db, ask.host) && {:refused, {:removed, ask.host}},
-             :ok <- returned(db, ask.host),
-             :ok <- free(db, ask.agent, taken),
-             :ok <- left_there(db, ask.host, ask.agent),
-             :ok <- within(holding(db, ask.parent) ++ holding.(db, ask.parent), cap),
+        with :ok <- may(db, ask, opts),
              {:ok, start} <- Starts.ask_within(db, Map.delete(ask, :work)) do
           now = now()
           row = Map.take(ask, [:host, :agent, :project, :branch, :parent])
@@ -323,11 +318,34 @@ defmodule CodingAgentFramework.HostSeats do
     end
   end
 
+  @doc """
+  Whether `ask/3` would take the start now, the hold of its branch apart: `:ok` or that refusal. It writes
+  nothing, so a caller can ask before it does something that only a start that is taken needs.
+  """
+  @spec may(db, map, keyword) :: :ok | {:refused, term}
+  def may(db, ask, opts) do
+    [cap, taken, holding] = for key <- [:cap, :taken, :holding], do: Keyword.fetch!(opts, key)
+
+    with nil <- Removals.at(db, ask.host) && {:refused, {:removed, ask.host}},
+         :ok <- returned(db, ask.host),
+         :ok <- free(db, ask.agent, taken),
+         :ok <- left_there(db, ask.host, ask.agent),
+         do: within(holding(db, ask.parent) ++ holding.(db, ask.parent), cap)
+  end
+
   defp free(db, agent, taken) do
-    case select(db, "agent = ?1 AND #{@wanted}", [agent]) do
-      [row] -> {:refused, {:taken, row.host}}
-      [] -> if taken.(db, agent), do: {:refused, {:taken, :here}}, else: :ok
+    case taken_by(db, agent) do
+      nil -> if taken.(db, agent), do: {:refused, {:taken, :here}}, else: :ok
+      host -> {:refused, {:taken, host}}
     end
+  end
+
+  @doc "The host that has `agent` now, its start waiting or ordered there, or nil."
+  @spec taken_by(db, String.t()) :: String.t() | nil
+  def taken_by(db, agent) do
+    with [row] <- select(db, "agent = ?1 AND #{@wanted}", [agent]),
+         do: row.host,
+         else: ([] -> nil)
   end
 
   defp left_there(db, host, agent) do
