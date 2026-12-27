@@ -79,3 +79,5 @@ All through the queue, on top of 8b.
     looked into further.
 - `surface_test.exs` and `mcp_host_calls_test.exs` once more after that: 105 passed.
 - Format, both compiles and `caf.deps` pass. Not run: other apps' tests, the other specs, `mix test.real`.
+- After the review's fix (`asked?`): `moves_test.exs`, `mcp_host_calls_test.exs` and the surface's `node_test.exs`, 100
+  passed. A first look that can't read git now asks for the fetch, and the call is made.
