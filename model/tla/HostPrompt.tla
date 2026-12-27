@@ -26,10 +26,16 @@
 (*    is heard of later opens none. An answer on its way is not forgotten: *)
 (*    its outcome is applied and shown, since an allow may have acted.     *)
 (* 7. The node refuses an answer when an end of the agent is stored behind *)
-(*    it, so no tool runs by an allow for an agent nobody wants.           *)
+(*    it, so no tool runs by an allow for an agent nobody wants. It looks  *)
+(*    in the transaction that marks the answer as taken. An end that is    *)
+(*    stored after the mark finds the answer on its way in: it is then     *)
+(*    settled by rule 4, and never refused.                                *)
 (* 8. A handed answer leaves the line of orders and waits for the record   *)
 (*    beside it. The orders behind it go on. So the end of an agent whose  *)
 (*    process hangs is carried out, and that end settles the answer.       *)
+(* 9. A node that starts again puts in an answer that it marked and did    *)
+(*    not put in. Stream has a mark of its own, so its fold says which one *)
+(*    that is, and it takes no answer twice.                               *)
 (*                                                                         *)
 (* Models CodingAgentFramework.Prompts.Hosts on the instance, and what     *)
 (* Prompts and HostLinks do with it. The hand of the answer and the read   *)
@@ -47,8 +53,8 @@
 (* the request and is Intake.tla's closed hook: a call it refused asks for *)
 (* nothing. What the answer says is any. What else ends a request is one   *)
 (* act: the hold's deadline, a person at the screen, an interrupt. A crash *)
-(* of the node alone loses nothing that was written, so after it the node  *)
-(* finds on the disk whether it had handed the answer.                     *)
+(* of the node alone loses nothing that was written. That a line Stream    *)
+(* has marked goes in once, though the node ends first, is Stream.tla's.   *)
 (*                                                                         *)
 (* Fairness: the instance, the node and its keeper go on, and a process    *)
 (* that lives writes its record. A request, its end, an answer, a death, a *)
@@ -72,6 +78,7 @@ Breaks == {
     "AnyRequest",    \* an answer whose request is over goes to another one that waits
     "TwoAnswers",    \* a prompt whose answer is on its way takes another one
     "HandsAgain",    \* a node that starts again hands the answer once more
+    "MarkIsHanded",  \* it takes an answer that it only marked for one that was put in
     "HandedIsRead",  \* an answer that was handed counts as read
     "SilentIsStale", \* no record after the process is gone counts as an answer that changed nothing
     "OverUntold",    \* a request that ends there leaves its prompt open
@@ -103,19 +110,19 @@ VARIABLES
     up,
     crashes,
     stored,  \* how many orders it has stored
-    did,     \* how many have left the line: refused, handed or carried out
-    hand,    \* the answer whose turn it is: "none" or "begun"
-    awaits,  \* the requests whose answer was handed and is not settled
+    did,     \* how many have left the line: refused, marked or carried out
+    awaits,  \* the requests whose answer was marked and is not settled
+    toPut,   \* those of them whose answer Stream does not have yet
     view,    \* r -> what the node has read: "none", "open", "answer", "other" or "nothing"
     facts,   \* its facts on their way, oldest first: <<what, r>>
     \* Ghosts.
     hands,   \* r -> how often an answer was handed to the process for it
     wrong,   \* an answer went to a request it did not name
-    doomed   \* an answer was handed though the agent's end was stored
+    doomed   \* an answer was marked though the agent's end was stored
 
 inst == <<pr, given, ord>>
 proc == <<alive, req, record, cut, deaths>>
-node == <<up, crashes, stored, did, hand, awaits, view>>
+node == <<up, crashes, stored, did, awaits, toPut, view>>
 ghosts == <<hands, wrong, doomed>>
 vars == <<inst, proc, node, facts, ghosts>>
 
@@ -123,8 +130,8 @@ Init ==
     /\ pr = [r \in Reqs |-> "none"] /\ given = FALSE /\ ord = <<>>
     /\ alive = TRUE /\ req = [r \in Reqs |-> "none"] /\ record = [r \in Reqs |-> "none"]
     /\ cut = {} /\ deaths = 0
-    /\ up = TRUE /\ crashes = 0 /\ stored = 0 /\ did = 0 /\ hand = "none"
-    /\ awaits = {}
+    /\ up = TRUE /\ crashes = 0 /\ stored = 0 /\ did = 0
+    /\ awaits = {} /\ toPut = {}
     /\ view = [r \in Reqs |-> "none"] /\ facts = <<>>
     /\ hands = [r \in Reqs |-> 0] /\ wrong = FALSE /\ doomed = FALSE
 
@@ -179,11 +186,11 @@ Read(r) ==
        \/ /\ view[r] = "open" /\ (record[r] # "asked" \/ r \in cut)
           /\ view' = [view EXCEPT ![r] = IF record[r] = "asked" THEN "nothing" ELSE record[r]]
           /\ Say("over", r)
-    /\ UNCHANGED <<inst, proc, up, crashes, stored, did, hand, awaits, ghosts>>
+    /\ UNCHANGED <<inst, proc, up, crashes, stored, did, awaits, toPut, ghosts>>
 
 Store ==
     /\ up /\ stored < Len(ord) /\ stored' = stored + 1
-    /\ UNCHANGED <<inst, proc, up, crashes, did, hand, awaits, view, facts, ghosts>>
+    /\ UNCHANGED <<inst, proc, up, crashes, did, awaits, toPut, view, facts, ghosts>>
 
 Next1 == ord[did + 1]
 EndStored == \E i \in (did + 1)..stored : ord[i] = 0
@@ -195,29 +202,33 @@ IsAnswer == Turn /\ Next1 # 0
 Refuse ==
     /\ IsAnswer
     /\ view[Next1] # "open" \/ (EndStored /\ Break # "AllowsDoomed")
-    /\ did' = did + 1 /\ hand' = "none" /\ Say("stale", Next1)
+    /\ did' = did + 1 /\ Say("stale", Next1)
     /\ IF Break = "AnyRequest" /\ \E q \in Reqs : req[q] = "waiting"
          THEN /\ req' = [req EXCEPT ![CHOOSE q \in Reqs : req[q] = "waiting"] = "answer"]
               /\ wrong' = TRUE
          ELSE UNCHANGED <<req, wrong>>
-    /\ UNCHANGED <<inst, alive, record, cut, deaths, up, crashes, stored, awaits, view, hands,
-                   doomed>>
+    /\ UNCHANGED <<inst, alive, record, cut, deaths, up, crashes, stored, awaits, toPut, view,
+                   hands, doomed>>
 
-Begin ==
-    /\ IsAnswer /\ hand = "none" /\ view[Next1] = "open"
+\* One transaction: it looks for the request's end and the agent's, marks the answer as taken, and
+\* the order leaves the line.
+Mark ==
+    /\ IsAnswer /\ view[Next1] = "open"
     /\ ~EndStored \/ Break = "AllowsDoomed"
-    /\ hand' = "begun"
-    /\ UNCHANGED <<inst, proc, up, crashes, stored, did, awaits, view, facts, ghosts>>
+    /\ did' = did + 1 /\ awaits' = awaits \cup {Next1} /\ toPut' = toPut \cup {Next1}
+    /\ doomed' = (doomed \/ EndStored)
+    /\ UNCHANGED <<inst, proc, up, crashes, stored, view, facts, hands, wrong>>
 
 \* The answer goes to the process, which reads it if the request still waits, else drops it. The
-\* order leaves the line in the same step: the node reads on the disk whether it was handed.
-Hand ==
-    /\ IsAnswer /\ hand = "begun" /\ alive
-    /\ ~EndStored \/ Break = "AllowsDoomed"
-    /\ hand' = "none" /\ did' = did + 1 /\ awaits' = awaits \cup {Next1}
-    /\ req' = [req EXCEPT ![Next1] = IF @ = "waiting" THEN "answer" ELSE @]
-    /\ hands' = [hands EXCEPT ![Next1] = @ + 1] /\ doomed' = (doomed \/ EndStored)
-    /\ UNCHANGED <<inst, alive, record, cut, deaths, up, crashes, stored, view, facts, wrong>>
+\* agent's end may be stored by now, or carried out: then no process reads it.
+Put(r) ==
+    /\ up /\ r \in toPut /\ view[r] = "open" /\ toPut' = toPut \ {r}
+    /\ IF alive /\ r \notin cut
+         THEN /\ req' = [req EXCEPT ![r] = IF @ = "waiting" THEN "answer" ELSE @]
+              /\ hands' = [hands EXCEPT ![r] = @ + 1]
+         ELSE UNCHANGED <<req, hands>>
+    /\ UNCHANGED <<inst, alive, record, cut, deaths, up, crashes, stored, did, awaits, view, facts,
+                   wrong, doomed>>
 
 \* HandsAgain: a node that started again does not look, and hands it once more.
 HandAgain(r) ==
@@ -229,26 +240,27 @@ HandAgain(r) ==
 \* The record says what became of a handed answer, whatever order was carried out since.
 Settle(r) ==
     /\ up /\ r \in awaits
-    /\ view[r] # "open" \/ Break = "HandedIsRead"
-    /\ awaits' = awaits \ {r}
+    /\ view[r] # "open" \/ (Break = "HandedIsRead" /\ r \notin toPut)
+    /\ awaits' = awaits \ {r} /\ toPut' = toPut \ {r}
     /\ Say(CASE view[r] = "answer" \/ Break = "HandedIsRead" -> "answered"
              [] view[r] = "other" \/ Break = "SilentIsStale" -> "stale"
              [] OTHER -> "unknown", r)
-    /\ UNCHANGED <<inst, proc, up, crashes, stored, did, hand, view, ghosts>>
+    /\ UNCHANGED <<inst, proc, up, crashes, stored, did, view, ghosts>>
 
 \* The end is carried out.
 End ==
     /\ Turn /\ Next1 = 0 /\ did' = did + 1
     /\ ProcessEnds
-    /\ UNCHANGED <<inst, deaths, up, crashes, stored, hand, awaits, view, facts, ghosts>>
+    /\ UNCHANGED <<inst, deaths, up, crashes, stored, awaits, toPut, view, facts, ghosts>>
 
 Crash ==
     /\ up /\ crashes < MaxCrashes /\ crashes' = crashes + 1 /\ up' = FALSE
-    /\ UNCHANGED <<inst, proc, stored, did, hand, awaits, view, facts, ghosts>>
+    /\ toPut' = IF Break = "MarkIsHanded" THEN {} ELSE toPut
+    /\ UNCHANGED <<inst, proc, stored, did, awaits, view, facts, ghosts>>
 
 Start ==
     /\ ~up /\ up' = TRUE
-    /\ UNCHANGED <<inst, proc, crashes, stored, did, hand, awaits, view, facts, ghosts>>
+    /\ UNCHANGED <<inst, proc, crashes, stored, did, awaits, toPut, view, facts, ghosts>>
 
 -----------------------------------------------------------------------------
 \* The instance.
@@ -285,15 +297,15 @@ Apply ==
 
 Next ==
     \/ \E r \in Reqs : Ask(r) \/ EndsOther(r) \/ Records(r) \/ Read(r) \/ Answer(r)
-                    \/ HandAgain(r) \/ Settle(r)
-    \/ Die \/ Resume \/ Store \/ Refuse \/ Begin \/ Hand \/ End \/ Crash \/ Start
+                    \/ Put(r) \/ HandAgain(r) \/ Settle(r)
+    \/ Die \/ Resume \/ Store \/ Refuse \/ Mark \/ End \/ Crash \/ Start
     \/ GiveUp \/ Apply
 
 \* A process that hangs never writes its record: only its end settles what waits for it.
 HangSpec ==
     /\ Init /\ [][Next]_vars
-    /\ \A r \in Reqs : WF_vars(Read(r)) /\ WF_vars(Settle(r))
-    /\ WF_vars(Store) /\ WF_vars(Refuse) /\ WF_vars(Begin) /\ WF_vars(Hand)
+    /\ \A r \in Reqs : WF_vars(Read(r)) /\ WF_vars(Put(r)) /\ WF_vars(Settle(r))
+    /\ WF_vars(Store) /\ WF_vars(Refuse) /\ WF_vars(Mark)
     /\ WF_vars(End) /\ WF_vars(Start) /\ WF_vars(Apply)
 
 Spec == HangSpec /\ \A r \in Reqs : WF_vars(Records(r))
@@ -306,8 +318,8 @@ TypeOK ==
     /\ alive \in BOOLEAN /\ req \in [Reqs -> {"none", "waiting", "answer", "other", "gone"}]
     /\ record \in [Reqs -> {"none", "asked", "answer", "other"}] /\ cut \subseteq Reqs
     /\ deaths \in 0..MaxDeaths /\ up \in BOOLEAN /\ crashes \in 0..MaxCrashes
-    /\ did <= stored /\ stored <= Len(ord) /\ hand \in {"none", "begun"}
-    /\ awaits \subseteq Reqs
+    /\ did <= stored /\ stored <= Len(ord)
+    /\ awaits \subseteq Reqs /\ toPut \subseteq awaits
     /\ view \in [Reqs -> {"none", "open", "answer", "other", "nothing"}]
     /\ hands \in [Reqs -> Nat] /\ wrong \in BOOLEAN /\ doomed \in BOOLEAN
 
@@ -326,7 +338,7 @@ PromptIsTrue ==
 \* Nobody is asked for an agent that was given up.
 NotAskedForGiven == given => \A r \in Reqs : pr[r] # "open"
 
-\* No answer goes in once the agent's end is on its host.
+\* No answer is taken once the agent's end is on its host.
 NotDoomed == ~doomed
 
 \* Whoever answered hears what became of it.
