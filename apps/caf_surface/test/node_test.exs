@@ -389,6 +389,19 @@ defmodule CodingAgentFramework.NodeTest do
     assert Logins.check(parts.logins, "work") == {:refused, {:login, :waiting}}
   end
 
+  test "a hook that only a person answers is held at the instance, and never on a node", ctx do
+    node = CodingAgentFramework.parts(start(node_config(ctx.dir, "mac")))
+    ws = instance_config(ctx.dir, Path.join(ctx.dir, "ws"))
+    instance = CodingAgentFramework.parts(start(ws))
+
+    for event <- ["PermissionRequest", "PermissionDenied"] do
+      post = %{hook_event_name: event, session_id: "s-1", tool_use_id: event, tool_name: "Bash"}
+      body = JSON.encode!(Map.put(post, :tool_input, %{command: "true"}))
+      assert {:ok, :stored} = Intake.post(node.intake, "work", body)
+      assert {:ok, {:held, _id, _ref, _wait}} = Intake.post(instance.intake, "work", body)
+    end
+  end
+
   # What the PreToolUse hook of the account's settings answers a Bash call, or one of `more`'s
   # `tool`: the decision and its reason, `%{}` for no objection, or the program's own refusal.
   defp ask(c, session, command, more \\ %{}) do

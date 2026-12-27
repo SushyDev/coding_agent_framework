@@ -311,6 +311,36 @@ defmodule CodingAgentFramework.IntakeClosedTest do
     assert %{status: 200, resp_body: "{}"} = post(intake, tool("t2"))
   end
 
+  # The deadline is short, so that a hold would end as `expired` and not hang the test.
+  test "no hook waits for a person: a request and a denial are stored, and never held",
+       %{db: db, start: start} do
+    intake = start.(deadline: 1_000)
+
+    for event <- ["PermissionRequest", "PermissionDenied"] do
+      fields = %{"tool_use_id" => event, "tool_name" => "Bash", "reason" => "risky"}
+      assert %{status: 200, resp_body: ""} = post(intake, body(event, fields))
+    end
+
+    rows = rows(intake, db)
+    assert Enum.sort(Enum.map(rows, & &1.event)) == ["PermissionDenied", "PermissionRequest"]
+
+    for row <- rows do
+      assert %{hold: nil, actor: "nobody", held_at: nil, deadline: nil, decision: nil} = row
+      assert {:refused, _} = Intake.answer(intake, row.id, :retry)
+    end
+
+    assert state_of(intake).holds == %{}
+  end
+
+  test "a Stop at the cap ends the turn, and is no person's prompt", %{db: db, start: start} do
+    intake = start.(stop: fn _ -> {:block, "go on"} end, stop_cap: 2, stop_deadline: 1_000)
+    assert %{status: 200, resp_body: "{" <> _} = post(intake, body("Stop"))
+    assert %{status: 200, resp_body: ""} = post(intake, body("Stop"))
+
+    assert [%{hold: "answered", actor: "app"}, last] = Enum.sort_by(rows(intake, db), & &1.id)
+    assert %{hold: "passed", actor: "nobody", prompt: nil} = last
+  end
+
   defp supervisor do
     {:ok, pid} = ExUnit.fetch_test_supervisor()
     pid

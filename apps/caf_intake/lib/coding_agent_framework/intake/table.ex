@@ -13,7 +13,8 @@ defmodule CodingAgentFramework.Intake.Table do
   (`model/tla/Hold.tla`'s rows). A decided row's `decision` is the response, and its `actor`
   who decided (`app` for the app's callback, `pause` for a pause's word, `person` for a
   person's answer, or the name the answer gave, `capped` for a `Stop` let pass at Claude Code's
-  cap). A held `Stop` that waits on a person has `prompt` `stop_cap`. A held row's `deadline`
+  cap). On another host's node the actor `nobody` says that only a person could decide and that
+  none was asked (F-891): its row has no `hold`, or is a `Stop`'s that `passed`. A held `Stop` that waits on a person has `prompt` `stop_cap`. A held row's `deadline`
   is the wall-clock ms at which its hold ends with no decision (F-179). Its `held_at` is when
   it was held (F-202, from F-194's new-4): written once with the row, while `written_at` moves
   with each step of the hold and is its settle's time once it settles. A row written before
@@ -302,11 +303,12 @@ defmodule CodingAgentFramework.Intake.Table do
     values =
       [host, account, row.key, row.event, row.session_id, row.data] ++
         [Store.text(row.problem), if(row.hold, do: "held"), at, row[:deadline]] ++
-        [if(row.hold, do: at)]
+        [if(row.hold, do: at), row[:actor]]
 
     sql =
       "INSERT INTO intake_events (host, account, key, event, session_id, data, problem, hold, " <>
-        "written_at, deadline, held_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) " <>
+        "written_at, deadline, held_at, actor) " <>
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) " <>
         "ON CONFLICT (host, account, key) DO NOTHING RETURNING id"
 
     case Store.query(db, sql, values) do
