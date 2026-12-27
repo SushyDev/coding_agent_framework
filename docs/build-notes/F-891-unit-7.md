@@ -775,6 +775,37 @@ or ended, as for a delegate here.
 | `UnsureSilent` | `OverIsHeard` |
 | `SkipSilent` | `ParentHears` |
 
+## 7f, third commit. What a start with a host reads
+
+Four reads and one entry of the config, each used by a later part of 7f. Nothing calls them yet.
+
+- **`HostSeats.here/2`** is new-7's answer. A start on this host calls it in the transaction that writes its own row.
+  It marks the name's newest row on a host, and `home/2` answers `:here` from then on. It is refused while a host
+  has the agent. When the name goes to a host again, that new row has no mark. The mark changes nothing else: a run that was
+  given up keeps its seat until its host tells its end.
+- **`HostSeats.edges/1`** has the agents of the hosts as `Grants` reads the tree: name, project and parent of each
+  name's newest start. One that is over stays in, as an ended agent here does. One that started here since is left
+  to `Sessions.Agents`.
+- **`HostSeats.unheld/1`** names the branches in a host's checkout that no start on that host holds. It reads the newest
+  `head` of each project there. A node tells one at the end of a run alone, so each entry has the time it was told.
+- **`node: %{home: dir, cap: n}`** says how many agents a host takes at once. Without `cap` it takes none, so a host that
+  has a node today changes nothing.
+
+`here` is a new column. The table is in use on no instance before 7f is, so it needs no step of its own.
+
+| Guard taken out | The test that fails |
+|---|---|
+| `here/2` is refused while a host has the agent | a name that starts here is here |
+| `here/2` marks the row | the same |
+| `home/2` reads the mark | the same |
+| `edges/1` leaves a marked row out | the same |
+| `unheld/1` counts the held branches of its own host alone | the branches that no start holds |
+| `unheld/1` leaves out a held branch, and only while it is held | the same |
+| `unheld/1` takes a project's newest head alone | the same |
+| an empty list counts as the newest | the same |
+| `unheld/1` leaves a removed host out | the same |
+| a `cap` is a positive integer | a host's entry names its node's home |
+
 ## What was checked
 
 `bin/check-model LinkReturn`: 5 of 5. `LinkReturn_Twice` has 138,896 states and takes 2 seconds. Of its breaks,

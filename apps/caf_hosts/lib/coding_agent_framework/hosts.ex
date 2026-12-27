@@ -186,7 +186,8 @@ defmodule CodingAgentFramework.Hosts do
   `ssh_env`, the environment a forward's ssh runs in, `postgres`, the file that names its
   PostgreSQL server (a pool host's is `/etc/caf-host/postgres` unless it names one; F-387), and
   `pool: true` for a pool host, which is reached as `caf` unless it names a user (`declare/1`),
-  `node: %{home: dir}` for a pool host a node is to run on (F-891; see the module doc),
+  `node: %{home: dir, cap: n}` for a pool host a node is to run on, with at most `n` agents, or none
+  without `cap` (F-891; see the module doc),
   `awake: true` for a host kept awake while work runs there (F-663; a boolean, `false` when
   left out, and any other value stops the start with `{:refused, {:awake, name}}`), and
   `copies_max` and `copies_floor`, the bounds eviction keeps its copies within (`copies/1`);

@@ -32,6 +32,7 @@ defmodule CodingAgentFramework.HostSeats do
   - `run_n`: the number of the order that began the start's last run, or may have. A `head` names its run by it,
     so one of an earlier run counts for nothing, and one of a start that was given up still finds its row. With
     nil no agent ever ran for the start.
+  - `here`: the name was started on this host since (`here/2`).
   - `headless`: no `head` of the start's last run comes by itself any more, since a person passed over it,
     the host lost its store, or its node said that no commit will come. So its end is a person's word (`word/2`).
   - `asked`: what the last fetch that the host answered was for (`due/2`).
@@ -74,7 +75,7 @@ defmodule CodingAgentFramework.HostSeats do
   alias CodingAgentFramework.Sessions.{Hosts, Orders}
   alias CodingAgentFramework.Store
 
-  @flags ~w(seat prepared resumed lost headless seen noted)a
+  @flags ~w(seat prepared resumed lost headless seen noted here)a
   @columns ~w(id host agent project branch parent state reason since fence ending doubt run_n
               doubted held asked stuck stuck_since at clears tried cleared)a ++
              @flags
@@ -88,6 +89,7 @@ defmodule CodingAgentFramework.HostSeats do
     asked TEXT NOT NULL DEFAULT '0:-:0', stuck TEXT, stuck_since INTEGER,
     doubted INTEGER, held TEXT, seen INTEGER NOT NULL DEFAULT 0,
     noted INTEGER NOT NULL DEFAULT 0, clears INTEGER, tried TEXT, cleared INTEGER,
+    here INTEGER NOT NULL DEFAULT 0,
     body TEXT NOT NULL, at INTEGER NOT NULL);
   CREATE UNIQUE INDEX IF NOT EXISTS host_seats_name ON host_seats (agent)
     WHERE state IN ('waiting', 'ordered');
@@ -138,6 +140,7 @@ defmodule CodingAgentFramework.HostSeats do
           clears: pos_integer | nil,
           tried: String.t() | nil,
           cleared: integer | nil,
+          here: boolean,
           at: integer
         }
   @typedoc """
@@ -1023,7 +1026,8 @@ defmodule CodingAgentFramework.HostSeats do
   @doc """
   Where an agent is, for its mail: one short read by its name, and no process is called. Host and fence
   are of one row, the agent's newest. One that ended for good is still answered with its last host, so
-  its node says what became of a message. `:here` for a name that no host ever had.
+  its node says what became of a message. `:here` for a name that no host ever had, and for one that was
+  started on this host since (`here/2`).
 
   A start that waits is `{:unknown, :starting}`: its message goes nowhere yet. One that was given up,
   and was not asked for elsewhere, is `{:unknown, :given_up}`. One whose host was removed is
@@ -1035,16 +1039,99 @@ defmodule CodingAgentFramework.HostSeats do
           | {:unknown, :starting | :given_up | {:removed, String.t()}}
   def home(db, name) do
     sql =
-      "SELECT host, fence, state, reason IS 'removed' OR #{@removed} FROM host_seats " <>
+      "SELECT host, fence, state, reason IS 'removed' OR #{@removed}, here FROM host_seats " <>
         "WHERE agent = ?1 ORDER BY fence DESC LIMIT 1"
 
     case Store.query(db, sql, [name]) do
       [] -> :here
-      [[host, _fence, _state, 1]] -> {:unknown, {:removed, host}}
-      [[_host, _fence, "waiting", 0]] -> {:unknown, :starting}
-      [[_host, _fence, "given_up", 0]] -> {:unknown, :given_up}
-      [[host, fence, _state, 0]] -> {:host, host, fence}
+      [[_host, _fence, _state, _removed, 1]] -> :here
+      [[host, _fence, _state, 1, 0]] -> {:unknown, {:removed, host}}
+      [[_host, _fence, "waiting", 0, 0]] -> {:unknown, :starting}
+      [[_host, _fence, "given_up", 0, 0]] -> {:unknown, :given_up}
+      [[host, fence, _state, 0, 0]] -> {:host, host, fence}
     end
+  end
+
+  @doc """
+  A start of `agent` on this host, for the transaction that writes its own row. From then on `home/2` answers
+  `:here`, until the name is asked for on another host again. `{:refused, {:taken, host}}` while a host has
+  the agent, and nothing is written then. A run that was given up may still end on its host: its row stays
+  as it is.
+  """
+  @spec here(db, String.t()) :: :ok | {:refused, {:taken, String.t()}}
+  def here(db, agent) do
+    case select(db, "agent = ?1 ORDER BY fence DESC LIMIT 1", [agent]) do
+      [] ->
+        :ok
+
+      [%{state: state, host: host}] when state in ["waiting", "ordered"] ->
+        {:refused, {:taken, host}}
+
+      [%{id: id}] ->
+        Store.update(db, "host_seats", id, here: 1)
+        :ok
+    end
+  end
+
+  @doc """
+  The agents of the hosts as `Grants` asks for the tree: each one's `name`, `project` and `parent`, in no
+  order. It is the newest start of each name that has a say, so a name that started here since is not among
+  them. One that is over stays, as an ended agent of this host does (`Sessions.Agents.read_edges/1`).
+  """
+  @spec edges(db) :: [%{name: String.t(), project: String.t(), parent: String.t()}]
+  def edges(db) do
+    # With one max(), SQLite takes the other columns from the row that has it.
+    sql = "SELECT agent, project, parent, here, max(fence) FROM host_seats GROUP BY agent"
+
+    for [name, project, parent, 0, _fence] <- Store.query(db, sql, []),
+        do: %{name: name, project: project, parent: parent}
+  end
+
+  @doc """
+  The branches in the checkouts of the hosts that no start holds, for a person: work that an agent put on a
+  branch of its own is only there. One entry for each host and project, from the newest `head` that its node
+  told: `branches` as `{name, commit}`, `more` for those that the node left out, and `at`, when it was told.
+  A node tells them only at the end of a run, so the list is as old as that. A removed host is left out.
+  """
+  @spec unheld(db) :: [
+          %{
+            host: String.t(),
+            project: String.t(),
+            branches: [{String.t(), String.t()}],
+            more: non_neg_integer,
+            at: integer
+          }
+        ]
+  def unheld(db) do
+    heads =
+      "SELECT host, agent, run, body, at FROM host_heads WHERE NOT #{@removed} " <>
+        "ORDER BY at DESC, rowid DESC"
+
+    told =
+      for [host, agent, run, body, at] <- Store.query(db, heads, []),
+          # A late head has no list. An empty one counts: it is newer than the lists before it.
+          %{"branches" => all} = body when is_list(all) <- [JSON.decode!(body)],
+          project = project(db, host, agent, Orders.number(run)),
+          do: %{host: host, project: project, branches: all, more: body["more"] || 0, at: at}
+
+    for %{host: host, project: project} = one <- Enum.uniq_by(told, &{&1.host, &1.project}),
+        held = held_there(db, host, project),
+        rest = for([name, commit] <- one.branches, name not in held, do: {name, commit}),
+        rest != [] or one.more > 0,
+        do: %{one | branches: rest}
+  end
+
+  defp project(db, host, agent, n) do
+    where = "host = ?1 AND agent = ?2 AND run_n = ?3 ORDER BY id DESC LIMIT 1"
+
+    with [%{project: project}] <- select(db, where, [host, agent, n]),
+         do: project,
+         else: ([] -> nil)
+  end
+
+  defp held_there(db, host, project) do
+    sql = "SELECT branch FROM host_starts WHERE host = ?1 AND project = ?2 AND holds = 1"
+    List.flatten(Store.query(db, sql, [host, project]))
   end
 
   defp there!(db, id), do: get(db, id) || throw({:refused, {:no_start, id}})

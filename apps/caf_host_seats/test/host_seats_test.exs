@@ -177,6 +177,33 @@ defmodule CodingAgentFramework.HostSeatsTest do
     assert HostSeats.home(db, "b") == {:host, "box", 6}
   end
 
+  test "a name that starts here is here, until a host has it again", %{db: db} do
+    assert HostSeats.here(db, "a") == :ok
+    id = asked(db, "a")
+    assert HostSeats.here(db, "a") == {:refused, {:taken, "mac"}}
+    {:ok, [_]} = order(db, id)
+    assert HostSeats.here(db, "a") == {:refused, {:taken, "mac"}}
+    assert HostSeats.home(db, "a") == {:host, "mac", 1}
+    assert HostSeats.edges(db) == [%{name: "a", project: "app", parent: "main"}]
+
+    # Its process may still run there, and the agent goes on here.
+    {:ok, [_]} = write(db, &HostSeats.give_up(&1, id))
+    assert HostSeats.home(db, "a") == {:unknown, :given_up}
+    assert HostSeats.here(db, "a") == :ok
+    assert HostSeats.home(db, "a") == :here
+    assert HostSeats.edges(db) == []
+    assert %{state: "given_up", seat: true} = HostSeats.get(db, id)
+
+    asked(db, "a", host: "box", branch: "fix/other", parent: "other-main")
+    assert HostSeats.home(db, "a") == {:unknown, :starting}
+    assert HostSeats.edges(db) == [%{name: "a", project: "app", parent: "other-main"}]
+  end
+
+  test "an agent that is over keeps its place in the tree", %{db: db} do
+    {:ok, []} = stop(db, asked(db, "a"))
+    assert [%{name: "a"}] = HostSeats.edges(db)
+  end
+
   # A fact of the mac's node, for the agent's newest order of `kind` when it settles one.
   defp fact(db, kind, order, body, more \\ []) do
     fact = %{n: 1, agent: "a", kind: kind, fence: 1, body: body, order: order}
@@ -477,6 +504,50 @@ defmodule CodingAgentFramework.HostSeatsTest do
 
   defp head(db, n, body),
     do: {:ok, [], _} = fact(db, "head", nil, Map.put(body, "run", "5f:#{n}:1"))
+
+  test "the branches that no start holds are those of a project's newest head", %{db: db} do
+    {_, start} = ordered(db)
+    other = asked(db, "b")
+    {:ok, [beside]} = order(db, other, %{@at | cap: 2})
+    # A branch that another host's start holds is not held on this one.
+    asked(db, "c", host: "box")
+    began(db, start, 1)
+    runs(db, %{})
+    tip = String.duplicate("b", 40)
+    told = [["fix/b", tip], ["spare", tip], ["fix/c", tip]]
+    assert HostSeats.unheld(db) == []
+
+    head(db, 1, %{"commit" => tip, "branches" => told, "more" => 3})
+    assert [%{host: "mac", project: "app", more: 3, at: at} = one] = HostSeats.unheld(db)
+    assert is_integer(at)
+    assert one.branches == [{"spare", tip}, {"fix/c", tip}]
+
+    # The node says the whole list each time, and a late head says none.
+    head(db, 1, %{"commit" => tip, "branches" => [["fix/b", tip]], "more" => 0})
+    assert HostSeats.unheld(db) == []
+
+    head(db, 1, %{"commit" => tip, "branches" => [["old", tip]], "more" => 0})
+    assert [%{branches: [{"old", ^tip}]}] = HostSeats.unheld(db)
+
+    # Another agent of the project ends later, so its list is the newer one.
+    {:ok, [], _} = fact(db, "done", Map.put(beside, :n, 2), %{"reason" => nil}, agent: "b")
+    {:ok, [], _} = fact(db, "agent", nil, %{"status" => "running", "run" => "5f:2:1"}, agent: "b")
+    body = %{"run" => "5f:2:1", "commit" => tip, "branches" => [["fix/a", tip], ["new", tip]]}
+    {:ok, [], _} = fact(db, "head", nil, body, agent: "b")
+    assert [%{branches: [{"new", ^tip}], more: 0}] = HostSeats.unheld(db)
+
+    {:ok, [], _} = fact(db, "head", nil, %{body | "branches" => []}, agent: "b")
+    assert HostSeats.unheld(db) == []
+    {:ok, [], _} = fact(db, "head", nil, body, agent: "b")
+
+    # A start that no longer holds its branch leaves it to a person.
+    Store.query(db, "UPDATE host_starts SET holds = 0 WHERE agent = 'a'", [])
+    assert [%{branches: [{"fix/a", _}, {"new", _}]}] = HostSeats.unheld(db)
+
+    row = [host: "mac", who: "sam", at: 1, closes: "{}"]
+    Store.insert(db, "host_removals", row)
+    assert HostSeats.unheld(db) == []
+  end
 
   # The outcome of the start that is order `n`.
   defp began(db, start, n),

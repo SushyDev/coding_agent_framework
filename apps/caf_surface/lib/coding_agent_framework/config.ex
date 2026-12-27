@@ -66,8 +66,9 @@ defmodule CodingAgentFramework.Config do
         ...>   env: %{path: "/bin"}, agents: false, hosts: %{"mac" => %{dir: "/caf"}})
         {:refused, {:bad, :hosts, {:not_a_host, "mac"}}}
 
-    An entry with `node: %{home: dir}`, a pool host's, is a host whose agents a node of its own is
-    to run (F-891). `dir` is that node's `home`, an absolute path there: its socket for the link is
+    An entry with `node: %{home: dir, cap: n}`, a pool host's, is a host whose agents a node of its
+    own is to run (F-891), at most `n` at once. Without `cap` it has a node and takes no agents. A
+    `cap` that is no positive integer is `{:bad, :hosts, {name, {:node, :cap}}}`. `dir` is that node's `home`, an absolute path there: its socket for the link is
     in it (`Link.Listener.path/1`). On any other host, or in another form, it is `{:bad, :hosts,
     {name, :node}}`. A home longer than the node itself would take is `{:bad, :hosts, {name, {:node,
     {:longer_than, 69}}}}`. `lend: names` on such an entry sends the node a copy of each named
@@ -1912,10 +1913,17 @@ defmodule CodingAgentFramework.Config do
     module? = Map.get(decl, :pool) == true and Host.caf?(decl.host)
 
     case decl.node do
-      %{home: "/" <> _ = home} = node when map_size(node) == 1 and module? ->
+      %{home: "/" <> _ = home} = node
+      when module? and (map_size(node) == 1 or (map_size(node) == 2 and is_map_key(node, :cap))) ->
         # The node's own config refuses a longer one. Its sockets fit under it, the link's too.
         most = max_home(true)
-        if byte_size(home) > most, do: {name, {:node, {:longer_than, most}}}
+        cap = Map.get(node, :cap, 1)
+
+        cond do
+          byte_size(home) > most -> {name, {:node, {:longer_than, most}}}
+          not (is_integer(cap) and cap > 0) -> {name, {:node, :cap}}
+          true -> nil
+        end
 
       _ ->
         {name, :node}
