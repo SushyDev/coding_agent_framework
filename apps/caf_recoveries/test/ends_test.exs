@@ -291,7 +291,9 @@ defmodule CodingAgentFramework.RecoveriesEndsTest do
       {:"$gen_call", from, _stop} -> GenServer.reply(from, {:unknown, :timeout})
     after
       scaled(10_000) ->
-        flunk("no stop was asked for end #{n}: #{inspect(stuck(ctx), pretty: true)}")
+        flunk(
+          "no stop was asked for end #{n}: #{inspect(stuck(ctx), pretty: true, limit: :infinity)}"
+        )
     end
 
     facts_until(ctx, &Enum.any?(&1, fn f -> f.about == n and f.kind == "unknown" end))
