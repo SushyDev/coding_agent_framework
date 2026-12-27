@@ -98,7 +98,13 @@ defmodule CodingAgentFramework.Link.Side do
               {:ok, {map, cues :: list}} | {:refused, term}
   @doc "If fact `n` of the store `node` was passed over before."
   @callback passed_over?(side :: map, node :: String.t(), n :: pos_integer) :: boolean
-  @optional_callbacks pass_over: 3, passed_over?: 3
+  @doc """
+  Closes the side for good, with what `fun` writes itself: its map says `removed: true` from then on. Only
+  the instance's side does.
+  """
+  @callback close_for_good(side :: map, (Store.db(), [map] -> term)) ::
+              {:ok, {answer :: term, map, cues :: list}} | {:refused, term}
+  @optional_callbacks pass_over: 3, passed_over?: 3, close_for_good: 2
 
   @doc false
   def start_link(role, opts), do: GenServer.start_link(__MODULE__, {role, opts})
@@ -193,6 +199,25 @@ defmodule CodingAgentFramework.Link.Side do
   end
 
   defp opened(s, _sent, answer), do: answer.(s)
+
+  # Its orders may not go out, and its facts would be of a host that is not taken back.
+  defp answer({request, _}, %{side: %{removed: true}} = s)
+       when request in [:connect, :write, :remove],
+       do: {:reply, {:refused, :removed}, s}
+
+  defp answer({:remove, fun}, s) do
+    case s.role.close_for_good(s.side, fun) do
+      {:ok, {answer, side, cues}} ->
+        cue(s, cues)
+        s = %{s | side: side}
+        {:reply, {:ok, answer}, if(s.carrier, do: cut(s, :removed), else: s)}
+
+      refused ->
+        {:reply, refused, s}
+    end
+  rescue
+    Store.Busy -> {:reply, {:refused, {:sqlite, :busy}}, s}
+  end
 
   defp answer({:connect, carrier}, s) do
     s = if s.carrier, do: cut(s, :replaced), else: s
