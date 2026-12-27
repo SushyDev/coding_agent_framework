@@ -16,6 +16,7 @@ defmodule CodingAgentFramework.Delegates.OnHost do
   alias CodingAgentFramework.HostSeats
   alias CodingAgentFramework.Mailbox.Transport.Waiter
   alias CodingAgentFramework.Sessions.Orders
+  alias CodingAgentFramework.Store
 
   @typedoc """
   A host as it is now: its `cap`, or nil when its config gives none; the accounts it is lent, and those of
@@ -133,20 +134,54 @@ defmodule CodingAgentFramework.Delegates.OnHost do
     do: with(:ok <- fits(on_host, db, who, here, cap), do: HostSeats.here(db, name))
 
   @doc """
-  Stores a start on the host `start.host` (`HostSeats.ask/3`), which waits there for its order. `here` is
-  as in `fits/5`, and `taken?` answers whether an agent of this host has a name.
-
-  A second start of the same delegate, by the same parent on the same host, answers the first one with
-  `already: true`, so a caller may retry after an unknown answer.
+  A resume of `name` on this host, before anything of it is stored: as a start here does, it makes the name
+  one of here, and it is refused `{:taken, host}` while a host has it.
   """
-  @spec ask(t, map, [HostSeats.holder()], (String.t() -> boolean), integer) ::
+  @spec resumes(t, HostSeats.db(), String.t()) :: :ok | {:refused, {:taken, String.t()}}
+  def resumes(nil, _db, _name), do: :ok
+
+  def resumes(_on_host, db, name),
+    do: Store.transaction(db, fn -> HostSeats.here(db, name) end)
+
+  @doc """
+  The start that `host` has for `name` already: `{:ok, start}` with `already: true` for the same parent, a
+  refusal for another one, or `:new`. A caller may ask again after an unknown answer, at a time when a new
+  start would be refused. So this is looked at before anything that changes with time.
+  """
+  @spec already(t, term, String.t(), String.t()) ::
+          :new | {:ok, map} | {:refused, {:other_parent, String.t()}}
+  def already(nil, _host, _name, _parent), do: :new
+
+  def already(%{db: db}, host, name, parent) do
+    if HostSeats.taken_by(db, name) == host do
+      case HostSeats.newest(db, host, name) do
+        %{parent: ^parent, id: id} ->
+          {:ok, %{name: name, host: host, start_id: id, already: true}}
+
+        %{} ->
+          {:refused, {:other_parent, name}}
+      end
+    else
+      :new
+    end
+  end
+
+  @doc """
+  Stores a start on the host `start.host` (`HostSeats.ask/3`), which waits there for its order. `here` is
+  as in `fits/5`, and `taken?` answers whether an agent of this host has a name. `clear`, a function of no
+  arguments, ends the messages that an earlier agent of the name never took. It runs once the start is known
+  to be taken, and before its first message is stored. A repeated start is `already/4`'s, asked before this.
+  """
+  @spec ask(t, map, [HostSeats.holder()], (String.t() -> boolean), integer, (-> :ok
+                                                                                | {:refused, term})) ::
           {:ok, map} | {:refused, term}
   def ask(
         %{db: db} = on_host,
-        %{host: host, name: name, parent: parent} = start,
+        %{host: host, name: name} = start,
         here,
         taken?,
-        cap
+        cap,
+        clear
       ) do
     {columns, rows} = start.viewer
 
@@ -168,26 +203,12 @@ defmodule CodingAgentFramework.Delegates.OnHost do
     held = List.keydelete(here, name, 0)
     opts = [cap: cap, taken: fn _db, n -> taken?.(n) end, holding: fn _db, _parent -> held end]
 
-    case HostSeats.ask(db, ask, opts) do
-      {:ok, row} ->
-        on_host.asked.(host)
-        own = Map.take(start, [:name, :host, :account, :brief_uuid])
-        {:ok, Map.merge(own, %{start_id: row.id, session_id: nil})}
-
-      {:refused, {:taken, ^host}} = refused ->
-        case HostSeats.newest(db, host, name) do
-          %{parent: ^parent, id: id} ->
-            {:ok, %{name: name, host: host, start_id: id, already: true}}
-
-          %{} ->
-            {:refused, {:other_parent, name}}
-
-          nil ->
-            refused
-        end
-
-      refused ->
-        refused
+    with :ok <- HostSeats.may(db, ask, opts),
+         :ok <- clear.(),
+         {:ok, row} <- HostSeats.ask(db, ask, opts) do
+      on_host.asked.(host)
+      own = Map.take(start, [:name, :host, :account, :brief_uuid])
+      {:ok, Map.merge(own, %{start_id: row.id, session_id: nil})}
     end
   end
 end

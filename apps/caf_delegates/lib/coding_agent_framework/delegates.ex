@@ -499,7 +499,10 @@ defmodule CodingAgentFramework.Delegates do
 
       host ->
         # The fetch for the commit runs in this process, so it holds up no other start.
-        with {:ok, base} <- call(delegates, {:base_for, host, project, branch}, [], @call),
+        # A start that the host has already is answered at once, with no function.
+        request = {:base_for, host, parent, project, branch}
+
+        with {:ok, base} when is_function(base) <- call(delegates, request, [], @call),
              {:ok, commit} <- base.(project) do
           request = {:start_on, {host, commit}, parent, project, branch, model, brief, own, how}
           call(delegates, request, opts, @call)
@@ -1489,10 +1492,12 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   # What a start on another host is refused for before its commit is fetched, and the function that
-  # finds the commit (F-891).
-  defp handle_request({:base_for, host, project, branch}, _from, s) do
+  # finds the commit (F-891). A repeated start is answered with the first one, before anything that
+  # changes with time: its caller would read a refusal as "nothing started".
+  defp handle_request({:base_for, host, parent, project, branch}, _from, s) do
     reply =
-      with {:ok, _p, _name} <- placed(s, project, branch),
+      with {:ok, _p, name} <- placed(s, project, branch),
+           :new <- OnHost.already(s.on_host, host, name, parent),
            {:ok, _host} <- OnHost.host(s.on_host, host),
            do: {:ok, s.on_host.base}
 
@@ -1514,7 +1519,8 @@ defmodule CodingAgentFramework.Delegates do
            {:ok, options} <- given(options, effort, meta),
            {:ok, variables} <- OnHost.variables(options),
            {:ok, p, name} <- placed(s, project, branch),
-           # Read again: the fetch of the commit took its time.
+           # Both are read again: the fetch of the commit took its time.
+           :new <- OnHost.already(s.on_host, host, name, parent),
            {:ok, there} <- OnHost.host(s.on_host, host),
            :ok <- not_here(again(s, Table.latest_of(s.db, s.host, name), parent)),
            :ok <- not_moving(s, parent),
@@ -1525,7 +1531,8 @@ defmodule CodingAgentFramework.Delegates do
         start = Map.merge(start, %{meta: meta, account: account, variables: variables})
         start = Map.merge(start, Map.take(there, [:permission_mode, :viewer]))
         start = Map.put(start, :brief_uuid, Stream.uuid())
-        OnHost.ask(s.on_host, start, holding(s, parent, name), &has?(s, &1), p.cap)
+        clear = fn -> leftovers(s, name) end
+        OnHost.ask(s.on_host, start, holding(s, parent, name), &has?(s, &1), p.cap, clear)
       end
 
     {:reply, reply, s}
@@ -1582,7 +1589,9 @@ defmodule CodingAgentFramework.Delegates do
 
     with %{} <- agent || {:refused, {:no_delegate, name}},
          true <- word_status?(row, agent) or {:refused, {:status, row.status}},
-         {:ok, live?} <- limited_turn(s, row, agent) do
+         {:ok, live?} <- limited_turn(s, row, agent),
+         # Before the word is stored: under this name it would go to the agent on the host.
+         :ok <- OnHost.resumes(s.on_host, s.db, name) do
       if row.status == "finished",
         do: {:reply, finished_word(s, row, live?, text, key, resume?), s},
         else: running_word(s, row, agent, live?, {text, key, resume?}, from)
@@ -3871,6 +3880,7 @@ defmodule CodingAgentFramework.Delegates do
 
     with {:ok, _account} <- s.usable.(agent.account),
          true <- live? or Agents.free?(agent) or {:refused, :session_running},
+         :ok <- OnHost.resumes(s.on_host, s.db, row.name),
          {:ok, _} <- named(:mailbox_login_back, go_on) do
       redo = [status: "running", reason: nil, report: "none", text: nil, taken_by: nil]
       write(s, row, redo ++ [resumes: row.resumes + 1, resume_uuid: uuid])
@@ -5728,6 +5738,7 @@ defmodule CodingAgentFramework.Delegates do
 
     with {:ok, p} <- Map.fetch(s.projects, agent.project) |> known(agent.project),
          {:ok, account, moved} <- resume_account(s, agent.account),
+         :ok <- OnHost.resumes(s.on_host, s.db, row.name),
          {:ok, _} <-
            if(uuid,
              do: named(:mailbox_go_on, go_on),

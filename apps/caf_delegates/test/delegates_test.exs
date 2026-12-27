@@ -935,7 +935,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   @commit String.duplicate("a", 40)
 
   # A Delegates that knows the host `mac`, which is as `more` says.
-  defp with_host(ctx, more \\ %{}) do
+  defp with_host(ctx, more \\ %{}, base \\ nil) do
     mac = %{cap: 2, lend: ["work"], logged_in: ["work"], held: nil, quiet: nil}
     mac = Map.merge(mac, %{permission_mode: "manual", viewer: {200, 50}})
     mac = Map.merge(mac, more)
@@ -943,10 +943,12 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     on_host = %{
       host: fn name -> if name == "mac", do: {:ok, mac}, else: {:refused, {:no_node, name}} end,
-      base: fn "app" ->
-        send(test, {:base, self()})
-        {:ok, @commit}
-      end,
+      base:
+        base ||
+          fn "app" ->
+            send(test, {:base, self()})
+            {:ok, @commit}
+          end,
       asked: &send(test, {:asked, &1})
     }
 
@@ -956,6 +958,19 @@ defmodule CodingAgentFramework.DelegatesTest do
     Process.put(:delegates, start_supervised!(child))
     {:ok, db} = HostSeats.open(ctx.dopts[:db])
     db
+  end
+
+  # The agent's row here is over, so its name is free. `Sessions` settles the gone process first, or it
+  # would write its own status over this one.
+  defp ended_here(ctx, name, status \\ "ended") do
+    {:ok, id} =
+      await(fn ->
+        Sessions.cue(ctx.sessions, %{topic: "stream:test", ids: []})
+        row = session_row(ctx, name)
+        if Sessions.Agents.free?(row), do: {:ok, row.id}, else: {:not_yet, row.status}
+      end)
+
+    Store.update(ctx.table, "agents", id, status: status)
   end
 
   defp over(db, id), do: [] = Store.transaction(db, fn -> HostSeats.stop(db, id, :now) end)
@@ -1009,6 +1024,132 @@ defmodule CodingAgentFramework.DelegatesTest do
     with_host(%{ctx | dopts: none})
     assert start(ctx, "app", "unit/two") == full
     assert start(ctx, "app", "unit/one") == {:refused, {:taken, "mac"}}
+  end
+
+  # Its caller may have an unknown answer, and would read a refusal as "nothing started".
+  @tag :on_host
+  test "a repeated start on a host is the first one, whatever would refuse a new one", ctx do
+    with_host(ctx)
+    assert {:ok, %{start_id: id}} = start_with(ctx, host: "mac")
+    assert_receive {:base, _}
+
+    for more <- [
+          %{quiet: {:until, 9_000}},
+          %{held: "power off"},
+          %{cap: nil},
+          %{logged_in: []}
+        ] do
+      with_host(ctx, more)
+      assert {:ok, %{start_id: ^id, already: true}} = start_with(ctx, host: "mac")
+    end
+
+    with_host(ctx)
+    limit(ctx, 3_600)
+    assert {:ok, %{start_id: ^id, already: true}} = start_with(ctx, host: "mac")
+    refute_received {:base, _}
+  end
+
+  @tag :on_host
+  test "a start stored while the same one looks for its commit is the first one", ctx do
+    # The other call's start is stored meanwhile, and then the accounts reach their limit.
+    base = fn "app" ->
+      if Process.put(:looks, true) == nil do
+        send(self(), {:first, start_with(ctx, host: "mac")})
+        limit(ctx, 3_600)
+      end
+
+      {:ok, @commit}
+    end
+
+    db = with_host(ctx, %{}, base)
+    second = start_with(ctx, host: "mac")
+    assert_receive {:first, {:ok, %{start_id: id}}}
+    assert {:ok, %{start_id: ^id, already: true}} = second
+    assert %{state: "waiting"} = HostSeats.get(db, id)
+  end
+
+  @tag :on_host
+  test "a start on a host ends what an earlier agent of its name never took, a repeat does not",
+       ctx do
+    db = with_host(ctx)
+    left = fn text -> Mailbox.go_on(ctx.mailbox, "app-unit-one", text, Stream.uuid()) end
+    status = fn id -> Mailbox.Table.get(ctx.mtable, id).status end
+    {:ok, {:queued, old}} = left.("Of the agent before.")
+
+    # A start that is refused ends nothing.
+    two = [host: "mac"]
+
+    assert {:ok, %{start_id: id}} =
+             Delegates.start_delegate(current(ctx), "main", "app", "unit/two", "opus", "Go.", two)
+
+    assert {:refused, {:cap, 1, _}} = start_with(ctx, host: "mac")
+    assert status.(old) == "queued"
+    over(db, id)
+
+    assert {:ok, %{start_id: id}} = start_with(ctx, host: "mac")
+    assert status.(old) == "ended"
+
+    {:ok, {:queued, new}} = left.("Of this one.")
+    assert {:ok, %{start_id: ^id, already: true}} = start_with(ctx, host: "mac")
+    assert status.(new) == "queued"
+  end
+
+  # The agent ended here, so its name was free for a start on a host. Its row of `Delegates` may still
+  # ask for a resume, and nothing of one may be stored: its word would go to the agent on the host.
+  @tag :on_host
+  test "a killed delegate is not resumed here while a host has its name", ctx do
+    db = with_host(ctx)
+    hold(ctx)
+    assert {:ok, %{id: id, brief_uuid: u}} = start(ctx, "app", "unit/one")
+    stream_row(ctx, id, &(&1.messages[u].state == :delivered))
+    kill_delegate(ctx, id, [])
+
+    # A settle fails the row of an ended agent by itself. One whose last start was refused is free too.
+    ended_here(ctx, "app-unit-one", "refused")
+    assert {:ok, %{start_id: there}} = start_with(ctx, host: "mac")
+
+    assert {:ok, %{resumes: 0, text: text}} = cue_until(ctx, id, &(&1.status == "failed"))
+    assert text =~ ~s({:taken, "mac"})
+    assert [] = Enum.filter(rows(ctx), &(&1.kind == "resume"))
+    assert %{state: "waiting"} = HostSeats.get(db, there)
+  end
+
+  @tag :on_host
+  test "a delegate at a limit takes no word here while a host has its name", ctx do
+    with_host(ctx)
+    File.write!(Path.join(ctx.dir, "limit"), "1800000000")
+    assert {:ok, %{id: id, name: name}} = start(ctx, "app", "unit/one")
+    stream_row(ctx, id, &(&1.gone and &1.last_result.api_error == "usage_limit_reached"))
+    ended_here(ctx, name)
+    assert {:ok, %{start_id: _}} = start_with(ctx, host: "mac")
+
+    for resume <- [true, false] do
+      assert {:refused, {:taken, "mac"}} =
+               Delegates.go_on(current(ctx), name, "Go on.", "k", resume: resume)
+    end
+
+    assert [] = Enum.filter(rows(ctx), &(&1.kind == "resume"))
+    assert %{status: "running", resume_uuid: nil} = Table.get(ctx.dtable, id)
+  end
+
+  @tag :on_host
+  test "a parent resumes no delegate with a lost login here while a host has its name", ctx do
+    lost = Keyword.put(ctx.dopts, :logged_out, told_lost())
+    with_host(%{ctx | dopts: lost})
+    File.write!(Path.join(ctx.dir, "logged_out"), "expired")
+    assert {:ok, %{id: id, name: name}} = start(ctx, "app", "unit/one")
+    assert {:ok, _} = cue_until(ctx, id, &(&1.status == "failed"))
+    assert {:ok, %{logged_out: true}} = await(fn -> freed(ctx, name) end, 10_000)
+    ended_here(ctx, name)
+    assert {:ok, %{start_id: _}} = start_with(ctx, host: "mac")
+
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+
+    assert {:refused, {:taken, "mac"}} =
+             Delegates.fix(current(ctx), "main", name, :resume, state)
+
+    assert [] = Enum.filter(rows(ctx), &(&1.kind == "resume"))
+    assert %{status: "failed", resumes: 0} = Table.get(ctx.dtable, id)
   end
 
   @tag :on_host

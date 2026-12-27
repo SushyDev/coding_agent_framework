@@ -828,6 +828,14 @@ checks that every start has.
 - **A project that the node's config does not have.** The instance can't know it before the order, since no fact names a
   node's projects. The node made the agent run without the project's setup, and said nothing. Now it refuses the start
   with `unknown_project` and the name. The parent hears that by the notice of a refused start, which 7f-5 brings.
+- **A repeated start** is looked for first, before the host, the commit and the accounts. A caller whose first answer
+  was `unknown` may ask again in quiet hours or at a limit, and must not read that nothing started.
+- **Messages that an earlier agent of the name never took** end, as at a start here. That comes once the start is known
+  to be taken, and never on a repeat: those messages are the running agent's.
+- **A resume here** is refused with `{:taken, host}` while a host has the name. An agent whose row here ended frees its
+  name, though its row in `Delegates` may still ask for a resume. All three paths of `Delegates` check it before they
+  store the word to go on: the resume after a kill, the word after a limit, and the parent's resume after a lost
+  login. A move does not check it yet (new-10).
 
 | Guard taken out | The test that fails |
 |---|---|
@@ -841,6 +849,13 @@ checks that every start has.
 | a name that has a row in `delegates` is refused there | a start that waits at a limit here |
 | a name that has an agent's row alone is refused there | an agent here holds its name and its parent's cap |
 | the same start again is the first one, for its parent alone | a start on another host waits there |
+| a repeat is looked for before the host and the commit | a repeated start on a host is the first one |
+| the same, again after the fetch | a start stored while the same one looks for its commit |
+| messages of an earlier agent end | a start on a host ends what an earlier agent never took |
+| they stay when the start is refused | the same |
+| no resume after a kill while a host has the name | a killed delegate is not resumed here |
+| no word after a limit then | a delegate at a limit takes no word here |
+| no resume after a lost login then | a parent resumes no delegate with a lost login here |
 | only an account that is logged in there | a start on another host is refused by the reason |
 | `cap`, a hold and quiet hours, each | the same |
 | `interactive:`, `keep:` and other options, each | the same |
@@ -980,3 +995,12 @@ change: store the start in ticks since the boot on Linux, with the boot's id bes
 What happens: `Hosts.Beat` goes by the config, so it goes on reading a host that a person removed. Why: it serves the
 job pool, and the removal is about the agents and the link. What I did: left it. What the design should change: the
 page for removals tells the person to take the host out of the config too. That is for the panel's unit.
+
+### new-10. A move may resume an agent here whose name a host has
+
+What happens: `Sessions.begin_move/4` takes an agent at a usage limit whose process is gone, also when its row says
+`ended`. `Mover` then resumes it by `Sessions.resume/6`, and neither looks at the hosts' seats. Why: an ended agent
+frees its name, so a host may have it by then. Two agents of one name would run. What I did: guarded the three
+resumes of `Delegates`, and left the move, which is another part. What the design should change: a move is refused
+`{:taken, host}` while a host has the name, by the same function (`HostSeats.here/2`), before it stores anything.
+It has to come with 7f-7 at the latest, since no start on a host is possible before that.
