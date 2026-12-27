@@ -82,6 +82,15 @@ defmodule CodingAgentFramework.PanePartialWatchTest do
 
   defp turn_ended, do: line(%{type: "system", subtype: "turn_duration", durationMs: 900})
 
+  # The next reply text of `turn`. The drawer clears the screen before it draws, so a read between
+  # the two finds no known screen, and `PaneWatch` rightly says so once. Such an event takes a
+  # `seq` of its own: each one is checked to follow `seq`, and passed over.
+  defp next_partial(turn, seq) do
+    assert_receive %{event: "pane.partial", turn: ^turn} = e, scaled(5_000)
+    assert e.seq == seq + 1
+    if e[:state] == :unreadable, do: next_partial(turn, e.seq), else: e
+  end
+
   test "a reply is sent as it is drawn, then once written, its final with the transcript's text",
        ctx do
     assert {:ok, _} = PaneWatch.watch(ctx.watch, "alpha")
@@ -89,36 +98,34 @@ defmodule CodingAgentFramework.PanePartialWatchTest do
 
     show(ctx, running([@mark <> "Hello"]))
 
-    assert_receive %{event: "pane.partial", agent: "alpha", session: "s-alpha", turn: "u1"} = e,
-                   scaled(5_000)
-
-    assert %{index: 0, seq: 1, text: "Hello", clipped: false, final: false, message_uuid: nil} = e
+    e = next_partial("u1", 0)
+    assert %{agent: "alpha", session: "s-alpha", index: 0, text: "Hello"} = e
+    assert %{clipped: false, final: false, message_uuid: nil} = e
     assert is_integer(e.at)
 
     show(ctx, running([@mark <> "Hello", "  world."]))
 
-    assert_receive %{event: "pane.partial", seq: 2, text: "Hello\nworld.", final: false},
-                   scaled(5_000)
+    e = next_partial("u1", e.seq)
+    assert %{text: "Hello\nworld.", final: false} = e
 
     write(ctx, reply("a1", "Hello\n**world**."))
 
-    assert_receive %{event: "pane.partial", seq: 3, index: 0, final: true, message_uuid: "a1"} = f,
-                   scaled(5_000)
-
-    assert f.text == "Hello\n**world**."
+    f = next_partial("u1", e.seq)
+    assert %{index: 0, final: true, message_uuid: "a1", text: "Hello\n**world**."} = f
 
     # The turn ends: the reply is whole, so nothing more is sent of it.
     write(ctx, turn_ended())
     show(ctx, ended([@mark <> "Hello", "  world."]))
     assert_receive %{event: "pane.activity", state: :idle}, scaled(5_000)
-    refute_received %{event: "pane.partial", seq: 4}
+    refute_received %{event: "pane.partial", text: _}
   end
 
   test "a reply whose turn ended before its line was written gets a final with no uuid", ctx do
     assert {:ok, _} = PaneWatch.watch(ctx.watch, "alpha")
     assert_receive %{event: "pane.activity", state: :working}, scaled(5_000)
     show(ctx, running([@mark <> "Half a rep"]))
-    assert_receive %{event: "pane.partial", seq: 1, text: "Half a rep"}, scaled(5_000)
+    e = next_partial("u1", 0)
+    assert %{text: "Half a rep", final: false} = e
 
     interrupt = %{type: "text", text: "[Request interrupted by user]"}
 
@@ -129,10 +136,8 @@ defmodule CodingAgentFramework.PanePartialWatchTest do
 
     show(ctx, ended([@mark <> "Half a rep"]))
 
-    assert_receive %{event: "pane.partial", seq: 2, final: true, message_uuid: nil} = f,
-                   scaled(5_000)
-
-    assert %{index: 0, text: "Half a rep", turn: "u1"} = f
+    f = next_partial("u1", e.seq)
+    assert %{index: 0, text: "Half a rep", final: true, message_uuid: nil} = f
   end
 
   test "an agent with no transcript known gets no partial", ctx do
@@ -165,7 +170,7 @@ defmodule CodingAgentFramework.PanePartialWatchTest do
     # The first read has seen the screen with no reply, so the next text is a new one.
     assert_receive %{event: "pane.activity", state: :working}, scaled(5_000)
     show(ctx, running([@mark <> "First"]))
-    assert_receive %{event: "pane.partial", turn: "u1", seq: 1, text: "First"}, scaled(5_000)
+    assert %{text: "First", final: false} = next_partial("u1", 0)
 
     # A new session's transcript, shorter than the old one's place, under the same watch.
     show(ctx, running([]))
@@ -178,16 +183,13 @@ defmodule CodingAgentFramework.PanePartialWatchTest do
 
     show(ctx, running([@mark <> "Second"]))
 
-    assert_receive %{event: "pane.partial", turn: "u2", session: "s-beta", index: 0} = e,
-                   scaled(5_000)
-
-    assert %{seq: 1, text: "Second", final: false} = e
+    # The new turn's `seq` starts again at 1.
+    e = next_partial("u2", 0)
+    assert %{session: "s-beta", index: 0, text: "Second", final: false} = e
 
     File.write!(path, reply("b1", "Second."), [:append])
 
-    assert_receive %{event: "pane.partial", turn: "u2", final: true, message_uuid: "b1"} = f,
-                   scaled(5_000)
-
-    assert %{index: 0, seq: 2, text: "Second."} = f
+    f = next_partial("u2", e.seq)
+    assert %{index: 0, final: true, message_uuid: "b1", text: "Second."} = f
   end
 end
