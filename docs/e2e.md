@@ -427,11 +427,9 @@ The restart cut `demo-main`'s waiter, so until a turn of it ends, a row for it i
 - **Watch** `attach(caf, "demo-unit-bg")` and `demo-main`'s screen, for two minutes and a half.
 - **Passed when** its first call is denied with `Send exactly this command: exec </dev/null;
   sleep 120; echo bg done`, and the request's command, as its event log shows it, is that
-  command (the framework's check of a background command's stdin, F-180, F-512); the report reaches
-  `demo-main` within seconds, while the command still runs, once; when the command ends, `demo-main` gets one `notice` that begins
-  `From framework (notice): Delegate demo-unit-bg, in a turn of its own after its report:` (the
-  framework tells it, not the delegate; F-243's new-5),
-  and no second report. While Claude Code's own turn runs, `agents(caf)` reads the delegate
+  command (the framework's check of a background command's stdin, F-180, F-512); nothing
+  reaches `demo-main` while the command runs; when the command ends, the turn its end begins
+  brings the one report (F-943), and no notice of a turn of its own. While Claude Code's own turn runs, `agents(caf)` reads the delegate
   working, not idle. The event log, `/Users/me/caf-e2e/streams/<bg.session_id>/events.jsonl`,
   holds `system`/`init` twice and `result` twice: one of each per turn.
 - **Record** `background`: the event log's lines in order, by `type` and `subtype`, and the

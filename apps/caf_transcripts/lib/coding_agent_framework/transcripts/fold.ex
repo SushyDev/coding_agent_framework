@@ -196,7 +196,9 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   # keeps the closed turns' marks (`seen`), so a later turn that quotes one gets none. 4
   # (F-914): a compact summary begins no turn, so a place folded past one counted a turn too
   # many, and may have closed the turn it was in with no reply. So it is raised with any change
-  # of which lines begin a turn as well.
+  # of which lines begin a turn as well. Not raised for
+  # F-943, which moved where a chain may close: an old place names the turn that build took as the
+  # report, and read again it would name an earlier one, and the report be told as a later turn.
   @place_version 5
 
   # Entry types Claude Code 2.1.322 writes (its table of types and how a resume treats each).
@@ -375,7 +377,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   @doc """
   The reply to the first prompt holding `mark`, in `bytes` (whole lines of a transcript): an
   interactive delegate's report, the reply to its brief (F-137). Answers `:absent` while no
-  prompt holds `mark`, else `{:ok, %{reply, closed, ended, open, at, progress, ended_outside}}`.
+  prompt holds `mark`, else `{:ok, %{reply, closed, ended, open, at, progress, outside}}`.
 
   The report is the reply of the first turn of its chain that ended with no background work
   open (F-543). The chain is the turn `mark` began, then each turn a `<task-notification>`
@@ -398,9 +400,10 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     while the chain is open;
   - `progress`: the chain's turns that ended with work open, oldest first, each `%{uuid,
     text}` of its last reply: progress, never a report;
-  - `ended_outside`: whether the work the chain's last turn left open has all ended in a turn
-    outside the chain, by its notification queued into that turn (F-622). No turn of the chain
-    wakes for it, so none will end to give a report.
+  - `outside`: the last reply of a turn outside the chain that closes it, or nil. The work the
+    chain left open ended in that turn, by its notification queued into it (F-622), so no turn
+    of the chain wakes for it, and that turn's end is the chain's (F-943). `reply` is then the
+    chain's own last reply. A turn with no text that closes the chain has its last one too.
 
   A text queued into the running turn (a waiter's `queued_command` attachment) joins it, as
   Claude Code takes it there. So does a compaction's summary (`isCompactSummary`), a user line
@@ -434,7 +437,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
                open: [String.t()],
                at: non_neg_integer | nil,
                progress: [%{uuid: String.t() | nil, text: String.t()}],
-               ended_outside: boolean
+               outside: String.t() | nil
              }}
   def reply_to(bytes, mark) do
     lines = bytes |> String.split("\n") |> Enum.drop(-1)
@@ -472,28 +475,54 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   end
 
   # The chain's current turn ended: by a later turn (`closed`), or read at the end of the bytes.
-  # A turn of the chain with no work open is the report's; one with work open is progress.
-  defp turn_over(%{in: false} = c, _closed), do: c
+  # A turn of the chain with no work open is the report's; one with work open is progress. A turn
+  # outside it goes by only while work is open at its end: with none, that work ended in it, for
+  # a turn of the chain would have closed it (F-943, `Delegate.tla`'s AbsorbedReports).
+  defp turn_over(%{in: false} = c, closed) do
+    open = open_work(c.fold)
+    text = c.fold.last_reply && c.fold.last_reply.text
+
+    turn = %{
+      reply: said(c, nil),
+      outside: text,
+      closed: closed,
+      ended: c.ended,
+      open: [],
+      at: nil
+    }
+
+    cond do
+      # A stored place keeps no `last`: it answers only where the chain ended.
+      open != [] -> %{c | last: c.last && %{c.last | open: open}}
+      closed or c.ended -> %{c | done: %{turn | at: c.i}}
+      true -> %{c | last: turn}
+    end
+  end
 
   defp turn_over(c, closed) do
     reply = c.fold.last_reply
     text = reply && reply.text
     open = open_work(c.fold)
-    ended = closed or (c.ended and text != nil)
+    said = said(c, text)
+    ended = c.ended and said != nil
+    turn = %{reply: said, outside: nil, closed: closed, ended: ended, open: open, at: nil}
 
     cond do
-      not ended ->
-        %{c | last: %{reply: text, closed: false, ended: false, open: open, at: nil}}
+      not (closed or ended) ->
+        %{c | last: %{turn | reply: text}}
 
       open == [] ->
-        %{c | done: %{reply: text, closed: closed, ended: c.ended and text != nil, at: c.i}}
+        %{c | done: %{turn | at: c.i}}
 
       true ->
         progress = if text, do: c.progress ++ [%{uuid: reply.uuid, text: text}], else: c.progress
-        last = %{reply: text, closed: closed, ended: c.ended and text != nil, open: open, at: nil}
-        %{c | progress: progress, last: last}
+        %{c | progress: progress, last: turn}
     end
   end
+
+  # The turn's text, or with none the chain's last before it.
+  defp said(c, nil), do: with(%{text: text} <- List.last(c.progress), do: text)
+  defp said(_c, text), do: text
 
   # A later turn: in the chain when a background task's notification began it. The fold goes on,
   # so the work it holds stays open across turns; each turn has a reply of its own.
@@ -515,17 +544,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
   defp chain_answer(c) do
     c = if c.done, do: c, else: turn_over(c, false)
-
-    answer =
-      case c do
-        %{done: %{} = done} -> Map.put(done, :open, [])
-        %{last: %{} = last} -> last
-      end
-
-    # The fold goes on through turns outside the chain, so work the chain left open that the
-    # fold no longer holds ended in one of them: a turn of the chain would have closed it.
-    outside = answer.open != [] and open_work(c.fold) == []
-    Map.merge(answer, %{progress: c.progress, ended_outside: outside})
+    Map.put(c.done || c.last, :progress, c.progress)
   end
 
   # The background work a fold holds open: its commands and its subagents in the background.

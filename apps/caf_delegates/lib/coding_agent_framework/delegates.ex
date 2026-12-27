@@ -131,6 +131,11 @@ defmodule CodingAgentFramework.Delegates do
   delivered, when a message or reply of the delegate's to the same agent already holds its text,
   and one naming a head supersedes the earlier ones not yet delivered that name another.
 
+  **A headless report waits for its background work too** (F-943, `Delegate.tla`'s ReportArrives):
+  the brief's result with a command of its turn open is progress, and the report is the reply of
+  the first turn that ends with none open (`Stream.Fold.chain/2`). The bound, its notice and the
+  notice of a process gone are the interactive one's, below. `open_work/3` reads what is open.
+
   **An interactive report waits for its background work** (F-543, `Delegate.tla`'s ReportReady
   and OpenBound): its report is the reply of the first turn of its chain (the brief's turn,
   then each turn a background task's notification began) that ended with no background command
@@ -346,7 +351,7 @@ defmodule CodingAgentFramework.Delegates do
   interactive delegate's transcript one settle reads (F-834): its row stores where the reading
   came to, so a long transcript is read a chunk per settle, the next settle 1 s later. With
   `end_bound:` (ms, default 600 000), how long a finished delegate stays quiet before it ends
-  by itself (F-437). With `open_bound:` (ms, default 14 400 000), how long an interactive delegate's report chain may stay open with
+  by itself (F-437). With `open_bound:` (ms, default 14 400 000), how long a delegate's report chain may stay open with
   background work before its row is settled with a notice in place of a report (F-543). With
   `runs:`, a function of a delegate's name and a time in ms that answers as `Runs.Open.agent/3`,
   the time an open run of it takes counts for neither bound (F-918); with none, no run is seen. With
@@ -524,6 +529,25 @@ defmodule CodingAgentFramework.Delegates do
     bound = 3 * @step
     ends = now() + bound - @room
     busy(call(delegates, {:fix_state, parent, name, ends}, [], bound))
+  end
+
+  @doc """
+  What `parent`'s delegate `name` has said of its brief while work of it is still open (F-943),
+  for a caller whose wait for the report ran out: `{:ok, %{open: names, reply: text}}`, `reply`
+  nil when no turn of it has one, or `{:ok, nil}` when no work is open: its report is taken, or
+  its turn runs. Answers else as `fix_state/3`, and is served and bounded as it is.
+
+      Delegates.open_work(delegates, "app-main", "app-unit-review")
+      #=> {:ok, %{open: ["mix test"], reply: "The suite is still running."}}
+  """
+  @spec open_work(GenServer.server(), String.t(), String.t()) ::
+          {:ok, %{open: [String.t()], reply: String.t() | nil} | nil}
+          | {:refused, term}
+          | {:unknown, term}
+  def open_work(delegates, parent, name) do
+    bound = 3 * @step
+    ends = now() + bound - @room
+    busy(call(delegates, {:open_work, parent, name, ends}, [], bound))
   end
 
   # F-738: a state read's reads end within its bound, so a read that runs out waited behind
@@ -1333,6 +1357,7 @@ defmodule CodingAgentFramework.Delegates do
   # held them, and a read that found no time left answered `{:unknown, {:timeout, :acts}}`,
   # naming a read that never waited.
   defp late({:fix_state, _parent, _name, ends}), do: late(ends)
+  defp late({:open_work, _parent, _name, ends}), do: late(ends)
   defp late({:fix, _parent, _name, _fix, _state, ends}), do: late(ends)
 
   defp late(ends) when is_integer(ends) do
@@ -1476,6 +1501,20 @@ defmodule CodingAgentFramework.Delegates do
         {:ok, row, agent, fold} -> claimed(%{s | ends: ends}, row, agent, fold)
         {:starting, row} -> {:ok, starting(row)}
         {:waiting, row} -> {:ok, waiting(row)}
+        refused -> refused
+      end
+
+    {:reply, reply, s}
+  end
+
+  defp handle_request({:open_work, parent, name, ends}, _from, s) do
+    read = %{s | ends: ends}
+
+    reply =
+      case child(read, parent, name) do
+        {:ok, %{report: "none"} = row, agent, fold} -> open_now(read, row, agent, fold)
+        {:ok, _reported, _agent, _fold} -> {:ok, nil}
+        {waits, _row} when waits in [:starting, :waiting] -> {:ok, nil}
         refused -> refused
       end
 
@@ -2430,7 +2469,8 @@ defmodule CodingAgentFramework.Delegates do
     pending = s.pending
 
     receive do
-      {:"$gen_call", from, {:fix_state, _parent, _name, _ends} = request} ->
+      {:"$gen_call", from, {read, _parent, _name, _ends} = request}
+      when read in [:fix_state, :open_work] ->
         serve_fixes(served(fn -> serve(request, from, s) end), starts?)
 
       {:"$gen_call", from, {:fix, _parent, _name, stop, _state, _ends} = request}
@@ -3393,7 +3433,9 @@ defmodule CodingAgentFramework.Delegates do
          :ok <- start_checked(agent),
          {:ok, fold} <- followed(s, agent) do
       case Turn.next(row, fold) do
-        {:finished, r} -> finish(s, row, "finished", {:reply, r.text, r}, "result")
+        {:finished, r} -> finish(s, row, "finished", {:reply, headless_text(r), r}, "result")
+        {:open, chain} -> headless_open(s, row, agent, fold, chain)
+        {:cut, chain} -> open_work(s, row, headless_cut(row, chain), [])
         {:logged_out, why} -> logged_out(s, row, agent, why, fold)
         :exited -> exited(s, row, agent, fold)
         # Its turn is at a usage limit: no report and no resume here; the healer goes on.
@@ -3406,6 +3448,68 @@ defmodule CodingAgentFramework.Delegates do
       _unread -> s
     end
   end
+
+  # What the reads of a report say of work still open. The state they leave is dropped: a read
+  # for a caller moves nothing of the walk's.
+  defp open_now(s, row, agent, fold) do
+    if how(agent) == :headless do
+      case Turn.next(row, fold) do
+        {:open, %{work: work} = chain} when work != %{} ->
+          {:ok, %{open: names(chain), reply: said(chain.reply.text)}}
+
+        _none ->
+          {:ok, nil}
+      end
+    else
+      case s |> pin(agent) |> turn_of(row, agent, Turn.uuid(row)) do
+        {{:ok, {:ok, %{open: [_ | _] = open} = turn}}, _s} ->
+          {:ok, %{open: open, reply: chain_reply(turn)}}
+
+        {{:ok, _none}, _s} ->
+          {:ok, nil}
+
+        {unread, _s} ->
+          unread
+      end
+    end
+  end
+
+  defp headless_text(%{outside: outside, text: text}),
+    do: chain_reply(%{outside: outside, reply: said(text)})
+
+  defp headless_text(%{text: text}), do: text
+
+  defp said(""), do: nil
+  defp said(text), do: text
+
+  # F-943 (`Delegate.tla`'s OpenBound): the brief's turn ended with a command of its open, so its
+  # result is progress, and the bound of an interactive one holds here too. With none open, the
+  # turn that closes the chain runs or is about to, and its result is the report.
+  defp headless_open(s, _row, _agent, _fold, %{work: work}) when work == %{}, do: s
+
+  defp headless_open(s, row, agent, fold, chain) do
+    act = fn s ->
+      text = open_notice(row, said(chain.reply.text), names(chain), {:bound, s.open_bound})
+
+      cond do
+        not fold.idle -> s
+        still(s, agent, fold) == :ok -> open_work(s, row, text, [])
+        true -> owe(s)
+      end
+    end
+
+    bounded_open(s, row, {:work, length(chain.own)}, {s.open_bound, &open_runs/2, act})
+  end
+
+  defp headless_cut(row, %{work: work} = chain) when work == %{} do
+    "Delegate #{row.name} has no report: its work had ended, and its process went before the " <>
+      "turn that would report it did. " <> last_reply(said(chain.reply.text))
+  end
+
+  defp headless_cut(row, chain),
+    do: open_notice(row, said(chain.reply.text), names(chain), :gone)
+
+  defp names(%{work: work}), do: for({_id, name} <- work, do: name || "a background command")
 
   defp interactive_row(s, row, agent) do
     settled = s |> pin(agent) |> settle_interactive(row, agent) |> later_turns(row, agent)
@@ -3612,7 +3716,8 @@ defmodule CodingAgentFramework.Delegates do
     with true <- Agents.headless?(agent),
          {:ok, %{rows: rows}} <- s.rows,
          %{} = fold <- Enum.find(rows, &(&1.session == sid)) do
-      own = Map.get(fold, :own, [])
+      reported = report_turns(row, fold)
+      own = fold |> Map.get(:own, []) |> Enum.reject(&(&1.uuid in reported))
       last = own_last(own, fold)
       word = owed_word(s, row)
       s = tell_turns(s, row, agent, if(word && last, do: own -- [last], else: own))
@@ -3623,6 +3728,16 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   defp own_turns(s, _row, _agent), do: s
+
+  # F-943: the turns the report's chain went on after are progress, and the one that closed it is
+  # the report; after a notice in its place, that one is told as a turn of its own.
+  defp report_turns(row, fold) do
+    case Stream.Fold.chain(fold, Turn.uuid(row)) do
+      nil -> []
+      %{own: own, closed: closed} when row.taken_by != "open_work" -> [closed | own]
+      %{own: own} -> own
+    end
+  end
 
   # The delegate's last turn when it is one of its own, else nil.
   defp own_last(own, %{last_result: result}) do
@@ -4239,7 +4354,7 @@ defmodule CodingAgentFramework.Delegates do
         else: {brief, s}
 
     with {:ok, brief} <- brief, {:ok, turn} <- turn do
-      reply = with {:ok, %{reply: text}} when is_binary(text) <- turn, do: text, else: (_ -> nil)
+      reply = with {:ok, %{} = turn} <- turn, do: chain_reply(turn), else: (_ -> nil)
       open = with {:ok, %{open: [_ | _] = open}} <- turn, do: open, else: (_ -> [])
       drops = progress_keys(s, turn)
       report = &finish(&1, row, "finished", {:reply, reply, %{}}, "turn_end", drops)
@@ -4265,6 +4380,19 @@ defmodule CodingAgentFramework.Delegates do
     else
       _unread -> s
     end
+  end
+
+  # The report's text. A turn another's message began may have closed the chain (F-943), and its
+  # reply may speak to that sender alone, so the chain's own last reply stands before it.
+  defp chain_reply(%{outside: nil, reply: reply}), do: reply
+
+  defp chain_reply(%{outside: outside, reply: reply}) do
+    own =
+      if reply, do: "Its last reply to its brief:\n\n" <> reply, else: "No reply to its brief."
+
+    own <>
+      "\n\nIts work then ended in a turn that another message began. That turn's reply:\n\n" <>
+      outside
   end
 
   # What an interactive delegate whose process is gone left.
@@ -4404,10 +4532,13 @@ defmodule CodingAgentFramework.Delegates do
     notice = open_notice(row, reply, open, {:bound, s.open_bound})
     drops = progress_keys(s, {:ok, turn})
 
-    acted(s, agent, :unmoved, fn s ->
-      s = finish(s, row, "finished", {:notice, notice}, "open_work", drops)
-      %{s | open_work: Map.delete(s.open_work, row.id)}
-    end)
+    acted(s, agent, :unmoved, &open_work(&1, row, notice, drops))
+  end
+
+  # The notice in place of a report.
+  defp open_work(s, row, notice, drops) do
+    s = finish(s, row, "finished", {:notice, notice}, "open_work", drops)
+    %{s | open_work: Map.delete(s.open_work, row.id)}
   end
 
   defp open_notice(row, reply, open, why) do
@@ -4421,13 +4552,12 @@ defmodule CodingAgentFramework.Delegates do
             "#{div(ms, 1000)} s"
       end
 
-    last =
-      if reply,
-        do: "Its last reply, which is not a report:\n\n" <> reply,
-        else: "It has no reply."
-
-    "Delegate #{row.name} has no report: #{lead} (#{Enum.join(open, "; ")}). " <> last
+    "Delegate #{row.name} has no report: #{lead} (#{Enum.join(open, "; ")}). " <>
+      last_reply(reply)
   end
+
+  defp last_reply(nil), do: "It has no reply."
+  defp last_reply(reply), do: "Its last reply, which is not a report:\n\n" <> reply
 
   # The transcript shows the turn ended: a later turn closed it, or Claude Code's turn-end line
   # follows its reply (F-269). Only then is the session file read, which says `shell` while a
@@ -5931,12 +6061,10 @@ defmodule CodingAgentFramework.Delegates do
 
   # The turn is over in the transcript itself, not by the session file alone (which may still
   # read idle from before the prompt): a later turn closed it, with no reply. An unreadable
-  # screen's turn needs only no reply. A chain whose work ended in a turn outside it holds
-  # progress only, and no turn of it will end to give a report (F-622). A turn whose line the
+  # screen's turn needs only no reply. A turn whose line the
   # transcript lacks, or a transcript not read, is `{:unread, reason}`.
   defp no_reply(s, row, agent, uuid, closed) do
     case turn_of(s, row, agent, uuid) do
-      {{:ok, {:ok, %{ended_outside: true}}}, _s} -> true
       {{:ok, {:ok, %{reply: nil, closed: true}}}, _s} -> true
       {{:ok, {:ok, %{reply: nil}}}, _s} -> not closed
       {{:ok, {:ok, %{}}}, _s} -> false

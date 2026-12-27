@@ -284,10 +284,11 @@ Built, each from a checked model in `model/tla/`:
   whose process exited by itself is resumed once per absence through `Mains`, and a second
   absence within the bound is asked (`AbsentMains`); a `remedy` prompt's answer is the person's
   clear of its state (`Watch.clear/3`), and `Recoveries.clear/2` is gone;
-- a background command that outlives its delegate's report (F-184, against `Remedies.tla`): the
-  report is taken at the result Claude Code writes while the command runs, and the turn the
-  command's end begins is never a second report; a command whose group used no CPU time for a
-  bound after the report is ended by its record, on Linux (`StuckBackgrounds`); and a tool call
+- a headless delegate's background command (F-184, F-943, against `Delegate.tla` and
+  `Remedies.tla`): the result Claude Code writes while the command runs is progress, and the
+  report is the reply of the turn that ends with none of the brief's commands open, or a notice
+  with the last reply past a bound; a command whose group used no CPU time for a
+  bound after its turn is ended by its record, on Linux (`StuckBackgrounds`); and a tool call
   with no hook row of its session within a bound is shown as `hooks_silent` (`HooksSilent`);
 - usage limits and the config (F-185 to F-193, against `Limit.tla` and `Move.tla`): a limited
   agent shown, its menu stopped, its word to go on sent once per limit, a delegate moved past

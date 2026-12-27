@@ -122,6 +122,75 @@ defmodule CodingAgentFramework.StreamFoldTest do
     assert fold.last_result.subtype == "error_during_execution"
   end
 
+  # Delegate.tla's OpenNow and ReportArrives (F-943): the chain of a message.
+  describe "a message's chain" do
+    defp starts(fold, id),
+      do: Fold.event(fold, %{"type" => "system", "subtype" => "task_started", "task_id" => id})
+
+    defp ends(fold, id),
+      do:
+        Fold.event(fold, %{"type" => "system", "subtype" => "task_notification", "task_id" => id})
+
+    defp says(fold, text, uuids, more \\ %{}) do
+      result = %{"type" => "result", "subtype" => "success", "result" => text}
+      Fold.event(fold, Map.merge(result, Map.put(more, "user_message_uuids", uuids)))
+    end
+
+    defp progress do
+      Fold.new()
+      |> Fold.mark({:message, "b", "go"}, "", 0)
+      |> Fold.mark({:message, "p", "and now?"}, "", 0)
+      |> starts("t1")
+      |> says("They run.", ["b"])
+    end
+
+    test "goes on through turns of its own until one ends with nothing open" do
+      fold = progress() |> starts("t2") |> ends("t1") |> says("One left.", [], %{"uuid" => "r1"})
+      assert %{closed: false, own: ["r1"], work: %{"t2" => nil}} = Fold.chain(fold, "b")
+
+      # A turn with no text keeps the reply before it.
+      fold = fold |> ends("t2") |> says("", [], %{"uuid" => "r2"})
+      assert %{closed: "r2", reply: %{text: "One left."}, outside: nil} = Fold.chain(fold, "b")
+      # Closed for good.
+      assert Fold.chain(says(fold, "Later.", [], %{"uuid" => "r3"}), "b") == Fold.chain(fold, "b")
+    end
+
+    test "is closed by another message's turn only once its work has ended there" do
+      assert %{closed: false, outside: nil} =
+               progress() |> says("Still running.", ["p"]) |> Fold.chain("b")
+
+      assert %{closed: true, reply: %{text: "They run."}, outside: %{text: "All pass."}} =
+               progress() |> ends("t1") |> says("All pass.", ["p"]) |> Fold.chain("b")
+    end
+
+    test "is none for a turn whose command ended in it, and moves by no limit" do
+      fold = Fold.mark(Fold.new(), {:message, "b", "go"}, "", 0)
+      assert fold |> starts("t") |> ends("t") |> says("Done.", ["b"]) |> Fold.chain("b") == nil
+
+      limit = %{"api_error" => "usage_limit_reached", "uuid" => "r1"}
+      ended = ends(progress(), "t1")
+      assert ended |> says("Your limit", [], limit) |> Fold.chain("b") == Fold.chain(ended, "b")
+    end
+
+    test "is closed with its last reply when no turn follows its command's end" do
+      # The end comes while the turn reads ended, and no init follows within the bound.
+      fold = %{progress() | session_id: "s"} |> ends("t1") |> Fold.stamp(100)
+      assert %{closed: false} = Fold.chain(fold, "b")
+
+      assert %{closed: true, reply: %{text: "They run."}} =
+               fold |> Fold.unwake(1_100, 1_000) |> Fold.chain("b")
+    end
+
+    test "is none in a fold an earlier build stored with the command open" do
+      old = progress() |> Map.delete(:started) |> put_in([:messages, "b"], %{state: :delivered})
+      old = %{old | last_result: %{text: "They run.", user_message_uuids: ["b"]}}
+      fold = old |> Fold.upgrade() |> ends("t1") |> says("They pass.", [], %{"uuid" => "r1"})
+      assert Fold.chain(fold, "b") == nil
+      assert {:result, %{text: "They run."}} = Fold.outcome(fold, "b")
+      assert [%{uuid: "r1"}] = fold.own
+    end
+  end
+
   # Remedies.tla's BriefResult, TaskEnds, OwnInit and OwnResult, in the order measured on Claude
   # Code 2.1.322 (F-184): the result comes while the background command runs; its end starts a
   # turn of Claude Code's own with a new init, whose result is never the brief's. Between the

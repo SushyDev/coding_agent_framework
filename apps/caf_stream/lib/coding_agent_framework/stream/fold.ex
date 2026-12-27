@@ -29,6 +29,10 @@ defmodule CodingAgentFramework.Stream.Fold do
   that starts no turn at the end would leave it waking for ever, so `Stream` ends it past its
   bound (`unwake/3`), reads the turn ended and counts it in `unwoken`.
 
+  A message whose turn's result came with a command of that turn still open has a chain (F-943,
+  `Delegate.tla`'s OpenNow): that turn, then each turn of the delegate's own, until one ends with
+  no command of the chain open. The message keeps it in `chain`, which `chain/2` reads.
+
   A request to the API that failed and is tried again writes a `system`/`api_retry` line per try
   (F-893). The fold keeps the newest in `retrying`: `since`, the time of the read that saw the
   first of them (`stamp/2`), `attempt`, `max` (the bound), `error` (the error's kind, such as
@@ -87,6 +91,7 @@ defmodule CodingAgentFramework.Stream.Fold do
           error: String.t() | nil,
           own: [map],
           tasks: %{String.t() => map},
+          started: [String.t()],
           background: %{tasks: [String.t()], changes: non_neg_integer},
           waking: %{at: integer | nil} | nil,
           began: integer | :unstamped | nil,
@@ -120,6 +125,7 @@ defmodule CodingAgentFramework.Stream.Fold do
       error: nil,
       own: [],
       tasks: %{},
+      started: [],
       background: %{tasks: [], changes: 0},
       waking: nil,
       began: nil,
@@ -236,15 +242,20 @@ defmodule CodingAgentFramework.Stream.Fold do
   end
 
   # A background command of the delegate's own starts, and ends whatever its status.
-  def event(fold, %{"type" => "system", "subtype" => "task_started", "task_id" => id})
-      when is_binary(id),
-      do: %{fold | tasks: Map.put(Map.get(fold, :tasks, %{}), id, %{state: :running})}
+  def event(fold, %{"type" => "system", "subtype" => "task_started", "task_id" => id} = e)
+      when is_binary(id) do
+    named = if is_binary(e["description"]), do: %{name: e["description"]}, else: %{}
+    task = Map.put(named, :state, :running)
+    fold = %{fold | tasks: Map.put(Map.get(fold, :tasks, %{}), id, task)}
+    Map.update(fold, :started, [id], &[id | &1])
+  end
 
   # Remedies.tla's CommandEnds: an end while the turn reads ended begins a turn of Claude
   # Code's own, whose init comes later; until then the fold reads it coming, not ended.
   def event(fold, %{"type" => "system", "subtype" => "task_notification", "task_id" => id})
       when is_binary(id) do
     fold = %{fold | tasks: Map.delete(Map.get(fold, :tasks, %{}), id)}
+    fold = in_chains(fold, &%{&1 | work: Map.delete(&1.work, id)})
 
     if fold.session_id != nil and fold.idle and not fold.gone,
       do: %{fold | idle: false, waking: %{at: nil}},
@@ -275,6 +286,8 @@ defmodule CodingAgentFramework.Stream.Fold do
     result = Map.put(result, :began, if(is_integer(fold[:began]), do: fold.began))
     fold = Map.put(fold, :began, nil)
     messages = Enum.reduce(uuids, fold.messages, &keep(&2, &1, result))
+    messages = chained(messages, fold, uuids, e["uuid"], result)
+    fold = Map.put(fold, :started, [])
     fold = %{fold | idle: true, waking: nil, last_result: result, error: nil, messages: messages}
     fold = %{fold | retrying: nil, compacting: nil}
 
@@ -429,6 +442,86 @@ defmodule CodingAgentFramework.Stream.Fold do
         messages
     end
   end
+
+  # `Delegate.tla`'s OpenNow (F-943): what one result makes of each message's chain. A turn at a
+  # usage limit or with its login lost said nothing of the work, so it moves none.
+  defp chained(messages, fold, uuids, uuid, result) do
+    fresh =
+      for {id, task} <- Map.take(fold.tasks, fold[:started] || []),
+          into: %{},
+          do: {id, task[:name]}
+
+    own? = not Enum.any?(uuids, &is_map_key(messages, &1))
+    turn = %{own: own? && (uuid || true), work: fresh, reply: result(result)}
+
+    if limited?(result) or logged_out(result) != nil do
+      messages
+    else
+      Map.new(messages, fn {u, m} ->
+        {u, chain(m, fold.messages[u][:result], own? or u in uuids, turn)}
+      end)
+    end
+  end
+
+  defp chain(%{result: %{}} = m, nil, _in?, %{work: work, reply: reply}) when work != %{},
+    do: Map.put(m, :chain, %{work: work, reply: reply, own: [], outside: nil, closed: false})
+
+  defp chain(%{chain: %{closed: false} = c} = m, _had, true, turn) do
+    c = %{c | work: Map.merge(c.work, turn.work), reply: said(turn.reply, c.reply)}
+
+    c =
+      cond do
+        c.work == %{} -> %{c | closed: turn.own || true}
+        is_binary(turn.own) -> %{c | own: c.own ++ [turn.own]}
+        true -> c
+      end
+
+    %{m | chain: c}
+  end
+
+  # A turn another message began, in which the chain's last command ended, closes it.
+  defp chain(%{chain: %{closed: false, work: work} = c} = m, _had, false, turn) when work == %{},
+    do: %{m | chain: %{c | outside: said(turn.reply, nil), closed: true}}
+
+  defp chain(m, _had, _in?, _turn), do: m
+
+  defp said(%{text: ""}, before), do: before
+  defp said(reply, _before), do: reply
+
+  defp in_chains(fold, change) do
+    messages =
+      Map.new(fold.messages, fn
+        {u, %{chain: %{closed: false} = c} = m} -> {u, %{m | chain: change.(c)}}
+        other -> other
+      end)
+
+    %{fold | messages: messages}
+  end
+
+  @doc """
+  The chain of message `uuid` (F-943), nil when its own result closed it: `work`, the names of its
+  commands still open by task id (nil for one with none), `reply`, the last result of it that has
+  a text, as `outcome/2` answers one, `own`, the uuids of the results it went on after, and
+  `closed`: false, or the uuid of the turn of the delegate's own that closed it, or true.
+  `outside` is the reply of a turn that another message began and that closed it, else nil.
+
+   iex> alias CodingAgentFramework.Stream.Fold
+   iex> fold = Fold.mark(Fold.new(), {:message, "u1", "hi"}, "", 0)
+   iex> fold = Fold.event(fold, %{"type" => "system", "subtype" => "task_started",
+   ...>   "task_id" => "t1", "description" => "the tests"})
+   iex> fold = Fold.take(fold, ~s({"type":"user","isReplay":true,"uuid":"u1"}\\n))
+   iex> fold = Fold.event(fold, %{"type" => "result", "result" => "They run.",
+   ...>   "user_message_uuids" => ["u1"]})
+   iex> {Fold.chain(fold, "u1").work, Fold.chain(fold, "u1").closed}
+   {%{"t1" => "the tests"}, false}
+   iex> fold = Fold.event(fold, %{"type" => "system", "subtype" => "task_notification",
+   ...>   "task_id" => "t1"})
+   iex> fold = Fold.event(fold, %{"type" => "result", "result" => "They pass.", "uuid" => "r1"})
+   iex> {Fold.chain(fold, "u1").reply.text, Fold.chain(fold, "u1").closed}
+   {"They pass.", "r1"}
+  """
+  @spec chain(t | map, String.t()) :: map | nil
+  def chain(fold, uuid), do: fold.messages[uuid][:chain]
 
   defp settle(fold, table, key, from, to) do
     case Map.fetch(Map.fetch!(fold, table), key) do
@@ -724,6 +817,11 @@ defmodule CodingAgentFramework.Stream.Fold do
     end
   end
 
+  @doc "Whether a result ended its turn at a usage limit (F-181)."
+  @spec limited?(map | nil) :: boolean
+  def limited?(%{api_error: "usage_limit_reached"}), do: true
+  def limited?(_result), do: false
+
   defp result(r),
     do: %{text: r[:text] || "", subtype: r[:subtype], is_error: r[:is_error], error: r[:error]}
 
@@ -804,6 +902,7 @@ defmodule CodingAgentFramework.Stream.Fold do
 
     %{fold | messages: messages}
     |> Map.put_new(:tasks, %{})
+    |> Map.put_new(:started, [])
     |> Map.put_new(:background, %{tasks: [], changes: 0})
     |> Map.put_new(:waking, nil)
     |> Map.put_new(:began, nil)
@@ -927,7 +1026,9 @@ defmodule CodingAgentFramework.Stream.Fold do
   """
   @spec unwake(t, integer, non_neg_integer) :: t
   def unwake(%{waking: %{at: at}} = fold, now, bound) when is_integer(at) and now - at >= bound,
-    do: %{fold | idle: true, waking: nil, unwoken: fold.unwoken + 1}
+    do:
+      %{fold | idle: true, waking: nil, unwoken: fold.unwoken + 1}
+      |> in_chains(&%{&1 | closed: &1.work == %{}})
 
   def unwake(fold, _now, _bound), do: fold
 

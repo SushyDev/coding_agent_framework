@@ -16,11 +16,14 @@
 (* parent's message on (F-204).                                            *)
 (*                                                                         *)
 (*   a delegate d      its brief's turn may start a background command;    *)
-(*                     the turn's result comes while the command runs,     *)
-(*                     and is the report (measured on Claude Code          *)
-(*                     2.1.322, F-184). The command's end starts a turn of *)
-(*                     Claude Code's own, whose result is never a second   *)
-(*                     report (OneReport). d ends only with no turn and no *)
+(*                     the turn's result comes while the command runs      *)
+(*                     (measured on Claude Code 2.1.322, F-184), and is    *)
+(*                     progress. The command's end starts a turn of        *)
+(*                     Claude Code's own, whose result is the report       *)
+(*                     (F-943), one per brief (OneReport). A command that  *)
+(*                     never ends holds it up to a bound, whose notice     *)
+(*                     stands for it (OpenBound, ReportTaken).             *)
+(*                     d ends only with no turn and no                     *)
 (*                     command running (Sessions.stop's turn_running).     *)
 (*                     The command's end and its turn's system/init are    *)
 (*                     two events, so the fold reads d busy from the end   *)
@@ -32,11 +35,11 @@
 (*                     bound passes (ReadsIdleAgain). The bound is taken   *)
 (*                     longer than the gap between an end and its init, so *)
 (*                     it passes only where no init comes.                 *)
-(*   stuck_background  d's report was taken while its background command   *)
-(*                     runs and uses no CPU time. Its remedy ends the      *)
-(*                     command's group by its record, which may help or    *)
-(*                     not; no partial report goes (StuckAfterReport: the  *)
-(*                     report was taken before the symptom).               *)
+(*   stuck_background  d's turn has ended while its background command     *)
+(*                     runs and uses no CPU time (StuckAfterTurn). Its     *)
+(*                     remedy ends the command's group by its record,      *)
+(*                     which may help or not; no partial report goes: the  *)
+(*                     command's end begins the turn that gives it.        *)
 (*   absent_main       a declared main session m whose process is gone.    *)
 (*                     Its remedy is one resume; once per absence (H's     *)
 (*                     OncePerState), and a second absence of m within a   *)
@@ -90,7 +93,8 @@ CONSTANTS
 
 Breaks == {
     "none",
-    "LastResult",   \* the report is read from the latest result, not the brief's own
+    "LastResult",   \* every result is taken as the report, the brief's with its command open too
+    "NoOpenBound",  \* no bound: a command that never ends holds the report up for ever
     "ResumeTwice",  \* a second absence of a main within the bound is resumed again
     "SettleAtWait", \* a resume that waits is settled verified at once, whatever its row's end
     "AskLeft",      \* a wait a person left settles refused alone, so its state is asked again
@@ -265,10 +269,16 @@ Background(d) ==
     /\ bg' = [bg EXCEPT ![d] = TRUE]
     /\ UNCHANGED <<on, st, healVars, bvars, restarts, bounds, turn, reports, resumes, waits, fidle, msg, joined>>
 
-\* The brief's turn ends with its result, whether a command runs or not: the report, taken.
+\* A turn's result is the report when none was taken and no command runs (F-943). Under
+\* LastResult each result is.
+Taken(d) ==
+    reports' = IF (reports[d] = 0 /\ ~bg[d]) \/ Break = "LastResult"
+               THEN [reports EXCEPT ![d] = @ + 1] ELSE reports
+
+\* The brief's turn ends with its result: the report, or progress while a command runs.
 BriefResult(d) ==
     /\ turn[d] = "brief"
-    /\ turn' = [turn EXCEPT ![d] = "idle"] /\ reports' = [reports EXCEPT ![d] = @ + 1]
+    /\ turn' = [turn EXCEPT ![d] = "idle"] /\ Taken(d)
     /\ fidle' = [fidle EXCEPT ![d] = TRUE]
     /\ UNCHANGED <<on, st, healVars, bvars, restarts, bounds, bg, resumes, waits, msg, joined>>
 
@@ -287,19 +297,25 @@ OwnInit(d) ==
     /\ turn' = [turn EXCEPT ![d] = "own"] /\ fidle' = [fidle EXCEPT ![d] = FALSE]
     /\ UNCHANGED <<on, st, healVars, bvars, restarts, bounds, bg, reports, resumes, waits, msg, joined>>
 
-\* The turn of its own ends with a result that names no brief: never the report. Under
-\* LastResult the report is read from the latest result, so it is taken again.
+\* The turn of its own ends with its result: the report, unless the bound's notice went.
 OwnResult(d) ==
     /\ turn[d] = "own"
-    /\ turn' = [turn EXCEPT ![d] = "idle"] /\ fidle' = [fidle EXCEPT ![d] = TRUE]
-    /\ reports' = IF Break = "LastResult" THEN [reports EXCEPT ![d] = @ + 1] ELSE reports
+    /\ turn' = [turn EXCEPT ![d] = "idle"] /\ fidle' = [fidle EXCEPT ![d] = TRUE] /\ Taken(d)
     /\ UNCHANGED <<on, st, healVars, bvars, restarts, bounds, bg, resumes, waits, msg, joined>>
 
 \* Stream's `wake:` bound passes with no init read: the fold reads d idle again, and says why.
+\* No turn follows the command, so the brief's result is the report (F-943).
 Unwake(d) ==
     /\ turn[d] = "silent" /\ Break # "NoBound"
     /\ turn' = [turn EXCEPT ![d] = "idle"] /\ fidle' = [fidle EXCEPT ![d] = TRUE]
-    /\ UNCHANGED <<on, st, healVars, bvars, restarts, bounds, bg, reports, resumes, waits, msg, joined>>
+    /\ reports' = IF reports[d] = 0 THEN [reports EXCEPT ![d] = 1] ELSE reports
+    /\ UNCHANGED <<on, st, healVars, bvars, restarts, bounds, bg, resumes, waits, msg, joined>>
+
+\* The command runs past the app's bound: the notice, with the last reply, stands for the report.
+OpenBound(d) ==
+    /\ Break # "NoOpenBound" /\ turn[d] = "idle" /\ bg[d] /\ reports[d] = 0
+    /\ reports' = [reports EXCEPT ![d] = 1]
+    /\ UNCHANGED <<on, st, healVars, bvars, restarts, bounds, turn, bg, resumes, waits, fidle, msg, joined>>
 
 \* The parent sends d a message; Mailbox holds it due.
 Send(d) ==
@@ -332,10 +348,10 @@ End(d) ==
 -----------------------------------------------------------------------------
 (* The world *)
 
-\* A delegate's symptom comes only after its report was taken, while its command runs.
+\* A delegate's symptom comes only once its turn ended, while its command runs.
 Comes(s) ==
     /\ H!Comes(s)
-    /\ s \in Delegates => turn[s] = "idle" /\ bg[s] /\ reports[s] >= 1
+    /\ s \in Delegates => turn[s] = "idle" /\ bg[s]
     /\ UNCHANGED mine
 
 \* The command used CPU time again.
@@ -384,7 +400,7 @@ Next ==
     \/ \E w \in waits, e \in WaitEnds : WaitEnd(w, e)
     \/ \E d \in Delegates :
           \/ Background(d) \/ BriefResult(d) \/ TaskEnds(d) \/ OwnInit(d) \/ OwnResult(d)
-          \/ Unwake(d) \/ Send(d) \/ Deliver(d) \/ ReplyResult(d) \/ End(d)
+          \/ Unwake(d) \/ OpenBound(d) \/ Send(d) \/ Deliver(d) \/ ReplyResult(d) \/ End(d)
     \/ restarts < MaxRestarts /\ Restart /\ restarts' = restarts + 1
     \/ Bound
     \/ \E k \in asked, widen \in BOOLEAN :
@@ -406,7 +422,7 @@ Fairness ==
     /\ WF_vars(\E r \in res : H!Verify(r) /\ UNCHANGED <<on, st, restarts, bounds, mine>>)
     /\ \A d \in Delegates :
           /\ WF_vars(BriefResult(d)) /\ WF_vars(OwnInit(d)) /\ WF_vars(OwnResult(d))
-          /\ WF_vars(Unwake(d)) /\ WF_vars(ReplyResult(d))
+          /\ WF_vars(Unwake(d)) /\ WF_vars(ReplyResult(d)) /\ WF_vars(OpenBound(d))
     \* A wait ends (its reset comes), and the healer reads its end.
     /\ WF_vars(\E w \in waits, e \in WaitEnds : WaitEnd(w, e))
     /\ WF_vars(\E w \in waits : SettleWait(w) /\ UNCHANGED <<restarts, bounds>>)
@@ -443,13 +459,11 @@ WaitSettled ==
         (\E r \in res : r.k = <<m, n>> /\ r.out = "later")
             ~> ~\E r \in res : r.k = <<m, n>> /\ r.out = "later"
 
-\* One report per brief across a background command's turn: the brief's result, once.
+\* One report per brief across a background command's turn.
 OneReport == \A d \in Delegates : reports[d] <= 1
 
-\* No partial report: a delegate's symptom is read only once its report was taken, while its
-\* command runs and no turn does.
-StuckAfterReport ==
-    \A d \in Delegates : on[d] => reports[d] = 1 /\ bg[d] /\ turn[d] = "idle"
+\* A delegate's symptom is read only while its command runs and no turn does.
+StuckAfterTurn == \A d \in Delegates : on[d] => bg[d] /\ turn[d] = "idle"
 
 \* No message is handed on between a background command's end and the end of the turn it
 \* begins (F-196's new-6): it waits for that turn's result.
@@ -464,7 +478,7 @@ EndedQuiet == \A d \in Delegates : turn[d] = "ended" => ~bg[d]
 \* A main is resumed at most once in a bound; a second absence in it is asked.
 ResumeOncePerBound == \A m \in Mains : resumes[m] <= 1
 
-\* The report is never held up by a background command.
+\* A background command holds the report up no longer than the bound.
 ReportTaken == \A d \in Delegates : <>(reports[d] >= 1)
 
 \* A command's end with no turn after it is read idle again: the wait is bounded.

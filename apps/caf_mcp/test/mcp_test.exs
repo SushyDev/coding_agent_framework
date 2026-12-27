@@ -53,9 +53,14 @@ defmodule CodingAgentFramework.MCPTest do
         branch == "unit/bound" -> {:unknown, {:timeout, 300_000}}
         branch == "unit/queued" and opts[:wait] == false -> {:ok, Map.put(answer, :queued, 2)}
         branch == "unit/limited" -> {:ok, Map.put(answer, :waiting, 1_800_000_000)}
+        # F-943: no report comes of `unit/open`, whose work stays open.
+        branch == "unit/open" -> {:ok, %{answer | brief_uuid: "open"}}
         true -> {:ok, answer}
       end
     end
+
+    def open_work(_test, "app-main", "app-unit-open"),
+      do: {:ok, %{open: ["mix test"], reply: String.duplicate("a", 2_100)}}
 
     # A `Mains` whose every end ends, and a `Mailbox` with two rows in flight to its session.
     def end_main(test, name, opts \\ []) do
@@ -91,6 +96,8 @@ defmodule CodingAgentFramework.MCPTest do
       ended = if opts[:all], do: [row.("app-old", "ended")], else: []
       {:ok, %{agents: live ++ ended, sources: %{}, problems: []}}
     end
+
+    def await(_test, _to, "open", _left), do: {:unknown, :timeout}
 
     def await(test, _to, key, left) do
       send(test, {:await, key, left})
@@ -657,6 +664,21 @@ defmodule CodingAgentFramework.MCPTest do
       "brief" => "b",
       "timeout" => timeout
     }
+  end
+
+  # F-943: a long last reply is cut as an entry of `transcript` is, and says where the rest is.
+  test "run_delegate at its timeout cuts a long last reply and says how to read it", %{mcp: mcp} do
+    args = Map.put(run_delegate(1_000), "branch", "unit/open")
+
+    assert MCP.call(mcp, "app-main", "run_delegate", args) ==
+             {:unknown,
+              %{
+                delegate: "app-unit-open",
+                reason: :timeout,
+                open: ["mix test"],
+                last_reply: String.duplicate("a", 2_000) <> "…[+100 chars]",
+                rest: "transcript with agent: app-unit-open and raw: true"
+              }}
   end
 
   test "run_delegate's timeout stays under the tool timeout less the margin", %{mcp: mcp} do

@@ -1054,13 +1054,11 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, %{id: id, name: name, brief_uuid: u}} =
              Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "bg go")
 
-    # The report is taken at the brief's result, while the command runs: never held up by it.
-    assert {:ok, %{report: "taken", text: report}} =
-             cue_until(ctx, id, &(&1.status == "finished"))
-
-    assert report == "done #{u}"
-    running = stream_row(ctx, id, &(&1.background.tasks == ["t-#{u}"]))
+    # F-943: the brief's result is progress while the command runs, so there is no report yet.
+    running = stream_row(ctx, id, &(&1.background.tasks == ["t-#{u}"] and &1.idle))
     assert SessionsTurn.stream(running) == :running
+    cue(ctx, current(ctx))
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
 
     # A parent's message waits while the command runs, and through the turn its end begins:
     # read between the end and that turn's init, the delegate is busy (F-196's new-6).
@@ -1078,21 +1076,11 @@ defmodule CodingAgentFramework.DelegatesTest do
     cue(ctx, current(ctx))
     assert %{status: "queued"} = Mailbox.Table.get(ctx.mtable, m)
 
-    # Its result names no message: told once as a turn of its own, never as the report.
+    # Its result names no message and closes the brief's work: it is the report, told once.
     File.write!(fifo, "end\n")
+    assert {:ok, %{text: report}} = cue_until(ctx, id, &(&1.report == "taken"))
+    assert report == "the command ended"
     {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
-
-    {:ok, _} =
-      await(fn ->
-        cue(ctx, current(ctx))
-        if turn_notices(ctx) != [], do: {:ok, :told}
-      end)
-
-    # A background notification's turn is told quietly (F-488): it waits for the parent's next
-    # waking row. The turn the parent's message began answers it, and that reply wakes.
-    key = "key:turn:test:r-bg-#{u}"
-    assert [%{reply_to: ^key, text: text, wake: 0}] = turn_notices(ctx)
-    assert text =~ "in a turn of its own after its report:\n\nthe command ended"
 
     {:ok, reply} =
       await(fn ->
@@ -1104,8 +1092,244 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     assert [%{kind: "reply", text: ^report}] = Enum.filter(rows(ctx), &(&1.reply_to == u))
     assert %{status: "finished", report: "taken", text: ^report} = Table.get(ctx.dtable, id)
+    assert turn_notices(ctx) == []
     assert HeadlessStandIn.taken(ctx.dir) == ["message #{u}", "message #{mu}"]
   end
+
+  # F-943, `Delegate.tla`'s ReportArrives and ClosedWithNothingOpen: the brief's result with a
+  # command open is progress. The turn the command's end begins closes the work, and its reply is
+  # the one report, which wakes. A person's message waits for that turn and changes nothing.
+  test "a headless report waits for its command, and is told once, also after a restart", ctx do
+    ctx = with_operator(ctx)
+    {%{id: id, name: name, brief_uuid: u}, fifo} = background(ctx)
+    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "operator", name, "And now?")
+    for _ <- 1..3, do: cue(ctx, current(ctx))
+    assert %{status: "queued"} = Mailbox.Table.get(ctx.mtable, m)
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    assert woke_main(ctx) == []
+
+    # The command has ended, and the turn its end begins has not: still no report.
+    for line <- ["end\n", "init\n"], do: File.write!(fifo, line)
+    stream_row(ctx, id, &(&1.tasks == %{} and &1.waking == nil and not &1.idle))
+    cue(ctx, restart(ctx))
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+
+    File.write!(fifo, "end\n")
+    assert {:ok, %{taken_by: "result"}} = cue_until(ctx, id, &(&1.report == "taken"))
+    {:ok, _} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+    cue(ctx, restart(ctx))
+    assert [%{reply_to: ^u, kind: "reply", text: "the command ended"}] = woke_main(ctx)
+    assert turn_notices(ctx) == []
+  end
+
+  # F-943: with nothing in the background the report is the brief's result, taken by the first
+  # settle after `Stream` read it.
+  test "a headless report with nothing in the background is taken by the next settle", ctx do
+    assert {:ok, %{id: id, brief_uuid: u}} =
+             Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "go")
+
+    fold = stream_row(ctx, id, &(&1.idle and &1.last_result != nil))
+    assert Stream.Fold.chain(fold, u) == nil
+    cue(ctx, current(ctx))
+    assert %{report: "taken", taken_by: "result", text: text} = Table.get(ctx.dtable, id)
+    assert text == "done #{u}"
+  end
+
+  # F-943, `Delegate.tla`'s OpenBound and BoundHoldsReply: a command that never ends. The notice
+  # names it and holds the last reply in full. Should it end after all, that turn is told quietly.
+  test "a headless report whose command never ends comes as a notice at the bound", ctx do
+    {%{id: id, name: name, brief_uuid: u}, fifo} = background(ctx)
+    {:ok, _} = bound_begun(ctx, id)
+    tick(ctx, 14_399_000)
+    cue(ctx, current(ctx))
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+
+    tick(ctx, 1_000)
+
+    assert {:ok, %{taken_by: "open_work", text: text}} =
+             cue_until(ctx, id, &(&1.report == "taken"))
+
+    assert text =~ "Delegate #{name} has no report: its turn ended with background work"
+    assert text =~ "within 14400 s (wait)"
+    assert text =~ "Its last reply, which is not a report:\n\ndone #{u}"
+
+    for line <- ["end\n", "init\n", "end\n"], do: File.write!(fifo, line)
+
+    {:ok, [notice]} =
+      await(fn ->
+        cue(ctx, current(ctx))
+        with [_ | _] = told <- turn_notices(ctx), do: {:ok, told}, else: (_ -> nil)
+      end)
+
+    assert %{wake: 0} = notice
+    assert notice.text =~ "the command ended"
+    assert [%{text: ^text}] = woke_main(ctx)
+  end
+
+  # F-943: its process gone while the report waits. The parent gets the last reply with how it
+  # ended, and nothing is resumed. The notice names a command only when one was open.
+  for {lines, lead} <- [
+        {[], "its process is gone while background work it started was still open (wait)"},
+        {["end\n", "init\n"], "its work had ended, and its process went before the turn"}
+      ] do
+    test "a headless process gone while the report waits, after #{length(lines)} lines", ctx do
+      {%{id: id, name: name, brief_uuid: u}, fifo} = background(ctx)
+      for line <- unquote(lines), do: File.write!(fifo, line)
+
+      if unquote(lines) != [],
+        do: stream_row(ctx, id, &(&1.tasks == %{} and &1.waking == nil and not &1.idle))
+
+      kill(session_row(ctx, name).pid)
+      stream_row(ctx, id, & &1.gone)
+
+      assert {:ok, %{resumes: 0, taken_by: "open_work", text: text}} =
+               cue_until(ctx, id, &(&1.report == "taken"))
+
+      assert text =~ "Delegate #{name} has no report: " <> unquote(lead)
+      assert text =~ "Its last reply, which is not a report:\n\ndone #{u}"
+    end
+  end
+
+  # F-943: its log gone with its process. What it said is in `Stream`'s stored fold.
+  test "a headless log lost while the report waits still gives the last reply", ctx do
+    {%{id: id, name: name, brief_uuid: u}, _fifo} = background(ctx)
+    row = session_row(ctx, name)
+    File.rm!(Path.join(Stream.dir(ctx.dir, row.session_id), "events.jsonl"))
+    kill(row.pid)
+    stream_row(ctx, id, & &1.gone)
+
+    assert {:ok, %{taken_by: "open_work", text: text}} =
+             cue_until(ctx, id, &(&1.report == "taken"))
+
+    assert text =~ "its process is gone while background work it started was still open (wait)"
+    assert text =~ "Its last reply, which is not a report:\n\ndone #{u}"
+  end
+
+  # F-943: `run_delegate` at its own limit reads this.
+  test "open_work names the open command and the last reply, and is nil with none open", ctx do
+    {%{id: id, name: name, brief_uuid: u}, fifo} = background(ctx)
+
+    assert Delegates.open_work(current(ctx), "main", name) ==
+             {:ok, %{open: ["wait"], reply: "done #{u}"}}
+
+    assert {:refused, {:no_delegate, ^name}} = Delegates.open_work(current(ctx), "other", name)
+    for line <- ["end\n", "init\n", "end\n"], do: File.write!(fifo, line)
+    assert {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
+    assert Delegates.open_work(current(ctx), "main", name) == {:ok, nil}
+  end
+
+  # F-943: a stop is refused while the command runs, forced or not, as it was before, and the
+  # report still comes.
+  test "a parent's stop while a headless report waits is refused, and the report comes", ctx do
+    {%{id: id, name: name}, fifo} = background(ctx)
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+
+    for fix <- [:end, {:end, :force}],
+        do: assert({:refused, _} = Delegates.fix(current(ctx), "main", name, fix, state))
+
+    for line <- ["end\n", "init\n", "end\n"], do: File.write!(fifo, line)
+    assert {:ok, %{text: "the command ended"}} = cue_until(ctx, id, &(&1.report == "taken"))
+  end
+
+  # F-943: a row whose progress an earlier build took as the report. Its fold has no chain, so
+  # the command's end is told quietly, as before, and there is no second report.
+  test "a report taken as the progress before the upgrade gets no second one", ctx do
+    {%{id: id, name: name, brief_uuid: u}, fifo} = background(ctx)
+    %{session: sid} = stream_row(ctx, id, &(&1.last_result != nil))
+
+    :sys.replace_state(ctx.stream, fn s ->
+      unchained = &Map.new(&1, fn {k, m} -> {k, Map.delete(m, :chain)} end)
+      s = update_in(s.delegates[sid].fold.messages, unchained)
+      Stream.Table.write(s.db, s.host.name, [{sid, s.delegates[sid]}], nil)
+      s
+    end)
+
+    assert {:ok, %{text: progress}} = cue_until(ctx, id, &(&1.report == "taken"))
+    assert progress == "done #{u}"
+    for line <- ["end\n", "init\n", "end\n"], do: File.write!(fifo, line)
+
+    {:ok, [%{wake: 0, text: text}]} =
+      await(fn ->
+        cue(ctx, current(ctx))
+        with [_ | _] = told <- turn_notices(ctx), do: {:ok, told}, else: (_ -> nil)
+      end)
+
+    assert text =~ "Delegate #{name}" and text =~ "the command ended"
+    assert [%{reply_to: ^u, text: ^progress}] = woke_main(ctx)
+  end
+
+  # F-943's finding: a command that runs past the stall bound reads as a stall, as an interactive
+  # delegate's does. Only an open run holds the notice back.
+  test "a headless delegate whose command runs past the stall bound is told as stalled", ctx do
+    restart(ctx, stall_bound: 60_000)
+    {%{id: id}, _fifo} = background(ctx)
+    stall_mark(ctx, id)
+    tick(ctx, 60_000)
+    cue(ctx, current(ctx))
+    assert [%{to_agent: "main", text: text}] = notices(ctx)
+    assert text =~ "has stalled"
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+  end
+
+  # A headless delegate whose brief's turn ended with its command open, and the command's FIFO.
+  defp background(ctx) do
+    fifo = Path.join(ctx.dir, "bg.fifo")
+    {_, 0} = System.cmd(program!(:mkfifo), [fifo])
+
+    assert {:ok, %{id: id} = started} =
+             Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "bg go")
+
+    stream_row(ctx, id, &(&1.background.tasks != [] and &1.idle))
+    {started, fifo}
+  end
+
+  defp bound_begun(ctx, id) do
+    await(fn -> if cue(ctx, current(ctx)).open_work[id], do: {:ok, 1} end)
+  end
+
+  # F-960, today's code: a run of its is no work of the stream's fold. The report is taken with
+  # the run open, a person's message begins a turn, the run ends there, and that turn's reply
+  # goes to the person alone.
+  test "F-960 today: a run that ends in a person's turn is never told to the parent", ctx do
+    runs = start_supervised!({Agent, fn -> %{open: ["run-1"], ended: nil} end}, id: :f943_runs)
+    ctx = with_operator(ctx, runs: fn _name, _ms -> {:ok, Agent.get(runs, & &1)} end)
+
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} =
+             Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "go")
+
+    assert {:ok, %{report: "taken"}} = cue_until(ctx, id, &(&1.status == "finished"))
+    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "operator", name, "And now?")
+    {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+    Agent.update(runs, fn _ -> %{open: [], ended: nil} end)
+
+    {:ok, _} =
+      await(fn ->
+        cue(ctx, current(ctx))
+        if Enum.any?(rows(ctx), &(&1.reply_to == mu)), do: {:ok, :answered}
+      end)
+
+    for _ <- 1..3, do: cue(ctx, current(ctx))
+    assert [%{reply_to: ^u, kind: "reply"}] = Enum.filter(rows(ctx), &(&1.to_agent == "main"))
+  end
+
+  # The test's `Mailbox` and `Delegates` again, with an operator who may send to any agent.
+  defp with_operator(ctx, more \\ []) do
+    grants = Grants.new(ctx.mopts[:grants].tree, operator: "operator")
+    :ok = stop_supervised(:mailbox)
+    mopts = Keyword.put(ctx.mopts, :grants, grants)
+
+    ctx = %{
+      ctx
+      | mailbox: start_supervised!(Supervisor.child_spec({Mailbox, mopts}, id: :mailbox))
+    }
+
+    Process.put(:mailbox, ctx.mailbox)
+    restart(ctx, more)
+    ctx
+  end
+
+  defp woke_main(ctx),
+    do: Enum.filter(rows(ctx), &(&1.to_agent == "main" and &1.wake == 1))
 
   # Delegate.tla's StartAgain: a start idempotent per branch.
   test "a second start of a branch answers its live delegate; one gone with no report starts again",
