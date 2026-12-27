@@ -4915,19 +4915,27 @@ defmodule CodingAgentFramework.DelegatesTest do
     File.write!(sh, "#!/bin/sh\necho \"$4\" >> '#{read}'\nread -r _ < '#{never}'\n")
     File.chmod!(sh, 0o755)
     standin = start_supervised!({__MODULE__.SilentTranscripts, programs(host(), %{sh: sh})})
+    row_budget = 7_500
 
     {{reads, stopped}, log} =
       own_log(fn ->
-        delegates = restart(ctx, transcripts: standin, row_budget: 2_000, finished_budget: 500)
+        delegates =
+          restart(ctx, transcripts: standin, row_budget: row_budget, finished_budget: 500)
 
         {:ok, reads} =
-          await(fn ->
-            paths = read |> File.read!() |> String.split("\n", trim: true)
-            of = &(&1 |> Path.basename(".jsonl") |> String.replace_prefix("sid-", ""))
-            if length(paths) >= 5, do: {:ok, paths |> Enum.take(5) |> Enum.map(of)}
-          end)
+          await(
+            fn ->
+              paths = read |> File.read!() |> String.split("\n", trim: true)
+              of = &(&1 |> Path.basename(".jsonl") |> String.replace_prefix("sid-", ""))
+              if length(paths) >= 5, do: {:ok, paths |> Enum.take(5) |> Enum.map(of)}
+            end,
+            # The order and the shared budget are the subject here, not how soon five are read.
+            scaled(30_000)
+          )
 
-        # The end's state read and its act, each answered within one shared read.
+        # The end's state read and its act, each answered within one shared read. With a row's
+        # own budget each would wait for one row, so both for two budgets. The bound is one, and
+        # it is not scaled: a scaled one would be past two.
         {ms, stopped} =
           :timer.tc(
             fn ->
@@ -4937,7 +4945,7 @@ defmodule CodingAgentFramework.DelegatesTest do
             :millisecond
           )
 
-        assert ms < 4_000
+        assert ms < row_budget
         {reads, stopped}
       end)
 
@@ -4951,7 +4959,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     given = for [_, ms] <- Regex.scan(~r/ran out of the (\d+) ms it was given/, log), do: ms
     assert given != []
     assert Enum.all?(given, &(String.to_integer(&1) <= 500))
-    refute log =~ "of its 2000 ms budget"
+    refute log =~ "of its #{row_budget} ms budget"
   end
 
   # F-360 (F-355's new-1): after the walk, the idle pass read each running row's state and the
