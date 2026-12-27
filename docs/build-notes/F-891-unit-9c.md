@@ -39,6 +39,19 @@ With `closed: true`, which only a node sets:
 
 An app's `stop` that never answers holds a turn for 570 s, here as on a node.
 
+## What was run
+
+- `mix test --warnings-as-errors apps/caf_intake/test apps/caf_surface/test/node_test.exs`: 291 tests, 0 failures.
+- With both rules taken out, the closed tests, `intake_test.exs` and `node_test.exs`: 3 of 101 failed, the three new ones.
+
+| New test | What it shows |
+|---|---|
+| `intake_closed_test.exs`, "no hook waits for a person" | A node's `Intake` answers both hooks empty, and their rows say `nobody` |
+| `intake_closed_test.exs`, "a Stop at the cap ends the turn" | The second block in a row, at a cap of 2, passes and is no prompt |
+| `node_test.exs`, "a hook that only a person answers" | A whole node stores both, and a whole instance holds both |
+
+The two specs changed in their headers only.
+
 ## What waits
 
 **The one-time allow of a denied call, for a headless agent in mode `auto`.** Neither model nor code is written. No app starts
