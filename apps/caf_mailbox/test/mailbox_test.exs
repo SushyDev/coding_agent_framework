@@ -917,6 +917,25 @@ defmodule CodingAgentFramework.MailboxTest do
       assert %{status: "sending"} = Table.get(ctx.mtable, two)
     end
 
+    # `Reply.tla`'s OneCopy: the report is stored first here, and the reply with its text is not
+    # sent again. In `Delegates`' tests the reply comes first.
+    test "is answered by the report, when that was stored first", ctx do
+      m = mailbox(ctx)
+      {:ok, {:queued, one}} = Mailbox.message(m, "main", "d1", "now this", mode: :now)
+      assert {:ok, %{ids: [^one]}} = take(ctx)
+      assert {:ok, [^one]} = Mailbox.settle_tool_context(m, [one], :delivered)
+      text = "done #{ctx.brief}"
+      result = %{subtype: "success", is_error: false}
+
+      assert {:ok, {:queued, report}} =
+               Mailbox.report(m, "d1", "main", ctx.brief, {:reply, text, result})
+
+      go(ctx)
+      %{uuid: uuid} = Table.get(ctx.mtable, one)
+      {:ok, _} = replied(ctx, uuid)
+      assert [%{status: "carried", replaced_by: ^report, text: ^text}] = answers(ctx, uuid)
+    end
+
     test "does not go when the fold refuses it, and goes in later as a line", ctx do
       refuse = fn
         {:hook, _, _, _}, _ask -> {:refused, :late}

@@ -1338,6 +1338,183 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
   end
 
+  describe "a message a hook brings into a headless turn (F-950)" do
+    # `Owed.tla`'s JoinedToldOnce and WordIsNews: the turn is the delegate's own, and its reply is
+    # the message's. So it is no notice, and the word owed for the message is closed with none.
+    test "is answered once by a turn of the delegate's own", ctx do
+      {name, m, fifo} = own_turn(ctx)
+      %{id: two, uuid: uuid} = hook_in(ctx, "main", name, "And the docs?")
+      File.write!(fifo, "end\n")
+      assert %{kind: "reply", text: "the command ended", to_agent: "main"} = answer(ctx, uuid)
+      {:ok, _} = mailbox_until(ctx, two, &(&1.word_due == 0))
+      cue(ctx, current(ctx))
+      cue(ctx, restart(ctx))
+      assert [%{reply_to: ^uuid}] = holding(ctx, "the command ended")
+      assert %{word_due: 0} = Mailbox.Table.get(ctx.mtable, m)
+    end
+
+    # Somebody else's message in that turn: they get its reply, and the parent its word, whose
+    # work the turn ended. The turn is not told quietly as well.
+    test "of somebody else leaves the parent its one word", ctx do
+      ctx = with_operator(ctx)
+      {name, m, fifo} = own_turn(ctx)
+      %{uuid: uuid} = hook_in(ctx, "operator", name, "And now?")
+      File.write!(fifo, "end\n")
+      assert %{kind: "reply", to_agent: "operator"} = answer(ctx, uuid)
+      {:ok, _} = mailbox_until(ctx, m, &(&1.word_due == 0))
+      cue(ctx, current(ctx))
+      cue(ctx, restart(ctx))
+
+      assert [word] = Enum.filter(holding(ctx, "the command ended"), &(&1.to_agent == "main"))
+      assert %{kind: "notice", wake: 1} = word
+      assert word.text =~ "has ended the work your message #{m} asked for"
+    end
+
+    # The brief's turn: its result is the report and the reply. Both have one text, so when one
+    # agent sent the brief and the message, the row stored first goes and the other is `carried`
+    # by it. Here that is the reply. The report is taken all the same, the call that waits for it
+    # gets it, and the delegate ends.
+    test "in the brief's turn is answered first, and the report is taken by that row", ctx do
+      hold(ctx)
+      assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
+      stream_row(ctx, id, &is_map_key(&1.requests, "req-#{u}"))
+      %{uuid: uuid} = hook_in(ctx, "main", name, "And the docs?")
+      wait = caller(ctx, u, 10_000)
+      File.rm!(Path.join(ctx.dir, "hold"))
+      allow(ctx, id, u)
+
+      # `Mailbox` alone is cued, so the reply is stored and the report is not.
+      stream_row(ctx, id, & &1.idle)
+      cued(mailbox(ctx), %{topic: "stream:test", ids: []})
+      text = "done #{u}"
+      assert %{id: kept, text: ^text} = Enum.find(rows(ctx), &(&1.reply_to == uuid))
+      assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+
+      assert {:ok, %{status: "finished", taken_by: "result", text: ^text}} =
+               cue_until(ctx, id, &(&1.report == "taken"))
+
+      assert %{status: "carried", replaced_by: ^kept, text: ^text} = answer(ctx, u)
+      assert_receive {:took, {:ok, %{kind: "reply", text: ^text}}}, 10_000
+      assert {:ok, :delivered} = settle(wait, :written)
+      cue(ctx, current(ctx))
+      {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+      assert {:ok, :stopped} = Delegates.fix(current(ctx), "main", name, :end, state)
+      assert [_] = Enum.reject(holding(ctx, text), &(&1.status == "carried"))
+    end
+
+    test "in the brief's turn, of somebody else, gets the reply, and the parent the report",
+         ctx do
+      ctx = with_operator(ctx)
+      hold(ctx)
+      assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
+      stream_row(ctx, id, &is_map_key(&1.requests, "req-#{u}"))
+      %{uuid: uuid} = hook_in(ctx, "operator", name, "And the docs?")
+      File.rm!(Path.join(ctx.dir, "hold"))
+      allow(ctx, id, u)
+      assert {:ok, %{text: text}} = cue_until(ctx, id, &(&1.report == "taken"))
+      assert text == "done #{u}"
+      assert %{text: ^text, to_agent: "operator", replaced_by: nil} = answer(ctx, uuid)
+      assert %{text: ^text, to_agent: "main", replaced_by: nil} = answer(ctx, u)
+    end
+
+    # `Owed.tla`'s ReportToldOnce: the brief's turn ends with its command open, so its result
+    # answers the message and is progress. The report comes after it, and is no word as well.
+    test "in a brief's turn with work open is answered, and the report is told once", ctx do
+      File.write!(Path.join(ctx.dir, "bg_hold"), "")
+      fifo = Path.join(ctx.dir, "bg.fifo")
+      {_, 0} = System.cmd(program!(:mkfifo), [fifo])
+
+      assert {:ok, %{id: id, name: name, brief_uuid: u}} =
+               Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "bg go")
+
+      stream_row(ctx, id, &(&1.background.tasks != [] and not &1.idle))
+      %{id: m, uuid: uuid} = hook_in(ctx, "main", name, "And the docs?")
+      File.write!(fifo, "turn\n")
+      progress = "done #{u}"
+      assert %{text: ^progress} = answer(ctx, uuid)
+      assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+
+      for line <- ["end\n", "init\n", "end\n"], do: File.write!(fifo, line)
+      assert {:ok, %{taken_by: "result"}} = cue_until(ctx, id, &(&1.report == "taken"))
+      {:ok, _} = mailbox_until(ctx, m, &(&1.word_due == 0))
+      cue(ctx, restart(ctx))
+      assert [%{reply_to: ^u, kind: "reply"}] = holding(ctx, "the command ended")
+      assert [%{reply_to: ^uuid}] = holding(ctx, progress)
+    end
+
+    # `Owed.tla`'s Heard: the report never stands for the reply. The hook's answer is not known to
+    # be written, so the message has no reply as the report comes, and its word stays owed.
+    test "with no reply stored yet stays owed when the report comes", ctx do
+      File.write!(Path.join(ctx.dir, "bg_hold"), "")
+      fifo = Path.join(ctx.dir, "bg.fifo")
+      {_, 0} = System.cmd(program!(:mkfifo), [fifo])
+
+      assert {:ok, %{id: id, name: name, brief_uuid: u}} =
+               Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "bg go")
+
+      stream_row(ctx, id, &(&1.background.tasks != [] and not &1.idle))
+      %{id: m, uuid: uuid} = hook_take(ctx, "main", name, "And the docs?")
+      File.write!(fifo, "turn\n")
+      stream_row(ctx, id, & &1.idle)
+      for line <- ["end\n", "init\n", "end\n"], do: File.write!(fifo, line)
+      assert {:ok, %{taken_by: "result"}} = cue_until(ctx, id, &(&1.report == "taken"))
+      for _ <- 1..3, do: cue(ctx, current(ctx))
+      assert %{word_due: 1, status: "sending"} = Mailbox.Table.get(ctx.mtable, m)
+      assert Mailbox.Table.answer(ctx.mtable, uuid) == nil
+
+      assert {:ok, [^m]} = Mailbox.settle_tool_context(ctx.mailbox, [m], :delivered)
+      progress = "done #{u}"
+      assert %{kind: "reply", text: ^progress} = answer(ctx, uuid)
+      {:ok, _} = mailbox_until(ctx, m, &(&1.word_due == 0))
+      assert [%{reply_to: ^u}] = holding(ctx, "the command ended")
+    end
+
+    # A finished delegate whose command, begun for the parent's message `m`, has ended and begun a
+    # turn of its own, which runs until a line on the FIFO.
+    defp own_turn(ctx) do
+      fifo = Path.join(ctx.dir, "bg.fifo")
+      {_, 0} = System.cmd(program!(:mkfifo), [fifo])
+
+      assert {:ok, %{id: id, name: name}} =
+               Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "go")
+
+      assert {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
+      {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", name, "bg land it")
+      {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+      answer(ctx, mu)
+      for line <- ["end\n", "init\n"], do: File.write!(fifo, line)
+      stream_row(ctx, id, &(&1.tasks == %{} and &1.waking == nil and not &1.idle))
+      {name, m, fifo}
+    end
+
+    # As `Intake` does it at a tool call's end: the take, and once the answer is written, the settle.
+    defp hook_in(ctx, from, name, text) do
+      %{id: m} = hook_take(ctx, from, name, text)
+      assert {:ok, [^m]} = Mailbox.settle_tool_context(ctx.mailbox, [m], :delivered)
+      Mailbox.Table.get(ctx.mtable, m)
+    end
+
+    defp hook_take(ctx, from, name, text) do
+      {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, from, name, text, mode: :now)
+      until = System.os_time(:millisecond) + 5_000
+      sid = session_row(ctx, name).session_id
+      assert {:ok, %{ids: [^m]}} = Mailbox.tool_context(ctx.mailbox, name, sid, 10_000, until)
+      Mailbox.Table.get(ctx.mtable, m)
+    end
+
+    defp answer(ctx, uuid) do
+      {:ok, row} =
+        await(fn ->
+          cue(ctx, current(ctx))
+          with %{} = row <- Enum.find(rows(ctx), &(&1.reply_to == uuid)), do: {:ok, row}
+        end)
+
+      row
+    end
+
+    defp holding(ctx, text), do: Enum.filter(rows(ctx), &(&1.text =~ text))
+  end
+
   # A headless delegate whose brief's turn ended with its command open, and the command's FIFO.
   defp background(ctx) do
     fifo = Path.join(ctx.dir, "bg.fifo")

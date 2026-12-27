@@ -68,6 +68,44 @@ defmodule CodingAgentFramework.MailboxCopyTest do
     assert %{status: "carried", replaced_by: ^r1} = Table.get(ctx.mtable, r2)
   end
 
+  # F-950: a headless delegate's report names the messages its turn answered. Another turn's reply
+  # with the same text is not the report, whose parent would then never hear that it came.
+  test "a report that names its turn is carried by a reply of that turn alone", ctx do
+    m = ctx.mailbox
+    {:ok, {:queued, q}} = Mailbox.message(m, "main", "d1", "Green?")
+    :ok = Table.update(ctx.mtable, q, status: "delivered")
+    %{uuid: u} = Table.get(ctx.mtable, q)
+    {:ok, {:queued, r}} = Mailbox.answered(m, "d1", u, {:reply, "Done."})
+    again = Stream.uuid()
+
+    report = fn key, turn ->
+      {:ok, {:queued, id}} =
+        Mailbox.report(m, "d1", "main", key, {:reply, "Done.", %{turn: turn}})
+
+      Table.get(ctx.mtable, id)
+    end
+
+    assert %{status: "queued", replaced_by: nil} = report.(ctx.brief, [])
+    assert Table.carrier(ctx.mtable, "d1", "main", "Done.", 0, [u]) == r
+    assert Table.carrier(ctx.mtable, "d1", "main", "Done.", 0, [again]) == nil
+    assert Table.twin(ctx.mtable, [again, u], "main", " Done.") == r
+    assert Table.twin(ctx.mtable, [u], "other", "Done.") == nil
+    assert Table.twin(ctx.mtable, [u], "main", "Not done.") == nil
+  end
+
+  # F-950's finding, today's code: nothing takes a carried row up again when its carrier ends
+  # undelivered, so neither row reaches the parent.
+  test "F-950 today: a row whose carrier ends undelivered stays carried", ctx do
+    m = ctx.mailbox
+    {:ok, {:queued, said}} = Mailbox.message(m, "d1", "main", "Built.")
+    {:ok, {:queued, id}} = Mailbox.report(m, "d1", "main", ctx.brief, {:reply, "Built.", %{}})
+    :ok = Table.update(ctx.mtable, said, status: "undelivered")
+    Mailbox.cue(m, %{topic: "sessions:test", ids: []})
+    :sys.get_state(m)
+    assert %{status: "carried", replaced_by: ^said} = Table.get(ctx.mtable, id)
+    assert {:ok, %{id: ^said, status: "undelivered"}} = Mailbox.answer_to(m, ctx.brief)
+  end
+
   test "a reply naming a newer head supersedes the earlier ones not yet delivered", ctx do
     m = ctx.mailbox
 

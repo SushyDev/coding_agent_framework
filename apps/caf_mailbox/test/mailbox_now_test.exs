@@ -126,6 +126,36 @@ defmodule CodingAgentFramework.MailboxNowTest do
     assert %{status: "delivered", via: "tool_context"} = Table.get(ctx.mtable, one)
   end
 
+  # F-950: only a headless target's fold is told of a hook's message. An interactive one's reply is
+  # read from its transcript, by the mark, so `Stream` is not asked, neither at the take nor at a put back.
+  test "an interactive target's `now` row never asks Stream", ctx do
+    test = self()
+
+    seen = fn
+      s, {:in, {:"$gen_call", _from, request}}, _state -> send(test, {:asked, request}) && s
+      s, _event, _state -> s
+    end
+
+    :ok = :sys.install(ctx.stream, {seen, nil})
+    main = main(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Stop.", mode: :now)
+
+    take = fn ->
+      assert {:ok, %{ids: [^one]}} =
+               Mailbox.tool_context(ctx.mailbox, "main", main.sid, 10_000, later())
+    end
+
+    take.()
+    assert {:ok, [^one]} = Mailbox.settle_tool_context(ctx.mailbox, [one], :put_back)
+    take.()
+    assert {:ok, [^one]} = Mailbox.settle_tool_context(ctx.mailbox, [one], :delivered)
+    assert %{status: "delivered"} = Table.get(ctx.mtable, one)
+
+    {:ok, %{rows: _}} = Stream.rows(ctx.stream)
+    assert_received {:asked, _rows}
+    refute_received {:asked, request} when elem(request, 0) in [:hook, :unhook]
+  end
+
   # F-859: the framework's own word may be a `now` row; without the mode it waits for the turn's end.
   test "a `now` notify reaches a running turn at its next tool call, a plain one does not", ctx do
     main = main(ctx)

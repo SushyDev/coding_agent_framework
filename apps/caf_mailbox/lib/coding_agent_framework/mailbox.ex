@@ -633,6 +633,8 @@ defmodule CodingAgentFramework.Mailbox do
   `replaced_by` that row, and is never delivered. A reply naming a head supersedes each earlier
   one of `from`'s to `to`, not yet delivered, that names another head: that one is
   `superseded`, its `replaced_by` the new one, and is never delivered. Either answers as stored.
+  When the result has a `turn`, the uuids of the messages that its turn answered beside the brief
+  (F-950, a headless delegate's), a reply carries the report only when it answers one of them.
 
   Option `:drops` (F-644, `Progress.tla`): the keys of the chain's progress notices, which the
   report replaces. In the step that stores the report, each row from `framework` to `to` under
@@ -652,7 +654,7 @@ defmodule CodingAgentFramework.Mailbox do
       case answer do
         {:reply, text, result} ->
           %{from: from, kind: "reply", text: text, subtype: result[:subtype]}
-          |> Map.merge(%{is_error: result[:is_error], head: opts[:head]})
+          |> Map.merge(%{is_error: result[:is_error], head: opts[:head], turn: result[:turn]})
 
         {:notice, text} ->
           %{from: @framework, kind: "notice", text: text}
@@ -2196,7 +2198,11 @@ defmodule CodingAgentFramework.Mailbox do
   # supersedes the earlier ones not yet delivered. A row to the operator is kept as before.
   defp walk_put(s, %{kind: "reply"} = row, since) do
     operator = Grants.operator(s.grants)
-    carrier = row.to != operator && Table.carrier(s.db, row.from, row.to, row.text, since)
+
+    carrier =
+      row.to != operator &&
+        Table.carrier(s.db, row.from, row.to, row.text, since, row[:turn])
+
     row = if carrier, do: Map.merge(row, %{status: "carried", replaced_by: carrier}), else: row
     id = put(s, row)
 
@@ -3268,7 +3274,7 @@ defmodule CodingAgentFramework.Mailbox do
         ended = for({u, _} <- fold.messages, turn_ended?(Fold.outcome(fold, u)), do: u) do
       for m <- Table.unanswered(s.db, sid, ended),
           to = sender(s, m),
-          do: reply_row(s, m, to, Fold.outcome(fold, m.uuid))
+          do: reply_row(s, m, to, Fold.outcome(fold, m.uuid), hooked_with(fold, m.uuid))
 
       for m <- Table.unanswered_rides(s.db, sid, ended),
           to = sender(s, m),
@@ -3290,7 +3296,18 @@ defmodule CodingAgentFramework.Mailbox do
   defp turn_ended?({:result, _}), do: true
   defp turn_ended?(outcome), do: outcome == :exited
 
-  defp reply_row(s, m, to, outcome), do: stored_quietly(s, put(s, answer_row(m, to, outcome)))
+  # `Reply.tla`'s OneCopy (F-950): a message a hook brought in shares its turn's reply with the
+  # messages `mates`. When its sender has that reply already, as the report or for a message of
+  # its own, it is not sent again.
+  defp reply_row(s, m, to, outcome, mates \\ []) do
+    row = answer_row(m, to, outcome)
+    twin = row.kind == "reply" && Table.twin(s.db, mates, to, row.text)
+    row = if twin, do: Map.merge(row, %{status: "carried", replaced_by: twin}), else: row
+    stored_quietly(s, put(s, row))
+  end
+
+  defp hooked_with(fold, uuid),
+    do: if(fold.messages[uuid][:hook], do: Fold.same_turn(fold, uuid) || [], else: [])
 
   # The reply to `m` from its addressee, or the framework's notice when its process ended first.
   defp answer_row(m, to, {:result, r}) do

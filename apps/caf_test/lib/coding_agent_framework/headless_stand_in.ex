@@ -39,7 +39,8 @@ defmodule CodingAgentFramework.HeadlessStandIn do
     list empty), a second line writes the new `system`/`init` that begins a turn of its own (two
     events, so a test reads the moment between them, F-204), and a third ends that turn with a
     `result` (`the command ended`, uuid `r-bg-<uuid>`) that names no message. Each wait takes one
-    whole line, so one write never passes two;
+    whole line, so one write never passes two. While a file `<dir>/bg_hold` exists, the message's
+    own turn waits for a line before all of these, with its command open;
   - a message whose text is `bash <command>` is a `Bash` call of that command: refused, with
     the `permission_denied` line a rule's refusal writes headless (F-381) and `refused
     <command>` in `taken`, unless the session applies an allow rule `Bash(<command>)`, written
@@ -252,6 +253,7 @@ defmodule CodingAgentFramework.HeadlessStandIn do
               t='"task_id":"t-'"$u"'","run_id":"run-'"$u"'","task_type":"local_bash","description":"wait"'
               ev '{"type":"system","subtype":"task_started",'"$t"',"tool_use_id":"tu-'"$u"'","session_id":"'"$sid"'"}'
               ev '{"type":"system","subtype":"background_tasks_changed","tasks":[{'"$t"'}],"session_id":"'"$sid"'"}'
+              [ -e "DIR/bg_hold" ] && read -r _ < "DIR/bg.fifo"
               turn_end "$u"
               (
                 : > "DIR/pids/$BASHPID"

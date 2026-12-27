@@ -523,6 +523,34 @@ defmodule CodingAgentFramework.Stream.Fold do
   @spec chain(t | map, String.t()) :: map | nil
   def chain(fold, uuid), do: fold.messages[uuid][:chain]
 
+  @doc """
+  The other messages whose reply is that of message `uuid`'s own turn (F-950), as a hook brings one
+  into a turn that another began: by the turn's result, never by its text. The turn of a message
+  with a chain is the one that closed it. Nil when that turn is not known.
+
+      iex> alias CodingAgentFramework.Stream.Fold
+      iex> fold = Fold.mark(Fold.new(), {:message, "u1", "hi"}, "", 0)
+      iex> fold = Fold.take(fold, ~s({"type":"user","isReplay":true,"uuid":"u1"}\\n))
+      iex> {:ok, fold} = Fold.hook(fold, ["u2"], 1)
+      iex> Fold.same_turn(fold, "u1")
+      nil
+      iex> fold = Fold.event(fold, %{"type" => "result", "result" => "Done.",
+      ...>   "user_message_uuids" => ["u1"]})
+      iex> {Fold.same_turn(fold, "u1"), Fold.same_turn(fold, "u2")}
+      {["u2"], ["u1"]}
+  """
+  @spec same_turn(t | map, String.t()) :: [String.t()] | nil
+  def same_turn(fold, uuid) do
+    if turn = turn_of(fold.messages[uuid]),
+      do: for({u, m} <- fold.messages, u != uuid, turn_of(m) == turn, do: u)
+  end
+
+  # A result that names messages names them once, so they stand for its turn.
+  defp turn_of(%{chain: %{closed: closed}}), do: if(is_binary(closed), do: closed)
+  defp turn_of(%{result: %{uuid: uuid}}), do: uuid
+  defp turn_of(%{result: %{user_message_uuids: uuids}}), do: uuids
+  defp turn_of(_message), do: nil
+
   defp settle(fold, table, key, from, to) do
     case Map.fetch(Map.fetch!(fold, table), key) do
       {:ok, %{state: ^from} = row} ->

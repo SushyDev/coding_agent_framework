@@ -472,10 +472,12 @@ defmodule CodingAgentFramework.Mailbox.Table do
   @doc """
   The id of the first row from `from` to `to` stored at or after `since` (wall-clock ms) that
   holds `text`, whitespace aside, and that went or may still go: a message or a reply, `queued`,
-  `sending` or `delivered`. Nil for none (F-642).
+  `sending` or `delivered`. Nil for none (F-642). With `turn`, a list of messages' uuids, a reply
+  counts only when it answers one of them (F-950).
   """
-  @spec carrier(db, String.t(), String.t(), String.t(), integer) :: integer | nil
-  def carrier(db, from, to, text, since) do
+  @spec carrier(db, String.t(), String.t(), String.t(), integer, [String.t()] | nil) ::
+          integer | nil
+  def carrier(db, from, to, text, since, turn \\ nil) do
     where =
       "from_agent = ?1 AND to_agent = ?2 AND created_at >= ?3 AND " <>
         "IFNULL(kind, 'msg') IN ('msg', 'reply') AND " <>
@@ -484,7 +486,25 @@ defmodule CodingAgentFramework.Mailbox.Table do
     text = String.trim(text)
 
     Enum.find_value(select(db, where, [from, to, since]), fn m ->
-      if String.trim(m.text) == text, do: m.id
+      if String.trim(m.text) == text and of_turn?(m, turn), do: m.id
+    end)
+  end
+
+  defp of_turn?(%{kind: "reply", reply_to: uuid}, turn) when is_list(turn), do: uuid in turn
+  defp of_turn?(_m, _turn), do: true
+
+  @doc """
+  The id of a reply to one of the messages `uuids` that holds `text`, whitespace aside, and went to
+  `to` or may still go. Nil for none (F-950).
+  """
+  @spec twin(db, [String.t()], String.t(), String.t()) :: integer | nil
+  def twin(db, uuids, to, text) do
+    Enum.find_value(uuids, fn uuid ->
+      with %{kind: "reply", to_agent: ^to, status: status} = m <- answer(db, uuid),
+           true <- status in ["queued", "sending", "delivered"],
+           true <- String.trim(m.text) == String.trim(text),
+           do: m.id,
+           else: (_ -> nil)
     end)
   end
 

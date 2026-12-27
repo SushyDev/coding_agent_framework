@@ -3434,14 +3434,28 @@ defmodule CodingAgentFramework.Delegates do
          :ok <- start_checked(agent),
          {:ok, fold} <- followed(s, agent) do
       case Turn.next(row, fold) do
-        {:finished, r} -> finish(s, row, "finished", {:reply, headless_text(r), r}, "result")
-        {:open, chain} -> headless_open(s, row, agent, fold, chain)
-        {:cut, chain} -> open_work(s, row, headless_cut(row, chain), [])
-        {:logged_out, why} -> logged_out(s, row, agent, why, fold)
-        :exited -> exited(s, row, agent, fold)
+        {:finished, r} ->
+          r = Map.put(r, :turn, Stream.Fold.same_turn(fold, Turn.uuid(row)))
+          finish(s, row, "finished", {:reply, headless_text(r), r}, "result")
+
+        {:open, chain} ->
+          headless_open(s, row, agent, fold, chain)
+
+        {:cut, chain} ->
+          open_work(s, row, headless_cut(row, chain), [])
+
+        {:logged_out, why} ->
+          logged_out(s, row, agent, why, fold)
+
+        :exited ->
+          exited(s, row, agent, fold)
+
         # Its turn is at a usage limit: no report and no resume here; the healer goes on.
-        :limited -> s
-        :waiting -> s
+        :limited ->
+          s
+
+        :waiting ->
+          s
       end
     else
       :interactive -> interactive_row(s, row, agent)
@@ -3717,8 +3731,10 @@ defmodule CodingAgentFramework.Delegates do
     with true <- Agents.headless?(agent),
          {:ok, %{rows: rows}} <- s.rows,
          %{} = fold <- Enum.find(rows, &(&1.session == sid)) do
-      reported = report_turns(row, fold)
-      own = fold |> Map.get(:own, []) |> Enum.reject(&(&1.uuid in reported))
+      # F-950: a turn a hook brought a message into answers it, and Mailbox stores that reply.
+      told = report_turns(row, fold)
+      told = &(&1.uuid in told or answered(fold, &1) != [])
+      own = fold |> Map.get(:own, []) |> Enum.reject(told)
       last = own_last(own, fold)
       word = owed_word(s, row)
       s = tell_turns(s, row, agent, if(word && last, do: own -- [last], else: own))
@@ -3746,6 +3762,11 @@ defmodule CodingAgentFramework.Delegates do
     if last && Map.delete(last, :uuid) == result, do: last
   end
 
+  # The messages hooks brought into the turn of `result`, which no result names (F-950). A turn of
+  # its own is told apart from another with the same text by its uuid.
+  defp answered(fold, result),
+    do: for({uuid, %{hook: true, result: ^result}} <- fold.messages, do: uuid)
+
   # What `settle_word/5` asks of a headless delegate's last turn, or nil with none ended.
   defp headless_last(_s, _row, _agent, %{last_result: nil}, _own), do: nil
 
@@ -3757,12 +3778,13 @@ defmodule CodingAgentFramework.Delegates do
         _busy -> :busy
       end
 
-    marks = result.user_message_uuids
+    at = own_last(Map.get(fold, :own, []), fold) || result
+    marks = result.user_message_uuids ++ answered(fold, at)
 
     %{
       state: state,
       marks: marks,
-      report: row.brief_uuid in marks or row.resume_uuid in marks,
+      report: row.brief_uuid in marks or row.resume_uuid in marks or closes?(row, fold, at),
       began: result[:began],
       turn: {own && own.uuid, marks},
       own: own && "turn:#{s.host}:#{own.uuid}",
@@ -3770,6 +3792,16 @@ defmodule CodingAgentFramework.Delegates do
       act: fn s, act -> if still(s, agent, fold) == :ok, do: act.(s), else: owe(s) end
     }
   end
+
+  # Whether the turn of `result` closed the report's chain and so is the report (`Owed.tla`'s
+  # ReportToldOnce): a hook's message in the brief's turn is answered before that one (F-950).
+  # `settle_word/5` asks it only once that answer is stored, so the report never stands for it.
+  defp closes?(%{taken_by: "open_work"}, _fold, _result), do: false
+
+  defp closes?(row, fold, %{uuid: uuid}),
+    do: match?(%{closed: ^uuid}, Stream.Fold.chain(fold, Turn.uuid(row)))
+
+  defp closes?(_row, _fold, _result), do: false
 
   # The settle's one read of Stream's rows (F-301's new-3).
   defp settle_rows(s) do
@@ -5476,6 +5508,10 @@ defmodule CodingAgentFramework.Delegates do
       other -> other
     end
   end
+
+  # Its turn is not read again here, so a headless report is carried by no other message's reply.
+  defp answer(%{status: "finished", taken_by: "result"} = row),
+    do: {:reply, row.text, %{turn: []}}
 
   defp answer(%{status: "finished"} = row), do: {:reply, row.text, %{}}
   defp answer(row), do: {:notice, row.text}
