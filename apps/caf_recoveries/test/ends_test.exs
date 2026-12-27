@@ -13,6 +13,9 @@ defmodule CodingAgentFramework.RecoveriesEndsTest do
   alias CodingAgentFramework.Recoveries.Ends
   alias CodingAgentFramework.Sessions.{Orders, Table}
 
+  # A failed test prints its own log: another test's `capture_log` silences the whole VM's.
+  @moduletag :capture_log
+
   setup {SessionsSetup, :sessions}
 
   setup ctx do
@@ -283,9 +286,47 @@ defmodule CodingAgentFramework.RecoveriesEndsTest do
   # An end that `Sessions` answers nothing for, and the outcome told of it.
   defp lost_end(ctx, n) do
     order(ctx, n, "end", %{"how" => "now"})
-    assert_receive {:"$gen_call", from, _stop}, scaled(10_000)
-    GenServer.reply(from, {:unknown, :timeout})
+
+    receive do
+      {:"$gen_call", from, _stop} -> GenServer.reply(from, {:unknown, :timeout})
+    after
+      scaled(10_000) ->
+        flunk(
+          "no stop was asked for end #{n}: #{inspect(stuck(ctx), pretty: true, limit: :infinity)}"
+        )
+    end
+
     facts_until(ctx, &Enum.any?(&1, fn f -> f.about == n and f.kind == "unknown" end))
+  end
+
+  # What says why the node made no call: its own state, or that it is another process by now.
+  defp stuck(ctx) do
+    node = Process.get(:node)
+    held = for {Sessions.Node, pid, _, _} <- Supervisor.which_children(supervisor()), do: pid
+
+    state =
+      try do
+        node |> state_of() |> Map.take([:jobs, :answers, :timer, :due, :ran, :heads])
+      catch
+        :exit, why -> {:exit, why}
+      end
+
+    %{
+      node: {node, Process.alive?(node), Process.info(node, [:current_stacktrace, :messages])},
+      supervisor_holds: held,
+      state: state,
+      orders: Link.Node.orders(ctx.link, 0),
+      acts: Store.query(ctx.db, "SELECT n, state, boot, deadline FROM node_acts ORDER BY n", []),
+      told: Store.query(ctx.db, "SELECT agent, body FROM agents_told", []),
+      facts: facts(ctx),
+      row: row(ctx),
+      mailbox: Process.info(self(), :messages)
+    }
+  end
+
+  defp supervisor do
+    {:ok, supervisor} = ExUnit.fetch_test_supervisor()
+    supervisor
   end
 
   defp order(ctx, n, kind, body) do
