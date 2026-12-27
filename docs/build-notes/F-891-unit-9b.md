@@ -73,7 +73,15 @@ unread. That build refuses a `decide` as an unknown kind, and the prompt reads `
   9. a settled answer's row is never dropped;
   10. the cut falls inside a character;
   11. a step that failed is not tried again;
-  12. `Sessions.Node` takes `decide` too.
+  12. `Sessions.Node` takes `decide` too;
+  13. a request is named by Claude Code's id alone;
+  14. the open row of a given-up agent is not closed.
+- After the name of a request got its session, and with the closing of those rows, `prompts_node_test`, `prompts_hosts_test`
+  and `node_test` passed: 63 tests. Breaks 13 and 14 came after that, in one run: 5 of 16 tests failed.
+- **Unit 9a's gates**, on `8b235c556`: gates 1 to 3 passed each time, and the full suite was red twice, each time on tests that
+  unit 9a does not touch. The first run failed 1 of 6123 tests, `RunningHoldsRoom` in `jobs_test.exs`: the test killed a job's
+  wrapper before its command ignored the hang-up (F-989). The second failed 2 of 6155, in `mcp_node_calls_test.exs`
+  and `heavy_turn_test.exs`: both raced with a loaded host (F-991).
 
 Not run: `mix test.real`. No agent of the real Claude Code asked on a node.
 
