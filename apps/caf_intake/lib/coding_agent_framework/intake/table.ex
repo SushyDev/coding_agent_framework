@@ -232,6 +232,15 @@ defmodule CodingAgentFramework.Intake.Table do
 
   defp shown_row(_name, row), do: Map.new(Enum.zip(@columns, row))
 
+  # A fix asks this for each agent many times a minute, and a session has thousands of rows with
+  # their bodies (F-963). So one seek finds the newest id, and the held rows are read by their own
+  # index, named here: few rows are held, while the planner would read each request the session made.
+  @session "SELECT 0 AS held, coalesce(max(id), 0) AS id FROM intake_events " <>
+             "WHERE host = ?1 AND account = ?2 AND session_id = ?3 UNION ALL " <>
+             "SELECT 1, id FROM intake_events INDEXED BY intake_events_hold " <>
+             "WHERE host = ?1 AND hold = 'held' AND event = 'PermissionRequest' " <>
+             "AND account = ?2 AND session_id = ?3 ORDER BY held, id"
+
   @doc "The statements `shown/3` runs, by name: what a test reads the plans of."
   @spec shown_statements() :: keyword(String.t())
   def shown_statements, do: @shown
@@ -628,12 +637,15 @@ defmodule CodingAgentFramework.Intake.Table do
           :unread | {:ok, %{last: non_neg_integer, held: [integer]}}
   def session(db, host, account, session_id) do
     with {:ok, _} <- last_read(db, host, account) do
-      where = "host = ?1 AND account = ?2 AND session_id = ?3 ORDER BY id"
-      own = Store.select(db, "intake_events", @columns, where, [host, account, session_id])
-      held = for %{event: "PermissionRequest", hold: "held", id: id} <- own, do: id
-      {:ok, %{last: own |> Enum.map(& &1.id) |> Enum.max(fn -> 0 end), held: held}}
+      # The first row is the newest id, which sorts before the held ones.
+      [[0, last] | held] = Store.query(db, @session, [host, account, session_id])
+      {:ok, %{last: last, held: for([1, id] <- held, do: id)}}
     end
   end
+
+  @doc false
+  @spec session_statement() :: String.t()
+  def session_statement, do: @session
 
   @doc """
   What moves `session/4`'s answer, for many sessions in two reads by the indexes (F-877): for
