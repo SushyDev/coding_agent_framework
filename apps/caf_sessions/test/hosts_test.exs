@@ -122,6 +122,23 @@ defmodule CodingAgentFramework.SessionsHostsTest do
       assert Hosts.turns(db, "other", "a", 0, 10) == []
     end
 
+    test "keeps what was open, why it stopped, and the reply from outside", %{db: db} do
+      ordered(db, order("start", 1))
+      body = %{"id" => "b", "turn" => 1, "messages" => ["b"], "report" => "It runs."}
+      told(db, "turn", Map.put(body, "open", ["mix test"]))
+
+      told(
+        db,
+        "turn",
+        Map.merge(body, %{"id" => "c", "stopped" => "limit", "outside" => "Hello."})
+      )
+
+      assert [
+               %{open: ["mix test"], stopped: nil, outside: nil},
+               %{open: [], stopped: "limit", outside: "Hello."}
+             ] = Hosts.turns(db, "mac", "a", 0, 10)
+    end
+
     test "of an older fence is kept, and is not the agent's", %{db: db} do
       ordered(db, order("start", 1))
       turn(db, 1)

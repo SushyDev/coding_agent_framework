@@ -59,6 +59,78 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     assert facts(ctx) == facts
   end
 
+  # HostChain.tla, rules 1 to 3.
+  describe "a turn that left a command open" do
+    setup ctx do
+      fifo = Path.join(ctx.dir, "bg.fifo")
+      {_, 0} = System.cmd(program!(:mkfifo), [fifo])
+      uuid = Stream.uuid()
+      %{fifo: fifo, uuid: uuid, brief: put_in(start(uuid)["first"]["text"], "bg run the tests")}
+    end
+
+    test "is told once the command is over, also by a node that started again", ctx do
+      node = start_node(ctx)
+      order(ctx, 1, "start", ctx.brief)
+      held_until(ctx, node, ctx.uuid)
+      assert told_turns(ctx) == []
+
+      :ok = stop_supervised(Sessions.Node)
+      node = start_node(ctx)
+      settled(node)
+      assert told_turns(ctx) == []
+
+      for line <- ["end\n", "init\n", "end\n"], do: File.write!(ctx.fifo, line)
+      facts_until(ctx, node, &told?(&1, "turn", 2))
+      brief = Enum.find(told_turns(ctx), &(&1["messages"] == [ctx.uuid]))
+      assert brief["report"] == "the command ended"
+      refute is_map_key(brief, "open")
+      settled(node)
+      assert length(told_turns(ctx)) == 2
+    end
+
+    test "is told with the command's name once the bound is over", ctx do
+      # `Sessions` reads the real clock for the start's deadline.
+      at = System.os_time(:millisecond)
+      clock = start_supervised!({Agent, fn -> at end}, id: :held_clock)
+      opts = [clock: fn -> Agent.get(clock, & &1) end, open_bound: 3_600_000]
+      node = start_node(ctx, opts)
+      order(ctx, 1, "start", ctx.brief)
+      held_until(ctx, node, ctx.uuid)
+
+      Agent.update(clock, fn _ -> at + 3_599_999 end)
+      settled(node)
+      assert told_turns(ctx) == []
+
+      Agent.update(clock, fn _ -> at + 3_600_000 end)
+      settled(node)
+      assert [%{"report" => report, "open" => [_]}] = told_turns(ctx)
+      assert report == "done #{ctx.uuid}"
+    end
+
+    # The timer itself, with no cue and no look.
+    @subject_bound 50
+    test "is told when the bound's own timer fires", ctx do
+      node = start_node(ctx, open_bound: @subject_bound, again_after: 60_000)
+      order(ctx, 1, "start", ctx.brief)
+      facts_until(ctx, node, &told?(&1, "turn", 1))
+      assert [%{"open" => [_]}] = told_turns(ctx)
+    end
+
+    test "of a message is held only when its order says so", ctx do
+      node = start_node(ctx)
+      order(ctx, 1, "start", start(Stream.uuid()))
+      facts_until(ctx, node, &told?(&1, "turn", 1))
+      order(ctx, 2, "message", %{"uuid" => ctx.uuid, "text" => "bg go", "chain" => true})
+      held_until(ctx, node, ctx.uuid)
+      assert length(told_turns(ctx)) == 1
+      order(ctx, 3, "end", %{"how" => "now"})
+      facts = facts_until(ctx, node, &told?(&1, "gone", 1))
+      assert %{"messages" => [uuid], "open" => [_]} = List.last(told_turns(ctx))
+      assert uuid == ctx.uuid
+      assert List.last(facts).kind == "gone"
+    end
+  end
+
   test "a run is told gone before the next one starts", ctx do
     node = start_node(ctx)
     order(ctx, 1, "start", start(Stream.uuid()))
@@ -1237,6 +1309,15 @@ defmodule CodingAgentFramework.SessionsNodeTest do
       cues_until(ctx, node, ok?, deadline)
     end
   end
+
+  # The node has read that the turn of `uuid` ended, and holds it.
+  defp held_until(ctx, node, uuid) do
+    cues_until(ctx, node, fn ->
+      Enum.any?(state_of(node).held, fn {_agent, held} -> is_map_key(held, uuid) end)
+    end)
+  end
+
+  defp told_turns(ctx), do: for(%{kind: "turn", body: body} <- facts(ctx), do: body)
 
   # It read once with nothing left to do: a look asked for before this was made.
   defp settled(node) do
