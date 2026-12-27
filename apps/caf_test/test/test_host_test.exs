@@ -111,6 +111,15 @@ defmodule CodingAgentFramework.TestHostTest do
     assert is_integer(timeout) and timeout >= 60_000
   end
 
+  # F-980: a stand-in that ends while its test still waits reads as an agent that ended.
+  test "a stand-in's idle time outlasts the per-test timeout at every load" do
+    for scale <- 1..20, do: assert(stand_in_idle(scale) * 1_000 > test_timeout(scale))
+
+    # What the stand-ins of this suite are written with is the factor's it read.
+    assert stand_in_idle() * 1_000 > ExUnit.configuration()[:timeout]
+    assert echo_tail!(test_dir()) =~ "read -r -t #{stand_in_idle()} l"
+  end
+
   # F-457: a host without `/proc` (BSD `ps`) skips the tests tagged `:linux_proc`; Linux runs them.
   test "the :linux_proc tag is excluded only where the stat file is absent" do
     stat = Path.join(test_dir(), "stat")
