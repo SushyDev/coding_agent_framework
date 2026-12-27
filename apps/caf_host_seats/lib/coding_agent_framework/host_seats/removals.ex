@@ -7,7 +7,8 @@ defmodule CodingAgentFramework.HostSeats.Removals do
   - `remove/3`: it is done, if that is still what they read;
   - `list/1` and `close/2`: the hosts that were removed, each with the agents that may still run there, until a
     person closes that list;
-  - `give_up/2`: a start whose last commit is on the removed host alone lets its branch go.
+  - `give_up/2`: a start whose last commit is on the removed host alone lets its branch go;
+  - `take_back/2`: the host is back.
 
   A removal changes the instance's records and nothing else. The host may only be off: it goes on with each
   order that it has stored, and nobody here can say which those are. So an open order is `unknown`, an agent that
@@ -17,6 +18,12 @@ defmodule CodingAgentFramework.HostSeats.Removals do
   The starts it closes read `over` with the reason `removed`. Each keeps its branch while it may have a commit that
   is not here: `HostSeats.unsure/1` names it when its end was never told, else `HostSeats.stuck/1`. A noted agent
   holds no name, no seat and no branch.
+
+  **A host that is taken back** gets one new end for each noted agent (`model/tla/LinkReturn.tla`). Only the answer
+  to that end clears the agent: what the host tells of the time before proves nothing. Until each of them is
+  cleared the host takes no start. If the host had lost its store, only a person's word clears one
+  (`HostSeats.word/2`). No run from before the removal is opened again. Its last commit is fetched as ever, and the
+  list says of each agent whether it is over and what it told.
   """
 
   alias CodingAgentFramework.{HostSeats, Link, Store}
@@ -24,7 +31,7 @@ defmodule CodingAgentFramework.HostSeats.Removals do
 
   @schema """
   CREATE TABLE IF NOT EXISTS host_removals (host TEXT PRIMARY KEY, who TEXT NOT NULL,
-    at INTEGER NOT NULL, closes TEXT NOT NULL, closed INTEGER);
+    at INTEGER NOT NULL, closes TEXT NOT NULL, closed INTEGER, returned INTEGER);
   """
 
   @typedoc """
@@ -75,7 +82,8 @@ defmodule CodingAgentFramework.HostSeats.Removals do
 
       if Map.new(closes, fn {kind, items} -> {kind, length(items)} end) == counts do
         row = [host: host, who: who, at: System.os_time(:millisecond), closes: Store.text(closes)]
-        Store.insert(db, "host_removals", row)
+        # The row of an earlier removal goes. The agents that it noted stay so.
+        Store.upsert(db, "host_removals", row)
         {:ok, closes, HostSeats.removed(db, host, orders)}
       else
         {:refused, {:changed, closes}}
@@ -93,10 +101,37 @@ defmodule CodingAgentFramework.HostSeats.Removals do
     }
   end
 
-  @doc "When `host` was removed, or nil."
+  @instead %{kind: "end", body: %{"how" => "now"}}
+
+  @doc """
+  A person takes `host` back. The answer names the agents that get a new end, and those that wait for a person's
+  word since the host had lost its store. Refused `:not_removed`. The list of the host is open again, also
+  when it was closed.
+
+  All of it is one commit on the host's `link`, which takes a carrier again (`Link.take_back/3`). An order that the
+  host never confirmed is an end from then on, and what it said before is gone: a message among them does not
+  go out, and its sender was told so at the removal. After an `unknown`, `at/2` says whether it was done.
+
+      {:ok, %{ends: ["a"], word: []}} = Removals.take_back(link, "box")
+  """
+  @spec take_back(GenServer.server(), String.t()) ::
+          {:ok, %{ends: [String.t()], word: [String.t()]}} | {:refused, term} | {:unknown, term}
+  def take_back(link, host) do
+    Link.take_back(link, @instead, fn db, first ->
+      sql = "UPDATE host_removals SET returned = ?2, closed = NULL WHERE host = ?1"
+      Store.query(db, sql, [host, System.os_time(:millisecond)])
+      {ends, cues} = HostSeats.take_back(db, host, first)
+      word = for %{lost: true, cleared: nil, agent: agent} <- HostSeats.noted(db, host), do: agent
+      {:ok, ends, %{ends: Enum.map(ends, & &1.agent), word: word}, cues}
+    end)
+  end
+
+  @doc "When `host` was removed, or nil, also when it was taken back."
   @spec at(Store.db(), String.t()) :: integer | nil
   def at(db, host) do
-    case Store.query(db, "SELECT at FROM host_removals WHERE host = ?1", [host]) do
+    sql = "SELECT at FROM host_removals WHERE host = ?1 AND returned IS NULL"
+
+    case Store.query(db, sql, [host]) do
       [[at]] -> at
       [] -> nil
     end
@@ -104,22 +139,43 @@ defmodule CodingAgentFramework.HostSeats.Removals do
 
   @doc """
   The removed hosts whose list no person has closed, the oldest first. `noted` has the agents that may still run
-  there, each with its start. One that is `lost` was so before: its host had lost its store.
+  there, each with its start. One that is `lost` waits for a person's word: its host had lost its store.
+
+  A host that was taken back has `returned`. Then `cleared` says when an agent was over there. `tried` is why its new
+  end did not prove it, `told` the last commit it told, and `fetched` the newest one that is here.
   """
   @spec list(Store.db()) :: [
           %{
             host: String.t(),
             who: String.t(),
             at: integer,
-            noted: [%{id: pos_integer, agent: String.t(), lost: boolean}]
+            returned: integer | nil,
+            noted: [
+              %{
+                id: pos_integer,
+                agent: String.t(),
+                lost: boolean,
+                tried: String.t() | nil,
+                cleared: integer | nil,
+                told: String.t() | nil,
+                fetched: String.t() | nil
+              }
+            ]
           }
         ]
   def list(db) do
-    sql = "SELECT host, who, at FROM host_removals WHERE closed IS NULL ORDER BY at, host"
+    sql =
+      "SELECT host, who, at, returned FROM host_removals WHERE closed IS NULL ORDER BY at, host"
 
-    for [host, who, at] <- Store.query(db, sql, []) do
-      noted = for row <- HostSeats.noted(db, host), do: Map.take(row, [:id, :agent, :lost])
-      %{host: host, who: who, at: at, noted: noted}
+    for [host, who, at, returned] <- Store.query(db, sql, []) do
+      noted =
+        for row <- HostSeats.noted(db, host) do
+          start = Starts.get(db, row.id)
+          row = Map.take(row, [:id, :agent, :lost, :tried, :cleared])
+          Map.merge(row, %{told: start.ended, fetched: start.got})
+        end
+
+      %{host: host, who: who, at: at, returned: returned, noted: noted}
     end
   end
 

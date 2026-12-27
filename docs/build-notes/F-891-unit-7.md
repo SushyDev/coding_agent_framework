@@ -13,7 +13,7 @@ is accepted.
 | 7d | The instance's record of a start: its reason to wait, seat, fence, order, resume and give-up. The answer to "where is this agent" | `HostSeat.tla` |
 | 7e | The process that moves those rows: push, worktree, order, fetch, one resume, release, removal | both |
 | 7g | Between 7e and 7f: the node runs the project's `setup:` in a new worktree (below) | decided there |
-| 7h | Between 7e and 7f: a person removes a host that never comes back. Until then its rows keep their seats until a word on each. The removal is built; the return is not | `HostSeat.tla`, rule 9 |
+| 7h | Between 7e and 7f: a person removes a host that never comes back. Until then its rows keep their seats until a word on each. If the host comes back, a person takes it back | `HostSeat.tla`, rule 9; `LinkReturn.tla` |
 | 7f | `start_delegate` with `host:`, its end, and its report to the parent | – |
 
 Since 7c, the node ends by itself the process that an `unknown` end left (`F-891-unit-7c.md`).
@@ -587,7 +587,7 @@ failed after it would write over it. A person gives the start up, and the answer
 fetched one. `Drops` in `HostGit.tla` lets a person do so on any host. The code is stricter: elsewhere it is refused
 `:told`, because the commit can still be fetched. `AllDone` assumes that a person does give up such a start.
 
-**Not in it.** The host does not come back yet: that is the third part. The page for all this is a unit of its own.
+**Not in it.** The host comes back in the third part. The page for all this is a unit of its own.
 Asking the host again, choosing a commit and a word are refused `{:removed, host}`. Each needs a fetch.
 
 `bin/check-model HostSeat` is 37 of 37, `HostGit` 34 of 34. The new configurations:
@@ -647,7 +647,84 @@ The old `HostGit_Again` is `slow/HostGit_AgainLarge` now. It was not run again u
 | `home/2` names the removed host; the rows end | the tests of `mailbox_removed_test.exs` |
 | a marked row, and what rides it, go back when the link refuses | a marked message that the link of a removed host refuses |
 
+## 7h, third part. The host comes back
+
+`Removals.take_back/2` is a person's act too. A host that is heard again is never taken back by itself.
+
+**The numbers are a spec of their own,** `LinkReturn.tla`. In `HostSeat.tla` a removal knows what the host stored. The
+instance knows only what was confirmed. The node takes the next number alone, and drops one that it has. So:
+
+1. each order that was never confirmed keeps its number and is an end `now`, for the agent and fence it had;
+2. behind those goes one new end for each noted agent. Its number is above every one ever written, so the host
+   can't have it;
+3. only the answer to that number clears the agent. The answer to a number that was replaced may be about the
+   order that stood there before. The link takes it, and tells nobody;
+4. a second removal and return do the same again, and the end of the first return clears nothing.
+
+The model replaces orders only when its one agent is noted. The code does it for every unconfirmed order of the
+host, whatever its kind and agent. Else a number would be missing, or a message would go out late.
+
+**The first text of a replaced order is gone.** Its `kind` and `body` are written over. That it was replaced stays in
+sight: its outcome is `unknown`, its detail `removed`, and `link_replaced` has the range of numbers with the time.
+
+**The new end** goes out under the fence as the removal moved it. The node judges an end by the agent's name.
+`done` clears, and so does `refused` with `no_session`, since nothing of it runs there. After an `unknown` the node goes on
+ending the process, so a later `gone` clears. After `left`, an answer that was passed over, or a refusal with any other reason,
+nothing more comes. It shows with that reason, and a person's word clears. A node refuses so when the name is no
+delegate's there, or when it can't read the order.
+
+**No `unknown` of an end is left alone by the node** (read, not tested as a whole). It is stored for the run that
+the row names, in the commit of the outcome, and `Recoveries.Ends` reads that until the row says that no process runs.
+A loss of power settles the row, and `gone` is told. An earlier `left` does not count, since each end has tries of its
+own. A node passes over no order. A row with no start order would be left alone, and a node writes none.
+
+**An agent whose host had lost its store** gets no end, at the return or later. An empty store answers `no_session`
+whatever runs there. Only a person's word clears it. The same holds when the new store shows itself after the return.
+
+**Until each noted agent is cleared, the host takes no start:** `{:refused, {:returning, host, agents}}`. Elsewhere the
+name is free, as before.
+
+**The work left there** comes in by the steps that were there before. The fetch is due again, and the head of the
+last run is taken though the start is over. No worktree is removed while the agent may still run in it. The list of
+the host is open again, also when it was closed. It tells the person of each agent: cleared or not, the commit told,
+and the commit fetched.
+
+**The carrier dials again at once.** The link says `:returned`, and the host's tree hands it on. If the return comes
+before the carrier heard of the removal, it is kept until then. After a restart between the commit and the first
+dial, the carrier starts as ever, and the link no longer refuses it.
+
+**Each guard was taken out, and a test failed:**
+
+| Taken out | What failed |
+|---|---|
+| an unconfirmed order becomes an end | an order that was never confirmed goes out as an end; two more |
+| nobody hears of the word on a replaced number | the word on a number that was replaced; a second removal and return |
+| the link opens again, also after a restart | an order that was never confirmed; a second removal and return |
+| the link says `returned`, and the host's tree hands it on | a host that a person takes back is dialed at once |
+| a return that comes before the end of the last dial is kept | a host that is back before the carrier heard of its removal |
+| the count of the time without a word starts again | a host that is taken back is unheard after the same time |
+| `ask/3` refuses until each agent is cleared | only the answer to the new end clears; two more |
+| a host that is back is no removed one, in both reads | five tests for one read, eight for the other |
+| only the newest number clears | only the answer to the new end clears; a second removal and return |
+| a `gone` from before clears nothing | only the answer to the new end clears |
+| a lost agent gets no end | an agent that was lost gets no end at the return |
+| a new store after the return makes it lost | a host that is back with a new store |
+| no worktree is removed under a noted agent | the work of an agent comes in after the return |
+| with no run there, its end is asked for | a host that knows no run of it |
+| a refusal keeps its reason | a new end that the host refuses |
+| a setup that is gone has no head | one whose setup alone ran |
+| an answer that was passed over is a doubt | an answer that was passed over proves nothing |
+| a noted agent shows for `left`, `passed` and a lost store, and for nothing else | one that the host could not end; after an unknown end |
+| a word is refused while the answer can come | only the answer to the new end clears; after an unknown end |
+| the word asks for the end too | one that the host could not end |
+| the closed list opens again | the work of an agent comes in after the return |
+| a second removal of one host is taken | a second removal and return |
+| the cue for the host's agents | after an unknown end |
+
 ## What was checked
+
+`bin/check-model LinkReturn`: 5 of 5. `LinkReturn_Twice` has 138,896 states and takes 2 seconds. Of its breaks,
+`SentLater`, `Gap`, `Reused` and `ReplacedClears` each fail.
 
 `bin/check-model HostSeat` (16 of 16) and `bin/check-model HostGit` (17 of 17). Each break fails on what it
 should. On 4 workers of a loaded machine of 24 cores:
@@ -772,3 +849,9 @@ adds the start to a boot time that a clock step moves. So after a step the time 
 replaced, which counts as gone. A start could then be refused, or an agent begin, beside a setup that still runs. Why:
 the row stores the printed time. What I did: nothing; it was found by reading, and not seen. What the design should
 change: store the start in ticks since the boot on Linux, with the boot's id beside it, which the row has already.
+
+### new-9. A removed host with `pool: true` is still read for the job pool
+
+What happens: `Hosts.Beat` goes by the config, so it goes on reading a host that a person removed. Why: it serves the
+job pool, and the removal is about the agents and the link. What I did: left it. What the design should change: the
+page for removals tells the person to take the host out of the config too. That is for the panel's unit.

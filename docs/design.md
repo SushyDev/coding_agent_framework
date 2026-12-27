@@ -6184,6 +6184,11 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   and its sender is told that it was not sent. Open orders are unknown, starts are over, and an
   agent that had a seat is noted, since it may still run there. It holds no name and no branch. A
   start keeps its branch while its last commit is on that host alone, until a person gives it up.
+- **A person takes a removed host back** (F-891, `LinkReturn.tla`, `Removals.take_back/2`). Each order that it
+  never confirmed is an end from then on, under its own number, so no start and no message goes out late.
+  Behind those goes one new end for each noted agent, and only the answer to that one clears it. An agent
+  whose host had lost its store gets none, and waits for a person's word. The host takes no start until
+  each is cleared. Work left there is fetched, and the list tells the person of each end.
 - **A build that has told a new kind of fact is not gone back from** (F-891). A fact stays on its
   node until the instance took it. An older build refuses a kind that it does not know, and the link is
   stuck until a person passes over the fact. So no build from before the newest kind of fact in use may

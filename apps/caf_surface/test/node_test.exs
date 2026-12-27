@@ -901,6 +901,8 @@ defmodule CodingAgentFramework.NodeTest do
           {:heard, {:unheard, 5}},
           {:heard, {:heard, 5}},
           {:link, {:state, :up}},
+          {:link, :removed},
+          {:link, :returned},
           {:link, {:state, {:stuck, 3, :bad_login}}},
           {:carrier, {:cut, 1, {:no_node, ""}, 500}}
         ],
