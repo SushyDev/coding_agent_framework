@@ -818,6 +818,62 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     end
   end
 
+  # What a start and a pass cost with many rows that are settled (F-972).
+  @measured 10_000
+  for {status, word} <- [{"undelivered", "refused"}, {"unknown", "unknown"}] do
+    @tag :measure
+    @tag timeout: 1_800_000
+    test("a start and a pass with many #{status} rows", ctx,
+      do: measured(ctx, unquote(status), unquote(word))
+    )
+  end
+
+  defp measured(ctx, status, word) do
+    # A start or a pass, to the end of the first whole pass after it.
+    timed = fn work -> elem(:timer.tc(work, :millisecond), 0) end
+
+    starts = fn ->
+      for _ <- 1..5 do
+        stop_supervised!(:mailbox)
+        timed.(fn -> passed(%{ctx | mailbox: start(ctx)}) end)
+      end
+    end
+
+    none = starts.()
+    stop_supervised!(:mailbox)
+
+    for n <- 1..@measured do
+      row = %{from: "main", to: "d1", text: "m#{n}", uuid: "m#{n}", kind: "msg"}
+      id = Table.store(ctx.table, Map.put(row, :status, status))
+      Table.update(ctx.table, id, via: "host", host: "box", fence: 1, hand: 1)
+      said = [message: "m#{n}", host: "box", agent: "d1", word: word, at: 1, hand: 1, n: n]
+      Store.insert(ctx.hosts, "host_messages", said)
+    end
+
+    assert length(Table.host_rows(ctx.table)) == @measured
+    start(ctx)
+    many = starts.()
+    stop_supervised!(:mailbox)
+    ctx = %{ctx | mailbox: start(ctx)}
+    passed(ctx)
+    now = for _ <- 1..5, do: timed.(fn -> passed(ctx) end)
+
+    # As before F-972: each pass looks at every row.
+    before =
+      for _ <- 1..5 do
+        :sys.replace_state(ctx.mailbox, &%{&1 | host_word: nil}, scaled(60_000))
+        timed.(fn -> passed(ctx) end)
+      end
+
+    %{load: load, cores: cores} = CodingAgentFramework.TestHost.read_load!()
+    times = [start_with_none: none, start: many, pass: now, pass_that_reads_all: before]
+
+    IO.puts(
+      "F-972 measure at load #{load} on #{cores} cores, ms with #{@measured} #{status} rows: " <>
+        inspect(times, charlists: :as_lists)
+    )
+  end
+
   # What a build does that has no `host` transport, after a step back: `settle/2`'s last clause.
   test "a build that does not know `host` leaves the row as it is", ctx do
     m = send_to(ctx, "one")
