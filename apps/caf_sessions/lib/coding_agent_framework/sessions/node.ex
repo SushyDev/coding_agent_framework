@@ -96,7 +96,8 @@ defmodule CodingAgentFramework.Sessions.Node do
   - `db:`, the node's store file, and `host:`, the host its rows name;
   - `store:`, the id of that store, and `commit:`, the node's build;
   - `orders:`, a function that answers `{:ok, orders}`, every order not gone yet, oldest first. An
-    `answer` to an agent's tool call has another owner, and never waits in the agent's line;
+    `answer` to an agent's tool call and a `decide` of its request have other owners, and never wait in the
+    agent's line;
   - `behind:`, a function of the store and an order that answers the orders of the same agent stored
     behind it. It is called within `write:`, so it reads the store it is given and calls nobody;
   - `write:`, a function of a function of the store that answers facts, which runs it in one
@@ -462,7 +463,7 @@ defmodule CodingAgentFramework.Sessions.Node do
 
   defp replied(s, agent, n, job, reply), do: put_in(s.answers[agent], {n, job, reply})
 
-  defp mine(orders), do: Enum.reject(orders, &(&1.kind == "answer"))
+  defp mine(orders), do: Enum.reject(orders, &(&1.kind in ["answer", "decide"]))
 
   defp look_all(s) do
     case s.orders.() do

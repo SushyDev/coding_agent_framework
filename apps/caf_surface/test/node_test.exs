@@ -858,8 +858,8 @@ defmodule CodingAgentFramework.NodeTest do
 
   # Both homes are here, and only the ssh between them is a stand-in: it runs the real netcat on
   # the socket that the node opened.
-  defp linked(ctx) do
-    node = node_config(ctx.dir, "mac")
+  defp linked(ctx, node \\ nil) do
+    node = node || node_config(ctx.dir, "mac")
     tree = start(node)
     socket = Link.Listener.path(node.home)
     # The command that ssh was given names the same socket.
@@ -1241,7 +1241,7 @@ defmodule CodingAgentFramework.NodeTest do
     assert states.() == ~w(closed answered unknown unknown)
   end
 
-  # The node of this build has no `decide` yet, so it refuses the answer.
+  # A request that `Prompts.Node` was never told of, so its answer is refused.
   test "a request of an agent on a host is a prompt here, and its answer comes back", ctx do
     %{node: node, c: c, parts: parts, tree: tree} = linked(ctx)
     {:ok, link} = Link.Hosts.part(parts.links, "mac", :link)
@@ -1310,6 +1310,38 @@ defmodule CodingAgentFramework.NodeTest do
     assert %{"mac toolu_1" => :ended} = Runs.HostRuns.states(db, ["mac toolu_1"])
     over = %{fact | kind: "run_over", body: %{"run" => "toolu_1"}}
     assert HostLinks.passed(db, "mac", over) == {:ok, [], cues, %{run: "over"}}
+  end
+
+  test "an agent on a node asks a person at the instance, and goes on with the answer", ctx do
+    own = Path.join(ctx.dir, "agent")
+    on_exit(fn -> HeadlessStandIn.kill_all(own) end)
+    node = node_config(ctx.dir, "mac", nil, claude: HeadlessStandIn.write!(own))
+    %{c: c, parts: parts} = linked(ctx, node)
+    made(ctx.dir, node, 7)
+    {:ok, link} = Link.Hosts.part(parts.links, "mac", :link)
+    order = put_in(start_order("d1").body["first"]["text"], "ask me")
+    uuid = order.body["first"]["uuid"]
+    assert {:ok, [1]} = Link.write(link, &Sessions.Hosts.orders(&1, "mac", [order]))
+
+    asked = fn wanted ->
+      await(
+        fn ->
+          {:ok, prompts} = CodingAgentFramework.prompts(c.instance, kind: "permission")
+          if match = wanted.(prompts), do: {:ok, match}, else: {:not_yet, prompts}
+        end,
+        scaled(20_000)
+      )
+    end
+
+    {:ok, prompt} = asked.(&List.first/1)
+    assert %{status: "open", agent: "d1", text: "on host mac: Bash true"} = prompt
+    assert {:ok, :stored} = CodingAgentFramework.answer(c.instance, prompt.id, "allow", "sam")
+    {:ok, true} = asked.(&(&1 == []))
+
+    # The process there read it, and its turn ended.
+    assert {:ok, %{prompts: [closed]}} = CodingAgentFramework.answered(c.instance, [])
+    assert %{status: "answered", choice: "allow", by: "sam", host: "mac"} = closed
+    assert "answer req-#{uuid}" in HeadlessStandIn.taken(own)
   end
 
   # No cue comes for it: nothing on the node changed when the order arrived.

@@ -1,0 +1,64 @@
+# F-891 unit 9b: a node tells its agents' requests and gives the answers
+
+The node's half of `HostPrompt.tla`, for headless agents. It stands on 9a, the instance's half.
+
+## What was built
+
+- **`Prompts.Node`**, one process on a node. It reads the folds of `Stream` and the orders `decide`. It writes two
+  tables in the node's store, each in one commit with the facts that tell it:
+  - `node_asked`: the requests that the instance was told of and that still wait;
+  - `node_decides`: the answers that were taken, `marked` or `over`.
+- **The fact `asked`**, once for each `can_use_tool` request, with the tool and its input as JSON text. The text is cut at
+  16 KB, and `cut` says so.
+- **The fact `over`**, once, when the request waits no more. That is also so when the process ended, or when its
+  session is followed no more (9a's new-5).
+- **An answer**, in this order: the look and the mark in one transaction, then the line through `Stream.answer/5`, then
+  the outcome from the log. `answered` is `done`, `canceled` is `refused`, `lost` is `unknown`.
+- **`Sessions.Node`** leaves `decide` to it, as it leaves `answer` to `MCP.NodeCaller`. So an answer never waits behind a
+  message in the agent's line.
+
+## The model
+
+The model had one step that marked an answer and handed it over. The code has two, with a crash possible between them.
+So the step is split into `Mark` and `Put`, and a node that starts again puts in what it marked. A new break,
+`MarkIsHanded`, takes the mark for the act.
+
+| Configuration | Result |
+| --- | --- |
+| `HostPrompt_GiveUp`, `HostPrompt_Hang` | pass, 130,857 distinct states each, depth 31 |
+| `HostPrompt_Repeat` | passes, 99,612 distinct states, depth 31 |
+| `slow/HostPrompt_CrashGiveUp` | passes, 392,571 distinct states, depth 33 |
+| the 12 breaks | each fails, as it must |
+
+After these runs only comments changed.
+
+## What was chosen
+
+- **An end `now` ahead of the answer refuses it too.** An ordered end `now` leaves the agent's fence as it is. So the
+  answer's fence does not show that the agent is ending.
+- **An end `after_messages` refuses nothing.** It waits for the turn, and the turn waits for the answer.
+- **An end that is stored after the mark refuses nothing.** The log says whether the process read the answer first.
+- **`Stream`'s own mark decides whether an answer was given.** It marks the request before it writes the line. A request that
+  is still `held` never had its answer, so a restart gives it. No second mark is kept.
+- **No log line has an input.** A step that failed is logged with the session, or with the order's number and agent.
+
+## Which release runs where first
+
+The instance, with 9a, before a node with this unit. An older instance does not know `asked` and `over`: it refuses the
+fact, and that host's link is stuck. The two tables are new, so a node that goes back to the build before leaves them
+unread. That build refuses a `decide` as an unknown kind, and the prompt reads `stale`.
+
+## Findings
+
+### new-1. Each cue of `Stream` decodes the folds that changed
+
+What happened: `Prompts.Node` decodes the whole fold of each session that a cue names, beside `Sessions.Node`, which does
+the same. Why: the requests are inside the fold. What I did: it reads only the rows of the cue, and all rows at its start
+and after a failed step. The cost was not measured. What the design should change: the look that asks first which streams
+changed (unit 4e's follow-up) could serve both readers.
+
+### new-2. An interactive agent on a host still asks nobody here
+
+What happened: this unit tells the requests in a headless agent's log. A `PermissionRequest` hook on a node is held by its
+`Intake`, and nothing tells it. Why: that is 9c, with the one-time grant. What I did: the model's header says that its code
+does not exist yet. What the design should change: nothing before 9c.
