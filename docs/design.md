@@ -1176,6 +1176,10 @@ reply to the brief and that turn's. A command such a turn leaves open holds the 
 While `Mailbox` or a part does not answer, no report is taken, since an end may be in it. The
 question is asked again after `again_after:`, for either kind of delegate.
 
+A turn may be over before `Mailbox` marks the row of the end it took as delivered. The report
+waits for that mark, which comes as a `mailbox` cue and brings the next ask at once (`RowMarked`,
+`Break_Delegate_MarkUncued`). Once the process is gone, no mark is waited for.
+
 The command's end
 (`task_notification`, and `background_tasks_changed` listing none) starts a turn of Claude
 Code's own, which opens with a new `system`/`init` and ends with a `result` that names no
