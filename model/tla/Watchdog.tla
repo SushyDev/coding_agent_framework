@@ -38,6 +38,9 @@
 (* and the notice stands on this newer answer alone. While a run is open   *)
 (* the entry stays, untold, for a later pass to ask of.                    *)
 (*                                                                         *)
+(* Background work that a turn left open is not a stall either (F-960): the*)
+(* open bound ends that wait and tells the parent, with the last reply.    *)
+(*                                                                         *)
 (* A retry of the API is no event (F-893). A headless delegate whose       *)
 (* request failed writes a line for each new try. Its log grows, but the   *)
 (* delegate does no work, so a retry leaves the mark and the pass's time   *)
@@ -84,6 +87,8 @@
 (*                stall, as before F-722 (WaitNotStall);                   *)
 (*   QueueOnly    the pass asks only for queued requests: a job that runs  *)
 (*                counts as a stall, as before F-918 (WaitNotStall);       *)
+(*   WorkCounts   a delegate whose turn ended with work open is told as    *)
+(*                stalled, as before F-960 (WorkNotStall);                 *)
 (*   RetryCounts  a retry starts the pass's time again, as the log's       *)
 (*                offset did before F-893: a delegate that retries for     *)
 (*                ever is never told (StallTold);                          *)
@@ -100,7 +105,7 @@ CONSTANTS
     Break         \* "none", or the guard removed (see the header)
 
 Breaks == {"none", "Relay", "Repeats", "OnProgress", "ReportLost", "Cached", "WaitCounts",
-           "QueueOnly", "FirstRead", "RetryCounts", "RetryStays"}
+           "QueueOnly", "FirstRead", "RetryCounts", "RetryStays", "WorkCounts"}
 
 ASSUME Break \in Breaks /\ Bound \in Nat \ {0} /\ MaxEvents \in Nat
 
@@ -275,7 +280,7 @@ Counted ==
     THEN entry.seen ELSE Min(entry.seen, free)
 
 \* The row's step. Only a due row is read again, with its runs (F-722, F-918): a row that ended
-\* or moved since the first read, or that has an open run, is told nothing; else the stall is
+\* or moved since the first read, or that has an open run or open work, is told nothing; else the stall is
 \* told once, counted from the later of the entry's start and the last run's end.
 Act ==
     /\ look
@@ -287,7 +292,7 @@ Act ==
        THEN entry' = None /\ UNCHANGED sent
        ELSE IF ~Seen(mark)
        THEN entry' = New(mark) /\ UNCHANGED sent
-       ELSE IF Waits \/ Counted < Bound
+       ELSE IF Waits \/ Counted < Bound \/ (dstate = "waiting" /\ Break # "WorkCounts")
        THEN UNCHANGED <<entry, sent>>
        ELSE /\ sent' = Store(Msg("stall", StallKey))
             /\ entry' = [entry EXCEPT !.told = TRUE]
@@ -337,16 +342,20 @@ ReportSent == dstate = "reported" => \E i \in DOMAIN sent : sent[i].kind = "repo
 \* StallOnlyPastBound, no event): a run that waits or goes on is not a stall (F-722, F-918).
 WaitNotStall == \A i \in Stalls : sent[i].free >= Bound
 
+\* No stall is told while the delegate's turn has ended with work open (F-960).
+WorkNotStall ==
+    [][\A i \in DOMAIN sent' \ DOMAIN sent : sent'[i].kind = "stall" => dstate = "turn"]_vars
+
 \* A pull answers the delegate as it is at the pull.
 PullIsCurrent == [][Pull => pulled' = Truth]_vars
 
 \* An event ends a retry: the delegate no longer reads `retrying`.
 RetryEnds == [][mark' # mark => ~retrying']_vars
 
-\* A running delegate with no event and no open run for the bound is told, unless an event,
+\* A delegate whose turn runs with no event and no open run for the bound is told, unless an event,
 \* its report or a new ask for a run comes first. Retries of the API do not put it off (F-893).
 StallTold ==
     \A m \in 0..MaxEvents, k \in 0..MaxAsks :
-        (Running /\ mark = m /\ asks = k /\ quiet = Bound /\ free = Bound)
+        (dstate = "turn" /\ mark = m /\ asks = k /\ quiet = Bound /\ free = Bound)
             ~> (Taken(<<"stall", m>>) \/ mark # m \/ asks # k)
 =============================================================================
