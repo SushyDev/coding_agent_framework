@@ -4055,7 +4055,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     # Its deliver bound passes: no process of `main` runs here.
     :ok = Mailbox.Table.update(ctx.mtable, said, created_at: 0)
-    mailbox_cued(ctx)
+    cued(mailbox(ctx), %{topic: "sessions:test", ids: []})
     assert %{status: "undelivered"} = Mailbox.Table.get(ctx.mtable, said)
     wait = caller(ctx, u, scaled(10_000))
     assert_receive {:took, {:ok, %{id: ^report, text: ^text}}}, scaled(10_000)
