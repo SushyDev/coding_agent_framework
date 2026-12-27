@@ -232,8 +232,16 @@
 (* `end_session` line, which Stream marks in the store first (`written`):  *)
 (* it takes no new turn, and a second line is refused. Such a stop stays   *)
 (* stopping until its deadline and is late then, whoever asked, so its     *)
-(* deadline cues. A mark that could not be read decides nothing; the next  *)
-(* settle reads it, which is not modeled.                                  *)
+(* deadline cues.                                                          *)
+(*                                                                         *)
+(* A settle whose read gets no answer (F-964, `Unread`): Stream or `ps`    *)
+(* did not say, so the settle decides nothing, and its cue is used up      *)
+(* (SettleUnread). Nothing else may cue such a row, so Sessions wakes      *)
+(* again while a stop past its deadline is not settled (WakeAgain). That   *)
+(* reads answer in the end is an assumption, the strong fairness of        *)
+(* SpecAnswers. Not modeled: the time between two wakes, and a starting    *)
+(* row, whose Adopt here needs no cue; the code wakes it the same way.     *)
+(*                                                                         *)
 (* Without LateWrites a stop asks, sends its                               *)
 (* SIGTERM and is marked late in one step each, as before, which keeps the *)
 (* other configurations as small as they were. Not modeled: the claim's    *)
@@ -333,6 +341,7 @@ CONSTANTS
     MaxBusy,      \* F-790: times another connection holds the store's write lock past its bound
     LateWrites,   \* a stop's SIGTERM, its answer and its late write are steps of their own (F-951)
     MaxMissed,    \* F-953: cues of an end owed that are lost, or whose look fails; 0: no cues
+    Unread,       \* F-964: a settle's read of a stopping row may get no answer
     Break        \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -398,7 +407,8 @@ Breaks == {
     "CutUnread",          \* Recoveries' end of a cut end does not read it again
     "WrittenRuns",        \* the settle takes a stop whose end_session was written back to running
     "NeverRepeats",       \* no one sends the cue of an end owed again
-    "RepeatsOnce"         \* the cue of an end owed is sent again after the first miss only
+    "RepeatsOnce",        \* the cue of an end owed is sent again after the first miss only
+    "OneWake"             \* a settle whose read got no answer is not made again
 }
 
 ASSUME Break \in Breaks
@@ -406,6 +416,7 @@ ASSUME NPids \in Nat /\ MaxStarts \in Nat /\ MaxRestarts \in Nat /\ MaxForeign \
 ASSUME Worktrees \in BOOLEAN /\ Shared \in BOOLEAN /\ MaxOutside \in Nat /\ MaxHardKills \in Nat
 ASSUME MaxClears \in Nat /\ SplitEnds \in BOOLEAN /\ Sweep \in BOOLEAN /\ Yields \in BOOLEAN
 ASSUME MaxBusy \in Nat /\ Bares \in BOOLEAN /\ LateWrites \in BOOLEAN /\ MaxMissed \in Nat
+ASSUME Unread \in BOOLEAN
 ASSUME Before \subseteq {"none", "tree", "other"} /\ Before # {}
 
 Pids == 1..NPids
@@ -1415,6 +1426,24 @@ CueIdle(s) ==
                    foreign, clock, onTime, ends, wrongKills, trees, treeGhosts, sock, hardKills,
                    records, endVars>>
 
+\* F-964: a stop with no call under way that no settle has judged.
+Unsettled(s) ==
+    Unread /\ up /\ call[s] = "none" /\ row[s] = "stopping" /\ ~late[s] /\ ~asked[s].cut
+
+\* Its settle's read got no answer, which decides nothing.
+SettleUnread(s) ==
+    /\ Unsettled(s) /\ cued[s] /\ Handled(s)
+    /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
+                   foreign, clock, onTime, ends, wrongKills, trees, treeGhosts, sock, hardKills,
+                   records, endVars>>
+
+\* Sessions' own wake, past the stop's deadline.
+WakeAgain(s) ==
+    /\ Unsettled(s) /\ asked[s].over /\ ~cued[s] /\ Break # "OneWake" /\ Cue(s, TRUE)
+    /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
+                   foreign, clock, onTime, ends, wrongKills, trees, treeGhosts, sock, hardKills,
+                   records, endVars>>
+
 -----------------------------------------------------------------------------
 (* F-311: a row ended for good, and the sweep of its tree *)
 
@@ -1629,6 +1658,7 @@ Next ==
     \/ Z(Sweeps)
     \/ StoreBusy \/ StoreFree
     \/ \E s \in S : E(EndClaimed(s)) \/ LookMissed(s) \/ LookIdle(s) \/ CueRepeats(s)
+    \/ \E s \in S : K(SettleUnread(s)) \/ K(WakeAgain(s))
 
 Fairness ==
     /\ WF_vars(Z(FrameworkStarts))
@@ -1639,7 +1669,7 @@ Fairness ==
          /\ WF_vars(B(Held(s))) /\ WF_vars(K(ViewerOpened(s)))
          /\ WF_vars(B(StartDecided(s))) /\ WF_vars(B(Adopt(s))) /\ WF_vars(B(ReRead(s)))
          /\ WF_vars(T(StopSettled(s))) /\ WF_vars(B(RunningSettled(s))) /\ WF_vars(K(CueIdle(s)))
-         /\ WF_vars(E(EndClaimed(s))) /\ WF_vars(CueRepeats(s))
+         /\ WF_vars(E(EndClaimed(s))) /\ WF_vars(CueRepeats(s)) /\ WF_vars(K(WakeAgain(s)))
          \* F-951: a stop's deadline passes, its caller is told, and its late write lands.
          /\ WF_vars(T(StopOver(s))) /\ WF_vars(T(StopRefused(s))) /\ WF_vars(T(StopLate(s)))
          /\ WF_vars(T(StopTold(s))) /\ WF_vars(T(LateWritten(s)))
@@ -1654,6 +1684,9 @@ Fairness ==
     /\ \A s \in S : WF_vars(Z(CopyRemoved(s)))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
+
+\* F-964: a stop's settle that is made again and again gets its answer in the end.
+SpecAnswers == Spec /\ \A s \in S : SF_vars(T(StopSettled(s)))
 
 -----------------------------------------------------------------------------
 (* What must hold *)
@@ -1856,6 +1889,12 @@ StartCallEnds == \A s \in S : call[s] \notin {"none", "stop"} ~> call[s] = "none
 \* store is free: it takes no turn and no second end.
 WrittenEnds ==
     \A s \in S : asked[s].written ~> ~Live(s) \/ WaitsForPerson(s) \/ storeBusy
+
+\* F-964: such a stop, once past its deadline, is late though reads of it got
+\* no answer, or its process is gone.
+WrittenLate ==
+    \A s \in S : row[s] = "stopping" /\ asked[s].written /\ asked[s].over
+                 ~> late[s] \/ ~Live(s) \/ storeBusy
 
 \* F-951: every stop's call ends, its caller told, though the store stays busy.
 StopCallEnds == \A s \in S : call[s] = "stop" ~> call[s] # "stop"
