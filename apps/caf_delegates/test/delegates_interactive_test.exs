@@ -1046,12 +1046,6 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     row
   end
 
-  defp idle_notices(ctx) do
-    {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.dir, "caf.db"))
-    rows = Enum.reject(Enum.map(1..20, &Mailbox.Table.get(mtable, &1)), &is_nil/1)
-    Enum.filter(rows, &(&1.kind == "notice" and &1.text =~ "is idle with no report"))
-  end
-
   # F-622, F-943: the brief's turn ended with its work open, then the work ended while a turn
   # outside the chain ran (a typed message's or a person's prompt). That turn's end closed the
   # chain, so the parent's stop takes the report from it (`Delegate.tla`'s StopTakes), and

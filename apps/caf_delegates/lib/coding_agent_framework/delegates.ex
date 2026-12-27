@@ -4466,7 +4466,7 @@ defmodule CodingAgentFramework.Delegates do
          {:ok, rows} <- end_rows(s, row, uuid),
          {{:ok, {:ok, turn}}, s} <- turn_with(s, row, agent, uuid, {turn, rows}) do
       untaken = for r <- rows, not taken?(r, turn), do: end_name(r.key)
-      names = work.runs ++ work.waits ++ untaken
+      names = turn.open ++ work.runs ++ work.waits ++ untaken
       since = max(entry.since, min(work.ended || 0, now))
       done = turn_closed?({:ok, turn}) or (turn.reply != nil and turn_ended?(s, agent))
 
@@ -4475,11 +4475,11 @@ defmodule CodingAgentFramework.Delegates do
         work.runs != [] ->
           keep.(s, %{names: names, since: now, waits: true, at: now + @rest})
 
-        (names != [] or turn.open != []) and now - since >= s.open_bound ->
+        names != [] and now - since >= s.open_bound ->
           s = keep.(s, %{names: names, since: since, waits: false, at: now + @rest})
           ends_bound(s, row, agent, turn, work.waits)
 
-        names != [] or turn.open != [] ->
+        names != [] ->
           at = min(max(since + s.open_bound, now), now + @rest)
           keep.(s, %{names: names, since: since, waits: false, at: at})
 
@@ -4501,7 +4501,7 @@ defmodule CodingAgentFramework.Delegates do
   # Past the bound with work open its notice is told. With none, only a row whose end nobody knows
   # (`unknown`, or no turn that carries it) held the report, so the last reply is the report.
   defp ends_bound(s, row, agent, %{open: open} = turn, waits) when open != [] or waits != [],
-    do: open_settle(s, row, agent, chain_reply(turn), open, {:ok, turn})
+    do: open_settle(s, row, agent, chain_reply(turn), [], {:ok, turn})
 
   defp ends_bound(s, row, agent, turn, _waits), do: ended_report(s, row, agent, turn)
 
