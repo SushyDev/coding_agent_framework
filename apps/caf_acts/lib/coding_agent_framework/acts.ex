@@ -59,6 +59,8 @@ defmodule CodingAgentFramework.Acts do
   # How soon the cut of an earlier start's claims goes on after a busy store (F-810).
   @cut 5_000
   @open ~w(claimed acted)
+  # Every status a row can have: a new one is added here.
+  @statuses ~w(claimed acted settled interrupted skipped)a
   @outcomes ~w(recovered failed unknown verified not_verified)a
   # The outcomes the fault ledger shows, beside every interrupted row.
   @faults ~w(failed unknown not_verified)
@@ -550,7 +552,7 @@ defmodule CodingAgentFramework.Acts do
           {:ok, :acted}
 
         %{status: status} ->
-          {:refused, {:not_claimed, String.to_existing_atom(status)}}
+          {:refused, {:not_claimed, status_name(status)}}
       end
 
     {:reply, reply, s}
@@ -571,7 +573,7 @@ defmodule CodingAgentFramework.Acts do
           {:ok, outcome}
 
         %{status: status} ->
-          {:refused, {:not_open, String.to_existing_atom(status)}}
+          {:refused, {:not_open, status_name(status)}}
       end
 
     {:reply, reply, s}
@@ -589,7 +591,7 @@ defmodule CodingAgentFramework.Acts do
           {:ok, :noted}
 
         %{status: status} ->
-          {:refused, {:not_open, String.to_existing_atom(status)}}
+          {:refused, {:not_open, status_name(status)}}
       end
 
     {:reply, reply, s}
@@ -790,6 +792,10 @@ defmodule CodingAgentFramework.Acts do
   end
 
   defp fetch(db, id), do: List.first(Table.select(db, "id = ?1", [id]))
+
+  # A refusal's status. One that a later build wrote is `{:unknown, text}` (F-982).
+  defp status_name(text),
+    do: Enum.find(@statuses, {:unknown, text}, &(Atom.to_string(&1) == text))
 
   defp held("skipped"), do: :skipped
   defp held(status) when status in @open, do: :claimed

@@ -8710,6 +8710,10 @@ links for cycles.
    - A known field can hold a state this build does not know. It decides nothing: it is no other
      state, and not absence either.
    - A row that is no term at all is not a new row. `Stream` neither loads nor writes it.
+   - A name stored as text is read from a list of the names this build knows, never with
+     `String.to_existing_atom/1` (F-982). Any other reads `{:unknown, text}`. Where the name decides
+     an act, the reader takes the careful side: an unknown pause holds, and a beat with an unknown
+     name bars its host. A new name in such a column is added to its list.
 5. **Liveness from hooks and processes**, never from what a pane shows. A process that left with
    no `SessionEnd` is found by its pid.
 6. **Topics.** Each message names its topic, and a view reloads only what it reads, at most once a

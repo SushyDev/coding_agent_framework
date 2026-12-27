@@ -142,6 +142,19 @@ defmodule CodingAgentFramework.MoverTest do
     {:ok, mtable: mtable}
   end
 
+  # F-982: `Mover` steps each moving row at its start.
+  test "a Mover that starts on a phase a later build wrote leaves the row, and goes on", ctx do
+    main(ctx)
+    sql = "UPDATE agents SET move = 'f982 packing' WHERE name = 'main'"
+    CodingAgentFramework.Store.query(ctx.mtable, sql, [])
+
+    mover = MoverSetup.restart(ctx)
+    state_of(mover)
+    assert {:refused, {:moving, "f982 packing"}} = move(ctx, "main")
+    assert mover() == mover and Process.alive?(mover)
+    assert {:ok, %{move: "f982 packing"}} = row_when(ctx, "main", &is_binary(&1.move))
+  end
+
   # NoIdleRead, OneAccountAtATime (ResumeBeforeEnd), TranscriptKept (CopyBeforeEnd),
   # LateEndNeverEndsMoved, DrainedParentMoves.
   test "a main session moves: ended once idle, copied after its exit, resumed on the other",

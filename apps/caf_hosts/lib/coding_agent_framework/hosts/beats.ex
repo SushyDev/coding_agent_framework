@@ -12,6 +12,11 @@ defmodule CodingAgentFramework.Hosts.Beats do
   flake revision, nil when it has none), and the times, wall-clock ms: `beat_at`, `late_at`
   (`beat_at` and the beat's interval and bound) and `expires_at` (`beat_at` and the expiry).
 
+  A name that a later build wrote reads as unknown, and bars the host (F-982): an `os` as
+  `{:unknown, text}`, with the reason `{:unknown, ["os", text]}` in the `veto`; a reason as
+  `{:unknown, list}`, what was stored; a `pressure` key as its text. A new name is added to
+  the lists here.
+
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "beats.db")
       iex> alias CodingAgentFramework.Hosts.Beats
       iex> {:ok, db} = Beats.open(path)
@@ -39,6 +44,9 @@ defmodule CodingAgentFramework.Hosts.Beats do
   """
 
   @whys %{"revision" => :revision, "cpu" => :cpu, "memory" => :memory, "level" => :level}
+  @unread %{"psi" => :psi, "level" => :level}
+  @oses %{"linux" => :linux, "darwin" => :darwin}
+  @pressures %{"cpu" => :cpu, "memory" => :memory, "level" => :level}
 
   @type db :: Store.db()
 
@@ -84,15 +92,23 @@ defmodule CodingAgentFramework.Hosts.Beats do
   defp load(row) do
     {:ok, pressure} = JSON.decode(row.pressure)
     {:ok, veto} = JSON.decode(row.veto)
+    os = name(@oses, row.os)
+    barred = for {:unknown, text} <- [os], do: {:unknown, ["os", text]}
 
     %{
       row
-      | os: String.to_existing_atom(row.os),
-        pressure: Map.new(pressure, fn {k, v} -> {String.to_existing_atom(k), v} end),
-        veto: Enum.map(veto, &why/1)
+      | os: os,
+        pressure: Map.new(pressure, fn {k, v} -> {Map.get(@pressures, k, k), v} end),
+        veto: barred ++ Enum.map(veto, &why/1)
     }
   end
 
-  defp why(["unread", what]), do: {:unread, String.to_existing_atom(what)}
-  defp why([why, read, bound]), do: {Map.fetch!(@whys, why), read, bound}
+  defp why(["unread", what]), do: {:unread, name(@unread, what)}
+
+  defp why([why, read, bound]) when is_map_key(@whys, why),
+    do: {Map.fetch!(@whys, why), read, bound}
+
+  defp why(stored), do: {:unknown, stored}
+
+  defp name(known, text), do: Map.get(known, text, {:unknown, text})
 end

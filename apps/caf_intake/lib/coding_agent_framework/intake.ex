@@ -1100,7 +1100,9 @@ defmodule CodingAgentFramework.Intake do
 
   @doc """
   Lifts a pause: each `Stop` it held is decided now, by the callback or by a pause that still
-  covers it. Returns `{:ok, :lifted}`, or `{:refused, :not_paused}`.
+  covers it. A pause whose scope a later build wrote covers the agent or project of its name, and
+  either scope lifts it, once no pause of that scope itself is left (F-982). Returns
+  `{:ok, :lifted}`, or `{:refused, :not_paused}`.
   """
   @spec lift(GenServer.server(), {:agent | :project, String.t()}, keyword) ::
           {:ok, :lifted} | {:refused, term} | {:unknown, term}
@@ -1315,8 +1317,9 @@ defmodule CodingAgentFramework.Intake do
           stale: MapSet.new(),
           agent: Keyword.get(opts, :agent, fn _, _ -> nil end),
           project: Keyword.get(opts, :project, fn _ -> nil end),
-          # {:agent | :project, name} -> :hold | :pass | {:block, reason}, as the table keeps them
-          pauses: Map.new(Table.pauses(db, host), &{{&1.scope, &1.name}, pause_how(&1)}),
+          # {scope, name} -> :hold | :pass | {:block, reason}, as the table keeps them; the scope
+          # is :agent, :project or, from a later build, {:unknown, text}
+          pauses: stored_pauses(db, host),
           holds: %{},
           # F-335: a stop's drain has begun; each new hold is drained as it comes.
           draining: false,
@@ -1513,10 +1516,11 @@ defmodule CodingAgentFramework.Intake do
 
   defp handle_request({:lift, {scope, name} = key}, _from, state)
        when scope in [:agent, :project] do
-    if Table.delete_pause(state.db, state.host, scope, name) do
-      {:reply, {:ok, :lifted}, unpaused(%{state | pauses: Map.delete(state.pauses, key)})}
-    else
-      {:reply, {:refused, :not_paused}, state}
+    unknown = for {{{:unknown, _}, ^name} = key, _how} <- state.pauses, do: key
+
+    case Enum.find([key | unknown], &Table.delete_pause(state.db, state.host, elem(&1, 0), name)) do
+      nil -> {:reply, {:refused, :not_paused}, state}
+      key -> {:reply, {:ok, :lifted}, unpaused(%{state | pauses: Map.delete(state.pauses, key)})}
     end
   end
 
@@ -2305,10 +2309,14 @@ defmodule CodingAgentFramework.Intake do
     hold |> Map.put(:input, input) |> Map.put(:wmon, wmon)
   end
 
-  # The pause that covers a held Stop: its agent's, else its project's, else none.
+  # The pause that covers a held Stop: its agent's, else its project's, else one of an unknown
+  # scope that has the name of either (F-982), else none.
   defp pause_of(state, hold) do
     (hold[:agent] && state.pauses[{:agent, hold.agent}]) ||
-      (hold[:project] && state.pauses[{:project, hold.project}])
+      (hold[:project] && state.pauses[{:project, hold.project}]) ||
+      Enum.find_value(state.pauses, fn {{scope, name}, how} ->
+        match?({:unknown, _}, scope) && name in [hold[:agent], hold[:project]] && how
+      end)
   end
 
   # What a held Stop waits for next. A pause that holds keeps it (with the callback's answer,
@@ -2437,9 +2445,28 @@ defmodule CodingAgentFramework.Intake do
 
   defp pause_row(how), do: {:refused, {:bad_pause, how}}
 
+  # The pauses as the start finds them. A word that `pause_how/1` does not know, which a later
+  # build wrote, holds (F-982): the turn's end waits for a person instead of passing. Each row
+  # with an unknown name is logged here, once a start.
+  defp stored_pauses(db, host) do
+    for row <- Table.pauses(db, host), into: %{} do
+      how = pause_how(row)
+
+      if match?({:unknown, _}, row.scope) or how == :unknown do
+        Logger.warning(
+          "Intake: the pause of #{inspect(row.name)} has a name this build does not know, scope " <>
+            "#{inspect(row.scope)}, word #{inspect(row.how)}; it is kept until it is lifted"
+        )
+      end
+
+      {{row.scope, row.name}, if(how == :unknown, do: :hold, else: how)}
+    end
+  end
+
   defp pause_how(%{how: "hold"}), do: :hold
   defp pause_how(%{how: "pass"}), do: :pass
-  defp pause_how(%{how: "block", reason: reason}), do: {:block, reason}
+  defp pause_how(%{how: "block", reason: reason}) when is_binary(reason), do: {:block, reason}
+  defp pause_how(_row), do: :unknown
 
   @impl true
   def handle_cast({:written, id, ref}, state) do

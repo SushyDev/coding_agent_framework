@@ -99,6 +99,17 @@ defmodule CodingAgentFramework.NoMemberTest do
     assert reason(s, "r1") == ~s(["no_member",[["host_b",["quiet",#{until}]]]])
   end
 
+  # F-982: `Hosts.Beats` reads an OS this build does not know as a veto too.
+  test "a host of an unknown OS takes no run that names none, and the line says why", ctx do
+    veto = [{:unknown, ["os", "f982os"]}, {:unread, {:unknown, "f982 fan"}}]
+    beat(ctx, os: {:unknown, "f982os"}, veto: veto)
+    s = start(ctx, [], max_wait: 3_600_000)
+
+    assert {:queued, %{members: members}} = Scheduler.request(s, pool("r1"))
+    line = Scheduler.Pool.none_now(members)
+    assert line =~ ~s("f982os") and line =~ ~s("f982 fan")
+  end
+
   test "a window that opens before the deadline keeps the request waiting, then grants", ctx do
     beat(ctx)
     s = start(ctx, [quiet: %{"host_b" => [@night]}], max_wait: 3_600_000)

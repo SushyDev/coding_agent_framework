@@ -38,6 +38,8 @@ defmodule CodingAgentFramework.Sessions.Agents do
   @type t :: %__MODULE__{db: Table.db(), host: String.t()}
   @type row :: Table.row()
 
+  # The phases `Mover` steps, as `Sessions` writes them: a new one is added here.
+  @phases ~w(draining stopping copying resuming verifying returning)
   @entry [:name, :kind, :project, :parent, :account, :session_id, :host, :status]
 
   @doc "A reader of `host`'s agent rows in `Sessions`' file at `path`."
@@ -484,7 +486,8 @@ defmodule CodingAgentFramework.Sessions.Agents do
   `unread`, one word, for what could not be read); `read_at`; `cuts`, the words for each
   command tried, one for each try, by its task; `escalated`, when the move told
   the agent and the operator; and, on a refresh's way back, `unknown`, its last attempt's
-  answer.
+  answer. A `phase` that a later build wrote is `{:unknown, text}` (F-982): this build's
+  `Mover` takes no step of such a move.
 
       iex> CodingAgentFramework.Sessions.Agents.move(%{move: "stopping", move_from: "a",
       ...>   move_to: "b", move_act: 3, move_deadline: 9, move_waits: ~s({"bound":5})})
@@ -494,7 +497,7 @@ defmodule CodingAgentFramework.Sessions.Agents do
   @spec move(row | nil) :: map | nil
   def move(%{move: phase} = row) when is_binary(phase) do
     %{
-      phase: phase,
+      phase: if(phase in @phases, do: phase, else: {:unknown, phase}),
       from: row.move_from,
       to: row.move_to,
       act: row.move_act,

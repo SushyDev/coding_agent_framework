@@ -52,6 +52,19 @@ defmodule CodingAgentFramework.ActsTest do
     assert Acts.settle(acts, 999, :verified) == {:refused, :unknown_act}
   end
 
+  test "a row with a status a later build wrote is refused by its text, and Acts goes on",
+       %{acts: acts, opts: opts} do
+    {:ok, id} = Acts.claim(acts, "app-main", "alpha", "k1", :reopen)
+    {:ok, db} = Table.open(opts[:db])
+    Store.query(db, "UPDATE acts SET status = 'f982 parked' WHERE id = ?1", [id])
+    status = {:unknown, "f982 parked"}
+
+    assert Acts.acted(acts, id) == {:refused, {:not_claimed, status}}
+    assert Acts.settle(acts, id, :verified) == {:refused, {:not_open, status}}
+    assert Acts.note(acts, id, "key", "value") == {:refused, {:not_open, status}}
+    assert {:ok, %{status: "f982 parked"}} = Acts.get(acts, id)
+  end
+
   test "an act whose outcome waits, settled later with the act's time kept", %{acts: acts} do
     {:ok, id} = Acts.claim(acts, "recoveries:h:s", "alpha", "k1", :reopen)
     assert {:ok, :acted} = Acts.acted(acts, id, answer: "ok", detail: "%3")

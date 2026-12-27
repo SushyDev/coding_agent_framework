@@ -170,7 +170,12 @@ defmodule CodingAgentFramework.Scheduler.Pool do
   defp said({:held, why}), do: "held: #{why}"
   defp said({:lacks, what}), do: "lacks " <> Enum.map_join(what, ", ", &to_string/1)
   defp said({:vetoed, veto}), do: "vetoed " <> inspect(veto)
-  defp said({:pressure, _veto}), do: "under pressure"
+  # F-982: a reason this build does not know is named, as "pressure" would hide it.
+  defp said({:pressure, veto}) do
+    unknown? = &(match?({:unknown, _}, &1) or match?({:unread, {:unknown, _}}, &1))
+    if Enum.any?(List.wrap(veto), unknown?), do: said({:vetoed, veto}), else: "under pressure"
+  end
+
   defp said(why) when is_atom(why), do: why |> Atom.to_string() |> String.replace("_", " ")
 
   defp clock(ms), do: ms |> DateTime.from_unix!(:millisecond) |> Calendar.strftime("%H:%MZ")
@@ -191,7 +196,7 @@ defmodule CodingAgentFramework.Scheduler.Pool do
 
     %{
       name: beat.host,
-      os: Atom.to_string(beat.os),
+      os: with({:unknown, text} <- beat.os, do: text) |> to_string(),
       cores: beat.cores,
       mem: beat.memory,
       free_cores: beat.free_cores,

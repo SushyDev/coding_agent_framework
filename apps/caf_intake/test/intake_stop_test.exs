@@ -6,8 +6,9 @@ defmodule CodingAgentFramework.IntakeStopTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.IntakeSetup
+  import ExUnit.CaptureLog
 
-  alias CodingAgentFramework.Intake
+  alias CodingAgentFramework.{Intake, Store}
   alias CodingAgentFramework.Intake.Table
 
   setup {CodingAgentFramework.IntakeSetup, :intake}
@@ -194,6 +195,54 @@ defmodule CodingAgentFramework.IntakeStopTest do
     stop_supervised!(Intake)
     intake = start_with(start, fn _ -> {:block, "from the app"} end)
     assert %{resp_body: ""} = post(intake, @stop)
+  end
+
+  # A pause as a later build would have stored it.
+  defp stored_pause(db, scope, name, how, reason \\ nil) do
+    {:ok, db} = Table.open(db)
+    row = [host: "h", scope: scope, name: name, how: how, reason: reason, set_at: 1]
+    Store.upsert(db, "intake_pauses", row)
+  end
+
+  test "a stored pause of an unknown scope covers the agent or project of its name, till lifted",
+       %{db: db, start: start} do
+    stored_pause(db, "f982 squad", "web", "block", "wait")
+    stored_pause(db, "f982 squad", "other", "block", "not yours")
+
+    log =
+      capture_log(fn ->
+        intake = start_with(start, fn _ -> {:block, "from the app"} end)
+        assert reason(post(intake, @stop)) == "wait"
+        refute_received {:asked, _}
+
+        assert {:ok, :lifted} = Intake.lift(intake, {:project, "web"})
+        assert reason(post(intake, @stop)) == "from the app"
+        assert {:refused, :not_paused} = Intake.lift(intake, {:project, "web"})
+      end)
+
+    assert log =~ ~s("f982 squad")
+    {:ok, db} = Table.open(db)
+    assert [%{scope: {:unknown, "f982 squad"}, name: "other"}] = Table.pauses(db, "h")
+  end
+
+  test "a stored pause with an unknown word holds, and is logged once", %{db: db, start: start} do
+    stored_pause(db, "agent", "builder-1", "f982 later")
+
+    log =
+      capture_log(fn ->
+        intake = start_with(start, fn _ -> {:block, "go on"} end)
+        task = Task.async(fn -> post(intake, @stop) end)
+
+        await(fn ->
+          if match?([%{hold: "held"}], rows(intake, db)), do: {:ok, :held}, else: :not_yet
+        end)
+
+        refute_received {:asked, _}
+        assert {:ok, :lifted} = Intake.lift(intake, {:agent, "builder-1"})
+        assert reason(Task.await(task)) == "go on"
+      end)
+
+    assert length(String.split(log, ~s("f982 later"))) == 2
   end
 
   @tag capture_log: true
