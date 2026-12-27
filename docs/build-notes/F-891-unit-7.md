@@ -458,7 +458,7 @@ there.
 **7f's order of deployment:** every build that a node may go back to when 7f goes on must know `setting` ("7g, last
 commit"). So a build with that commit is on every node, and is the one it goes back to, before 7f is.
 
-**For 7h:** one act of a person, "ask the host again", for `kept`, `moved` and a `lost` with a known end. Until then
+**For 7h** (built, below): one act of a person, "ask the host again", for `kept`, `moved` and a `lost` with a known end. Until then
 nothing asks the host again after those. For a `moved` one the act names the commit that becomes the end. It must be one of the
 two on the row, the one told or the one fetched. There is no default, and any other is refused by name. The panel
 shows both. The act never deletes the one not chosen: its branch or ref stays until a person removes it. If the told
@@ -489,11 +489,49 @@ one. Each names the agent, the host, the branch, the parent, why, and the commit
   the `Watch` clears only what it asked a person for. A kind that is shown only is never asked.
 - *A step that keeps failing* is no symptom. Its row says so, with the time it began.
 
-**For 7h too:** a person's act that clears a `host_tree_gone`, and the cue `host_agents:<host>` for the host that was
+**For 7h too** (built, below): a person's act that clears a `host_tree_gone`, and the cue `host_agents:<host>` for the host that was
 left when a person gives a start up.
 
 *No order's body is printed.* The link's process builds it. Two tests: the store refuses the order after its body was
 built, and the link crashes after it wrote one. Neither the log nor the row has the brief.
+
+## 7h, first commit. What a person does about a start that is over
+
+`HostSeats.Acts` has the acts. Each runs in the caller's process, and hands on the cue `host_agents:<host>` itself.
+The panel that calls them is a unit of its own.
+
+- *`ask_again/3`*, for a `stuck` of `kept`, `moved` or `lost` with a known end. The branch is fetched first, always: a
+  tree that was kept for its files may have a new commit since. Then the removal is due again.
+- *`choose/5`*, for `moved`. The caller gives the two commits that the person was shown, and which of them is taken. Any
+  other is refused by its name, and a page that is old is refused `:changed`.
+- *Both commits get a ref first:* `refs/caf/kept/<host>/<start>/told/<commit>` and `…/fetched/<commit>`. Nothing in this
+  library removes them. A told commit that no branch of the host has any more is still fetched, by its name: the
+  checkout there allows it (`uploadpack.allowAnySHA1InWant`). If its disk does not have it, the answer is
+  `{:not_here, commit}`.
+- *The answer's `without`* is how many commits the other one has and the end does not.
+- *`seen/3`* clears a `host_tree_gone`, and *`give_up/4`* is `HostSeats.give_up/2` with its cue.
+
+**Other than planned:** after the told commit was chosen, the worktree goes too. The row has a `tip` now, the commit
+fetched last, and a removal names that one. The host's branch is there, and that commit has a ref here. So no tree
+stays behind for a choice.
+
+**The model.** Rules 6 and 8 of `HostGit.tla` changed, and `Choose` takes the place of the word that took only a commit
+that contains the told one. With `Rewrites` a process that was left may rewrite the branch after its head was told.
+TLC found one mistake of mine: a run that went on after a choice, and ended at the commit not chosen, was never
+fetched, since that commit was the last one fetched. So a new run takes the choice away.
+
+| Break | What fails |
+|---|---|
+| `ToldDropped`: the told commit gets no ref | `LandedWhole` |
+| `FetchedDropped`: the fetched one gets none | `NoneLost` |
+| `ChoiceStays`: a new run leaves the choice | `AllDone` |
+| `WordAny`: a commit fetched before the end is offered | `EndIsEnd` |
+
+`HostGit_Choice` has 56,890 states, 5 s. `slow/HostGit_ChoiceTwo`, with two starts, has 2,744,280 in 109 s.
+`HostGit_Again` grew from 791,443 states to 2,067,365: 62 s at a load of 81 on 24 cores.
+
+*Joined into one step:* `Choose` is the refs and then the row. The refs are only added, under names that no other step
+reads, and the row is compared again in the transaction that changes it.
 
 ## What was checked
 

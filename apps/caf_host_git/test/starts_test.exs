@@ -244,6 +244,31 @@ defmodule CodingAgentFramework.HostGit.StartsTest do
     assert {:ok, %{ended: nil}} = ran(c.db, id)
   end
 
+  defp choose(db, id, choice), do: Store.transaction(db, fn -> Starts.choose(db, id, choice) end)
+
+  test "ChoiceStays: a run that goes on after a choice has an end and a fetch of its own", c do
+    [told, tip] = [commit("b"), commit("c")]
+    {:ok, %{id: id}} = ask(c.db)
+    ended(c.db, id, told)
+    {:ok, _} = Starts.fetched(c.db, id, tip)
+    choice = %{told: told, fetched: tip, take: told}
+    assert {:refused, {:not_offered, _}} = choose(c.db, id, %{choice | take: commit("d")})
+    assert {:refused, :changed} = choose(c.db, id, %{choice | fetched: commit("d")})
+    assert {:ok, %{ended: ^told, got: ^told, tip: ^tip}} = choose(c.db, id, choice)
+    # A fetch that brings the same leaves the choice.
+    assert {:ok, %{got: ^told}} = Starts.fetched(c.db, id, tip)
+
+    {:ok, %{use: use}} = Starts.again(c.db, id)
+    {:ok, _} = Starts.marked(c.db, id, {use, :marked})
+    {:ok, _} = goes_on(c.db, id)
+    assert {:refused, :again} = choose(c.db, id, choice)
+    assert {:ok, %{ended: nil, tip: nil}} = ran(c.db, id)
+    # The new run ends at the commit that was not chosen.
+    ended(c.db, id, tip)
+    assert %{ended: ^tip, got: ^tip} = row = Starts.get(c.db, id)
+    assert Starts.here(row) == :ok
+  end
+
   defp by_word(db, id), do: Store.transaction(db, fn -> Starts.by_word(db, id) end)
 
   test "EarlyFetch: only a fetch that began after a person's word gives the end", c do

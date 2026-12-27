@@ -38,7 +38,9 @@ defmodule CodingAgentFramework.HostSeats do
   - `stuck`: what the start's end waits for, and `stuck_since` when; or nil. `["lost", why]`: the host does not have
     the commit or the branch. `["moved", told, fetched]`: the branch is not at the commit that its end told.
     `["kept", why]`: the host refused to remove the worktree. None of these is asked again by itself. Any other is a
-    step that failed, as in `reason`, and is tried again.
+    step that failed, as in `reason`, and is tried again. A person asks again, or chooses the end
+    (`CodingAgentFramework.HostSeats.Acts`).
+  - `seen`: a person read that the worktree was gone.
 
   An agent's name is unique among the starts of all hosts that wait or are ordered. `ask/3` checks the
   names and the parent's cap of this host too, through two functions of the caller, in the transaction
@@ -67,7 +69,7 @@ defmodule CodingAgentFramework.HostSeats do
   alias CodingAgentFramework.Sessions.{Hosts, Orders}
   alias CodingAgentFramework.Store
 
-  @flags ~w(seat prepared resumed lost headless)a
+  @flags ~w(seat prepared resumed lost headless seen)a
   @columns ~w(id host agent project branch parent state reason since fence ending doubt run_n
               doubted held asked stuck stuck_since at)a ++
              @flags
@@ -79,7 +81,7 @@ defmodule CodingAgentFramework.HostSeats do
     resumed INTEGER NOT NULL DEFAULT 0, lost INTEGER NOT NULL DEFAULT 0,
     headless INTEGER NOT NULL DEFAULT 0, run_n INTEGER,
     asked TEXT NOT NULL DEFAULT '0:-:0', stuck TEXT, stuck_since INTEGER,
-    doubted INTEGER, held TEXT,
+    doubted INTEGER, held TEXT, seen INTEGER NOT NULL DEFAULT 0,
     body TEXT NOT NULL, at INTEGER NOT NULL);
   CREATE UNIQUE INDEX IF NOT EXISTS host_seats_name ON host_seats (agent)
     WHERE state IN ('waiting', 'ordered');
@@ -90,6 +92,8 @@ defmodule CodingAgentFramework.HostSeats do
   @wanted "state IN ('waiting', 'ordered')"
   # Its host may run the agent.
   @there "state IN ('ordered', 'given_up')"
+  # In `asked`: a person wants a fetch, whatever the host answered before.
+  @again "again"
   # The doubt after the outcome of a start was passed over: it may have run, or not.
   @no_outcome ~s(["passed","start"])
   # No end is told, and no word of a person stands for it.
@@ -120,6 +124,7 @@ defmodule CodingAgentFramework.HostSeats do
           stuck_since: integer | nil,
           doubted: integer | nil,
           held: String.t() | nil,
+          seen: boolean,
           at: integer
         }
   @typedoc """
@@ -165,7 +170,7 @@ defmodule CodingAgentFramework.HostSeats do
   The next step of git that start `id` is due, or nil:
 
   - `:fetch`, when something is new since the host last answered one: a turn ended, an end was told, or a person gave
-    their word. Each is asked until the host answers, and then not again by itself, also when the answer is that
+    their word or asked again. Each is asked until the host answers, and then not again by itself, also when the answer is that
     the commit is lost. An end that is here needs none, but a word always does: the end is what that fetch finds;
   - `:release`, once the start is over and the commit of its end is here;
   - `:remove` after it, also for a start that was given up. One that the host refused is not asked again.
@@ -178,6 +183,7 @@ defmodule CodingAgentFramework.HostSeats do
     asked = asked(db, row, start)
 
     cond do
+      row.asked == @again -> {:fetch, start, asked}
       Starts.here(start) == :ok -> if row.state == "over", do: last(start)
       asked != row.asked -> {:fetch, start, asked}
       true -> nil
@@ -195,6 +201,10 @@ defmodule CodingAgentFramework.HostSeats do
     [[turn]] = Store.query(db, sql, [host, agent, fence])
     "#{turn || 0}:#{start.ended || "-"}:#{start.words}"
   end
+
+  @doc "The value of `asked` that makes a fetch due once more (`HostSeats.Acts.ask_again/3`)."
+  @spec asked_again() :: String.t()
+  def asked_again, do: @again
 
   @doc """
   The host answered the fetch that was for `asked`: with a commit, or with why there is none. The caller wrote
@@ -583,7 +593,8 @@ defmodule CodingAgentFramework.HostSeats do
 
   # The new run tells a head of its own.
   defp ran(db, row, %{n: n}) do
-    set(db, row.id, headless: 0, run_n: n, held: nil)
+    # Its end is fetched also when it is the one that was fetched for the run before.
+    set(db, row.id, headless: 0, run_n: n, held: nil, asked: "0:-:0")
     Starts.ran(db, row.id)
   end
 
@@ -720,7 +731,10 @@ defmodule CodingAgentFramework.HostSeats do
     Enum.filter(rows, &(hd(JSON.decode!(&1.stuck)) in ~w(lost moved kept)))
   end
 
-  @doc "The starts whose worktree was gone when they were to go on, until a later one has the name or the branch."
+  @doc """
+  The starts whose worktree was gone when they were to go on, until a person read it or a later one has the name or
+  the branch.
+  """
   @spec trees_gone(db) :: [row]
   def trees_gone(db) do
     later =
@@ -729,7 +743,7 @@ defmodule CodingAgentFramework.HostSeats do
 
     select(
       db,
-      "state = 'over' AND reason = 'tree_gone' AND NOT EXISTS (#{later}) ORDER BY id",
+      "state = 'over' AND reason = 'tree_gone' AND seen = 0 AND NOT EXISTS (#{later}) ORDER BY id",
       []
     )
   end

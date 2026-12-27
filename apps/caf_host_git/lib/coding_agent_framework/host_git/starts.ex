@@ -26,6 +26,9 @@ defmodule CodingAgentFramework.HostGit.Starts do
   nothing of the agent runs there is `by_word/2`, and the commit of the next fetch is the end
   (`fetched/4`). A head that comes before that fetch is the end.
 
+  A process that left its group may commit after the end was told, or rewrite the branch. Then the end and
+  what was fetched are two commits, and `choose/3` takes the one that a person names.
+
   A removal is `removing/2`, then `HostGit.remove/3`, then `removed/3`.
 
   A landing takes time, so it is two calls. `land/2` checks that the start may land, marks it
@@ -50,7 +53,7 @@ defmodule CodingAgentFramework.HostGit.Starts do
   alias CodingAgentFramework.Store
 
   @columns ~w(id project agent branch host base ended got holds given landing landed
-              lost use again removal awaits words)a
+              lost use again removal awaits words tip)a
   @flags ~w(holds given landing landed lost awaits)a
   @schema """
   CREATE TABLE IF NOT EXISTS host_starts (
@@ -59,7 +62,8 @@ defmodule CodingAgentFramework.HostGit.Starts do
     holds INTEGER NOT NULL DEFAULT 1, given INTEGER NOT NULL DEFAULT 0,
     landing INTEGER NOT NULL DEFAULT 0, landed INTEGER NOT NULL DEFAULT 0,
     lost INTEGER NOT NULL DEFAULT 0, use INTEGER NOT NULL DEFAULT 1, again TEXT, removal TEXT,
-    awaits INTEGER NOT NULL DEFAULT 0, words INTEGER NOT NULL DEFAULT 0);
+    awaits INTEGER NOT NULL DEFAULT 0, words INTEGER NOT NULL DEFAULT 0,
+    tip TEXT);
   CREATE UNIQUE INDEX IF NOT EXISTS host_starts_holder
     ON host_starts (project, branch) WHERE holds = 1;
   CREATE INDEX IF NOT EXISTS host_starts_branch ON host_starts (project, branch);
@@ -74,7 +78,8 @@ defmodule CodingAgentFramework.HostGit.Starts do
   @type db :: Store.db()
   @typedoc """
   A start. `base` is the commit it was asked to begin at, `ended` the commit its end named, `got`
-  the commit fetched last. `lost` says that its host answered and does not have the commit. `use` is
+  the commit fetched last, or the told one that a person chose instead (`choose/3`). `tip` is the commit
+  fetched last, whatever was chosen, or nil since a new run began: a removal names it. `lost` says that its host answered and does not have the commit. `use` is
   the number of its worktree's newest use. `again` is `asked` while the host has not marked that use, then
   `marked`, then `ordered` until the host said what became of the order, else nil.
   `removal` is `asked`, `refused` or `gone`, or nil.
@@ -99,7 +104,8 @@ defmodule CodingAgentFramework.HostGit.Starts do
           again: String.t() | nil,
           removal: String.t() | nil,
           awaits: boolean,
-          words: non_neg_integer
+          words: non_neg_integer,
+          tip: String.t() | nil
         }
   @typedoc "Why the commit a start ended at is not here."
   @type not_here ::
@@ -194,7 +200,7 @@ defmodule CodingAgentFramework.HostGit.Starts do
   @doc """
   What `HostGit.fetch/3` answered: the commit the start's ref here holds now, or `:lost` when its
   host answered that it does not have it, or not the branch. A later fetch that brings it takes the loss
-  back.
+  back. One that brings nothing new leaves what a person chose.
 
   `began` is the start's row as it was read before the fetch began. When a person's word was on it already,
   and no later one came, the commit is the start's end too. Without `began` it never is.
@@ -206,7 +212,9 @@ defmodule CodingAgentFramework.HostGit.Starts do
   def fetched(db, id, commit, began) do
     change(db, id, fn row ->
       ends = if after_word?(row, began), do: [ended: commit, awaits: 0], else: []
-      if good?(:base, commit), do: {:ok, [got: commit, lost: 0] ++ ends}, else: bad(:commit)
+      got = if ends == [] and commit == row.tip, do: row.got, else: commit
+      new = [got: got, tip: commit, lost: 0]
+      if good?(:base, commit), do: {:ok, new ++ ends}, else: bad(:commit)
     end)
   end
 
@@ -220,7 +228,34 @@ defmodule CodingAgentFramework.HostGit.Starts do
   @spec never_ran(db, pos_integer) :: {:ok, row} | {:refused, term}
   def never_ran(db, id) do
     change_within(db, id, fn
-      %{ended: nil, base: base} -> {:ok, ended: base, got: base, awaits: 0}
+      %{ended: nil, base: base} -> {:ok, ended: base, got: base, tip: base, awaits: 0}
+      _row -> {:ok, []}
+    end)
+  end
+
+  @doc """
+  `Choose`: a person takes `take`, the commit `told` or the one `fetched`, for the start's end. The caller gave
+  both a ref before (`HostGit.keep/3`). In the caller's transaction. Refused `{:not_offered, take}` for another
+  commit, `:changed` when the row has other commits by now, and `:again` while the start is ordered to go on.
+  """
+  @spec choose(db, pos_integer, map) :: {:ok, row} | {:refused, term}
+  def choose(db, id, %{told: told, fetched: fetched, take: take}) do
+    change_within(db, id, fn
+      %{again: "ordered"} -> {:refused, :again}
+      %{ended: ^told, got: ^fetched, tip: ^fetched} when take == fetched -> {:ok, ended: fetched}
+      %{ended: ^told, got: ^fetched, tip: ^fetched} when take == told -> {:ok, got: told}
+      %{ended: ^told, got: ^fetched, tip: ^fetched} -> {:refused, {:not_offered, take}}
+      _row -> {:refused, :changed}
+    end)
+  end
+
+  @doc """
+  A removal that the host refused may be asked once more, by a person's word. In the caller's transaction.
+  """
+  @spec ask_again(db, pos_integer) :: {:ok, row} | {:refused, term}
+  def ask_again(db, id) do
+    change_within(db, id, fn
+      %{removal: "refused"} -> {:ok, removal: nil}
       _row -> {:ok, []}
     end)
   end
@@ -390,13 +425,13 @@ defmodule CodingAgentFramework.HostGit.Starts do
 
   @doc """
   `Hears`: the new run began, or may have. So the end that an earlier run told is not the end any more,
-  and the new run's head will be. In the caller's transaction, with the fact. A start that was not
+  and the new run's head will be. A choice between two commits counts no more either. In the caller's transaction, with the fact. A start that was not
   ordered to go on stays as it is.
   """
   @spec ran(db, pos_integer) :: {:ok, row} | {:refused, term}
   def ran(db, id) do
     change_within(db, id, fn
-      %{again: "ordered"} -> {:ok, again: nil, ended: nil}
+      %{again: "ordered"} -> {:ok, again: nil, ended: nil, tip: nil}
       _row -> {:ok, []}
     end)
   end
