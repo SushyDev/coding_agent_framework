@@ -107,6 +107,10 @@
 (* A run of the framework's (Runs, F-943) is background work too: the      *)
 (* report waits while one is open (`fwrun`) or its end is untold, and the  *)
 (* turn that takes its notice closes the chain. RunOpen does not wait.     *)
+(* The notice may go into a turn that runs, of either kind of delegate    *)
+(* (RunJoins; a headless one's by a hook, F-975). Until that turn ends    *)
+(* the end is not taken, and nothing else stands as the report            *)
+(* (StandsAfterTurns). JoinStands takes it as the notice goes in.         *)
 (* A held wait is such work too (F-960). An end that is told is a          *)
 (* notice: told by its part, stored, then in a turn, or its row rests      *)
 (* unknown. A run may end with nothing to tell. Once a settle has looked   *)
@@ -417,7 +421,7 @@ CONSTANTS
     Awaited,         \* the delegates a run_delegate call waits on, once each
     ClientLeaves,    \* the client may give up on a call before its deadline
     Interactive,     \* the delegates started interactive: true
-    MaxPersonTurns,  \* turns a person starts in an interactive delegate
+    MaxPersonTurns,  \* turns a person starts in a delegate, or a message to a headless one
     Stalls,          \* the delegates whose turn may end with no report (F-150)
     MaxAgain,        \* starts of a branch again, its row with no report and its process gone
     MaxWakes,        \* turns of a delegate's own, a background command's wake (F-155)
@@ -441,6 +445,7 @@ Breaks == {
     "GoneHolds",             \* a run that ends with no notice leaves the report open (F-960)
     "WaitUncounted",         \* a held wait's time puts the bound off (F-960)
     "RestHolds",             \* a notice that rests unknown puts the bound off (F-960)
+    "JoinStands",            \* an end counts as taken while the turn it went into runs (F-975)
     "NoWake",                \* work that ends and begins no turn: the report never comes (F-943)
     "BareBound",             \* the notice at the bound leaves out the last reply (F-943)
     "StopWaitsWalk",         \* a stop of an idle delegate waits for the walk to read its report
@@ -1198,9 +1203,10 @@ InputTaken(d) ==
                    sess, marked, resumed>>
 
 \* A person attached to an interactive delegate types a prompt once its
-\* turn has ended: a turn of its own, after the brief's.
+\* turn has ended: a turn of its own, after the brief's. A headless one's
+\* stands for a message sent to it, whose turn is no turn of the chain (F-975).
 PersonTypes(d) ==
-    /\ d \in Interactive /\ proc[d] = "idle" /\ persons < MaxPersonTurns
+    /\ proc[d] = "idle" /\ persons < MaxPersonTurns
     /\ proc' = [proc EXCEPT ![d] = "person"]
     /\ persons' = persons + 1
     /\ UNCHANGED <<others, status, held, resumes, reply, kills, shell, rsrc, callVars>>
@@ -1299,10 +1305,10 @@ Looks(d) ==
                                            THEN "no" ELSE "parts"]
     /\ UNCHANGED <<reportTurn, absorbed, fwrun>>
 
-\* That notice goes into the turn that runs in an interactive one: a person's, whose end then
-\* closes the chain, or its own.
+\* That notice goes into the turn that runs, a headless one's by a hook (F-975): a person's or a
+\* message's, whose end then closes the chain, or its own.
 RunJoins(d) ==
-    /\ fwrun[d] = "ended" /\ d \in Interactive /\ proc[d] \in {"person", "own"}
+    /\ fwrun[d] = "ended" /\ proc[d] \in {"person", "own"}
     /\ UNCHANGED look
     /\ fwrun' = [fwrun EXCEPT ![d] = "no"]
     /\ absorbed' = IF proc[d] = "person" /\ reportTurn[d] = "none" /\ status[d] = "running"
@@ -1400,10 +1406,13 @@ OpenBound(d) ==
                    wake, callVars, policyVars>>
 
 \* F-960: nothing of d's is open, untold or on its way to it, so no turn will come of its work:
-\* its last reply is the report ("stands").
+\* its last reply is the report ("stands"). JoinStands reads an end that went into a turn as
+\* taken before that turn ends.
 LastStands(d) ==
-    /\ up /\ status[d] = "running" /\ call[d] = "none" /\ proc[d] = "idle"
-    /\ look[d] = "parts" /\ Break # "GoneHolds"
+    /\ up /\ status[d] = "running" /\ call[d] = "none"
+    /\ \/ proc[d] = "idle" /\ look[d] = "parts" /\ Break # "GoneHolds"
+       \/ /\ Break = "JoinStands" /\ proc[d] \in {"person", "own"} /\ d \in Runs
+          /\ reportTurn[d] = "none"
     /\ fwrun[d] \in Over \/ Break = "LooksOnce"
     /\ status' = [status EXCEPT ![d] = "finished"] /\ Report(d, "stands")
     /\ UNCHANGED <<up, restarts, parentVars, resumes, proc, reply, kills, shell, persons, stops,
@@ -2213,6 +2222,10 @@ ClosedWithNothingOpen ==
 StandsWithNothingDue ==
     [][\A d \in Delegates : rsrc[d] # "stands" /\ rsrc'[d] = "stands"
                                => d \notin shell /\ fwrun[d] \in Over]_vars
+
+\* ... and only between turns: an end that went into a turn is told by that turn's reply ...
+StandsAfterTurns ==
+    [][\A d \in Delegates : rsrc[d] # "stands" /\ rsrc'[d] = "stands" => proc[d] = "idle"]_vars
 
 \* ... a notice says work is open only when some is ...
 BoundTrue ==
