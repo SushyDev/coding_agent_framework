@@ -105,7 +105,14 @@ defmodule Mix.Tasks.Caf.Move do
         true -> dry_run(move)
       end
     else
-      other -> Mix.raise("caf.move: #{inspect(other)}")
+      {:refused, {:bad_host, _}} = refused ->
+        Mix.raise(
+          "caf.move: #{inspect(refused)}: name this machine as the app's workstation does, with " <>
+            "--host or as \"host\" in the config file"
+        )
+
+      other ->
+        Mix.raise("caf.move: #{inspect(other)}")
     end
   end
 

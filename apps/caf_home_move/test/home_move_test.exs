@@ -1031,6 +1031,34 @@ defmodule CodingAgentFramework.HomeMoveTest do
     assert Files.digest(c.root) == before
   end
 
+  test "mix caf.move takes the host from its config file", c do
+    Mix.shell(Mix.Shell.Process)
+    on_exit(fn -> Mix.shell(Mix.Shell.IO) end)
+
+    Mix.Tasks.Caf.Move.run(["--config", config(c, %{host: "laptop"})])
+    assert_received {:mix_shell, :info, ["counts: " <> _]}
+  end
+
+  test "mix caf.move names --host when its config file has no host", c do
+    assert_raise Mix.Error, ~r/bad_host.*--host/, fn ->
+      Mix.Tasks.Caf.Move.run(["--config", config(c, %{})])
+    end
+  end
+
+  defp config(c, more) do
+    json = %{
+      home: %{old: c.old, new: c.new},
+      trees: [%{old: c.account, new: c.new_account}],
+      renames: [%{from: "checkouts", to: "projects"}],
+      user: c.move.user,
+      group: c.move.group
+    }
+
+    path = Path.join(c.root, "move.json")
+    File.write!(path, JSON.encode!(Map.merge(json, more)))
+    path
+  end
+
   test "a copy never carries a setuid or setgid bit", c do
     tool = Path.join(c.old, "tool")
     File.write!(tool, "#!/bin/sh\n")
