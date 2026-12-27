@@ -861,6 +861,22 @@ checks that every start has.
 | `interactive:`, `keep:` and other options, each | the same |
 | the node refuses a project it does not have | the node's test of a worktree of its own |
 
+## 7f, fifth commit. A turn that stopped is no report
+
+`HostReport.tla`, rules 2 and 9. A turn may stop at a usage limit, or with the login lost. It was the report when it was
+stored first. Now the parent is told why, and the first turn after it that did not stop is the report, whichever
+message began it. `HostChain.tla`, rule 4, names all three states of a call that count as open work.
+
+| Configuration | Distinct states | Depth | Seconds |
+|---|---|---|---|
+| `HostReport_Stops`, new: a turn stops, and a later message brings the work | 40,844 | 34 | 7 |
+| `HostReport_Lost`, the largest, with no turn that stops | 140,775, as before | 33 | 21 |
+
+The new breaks each fail: `StopReports` (a stopped turn is the report), `StopSilent` (nobody is told of it),
+`FirstStored` (with the first stored turn stopped there is no report) and `LaterUnread` (the turn of a later message is
+never the report). One later message stands for all of them, and it comes only after a turn that stopped.
+`bin/check-model HostReport`: 18 of 18.
+
 ## What was checked
 
 `bin/check-model LinkReturn`: 5 of 5. `LinkReturn_Twice` has 138,896 states and takes 2 seconds. Of its breaks,
