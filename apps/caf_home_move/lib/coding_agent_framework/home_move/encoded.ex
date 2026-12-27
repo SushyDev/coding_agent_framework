@@ -140,6 +140,7 @@ defmodule CodingAgentFramework.HomeMove.Encoded do
     "link_orders" => [],
     "link_passed" => [],
     "link_removed" => [],
+    "link_replaced" => [],
     "messages" => [],
     "run_history" => [],
     "runs" => :all,
