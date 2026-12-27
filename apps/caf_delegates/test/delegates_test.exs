@@ -4898,10 +4898,12 @@ defmodule CodingAgentFramework.DelegatesTest do
   # reads now share one budget per settle. Here no read is answered: each settle reads one row,
   # cut at the shared budget, and its timer, not a cue, brings the next, which reads the
   # longest unread row. A parent's end is answered meanwhile.
-  # The end's state read and its act are each answered within one shared read. With a row's own
-  # budget each would wait for one row, so both for two budgets. The bound is one, and it is not
-  # scaled: a scaled one would be past two, and a pass would prove nothing.
+  #
+  # The end's state read and its act wait for the read that runs. With a row's budget for the
+  # shared one, both took 7 610 ms. The bound is under one row's budget and is not scaled: past
+  # that budget a pass would prove nothing.
   @subject_row_budget 7_500
+  @subject_answer 5_000
   test "finished rows' reads share one budget per settle, and each is read in turn", ctx do
     assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
     wait = caller(ctx, u, 10_000)
@@ -4949,7 +4951,7 @@ defmodule CodingAgentFramework.DelegatesTest do
             :millisecond
           )
 
-        assert ms < @subject_row_budget
+        assert ms < @subject_answer
         {reads, stopped}
       end)
 
