@@ -4,7 +4,7 @@ defmodule CodingAgentFramework.MergeTest do
   # `--include` does. No test reaches GitHub.
   use ExUnit.Case, async: true
 
-  import CodingAgentFramework.TestHost, only: [test_dir: 0, program!: 1]
+  import CodingAgentFramework.TestHost, only: [test_dir: 0, program!: 1, scaled: 1]
 
   alias CodingAgentFramework.{Acts, Merge, TestHost}
 
@@ -15,15 +15,45 @@ defmodule CodingAgentFramework.MergeTest do
     # The stand-in API. Its state: `pulls` (number to the pull request), `lose` (a merge whose
     # answer is lost: it merges, then drops the connection), `push` (a head pushed just before a
     # merge is done), `garbage` (a merge answered 200
-    # with a body that is not JSON), and every request seen. Owners and names match without
-    # case, as GitHub's do.
+    # with a body that is not JSON), `refs` (branch to its head), `before` (called with each
+    # request's method and path before it is answered; it may answer in its place), and every
+    # request seen. Owners and names match without case, as GitHub's do. A branch's delete closes
+    # each open pull request based on it.
     import Plug.Conn
 
     def init(state), do: state
 
     def call(conn, state) do
       [repos, owner, name | rest] = String.split(conn.request_path, "/", trim: true)
-      answer(conn, state, [repos, String.downcase(owner), String.downcase(name) | rest])
+      before = Agent.get(state, & &1.before)
+
+      case before.(conn.method, Enum.join(rest, "/")) do
+        :lose -> Process.exit(self(), :kill)
+        status when is_integer(status) -> reply(conn, status, %{message: "Refused"})
+        _ -> answer(conn, state, [repos, String.downcase(owner), String.downcase(name) | rest])
+      end
+    end
+
+    defp answer(conn, state, ["repos", "owner", "app", "pulls"]) do
+      seen(state, conn, %{})
+      q = URI.decode_query(conn.query_string)
+      {size, page} = {String.to_integer(q["per_page"]), String.to_integer(q["page"])}
+
+      pulls =
+        for {_, p} <- Agent.get(state, & &1.pulls),
+            p["state"] == q["state"] and p["base"]["ref"] == q["base"],
+            do: p
+
+      sorted = Enum.sort_by(pulls, & &1["number"])
+      reply(conn, 200, Enum.slice(sorted, (page - 1) * size, size))
+    end
+
+    defp answer(%{method: "PATCH"} = conn, state, ["repos", "owner", "app", "pulls", n]) do
+      {:ok, body, conn} = read_body(conn)
+      %{"base" => base} = fields = URI.decode_query(body)
+      seen(state, conn, fields)
+      Agent.update(state, &put_in(&1, [:pulls, n, "base", "ref"], base))
+      reply(conn, 200, Agent.get(state, & &1.pulls[n]))
     end
 
     defp answer(conn, state, ["repos", "owner", "app", "pulls", n]) do
@@ -63,14 +93,38 @@ defmodule CodingAgentFramework.MergeTest do
       end
     end
 
-    defp answer(conn, state, ["repos", "owner", "app", "git", "refs", "heads" | _ref]) do
+    defp answer(conn, state, ["repos", "owner", "app", "git", "ref", "heads" | ref]) do
       seen(state, conn, %{})
+
+      case Agent.get(state, & &1.refs[Enum.join(ref, "/")]) do
+        nil -> reply(conn, 404, %{message: "Not Found"})
+        sha -> reply(conn, 200, %{object: %{sha: sha}})
+      end
+    end
+
+    defp answer(conn, state, ["repos", "owner", "app", "git", "refs", "heads" | ref]) do
+      seen(state, conn, %{})
+      ref = Enum.join(ref, "/")
+
+      Agent.update(state, fn s ->
+        closed = fn
+          {n, %{"base" => %{"ref" => ^ref}} = p} -> {n, %{p | "state" => "closed"}}
+          kept -> kept
+        end
+
+        %{s | refs: Map.delete(s.refs, ref), pulls: Map.new(s.pulls, closed)}
+      end)
+
       send_resp(conn, 204, "")
     end
 
     # A push that lands after the framework's last read, just before GitHub does the merge.
     defp pushed(%{push: nil} = s, _n), do: s
-    defp pushed(s, n), do: %{put_in(s.pulls[n]["head"]["sha"], s.push) | push: nil}
+
+    defp pushed(s, n) do
+      s = put_in(s.refs[s.pulls[n]["head"]["ref"]], s.push)
+      %{put_in(s.pulls[n]["head"]["sha"], s.push) | push: nil}
+    end
 
     defp merge(s, n) do
       merged = %{s.pulls[n] | "merged" => true, "state" => "closed"}
@@ -102,7 +156,12 @@ defmodule CodingAgentFramework.MergeTest do
 
     state =
       start_supervised!(
-        {Agent, fn -> %{pulls: %{}, lose: false, push: nil, garbage: false, seen: []} end}
+        {Agent,
+         fn ->
+           none = fn _method, _path -> :ok end
+           state = %{pulls: %{}, refs: %{}, before: none}
+           Map.merge(state, %{lose: false, push: nil, garbage: false, seen: []})
+         end}
       )
 
     plug = {GitHub, state}
@@ -112,10 +171,7 @@ defmodule CodingAgentFramework.MergeTest do
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
 
-    acts =
-      start_supervised!(
-        {Acts, db: Path.join(dir, "acts.db"), start_id: "s1", host: "ws", instance: "a"}
-      )
+    acts = acts(dir, "s1")
 
     gh = stand_in(dir, port)
     programs = TestHost.programs(TestHost.host(), %{gh: gh})
@@ -136,7 +192,18 @@ defmodule CodingAgentFramework.MergeTest do
     end
 
     new = &new_at.(&1, "git@github.com:owner/app.git")
-    %{state: state, acts: acts, new: new, new_at: new_at, config: config}
+    %{state: state, acts: acts, new: new, new_at: new_at, config: config, dir: dir}
+  end
+
+  defp acts(dir, start_id) do
+    opts = [db: Path.join(dir, "acts.db"), start_id: start_id, host: "ws", instance: "a"]
+    start_supervised!({Acts, opts})
+  end
+
+  # The framework's restart: `merge` on the same table under a new start.
+  defp restarted(merge, dir) do
+    :ok = stop_supervised(Acts)
+    %{merge | acts: acts(dir, "s2")}
   end
 
   # `gh api --method <m> --include <path> [-f name=value]...` as the stand-in takes it.
@@ -175,12 +242,40 @@ defmodule CodingAgentFramework.MergeTest do
       "head" => %{"sha" => head, "ref" => "feature/x", "repo" => %{"full_name" => "owner/app"}}
     }
 
-    Agent.update(state, &put_in(&1.pulls["#{n}"], pull))
+    Agent.update(state, &put_in(put_in(&1.pulls["#{n}"], pull).refs["feature/x"], head))
+  end
+
+  # Open pull requests based on branch `base`, of branches that nothing here reads.
+  defp stack(state, numbers, base \\ "feature/x", repo \\ "owner/app") do
+    for n <- numbers do
+      pull = %{
+        "number" => n,
+        "title" => "app: on top",
+        "state" => "open",
+        "merged" => false,
+        "merge_commit_sha" => nil,
+        "base" => %{"ref" => base},
+        "head" => %{"sha" => "t#{n}", "ref" => "top/#{n}", "repo" => %{"full_name" => repo}}
+      }
+
+      Agent.update(state, &put_in(&1.pulls["#{n}"], pull))
+    end
+  end
+
+  defp before(state, fun), do: Agent.update(state, &%{&1 | before: fun})
+  defp branch(state), do: Agent.get(state, & &1.refs["feature/x"])
+
+  # Each stacked request's state and base, by number.
+  defp stacked(state, numbers) do
+    pulls = Agent.get(state, & &1.pulls)
+    for n <- numbers, do: {n, pulls["#{n}"]["state"], pulls["#{n}"]["base"]["ref"]}
   end
 
   # Changes pull request `n` as a person on GitHub's page would.
   defp edit(state, n, path, value),
     do: Agent.update(state, &put_in(&1, [:pulls, "#{n}" | path], value))
+
+  @merged %{sha: "m-7", pr: 7, branch: "deleted", moved: []}
 
   @put %{
     "merge_method" => "squash",
@@ -236,19 +331,21 @@ defmodule CodingAgentFramework.MergeTest do
   test "merges once with the head read, deletes the branch, and writes the act",
        %{new: new, state: state, acts: acts, config: config} do
     merge = new.(&pass/1)
-    assert Merge.merge(merge, "app-main", "app", 7) == {:ok, %{sha: "m-7", pr: 7}}
+    assert Merge.merge(merge, "app-main", "app", 7) == {:ok, @merged}
 
     assert seen(state) == [
              {"GET", "/repos/owner/app/pulls/7"},
              {"GET", "/repos/owner/app/pulls/7"},
              {"PUT", "/repos/owner/app/pulls/7/merge"},
+             {"GET", "/repos/owner/app/git/ref/heads/feature/x"},
+             {"GET", "/repos/owner/app/pulls"},
              {"DELETE", "/repos/owner/app/git/refs/heads/feature/x"}
            ]
 
     assert puts(state) == [@put]
     assert Agent.get(state, &Enum.uniq(for r <- &1.seen, do: r.config)) == [config]
 
-    assert {:ok, [row]} = Acts.rows(acts)
+    assert {:ok, [row, branch]} = Acts.rows(acts)
 
     assert %{
              actor: "app-main",
@@ -260,7 +357,9 @@ defmodule CodingAgentFramework.MergeTest do
              answer: "m-7"
            } = row
 
-    assert %{"ref" => "deleted", "sha" => "h1", "pr" => 7} = JSON.decode!(row.detail)
+    assert %{"branch" => "owed", "sha" => "h1", "pr" => 7} = JSON.decode!(row.detail)
+    assert %{act: "merge_branch", state: "branch:h1", outcome: "verified"} = branch
+    assert %{"branch" => "deleted", "ref" => "feature/x"} = JSON.decode!(branch.detail)
     assert row.acted_at
 
     # A second call finds it merged, and sends nothing.
@@ -286,9 +385,11 @@ defmodule CodingAgentFramework.MergeTest do
     Agent.update(state, &%{&1 | push: "h3"})
     assert Merge.merge(merge, "app-main", "app", 7) == {:refused, :head_moved}
 
-    assert Merge.merge(merge, "app-main", "app", 7) == {:ok, %{sha: "m-7", pr: 7}}
+    assert Merge.merge(merge, "app-main", "app", 7) == {:ok, @merged}
     assert [%{"sha" => "h2"}, %{"sha" => "h3"}] = puts(state)
-    assert {:ok, [_, %{outcome: "failed", state: nil}, %{outcome: "verified"}]} = Acts.rows(acts)
+
+    assert {:ok, [_, %{outcome: "failed", state: nil}, %{outcome: "verified"}]} =
+             Acts.rows(acts, act: "merge")
   end
 
   test "a lost answer is unknown, and the retry answers merged without a second request",
@@ -300,10 +401,10 @@ defmodule CodingAgentFramework.MergeTest do
     assert {:ok, [lost]} = Acts.rows(acts)
     assert %{status: "settled", outcome: "unknown", state: "head:h1"} = lost
 
-    assert Merge.merge(merge, "app-main", "app", 7) == {:ok, %{sha: "m-7", pr: 7}}
+    assert Merge.merge(merge, "app-main", "app", 7) == {:ok, @merged}
     assert length(puts(state)) == 1
 
-    assert {:ok, [_lost, read]} = Acts.rows(acts)
+    assert {:ok, [_lost, read]} = Acts.rows(acts, act: "merge")
     assert %{outcome: "verified", state: "merged:m-7", answer: "m-7"} = read
   end
 
@@ -342,10 +443,10 @@ defmodule CodingAgentFramework.MergeTest do
   test "a branch whose name could reach another ref is not deleted",
        %{new: new, state: state, acts: acts} do
     edit(state, 7, ["head", "ref"], "main#x")
-    assert Merge.merge(new.(&pass/1), "app-main", "app", 7) == {:ok, %{sha: "m-7", pr: 7}}
+    unsafe = %{@merged | branch: "unsafe_name"}
+    assert Merge.merge(new.(&pass/1), "app-main", "app", 7) == {:ok, unsafe}
     refute Enum.any?(seen(state), &match?({"DELETE", _}, &1))
-    assert {:ok, [row]} = Acts.rows(acts)
-    assert %{"ref" => "unsafe_name"} = JSON.decode!(row.detail)
+    assert {:ok, [%{outcome: "verified"}]} = Acts.rows(acts, act: "merge_branch")
 
     for ref <- ~w(a..b /a a/ a.lock a%2f main#x),
         do: assert(Merge.ref_path(ref) == :unsafe, ref)
@@ -357,7 +458,7 @@ defmodule CodingAgentFramework.MergeTest do
   test "the title edited after the check does not reach the commit",
        %{new: new, state: state} do
     check = fn _ -> edit(state, 7, ["title"], "edited\nby the author") end
-    assert Merge.merge(new.(check), "app-main", "app", 7) == {:ok, %{sha: "m-7", pr: 7}}
+    assert Merge.merge(new.(check), "app-main", "app", 7) == {:ok, @merged}
     assert puts(state) == [@put]
   end
 
@@ -371,7 +472,7 @@ defmodule CodingAgentFramework.MergeTest do
 
   test "an owner and a name compare without case", %{new_at: new_at, state: state} do
     merge = new_at.(&pass/1, "git@github.com:Owner/App.git")
-    assert Merge.merge(merge, "app-main", "app", 7) == {:ok, %{sha: "m-7", pr: 7}}
+    assert Merge.merge(merge, "app-main", "app", 7) == {:ok, @merged}
     assert {"PUT", "/repos/Owner/App/pulls/7/merge"} in seen(state)
   end
 
@@ -380,5 +481,235 @@ defmodule CodingAgentFramework.MergeTest do
     Agent.update(state, &%{&1 | garbage: true})
     assert {:unknown, {:github, 200, nil}} = Merge.merge(new.(&pass/1), "app-main", "app", 7)
     assert {:ok, [%{outcome: "unknown", state: "head:h1"}]} = Acts.rows(acts)
+  end
+
+  # F-985: GitHub closes each open pull request based on a branch that is deleted.
+  describe "the merged branch" do
+    test "is deleted once each open request on it has the merged one's base",
+         %{new: new, state: state} do
+      stack(state, [13])
+      stack(state, [14], "feature/x", "someone/app")
+      stack(state, [20], "release")
+
+      assert merge(new) == {:ok, %{@merged | moved: [13, 14]}}
+      assert branch(state) == nil
+
+      assert stacked(state, [13, 14, 20]) ==
+               [{13, "open", "main"}, {14, "open", "main"}, {20, "open", "release"}]
+
+      assert [_, _, _, _, "GET", "PATCH", "PATCH", "GET", "GET", "DELETE"] =
+               for({method, _} <- seen(state), do: method)
+    end
+
+    test "stays when a change is refused, and a later call finishes it without a second merge",
+         %{new: new, state: state, acts: acts} do
+      stack(state, [13, 14])
+      before(state, fn method, path -> if {method, path} == {"PATCH", "pulls/13"}, do: 422 end)
+
+      why = {:refused, {:github, 422}}
+
+      assert merge(new) ==
+               {:ok,
+                %{
+                  sha: "m-7",
+                  pr: 7,
+                  branch: "kept",
+                  why: :requests_left,
+                  moved: [14],
+                  left: [%{pr: 13, why: why}],
+                  left_count: 1
+                }}
+
+      assert branch(state) == "h1"
+      assert stacked(state, [13]) == [{13, "open", "feature/x"}]
+
+      assert {:ok, [%{outcome: "verified", answer: "m-7"}, kept]} = Acts.rows(acts)
+      assert %{act: "merge_branch", outcome: "not_verified", reason: "requests_left"} = kept
+
+      before(state, fn _, _ -> :ok end)
+      assert merge(new) == {:ok, %{@merged | moved: [13]}}
+      assert stacked(state, [13, 14]) == [{13, "open", "main"}, {14, "open", "main"}]
+      assert branch(state) == nil
+      assert length(puts(state)) == 1
+
+      # Done, it is left alone: a branch made again under its name stays.
+      Agent.update(state, &put_in(&1.refs["feature/x"], "h1"))
+      assert merge(new) == {:ok, :already_merged}
+      assert branch(state) == "h1"
+    end
+
+    test "stays when a change or the delete has no answer", %{new: new, state: state} do
+      stack(state, [13, 14])
+      before(state, fn method, _ -> if method == "PATCH", do: :lose end)
+
+      assert {:ok, %{branch: "kept", moved: [], left: left, left_count: 2}} = merge(new)
+      assert [%{pr: 13, why: {:unknown, {:no_answer, _}}}, %{pr: 14, why: :not_asked}] = left
+
+      before(state, fn method, _ -> if method == "DELETE", do: :lose end)
+
+      assert {:ok, %{branch: "kept", why: {:unknown, {:no_answer, _}}, moved: [13, 14]}} =
+               merge(new)
+
+      assert branch(state) == "h1"
+    end
+
+    test "stays when the list has no answer, and nothing is changed",
+         %{new: new, state: state} do
+      stack(state, [13])
+      before(state, fn method, path -> if {method, path} == {"GET", "pulls"}, do: 502 end)
+
+      assert {:ok, %{branch: "kept", why: {:unknown, {:github, 502}}, left: []}} = merge(new)
+      assert stacked(state, [13]) == [{13, "open", "feature/x"}]
+      assert branch(state) == "h1"
+    end
+
+    test "has every page of its list read, and a list past the last page changes nothing",
+         %{new: new, state: state} do
+      numbers = Enum.to_list(101..201)
+      stack(state, numbers)
+      assert merge(new) == {:ok, %{@merged | moved: numbers}}
+      assert Enum.all?(stacked(state, numbers), &match?({_, "open", "main"}, &1))
+
+      put(state, 7, "h2")
+      stack(state, 1001..1500)
+
+      assert {:ok, %{branch: "kept", why: :list_cut, moved: []} = cut} = merge(new)
+      assert %{left_count: 500, left: [%{pr: 1001, why: :list_cut} | _] = left} = cut
+      assert length(left) == 20
+      assert Enum.all?(stacked(state, 1001..1500), &match?({_, "open", "feature/x"}, &1))
+      assert branch(state) == "h2"
+    end
+
+    test "stays with commits pushed after the merge", %{new: new, state: state} do
+      stack(state, [13])
+
+      before(state, fn method, path ->
+        if {method, path} == {"GET", "git/ref/heads/feature/x"},
+          do: Agent.update(state, &put_in(&1.refs["feature/x"], "h9"))
+      end)
+
+      assert {:ok, %{branch: "kept", why: :branch_moved, moved: []}} = merge(new)
+      assert branch(state) == "h9"
+      assert stacked(state, [13]) == [{13, "open", "feature/x"}]
+    end
+
+    test "stays for a request opened while the others were changed",
+         %{new: new, state: state} do
+      stack(state, [13])
+      before(state, fn method, _ -> if method == "PATCH", do: stack(state, [15]) end)
+
+      assert {:ok, %{branch: "kept", why: :requests_left, moved: [13], left: left}} = merge(new)
+      assert left == [%{pr: 15, why: :opened_since}]
+      assert stacked(state, [15]) == [{15, "open", "feature/x"}]
+    end
+
+    test "that is gone is said to be gone", %{new: new, state: state} do
+      before(state, fn method, _ ->
+        if method == "PUT", do: Agent.update(state, &%{&1 | refs: %{}})
+      end)
+
+      assert merge(new) == {:ok, %{@merged | branch: "gone"}}
+    end
+
+    test "is worked on by one call at a time", %{new: new, state: state} do
+      stack(state, [13])
+      first = held_at_patch(new, state)
+      assert merge(new) == {:refused, {:claimed, "app-main"}}
+
+      send(first.plug, :go)
+      assert Task.await(first.task, scaled(10_000)) == {:ok, %{@merged | moved: [13]}}
+    end
+
+    test "is finished by a call after a restart, with no second merge",
+         %{new: new, state: state, dir: dir} do
+      stack(state, [13])
+      merge = new.(&pass/1)
+      first = held_at_patch(new, state)
+
+      # The merge is told in its row before the branch's calls.
+      assert {:ok, [%{status: "settled", outcome: "verified", answer: "m-7"}, open]} =
+               Acts.rows(merge.acts)
+
+      assert %{act: "merge_branch", status: "claimed"} = open
+
+      Task.shutdown(first.task, :brutal_kill)
+      send(first.plug, :go)
+      before(state, fn _, _ -> :ok end)
+      merge = restarted(merge, dir)
+
+      assert {:ok, %{sha: "m-7", pr: 7, branch: "deleted"}} =
+               Merge.merge(merge, "app-main", "app", 7)
+
+      assert stacked(state, [13]) == [{13, "open", "main"}]
+      assert length(puts(state)) == 1
+    end
+
+    # Shorter than the held answer, which never comes.
+    @subject_bound 1_000
+    test "stays when its calls take longer than their bound",
+         %{new: new, state: state, acts: acts} do
+      stack(state, [13])
+      test = self()
+
+      before(state, fn method, _ ->
+        if method == "PATCH" do
+          ref = Process.monitor(test)
+          receive do: ({:DOWN, ^ref, _, _, _} -> :lose)
+        end
+      end)
+
+      merge = %{new.(&pass/1) | branch_timeout: @subject_bound}
+
+      assert {:ok, %{sha: "m-7", branch: "kept"}} = Merge.merge(merge, "app-main", "app", 7)
+      assert branch(state) == "h1"
+      assert {:ok, [%{outcome: "verified"}, %{outcome: "not_verified"}]} = Acts.rows(acts)
+    end
+
+    test "of a merge by an older build is left alone once that merge was verified",
+         %{new: new, state: state, acts: acts} do
+      target = "github:owner/app/pull/7"
+      {:ok, id} = Acts.claim(acts, "app-main", target, "head:h1", :merge, detail: %{sha: "h1"})
+      Acts.acted(acts, id, answer: "m-7", detail: %{ref: "deleted"})
+      Acts.settle(acts, id, :verified)
+      put(state, 7, "h1", true)
+
+      assert merge(new) == {:ok, :already_merged}
+      assert branch(state) == "h1"
+    end
+
+    test "of a merge that a restart cut goes only at the head its row names",
+         %{new: new, state: state, acts: acts, dir: dir} do
+      target = "github:owner/app/pull/7"
+      {:ok, _} = Acts.claim(acts, "app-main", target, "head:h1", :merge, detail: %{sha: "h1"})
+      merge = restarted(new.(&pass/1), dir)
+
+      put(state, 7, "h2", true)
+
+      assert {:ok, %{sha: "m-7", branch: "kept", why: :branch_moved}} =
+               Merge.merge(merge, "app-main", "app", 7)
+
+      put(state, 7, "h1", true)
+      assert Merge.merge(merge, "app-main", "app", 7) == {:ok, @merged}
+      assert branch(state) == nil
+      assert puts(state) == []
+    end
+  end
+
+  defp merge(new), do: Merge.merge(new.(&pass/1), "app-main", "app", 7)
+
+  # A merge whose first change of a base waits in GitHub until the test sends `:go`.
+  defp held_at_patch(new, state) do
+    test = self()
+
+    before(state, fn method, _ ->
+      if method == "PATCH" do
+        send(test, {:held, self()})
+        receive do: (:go -> :ok)
+      end
+    end)
+
+    task = Task.async(fn -> merge(new) end)
+    assert_receive {:held, plug}, scaled(10_000)
+    %{task: task, plug: plug}
   end
 end
