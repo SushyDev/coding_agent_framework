@@ -44,6 +44,15 @@
 (* mapping (`MmapWrite`), which may set no ctime. Each is cloned under     *)
 (* the hold, always.                                                       *)
 (*                                                                         *)
+(* The project folders' names (`names`) map an old folder's encoding to    *)
+(* its new one. The prepare reads them once (`ReadNames`) and rewrites     *)
+(* every early file with them. A folder made or removed after T0 can       *)
+(* change them: a name encoded with loss may map elsewhere, map no more,   *)
+(* or be added (`NameChange`). The hold compares the whole set with the    *)
+(* record's. For a name that changed or went, each kept file the early     *)
+(* rewrite changed is cloned again; for a name added, each kept file that  *)
+(* holds it, found by a scan of the kept files.                            *)
+(*                                                                         *)
 (* Assumptions this spec does not model; the code checks each at run time  *)
 (* or names it:                                                            *)
 (*   - A rename sets the renamed inode's ctime (Linux's ext4, btrfs, xfs   *)
@@ -84,6 +93,9 @@
 (*   EarlyDatabase  the database is cloned early and kept                  *)
 (*   Resume         a prepare run again lists anew, keeping the old record *)
 (*   OldName        a file cloned under the hold goes under its old folder *)
+(*   OldNames       the hold keeps a file rewritten under old names        *)
+(*   AddedOnly      the hold compares only the names added                 *)
+(*   NoScan         the hold does not scan kept files for an added name    *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -92,7 +104,8 @@ CONSTANTS
     MaxActs \* how many acts the agents do during the prepare
 
 Breaks == {"none", "ByPath", "SeenAtListing", "DoneAtClone", "NoDigest", "FolderAtFirst",
-           "NoRemovals", "EarlyDatabase", "Resume", "OldName"}
+           "NoRemovals", "EarlyDatabase", "Resume", "OldName", "OldNames", "AddedOnly",
+           "NoScan"}
 
 ASSUME Break \in Breaks
 ASSUME MaxActs \in Nat
@@ -112,6 +125,15 @@ None == 0      \* no file at the path
 Unlisted == 99 \* a path the listing has not reached
 MaxV == 1
 
+\* The project folders' names: "c" is one there at T0, "a" one made after it. A name's value
+\* is what it maps to: 0 none, 1 and 2 two different new names.
+Keys == {"c", "a"}
+Unread == [k \in Keys |-> 9]
+
+\* The names each inode's bytes hold: inode 1 names "c", inode 2 names "a", which no folder
+\* has at T0. A file written after T0 is cloned again, so only these matter.
+Refs(i) == IF i = 1 THEN {"c"} ELSE IF i = 2 THEN {"a"} ELSE {}
+
 \* A file's record: "again" is a clone whose digest differed from a changed source.
 Stages == {"none", "cloned", "digested", "again", "done"}
 
@@ -128,15 +150,19 @@ VARIABLES
     dbv,    \* the database's version
     edb,    \* the early tree's database
     acts,   \* the agents' acts so far
-    runs    \* the prepares run again
+    runs,   \* the prepares run again
+    names,  \* the project folders' names now
+    rnames  \* the names the prepare read for its rewrite, or Unread
 
-vars == <<phase, src, ver, old, chg, used, listed, stage, early, dbv, edb, acts, runs>>
+vars == <<phase, src, ver, old, chg, used, listed, stage, early, dbv, edb, acts, runs,
+          names, rnames>>
 
-Absent == [there |-> FALSE, ino |-> None, v |-> 0, old |-> FALSE, bad |-> FALSE]
+Absent == [there |-> FALSE, ino |-> None, v |-> 0, old |-> FALSE, bad |-> FALSE, nm |-> Unread]
 
-\* The bytes of inode `i` as they are now, rewritten or not.
+\* The bytes of inode `i` as they are now, rewritten with the names now or not.
 Clone(i, rewritten) ==
-    [there |-> TRUE, ino |-> i, v |-> ver[i], old |-> old[i] /\ ~rewritten, bad |-> FALSE]
+    [there |-> TRUE, ino |-> i, v |-> ver[i], old |-> old[i] /\ ~rewritten, bad |-> FALSE,
+     nm |-> IF rewritten THEN names ELSE Unread]
 
 NoDatabase == [there |-> FALSE, v |-> 0, held |-> FALSE]
 
@@ -150,11 +176,14 @@ TypeOK ==
     /\ listed \in [Paths -> {Unlisted, None} \cup Inodes]
     /\ stage \in [Paths -> Stages]
     /\ early \in [EarlyPaths -> [there : BOOLEAN, ino : {None} \cup Inodes, v : 0..MaxV,
-                                 old : BOOLEAN, bad : BOOLEAN]]
+                                 old : BOOLEAN, bad : BOOLEAN,
+                                 nm : [Keys -> 0..2] \cup {Unread}]]
     /\ dbv \in 0..MaxV
     /\ edb \in [there : BOOLEAN, v : 0..MaxV, held : BOOLEAN]
     /\ acts \in 0..MaxActs
     /\ runs \in 0..1
+    /\ names \in [Keys -> 0..2]
+    /\ rnames \in [Keys -> 0..2] \cup {Unread}
 
 Init ==
     /\ phase = "prepare"
@@ -173,6 +202,8 @@ Init ==
     /\ edb = NoDatabase
     /\ acts = 0
     /\ runs = 0
+    /\ names = [k \in Keys |-> IF k = "c" THEN 1 ELSE 0]
+    /\ rnames = Unread
 
 InTree(i) == \E p \in Paths : src[p] = i
 
@@ -184,7 +215,8 @@ Act ==
     /\ acts < MaxActs
     /\ acts' = acts + 1
 
-UnchangedPrepare == UNCHANGED <<phase, listed, stage, early, edb, runs>>
+\* What an act on the files leaves: the prepare's state, and the names.
+UnchangedPrepare == UNCHANGED <<phase, listed, stage, early, edb, runs, rnames, names>>
 
 \* A change of the file's bytes, mode or owner.
 Write(i) ==
@@ -254,10 +286,28 @@ MmapWrite ==
     /\ UNCHANGED <<src, ver, old, chg, used>>
     /\ UnchangedPrepare
 
+\* A project folder made or removed after T0. A name is encoded with loss, so the change may
+\* make a name map elsewhere ("c" to 2), unmap it ("c" to 0), or map a new one ("a" to 1).
+NameChange(k, v) ==
+    /\ Act
+    /\ names[k] # v
+    /\ IF k = "c" THEN v \in {0, 2} ELSE v = 1
+    /\ names' = [names EXCEPT ![k] = v]
+    /\ UNCHANGED <<src, ver, old, chg, used, dbv>>
+    /\ UNCHANGED <<phase, listed, stage, early, edb, runs, rnames>>
+
 -----------------------------------------------------------------------------
 (* The prepare. *)
 
-UnchangedTrees == UNCHANGED <<src, ver, old, chg, used, dbv, acts>>
+UnchangedTrees == UNCHANGED <<src, ver, old, chg, used, dbv, acts, names>>
+
+\* The names, read once for every early tree's rewrite.
+ReadNames ==
+    /\ phase = "prepare"
+    /\ rnames = Unread
+    /\ rnames' = names
+    /\ UNCHANGED <<phase, listed, stage, early, edb, runs>>
+    /\ UnchangedTrees
 
 List(p) ==
     /\ phase = "prepare"
@@ -266,7 +316,7 @@ List(p) ==
     /\ stage' = IF Break = "SeenAtListing" /\ src[p] # None
                 THEN [stage EXCEPT ![p] = "done"]
                 ELSE stage
-    /\ UNCHANGED <<phase, early, edb, runs>>
+    /\ UNCHANGED <<phase, early, edb, runs, rnames>>
     /\ UnchangedTrees
 
 \* The clone reads the path as it is now, which may differ from what the listing saw. It may
@@ -279,7 +329,7 @@ CloneEarly(p) ==
     /\ \E b \in BOOLEAN :
         early' = [early EXCEPT ![New(p)] = [Clone(src[p], FALSE) EXCEPT !.bad = b]]
     /\ stage' = [stage EXCEPT ![p] = IF Break = "DoneAtClone" THEN "done" ELSE "cloned"]
-    /\ UNCHANGED <<phase, listed, edb, runs>>
+    /\ UNCHANGED <<phase, listed, edb, runs, rnames>>
     /\ UnchangedTrees
 
 \* The clone and its source, by digest, now. A clone that differs from a source that did not
@@ -293,19 +343,20 @@ Digest(p) ==
        /\ stage[p] = "cloned"
        /\ phase' = IF bad THEN "refused" ELSE phase
        /\ stage' = [stage EXCEPT ![p] = IF same THEN "digested" ELSE IF bad THEN @ ELSE "again"]
-       /\ UNCHANGED <<listed, early, edb, runs>>
+       /\ UNCHANGED <<listed, early, edb, runs, rnames>>
        /\ UnchangedTrees
 
 \* A record is per file: "FolderAtFirst" marks the whole folder at its first file.
 RewriteEarly(p) ==
     /\ phase = "prepare"
     /\ stage[p] = "digested" \/ (Break = "NoDigest" /\ stage[p] = "cloned")
-    /\ early' = [early EXCEPT ![New(p)].old = FALSE]
+    /\ rnames # Unread
+    /\ early' = [early EXCEPT ![New(p)].old = FALSE, ![New(p)].nm = rnames]
     /\ stage' = [q \in Paths |->
                     IF q = p \/ (Break = "FolderAtFirst" /\ q[1] = p[1] /\ src[q] # None)
                     THEN "done"
                     ELSE stage[q]]
-    /\ UNCHANGED <<phase, listed, edb, runs>>
+    /\ UNCHANGED <<phase, listed, edb, runs, rnames>>
     /\ UnchangedTrees
 
 DatabaseEarly ==
@@ -313,7 +364,7 @@ DatabaseEarly ==
     /\ Break = "EarlyDatabase"
     /\ ~edb.there
     /\ edb' = [there |-> TRUE, v |-> dbv, held |-> FALSE]
-    /\ UNCHANGED <<phase, listed, stage, early, runs>>
+    /\ UNCHANGED <<phase, listed, stage, early, runs, rnames>>
     /\ UnchangedTrees
 
 \* A prepare run again, after a cut at any step: it removes its own early tree and takes a new
@@ -325,11 +376,12 @@ Restart ==
     /\ chg' = [i \in Inodes |-> FALSE]
     /\ listed' = [p \in Paths |-> Unlisted]
     /\ IF Break = "Resume"
-       THEN UNCHANGED <<stage, early, edb>>
+       THEN UNCHANGED <<stage, early, edb, rnames>>
        ELSE /\ stage' = [p \in Paths |-> "none"]
             /\ early' = [q \in EarlyPaths |-> Absent]
             /\ edb' = NoDatabase
-    /\ UNCHANGED <<phase, src, ver, old, used, dbv, acts>>
+            /\ rnames' = Unread
+    /\ UNCHANGED <<phase, src, ver, old, used, dbv, acts, names>>
 
 -----------------------------------------------------------------------------
 (* The hold. The agents are drained, so no act comes after it, and the move *)
@@ -337,11 +389,25 @@ Restart ==
 (* the paths does not matter, and a cut is the same step run again. So the  *)
 (* whole hold is one step, ending with the early tree renamed into place.   *)
 
+\* The hold compares the names it reads with the record's, the whole set. A name that maps
+\* elsewhere or no more ("changed") makes each kept file the early rewrite changed (its two
+\* digests differ) be cloned again. A name added makes each kept file that holds it be cloned
+\* again: a scan of the kept files for its text.
+Changed(k) == rnames[k] # 0 /\ rnames[k] # names[k]
+Added(k) == rnames[k] = 0 /\ names[k] # 0
+Rewrote(i) == old[i] \/ \E k \in Refs(i) : rnames[k] # 0
+
+NamesKeep(p) ==
+    \/ Break = "OldNames"
+    \/ /\ (Break = "AddedOnly" \/ ~\E k \in Keys : Changed(k)) \/ ~Rewrote(src[p])
+       /\ \A k \in Keys : Added(k) => (Break = "NoScan" \/ k \notin Refs(src[p]))
+
 Keep(p) ==
     /\ stage[p] = "done"
     /\ src[p] # None
     /\ ~chg[src[p]]
     /\ listed[p] = src[p] \/ Break = "ByPath"
+    /\ NamesKeep(p)
 
 Fresh(p) == src[p] # None /\ ~Keep(p)
 
@@ -365,7 +431,7 @@ Move ==
     /\ edb' = IF Break = "EarlyDatabase" /\ edb.there
               THEN edb
               ELSE [there |-> TRUE, v |-> dbv, held |-> TRUE]
-    /\ UNCHANGED <<listed, stage, runs>>
+    /\ UNCHANGED <<listed, stage, runs, rnames>>
     /\ UnchangedTrees
 
 Next ==
@@ -375,7 +441,8 @@ Next ==
     \/ \E p, q \in Paths : Rename(p, q)
     \/ \E d, e \in Dirs : FolderRename(d, e)
     \/ \E d \in Dirs : FolderIn(d)
-    \/ MmapWrite \/ DatabaseEarly \/ Restart \/ Move
+    \/ \E k \in Keys, v \in 0..2 : NameChange(k, v)
+    \/ MmapWrite \/ DatabaseEarly \/ ReadNames \/ Restart \/ Move
     \/ (phase \in {"done", "refused"} /\ UNCHANGED vars)
 
 Spec == Init /\ [][Next]_vars
@@ -401,5 +468,11 @@ CopyWhole ==
 RewriteWhole == phase = "done" => \A q \in EarlyPaths : early[q].there => ~early[q].old
 
 NoEarlyDatabase == phase = "done" => edb.held
+
+\* Each name a placed file holds was rewritten as the names are at the hold.
+NamesWhole ==
+    phase = "done" =>
+        \A q \in EarlyPaths :
+            early[q].there => \A k \in Refs(early[q].ino) : early[q].nm[k] = names[k]
 
 =============================================================================
