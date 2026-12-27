@@ -1586,15 +1586,19 @@ defmodule CodingAgentFramework.NodeTest do
       other = put_in(start_order("d3", 9), [:body, "project"], "web")
       assert {:ok, [^n, _]} = Link.write(pair.link, [start_order("d2", 8), other])
 
+      # The two agents' starts run side by side, so either outcome may be the first.
+      either = &match?(%{order: %{n: told}} when told in [n, n + 1], &1)
+      told = for _ <- 1..2, fact = heard(pair, either), into: %{}, do: {fact.order.n, fact}
+
       # With its name, the start goes on to the worktree, which nobody made here.
-      assert %{kind: "refused", body: %{"reason" => reason}} = outcome(pair, n)
+      assert %{kind: "refused", body: %{"reason" => reason}} = told[n]
 
       if why,
         do: assert(reason =~ "test_dbs" and reason =~ why),
         else: assert(reason == "not_made")
 
       # A project with no server needs no name.
-      assert %{kind: "refused", body: %{"reason" => "not_made"}} = outcome(pair, n + 1)
+      assert %{kind: "refused", body: %{"reason" => "not_made"}} = told[n + 1]
       assert File.read(file) == if(text, do: {:ok, text}, else: {:error, :enoent})
     end
   end
