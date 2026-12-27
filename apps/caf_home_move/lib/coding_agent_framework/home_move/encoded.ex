@@ -35,6 +35,20 @@ defmodule CodingAgentFramework.HomeMove.Encoded do
   (`Places.ours?/1`) each is a refusal; in another file it is listed, as the framework does not
   know that file's columns.
 
+  **Rows of another host** (F-979). Several hosts share one store, and a path is a path on one of
+  them. In a file of the framework's own, a table with a `host` column is rewritten in the rows of
+  the move's own host alone (`own/3`): the same text in another host's row is a path there, which
+  did not move. A row with no host, or an empty one, is this host's. A table with no `host` column
+  is this host's too.
+
+  What `host` says is not the same in every table, so each table that has one is declared here, and
+  a test fails for one that is not:
+
+    * whose row it is (`whose/0`): each host writes its own, as in `agents`;
+    * where the work runs, or which other host the row tells of (`elsewhere/0`), as in `jobs`. Some
+      columns of such a table still name a place in this home, such as the worktree a job is synced
+      from: `here?/2` says which, and they are rewritten in every row.
+
   **The check reads what the rewrite reads**: the same rows, every row of a column with an
   owner's function in both, and the same mapping, the project folders' pairs included. A value
   of such a column that does not decode, holds no old prefix as bytes and is no compressed term
@@ -91,24 +105,119 @@ defmodule CodingAgentFramework.HomeMove.Encoded do
   defp column(file, table, column, codec, owner \\ nil),
     do: %{file: file, table: table, column: column, codec: codec, owner: owner}
 
+  # The tables whose `host` says whose row it is (F-979).
+  @whose ~w(account_settings agent_ends agents allowed backgrounds checkouts delegates
+            handover_rows intake_events intake_pauses intake_places intake_starts intake_stops
+            main_starts refusals registry_reads registry_sessions settings_answers
+            settings_declared stream_delegates stream_reads tmux_sample_reads tmux_samples
+            transcripts_reads transcripts_sessions turn_costs turn_tools waits)
+
+  # The tables whose `host` says where the work runs, or which other host the row tells of, each
+  # with its columns that name a place in this home whatever that host is (F-979). A job and a
+  # service run in a copy on their `host`, synced from a worktree here, and a numbered copy keeps
+  # the worktree each of its trees came from. `runs` keeps in `host` where a run's job was last
+  # read, and `job_queue` where a job was granted: everything else in the row is what its caller
+  # here asked for.
+  @elsewhere %{
+    "copies" => ["trees"],
+    "holds" => [],
+    "host_agents" => [],
+    "host_beats" => [],
+    "host_calls" => [],
+    "host_heads" => [],
+    "host_holds" => [],
+    "host_logins" => [],
+    "host_messages" => [],
+    "host_removals" => [],
+    "host_seats" => [],
+    "host_starts" => [],
+    "host_turns" => [],
+    "job_queue" => :all,
+    "jobs" => ["worktree", "record"],
+    "leases" => [],
+    "lent_logins" => [],
+    "link_nodes" => [],
+    "link_orders" => [],
+    "link_passed" => [],
+    "link_removed" => [],
+    "link_replaced" => [],
+    "messages" => [],
+    "run_history" => [],
+    "runs" => :all,
+    "services" => ["worktree", "source"]
+  }
+
+  @doc "The tables whose `host` says whose row it is (see the moduledoc)."
+  @spec whose() :: [String.t()]
+  def whose, do: @whose
+
   @doc """
-  What a walk needs to know of a database file at `path` when each of `homes` may hold it: the
-  columns declared for it, and whether it is the framework's own. A file in no home is
-  another's.
+  The tables whose `host` says where the work runs, or which other host the row tells of (see the
+  moduledoc).
+  """
+  @spec elsewhere() :: [String.t()]
+  def elsewhere, do: Map.keys(@elsewhere)
+
+  @doc """
+  Whether `column` of `table` names a place in this home in every row, whatever the row's `host`.
 
       iex> alias CodingAgentFramework.HomeMove.Encoded
-      iex> place = Encoded.place(["/h"])
+      iex> {Encoded.here?("jobs", "worktree"), Encoded.here?("jobs", "log")}
+      {true, false}
+  """
+  @spec here?(String.t(), String.t()) :: boolean
+  def here?(table, column) do
+    case Map.get(@elsewhere, table, []) do
+      :all -> true
+      columns -> column in columns
+    end
+  end
+
+  @doc """
+  The SQL that keeps a query to the rows of `host` in a table with `columns`, as an `AND` after a
+  `WHERE`, with `host` bound as parameter `at`: `{sql, args}`. A row with no host, or an empty
+  one, is this host's: a job no host took yet has one. Nothing is added for a table with no
+  `host` column, or for no `host`.
+
+      iex> alias CodingAgentFramework.HomeMove.Encoded
+      iex> Encoded.own(["name", "host"], "laptop", 2)
+      {~s| AND ("host" IS NULL OR "host" IN ('', ?2))|, ["laptop"]}
+      iex> Encoded.own(["name"], "laptop", 2)
+      {"", []}
+  """
+  @spec own([String.t()], String.t() | nil, pos_integer) :: {String.t(), [String.t()]}
+  def own(columns, host, at) do
+    if host != nil and "host" in columns,
+      do: {~s| AND ("host" IS NULL OR "host" IN ('', ?#{at}))|, [host]},
+      else: {"", []}
+  end
+
+  @doc """
+  What a walk needs to know of a database file at `path` when each of `homes` may hold it: the
+  columns declared for it, whether it is the framework's own, and then `host`, whose rows the
+  move may change (`own/3`). A file in no home is another's, and what its `host` columns mean is
+  not known, so it has none.
+
+      iex> alias CodingAgentFramework.HomeMove.Encoded
+      iex> place = Encoded.place(["/h"], "laptop")
       iex> {length(place.("/h/caf.db").declared), place.("/h/caf.db").ours, place.("/x/a.db").ours}
       {8, true, false}
+      iex> {place.("/h/caf.db").host, place.("/h/projects/app/dev.db").host}
+      {"laptop", nil}
   """
-  @spec place([String.t()]) :: (String.t() -> %{declared: [column], ours: boolean})
-  def place(homes) do
+  @spec place([String.t()], String.t()) ::
+          (String.t() -> %{declared: [column], ours: boolean, host: String.t() | nil})
+  def place(homes, host) do
     by_file = Enum.group_by(columns(), & &1.file)
 
     fn path ->
       case Enum.find_value(homes, &relative(path, &1)) do
-        nil -> %{declared: [], ours: false}
-        rel -> %{declared: Map.get(by_file, rel, []), ours: Places.ours?(rel)}
+        nil ->
+          %{declared: [], ours: false, host: nil}
+
+        rel ->
+          ours = Places.ours?(rel)
+          %{declared: Map.get(by_file, rel, []), ours: ours, host: if(ours, do: host)}
       end
     end
   end

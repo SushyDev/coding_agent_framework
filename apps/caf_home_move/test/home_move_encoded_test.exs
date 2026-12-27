@@ -15,7 +15,9 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
   }
 
   alias CodingAgentFramework.{Store, Stream, Transcripts}
+  alias CodingAgentFramework.Copies.Table, as: Copies
   alias CodingAgentFramework.HomeMove.{Encoded, Files, Journal}
+  alias CodingAgentFramework.JobQueue.Table, as: JobQueue
   alias CodingAgentFramework.Jobs.Table, as: Jobs
   alias CodingAgentFramework.Mains.Starts
   alias CodingAgentFramework.Runs.Table, as: Runs
@@ -42,6 +44,7 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
         renames: [],
         user: user(),
         group: String.trim(group),
+        host: "h",
         programs: programs(),
         chown: false
       )
@@ -67,15 +70,18 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
     Map.new(~w(git id ps chown sync cp find stat)a, &{&1, program!(&1)})
   end
 
-  # Each declared column, written by its owner into `home`, a path under the old home in it.
-  # Answers the `{table, column}` each write covers, so the test can compare with the list.
-  defp write_all(home, w) do
+  # Each declared column, written by its owner into `home`, a path under the old home in it, in
+  # rows of `host`. Answers the `{table, column}` each write covers, so the test can compare with
+  # the list. The move's own host is "h"; its messages name no host, as `Mailbox` sets one only on
+  # a row it hands to another host.
+  defp write_all(home, w, host \\ "h") do
     caf = Path.join(home, Places.caf_db())
+    tag = if host == "h", do: "", else: "-" <> host
 
     covered = [
       with_db(Starts.open(caf), fn db ->
         start = %{
-          host: "h",
+          host: host,
           project: "p",
           name: "m",
           deadline: 1,
@@ -86,7 +92,7 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
         {"main_starts", "start"}
       end),
       with_db(Delegates.Table.open(caf), fn db ->
-        id = Delegates.Table.waiting(db, delegate(%{cwd: w}))
+        id = Delegates.Table.waiting(db, %{delegate(%{cwd: w}) | host: host})
         Delegates.Table.update(db, id, status: "finished")
         # A finished delegate's place (F-834): an offset into its transcript, and its seam.
         place = %{Transcripts.Fold.place("m") | seen: ["#{w}/x"]}
@@ -96,11 +102,11 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
       end),
       with_db(Handover.Table.open(caf), fn db ->
         row = %{agent: "m", state: :failed, attempt: 1, act: 3, since: 1, target: %{}}
-        Handover.Table.save(db, "h", [Map.merge(row, %{reason: {:copy, w}, passed: false})], [])
+        Handover.Table.save(db, host, [Map.merge(row, %{reason: {:copy, w}, passed: false})], [])
         {"handover_rows", "data"}
       end),
       (
-        at = %{db: caf, host: "h"}
+        at = %{db: caf, host: host}
         {:ok, %{rev: rev}} = Accounts.Declared.start(at, %{}, %{}, 1)
         waits = [{:waits_for_start, [{"idleCompaction", {:symlink, Path.join(w, "s.json")}}]}]
         row = %{account: "a", started_at: 1, rev: rev, answers: waits, live: %{}, judged_at: 1}
@@ -109,43 +115,56 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
       ),
       with_db(Stream.Table.open(caf), fn db ->
         fold = %{Stream.Fold.new() | last_result: %{"cwd" => w}}
-        Stream.Table.write(db, "h", [{"s1", %{socket: "s1", transcript: w, fold: fold}}], nil)
+        Stream.Table.write(db, host, [{"s1", %{socket: "s1", transcript: w, fold: fold}}], nil)
         {"stream_delegates", "fold"}
       end),
       with_db(Transcripts.Table.open(caf), fn db ->
         fold = %{Transcripts.Fold.new() | offset: 100, seam: "{}\n"}
         row = %{path: "#{w}/s1.jsonl", fold: fold, rewrites: 0, problem: nil}
-        Transcripts.Table.write(db, "h", [{"a", [{"s1", row}]}], 1)
+        Transcripts.Table.write(db, host, [{"a", [{"s1", row}]}], 1)
         {"transcripts_sessions", "fold"}
       end),
       with_db(Mailbox.Table.open(caf), fn db ->
         for {uuid, status, from_byte} <- [{"u1", "sending", 812}, {"u2", "delivered", 500}] do
-          id = Mailbox.Table.store(db, %{from: "a", to: "b", text: w, uuid: uuid, kind: "msg"})
+          row = %{from: "a", to: "b", text: w, uuid: uuid <> tag, kind: "msg"}
+          id = Mailbox.Table.store(db, row)
           Mailbox.Table.update(db, id, status: status, from_byte: from_byte)
+          if host != "h", do: Mailbox.Table.update(db, id, host: host)
         end
 
         {"messages", "from_byte"}
       end),
       part(home, :jobs, &Jobs.open/1, fn db ->
-        job = %{id: "j1", host: "h", project: "p", name: "j", state: "exited"}
+        job = %{id: "j1" <> tag, host: host, project: "p", name: "j", state: "exited"}
+        job = Map.merge(job, %{worktree: w, log: "#{w}/log"})
         Jobs.put(db, Map.put(job, :record, Jobs.record_text(%{paths: [w]})))
         {"jobs", "record"}
       end),
       part(home, :runs, &Runs.open/1, fn db ->
-        run = %{id: "r1", first_at: 1, deadline_at: 2, state: "ended", safe: 1, reruns: 0}
+        run = %{
+          id: "r1" <> tag,
+          host: host,
+          first_at: 1,
+          deadline_at: 2,
+          state: "ended",
+          safe: 1,
+          reruns: 0
+        }
+
         Runs.put(db, Map.merge(run, %{told: 1, spec: Runs.spec_text(%{worktree: w})}))
         {"runs", "spec"}
       end),
       part(home, :services, &Services.open/1, fn db ->
         Services.put(db, %{
-          name: "web",
-          host: "h",
+          name: "web" <> tag,
+          host: host,
           project: "p",
           copy: "c",
           worktree: w,
           argv: ["#{w}/run"],
           env: [{"HOME", w}],
           prepare: ["#{w}/prepare"],
+          source: w,
           keep: false,
           restarts: 0,
           state: "stopped",
@@ -157,6 +176,50 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
     ]
 
     List.flatten(covered)
+  end
+
+  # The other tables of a home whose rows name a host and a path, in rows of `host`.
+  defp write_more(home, w, host) do
+    with_db(Sessions.Table.open(Path.join(home, Places.caf_db())), fn db ->
+      agent = %{host: host, name: "a", project: "p", socket: "s", cwd: w}
+      Sessions.Table.starting(db, agent)
+    end)
+
+    part(home, "parts/copies/copies.db", &Copies.open/1, fn db ->
+      trees = JSON.encode!(%{"p" => %{"worktree" => w, "commit" => "c"}})
+      Copies.put(db, {host, "p", "p-1"}, %{state: "free", trees: trees})
+    end)
+
+    part(home, "parts/queue/queue.db", &JobQueue.open/1, fn db ->
+      ask = %{module: "Runs", kind: :heavy, key: host, owner: %{}, where: %{}, units: 1}
+      ask = Map.merge(ask, %{repeats: true, timeout: 1, payload: %{worktree: w}})
+      {:ok, %{id: id}} = JobQueue.ask(db, ask, 1)
+      Store.update(db, "job_queue", id, host: host)
+    end)
+  end
+
+  # Every row of `host` in the framework's files, as `{file, table, row}` with the row's columns
+  # by name.
+  defp rows_of(home, host) do
+    files = [Places.caf_db() | Path.wildcard(Path.join(home, "parts/*/*.db"))]
+
+    for file <- Enum.map(files, &Path.relative_to(&1, home)),
+        [table] <- read(home, file, "SELECT name FROM sqlite_master WHERE type = 'table'"),
+        columns = List.flatten(read(home, file, "SELECT name FROM pragma_table_info('#{table}')")),
+        "host" in columns,
+        row <- read(home, file, "SELECT * FROM #{table} WHERE host = '#{host}' ORDER BY rowid"),
+        do: {file, table, Map.new(Enum.zip(columns, row))}
+  end
+
+  # The `{table, column}` of each value that differs between two reads of the same rows.
+  defp changed(before, later) do
+    assert length(before) == length(later)
+
+    for {{file, table, old}, {file, table, new}} <- Enum.zip(before, later),
+        {column, value} <- old,
+        new[column] != value,
+        uniq: true,
+        do: {table, column}
   end
 
   # The tree, as a refused run leaves it: the run's hold makes `home.lock`, and a read of a WAL
@@ -192,9 +255,13 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
     Store.let_go(db)
   end
 
-  defp part(home, name, open, fun) do
-    File.mkdir_p!(Path.join(home, Places.part(name)))
-    with_db(open.(Path.join(home, Places.db(name))), fun)
+  defp part(home, name, open, fun) when is_atom(name),
+    do: part(home, Places.db(name), open, fun)
+
+  defp part(home, file, open, fun) do
+    path = Path.join(home, file)
+    File.mkdir_p!(Path.dirname(path))
+    with_db(open.(path), fun)
   end
 
   defp read(home, file, sql) do
@@ -273,6 +340,139 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
 
     {"rewrite", rewrite} = List.keyfind(steps, "rewrite", 0)
     assert rewrite.foreign == []
+  end
+
+  # F-979: several hosts share one store, and only this one's home moves. What is left is found by
+  # the owners' own writers, in every table a row of another host may stand in.
+  test "another host's rows keep their paths, but for those that name a place in this home", c do
+    File.mkdir_p!(c.w)
+
+    for host <- ["h", "other"] do
+      write_all(c.old, c.w, host)
+      write_more(c.old, c.w, host)
+    end
+
+    # A job no host took is this home's: its row's host is empty.
+    part(c.old, :jobs, &Jobs.open/1, fn db ->
+      job = %{id: "j0", host: "", project: "p", name: "j", state: "interrupted"}
+      Jobs.put(db, Map.put(job, :log, "#{c.w}/log"))
+    end)
+
+    {own, others} = {rows_of(c.old, "h"), rows_of(c.old, "other")}
+    assert {:ok, %{check: :ok, actions: actions}} = HomeMove.plan(c.move)
+    assert {:ok, steps} = both(c.move)
+    assert {"verify", :passed} in steps
+
+    here = [
+      {"copies", "trees"},
+      {"job_queue", "payload"},
+      {"jobs", "record"},
+      {"jobs", "worktree"},
+      {"runs", "spec"},
+      {"services", "source"},
+      {"services", "worktree"}
+    ]
+
+    assert Enum.sort(changed(others, rows_of(c.new, "other"))) == here
+
+    # A place in this home, read back by its owner: the row's host is where its job ran.
+    w = Path.join(c.new, "worktrees/w")
+
+    for {_, "jobs", job} <- rows_of(c.new, "other") do
+      assert {job["worktree"], job["log"]} == {w, "#{c.w}/log"}
+      assert Jobs.record(job["record"]) == {:ok, %{paths: [w]}}
+    end
+
+    log = "#{w}/log"
+    assert [{_, "jobs", %{"log" => ^log}}] = rows_of(c.new, "")
+
+    assert read(c.new, Places.caf_db(), "SELECT DISTINCT text FROM messages WHERE host IS NULL") ==
+             [[w]]
+
+    # Each of the columns left is one the move changed in this host's rows, or nothing is shown by
+    # its staying as it was. A message of this host names none, so its rows are not in `own`.
+    left = for {:other_host, _, table, column, "other", _} <- actions, do: {table, column}
+    assert left != []
+
+    assert Enum.sort((left -- [{"messages", "text"}]) ++ here) --
+             changed(own, rows_of(c.new, "h")) == []
+
+    # What is left is listed by table and host: in the dry run, in the step's answer and in the
+    # journal.
+    caf = Path.join(c.old, Places.caf_db())
+    assert {:other_host, caf, "agents", "cwd", "other", 1} in actions
+    assert {:other_host, caf, "messages", "text", "other", 2} in actions
+    assert {:other_host, Path.join(c.old, Places.db(:jobs)), "jobs", "log", "other", 1} in actions
+
+    {"rewrite", %{other_host: listed}} = List.keyfind(steps, "rewrite", 0)
+    moved = Path.join(c.new, Places.caf_db())
+    assert {:other_host, moved, "agents", "cwd", "other", 1} in listed
+
+    assert Enum.sort(for {_, _, table, column, _, _} <- listed, do: {table, column}) ==
+             Enum.sort(left)
+
+    {:ok, %{entries: entries}} = Journal.read(Journal.path(c.new))
+    entry = %{"kind" => "other_host", "path" => moved, "table" => "agents", "column" => "cwd"}
+    entry = Map.merge(entry, %{"host" => "other", "n" => 1, "step" => "rewrite"})
+    assert entry in entries
+
+    assert Mix.Tasks.Caf.Move.line({:other_host, moved, "agents", "cwd", "other", 1}) =~
+             "agents.cwd (1 rows of host other)"
+  end
+
+  test "another host's value the move cannot read refuses nothing, and this host's does", c do
+    caf = Path.join(c.old, Places.caf_db())
+    exec(caf, "CREATE TABLE extra (host TEXT, v)", [])
+    zipped = :erlang.term_to_binary(String.duplicate(c.w, 50), [:compressed])
+    values = [{:blob, zipped}, {:blob, :erlang.term_to_binary([c.w])}]
+    for v <- values, do: exec(caf, "INSERT INTO extra VALUES ('other', ?1)", [v])
+
+    with_db(Starts.open(caf), fn _ -> :ok end)
+
+    sql =
+      "INSERT INTO main_starts (host, project, name, account, status, called_at, deadline, " <>
+        "created_at, updated_at, start) VALUES (?2, 'p', 'm', '', 'refused', 1, 1, 1, 1, ?1)"
+
+    exec(caf, sql, [{:blob, "not a term " <> c.w}, "other"])
+    exec(caf, sql, [nil, "h"])
+    assert {:ok, %{check: :ok}} = HomeMove.plan(c.move)
+
+    exec(caf, "UPDATE extra SET host = 'h'", [])
+    exec(caf, sql, [{:blob, "not a term " <> c.w}, "h"])
+    assert {:ok, %{check: {:refused, {:opaque, opaque}}}} = HomeMove.plan(c.move)
+
+    # The last is named by its row, the third.
+    assert Enum.sort(opaque) == [
+             {:compressed, caf, "extra", "v", 1},
+             {:undeclared, caf, "extra", "v", 1},
+             {:undecodable, caf, "main_starts", "start", 3}
+           ]
+  end
+
+  test "another host's agent whose folder is not on this machine is not reported", c do
+    write_more(c.old, c.w, "other")
+    assert {:ok, %{actions: actions}} = HomeMove.plan(c.move)
+    assert Enum.filter(actions, &match?({:cwd_missing, _, _}, &1)) == []
+
+    write_more(c.old, c.w, "h")
+    assert {:ok, %{actions: actions}} = HomeMove.plan(c.move)
+    assert {:cwd_missing, "a", c.w} in actions
+  end
+
+  # A run cut before F-979 left a journal that names no host.
+  test "a move whose journal names no host goes on, and one of another host does not", c do
+    write_all(c.old, c.w)
+    assert {:ok, _} = both(c.move, until: "move 0")
+    journal = Path.join(c.new, Path.basename(Journal.path(c.new)))
+    line = File.read!(journal)
+    assert line =~ ~s("host":"h")
+
+    assert both(%{c.move | host: "other"}) == {:refused, {:journal_differs, journal}}
+
+    File.write!(journal, String.replace(line, ~r/"host":"h",|,"host":"h"/, ""))
+    refute File.read!(journal) =~ ~s("host")
+    assert {:ok, steps} = both(c.move)
+    assert {"verify", :passed} in steps
   end
 
   # `HomeMove.tla`'s `NoTrustedShift`: the owner's function runs on every stored offset, whether

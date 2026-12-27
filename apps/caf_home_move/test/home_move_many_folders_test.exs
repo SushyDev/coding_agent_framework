@@ -54,6 +54,7 @@ defmodule CodingAgentFramework.HomeMoveManyFoldersTest do
         renames: [{"checkouts", "projects"}],
         user: user(),
         group: String.trim(group),
+        host: "laptop",
         programs: Map.new(~w(git id ps chown sync cp find stat)a, &{&1, program!(&1)}),
         chown: false
       )

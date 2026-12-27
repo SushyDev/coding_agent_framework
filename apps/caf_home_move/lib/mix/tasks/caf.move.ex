@@ -10,7 +10,7 @@ defmodule Mix.Tasks.Caf.Move do
 
       mix caf.move --old-home /home/me/agents --new-home /var/lib/caf/agents \\
         --tree /home/me/.claude-a=/var/lib/caf/accounts/a --rename checkouts=projects \\
-        --user caf --group caf
+        --user caf --group caf --host laptop
       nice -n 19 mix caf.move --config move.json --prepare
       mix caf.move --config move.json --apply
       mix caf.move --config move.json --apply --after --remove-old
@@ -29,9 +29,13 @@ defmodule Mix.Tasks.Caf.Move do
       account's settings with its hooks; the step `prove` refuses an old path in it, and the
       check refuses it missing (repeat it);
     * `--user`, `--group`: who the trees go to;
+    * `--host NAME`: this machine's name in the store's rows, the app's `workstation`. The move
+      waits for this host's agents and rewrites this host's rows, and lists what it leaves in
+      another host's. It has no default, and a name none of the store's own rows has is refused
+      (F-979);
     * `--config FILE`: the same as JSON, `{"home": {"old": …, "new": …}, "trees": [{"old": …,
       "new": …, "group_read": false}], "renames": [{"from": "checkouts", "to": "projects"}], "user": "caf",
-      "group": "caf", "left_out": ["/data/a/mnt"], "first": ["/var/lib/caf/accounts/a/settings.json"]}`;
+      "group": "caf", "host": "laptop", "left_out": ["/data/a/mnt"], "first": ["/var/lib/caf/accounts/a/settings.json"]}`;
       a flag given too is refused;
     * `--prepare`: while agents run, before `--apply`, as root or as a user who may write
       beside both places: clone each tree to copy into an early tree beside its new place, and
@@ -72,6 +76,7 @@ defmodule Mix.Tasks.Caf.Move do
     first: :keep,
     user: :string,
     group: :string,
+    host: :string,
     config: :string,
     apply: :boolean,
     prepare: :boolean,
@@ -100,7 +105,14 @@ defmodule Mix.Tasks.Caf.Move do
         true -> dry_run(move)
       end
     else
-      other -> Mix.raise("caf.move: #{inspect(other)}")
+      {:refused, {:bad_host, _}} = refused ->
+        Mix.raise(
+          "caf.move: #{inspect(refused)}: name this machine as the app's workstation does, with " <>
+            "--host or as \"host\" in the config file"
+        )
+
+      other ->
+        Mix.raise("caf.move: #{inspect(other)}")
     end
   end
 
@@ -123,6 +135,7 @@ defmodule Mix.Tasks.Caf.Move do
       renames: for(r <- Keyword.get_values(opts, :rename), do: pair(r)),
       user: opts[:user],
       group: opts[:group],
+      host: opts[:host],
       left_out: Keyword.get_values(opts, :leave_out),
       first: Keyword.get_values(opts, :first)
     ]
@@ -147,6 +160,7 @@ defmodule Mix.Tasks.Caf.Move do
          renames: for(%{"from" => f, "to" => t} <- json["renames"] || [], do: {f, t}),
          user: json["user"],
          group: json["group"],
+         host: json["host"],
          left_out: json["left_out"] || [],
          first: json["first"] || []
        ]}
@@ -234,8 +248,8 @@ defmodule Mix.Tasks.Caf.Move do
             binary <- binaries,
             do: Mix.shell().info(line(binary))
 
-        for {"rewrite", %{kept: kept, foreign: foreign}} <- steps,
-            item <- Enum.map(kept, &{:kept, &1}) ++ foreign,
+        for {"rewrite", %{kept: kept, foreign: foreign, other_host: others}} <- steps,
+            item <- Enum.map(kept, &{:kept, &1}) ++ foreign ++ others,
             do: Mix.shell().info(line(item))
 
       other ->
@@ -295,6 +309,11 @@ defmodule Mix.Tasks.Caf.Move do
       "list #{path} #{table}.#{column} (#{n} rows): not the framework's file, its values hold " <>
         "an old path in a form the move cannot read; left as they are"
 
+  def line({:other_host, path, table, column, host, n}),
+    do:
+      "leave #{path} #{table}.#{column} (#{n} rows of host #{host}): " <>
+        "a path there is on that host, which does not move"
+
   def line({:owner, path, table, column, n}),
     do: "reset #{path} #{table}.#{column} (#{n} rows): the owner's function, offsets read again"
 
@@ -317,6 +336,12 @@ defmodule Mix.Tasks.Caf.Move do
 
   def not_drained({:refused, {:opaque, opaque}}),
     do: Enum.map(opaque, &"#{opaque(&1)}: declare it in HomeMove.Encoded, or end what holds it")
+
+  def not_drained({:refused, {:not_a_host, host, hosts}}),
+    do: [
+      "no row of the store is of host #{host}, so nothing was read: name this machine as the " <>
+        "app's workstation does (--host); the store has rows of #{Enum.join(hosts, ", ")}"
+    ]
 
   def not_drained({:refused, {step, {:remade_at_old, old}}}) when step in ["seal", "remove"],
     do: [remade_at_old(old)]

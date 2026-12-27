@@ -53,6 +53,7 @@ defmodule CodingAgentFramework.HomeMovePrepareRewriteTest do
         renames: [{"checkouts", "projects"}],
         user: user(),
         group: String.trim(group),
+        host: "laptop",
         programs: programs(root),
         chown: false,
         ctime_filesystems: [type]

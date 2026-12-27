@@ -90,6 +90,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
         renames: [{"checkouts", "projects"}],
         user: user(),
         group: String.trim(group),
+        host: "laptop",
         programs: programs(),
         chown: false
       )
@@ -317,7 +318,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     assert both(%{c.move | first: [missing]}) ==
              {:refused, {:first_missing, missing}}
 
-    fields = c.move |> Map.take([:home, :trees, :renames, :user, :group, :programs])
+    fields = c.move |> Map.take([:home, :trees, :renames, :user, :group, :host, :programs])
     first = Path.join(c.account, "settings.json")
 
     assert HomeMove.new(Keyword.new(fields) ++ [first: [first]]) ==
@@ -612,6 +613,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
 
   test "a move whose homes nest, either way, is refused", c do
     fields = [trees: [], renames: [], user: "caf", group: "caf", programs: c.move.programs]
+    fields = [host: "laptop"] ++ fields
     assert HomeMove.new([home: {"/a/b", "/a"}] ++ fields) == {:refused, {:nested, "/a", "/a/b"}}
     assert HomeMove.new([home: {"/a", "/a/b"}] ++ fields) == {:refused, {:nested, "/a", "/a/b"}}
     assert HomeMove.new([home: {"/a/", "/b"}] ++ fields) == {:refused, {:not_absolute, "/a/"}}
@@ -1003,7 +1005,9 @@ defmodule CodingAgentFramework.HomeMoveTest do
       "--user",
       c.move.user,
       "--group",
-      c.move.group
+      c.move.group,
+      "--host",
+      "laptop"
     ]
 
     before = Files.digest(c.root)
@@ -1025,6 +1029,34 @@ defmodule CodingAgentFramework.HomeMoveTest do
     end
 
     assert Files.digest(c.root) == before
+  end
+
+  test "mix caf.move takes the host from its config file", c do
+    Mix.shell(Mix.Shell.Process)
+    on_exit(fn -> Mix.shell(Mix.Shell.IO) end)
+
+    Mix.Tasks.Caf.Move.run(["--config", config(c, %{host: "laptop"})])
+    assert_received {:mix_shell, :info, ["counts: " <> _]}
+  end
+
+  test "mix caf.move names --host when its config file has no host", c do
+    assert_raise Mix.Error, ~r/bad_host.*--host/, fn ->
+      Mix.Tasks.Caf.Move.run(["--config", config(c, %{})])
+    end
+  end
+
+  defp config(c, more) do
+    json = %{
+      home: %{old: c.old, new: c.new},
+      trees: [%{old: c.account, new: c.new_account}],
+      renames: [%{from: "checkouts", to: "projects"}],
+      user: c.move.user,
+      group: c.move.group
+    }
+
+    path = Path.join(c.root, "move.json")
+    File.write!(path, JSON.encode!(Map.merge(json, more)))
+    path
   end
 
   test "a copy never carries a setuid or setgid bit", c do
@@ -1271,7 +1303,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     assert {:ok, %{check: :ok}} = HomeMove.plan(move)
     assert File.dir?(mnt)
     fields = [trees: [], renames: [], user: "caf", group: "caf", programs: c.move.programs]
-    left_out = [home: {"/a", "/b"}, left_out: ["mnt"]]
+    left_out = [home: {"/a", "/b"}, host: "laptop", left_out: ["mnt"]]
     assert HomeMove.new(left_out ++ fields) == {:refused, {:not_absolute, "mnt"}}
   end
 
@@ -1346,7 +1378,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
   end
 
   test "a tree the group may not read keeps the owner's bits alone", c do
-    fields = Map.take(c.move, [:home, :renames, :user, :group, :programs])
+    fields = Map.take(c.move, [:home, :renames, :user, :group, :host, :programs])
     trees = [{c.account, c.new_account, group_read: false}]
     {:ok, move} = HomeMove.new(Keyword.new(fields) ++ [trees: trees])
     assert move.private == [c.new_account]
