@@ -7,7 +7,7 @@ defmodule CodingAgentFramework.MailboxCopyTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost, only: [await: 1, scaled: 1, state_of: 1]
-  alias CodingAgentFramework.{Grants, Mailbox, SessionsSetup, Stream}
+  alias CodingAgentFramework.{Grants, Mailbox, SessionsSetup, Store, Stream}
   alias CodingAgentFramework.Mailbox.Table
 
   setup {SessionsSetup, :sessions}
@@ -128,17 +128,105 @@ defmodule CodingAgentFramework.MailboxCopyTest do
     if key in keys, do: {:ok, key}
   end
 
-  # F-965, today's code: nothing takes a carried row up again when its carrier ends
-  # undelivered, so neither row reaches the parent.
-  test "F-965 today: a row whose carrier ends undelivered stays carried", ctx do
-    m = ctx.mailbox
-    {:ok, {:queued, said}} = Mailbox.message(m, "d1", "main", "Built.")
-    {:ok, {:queued, id}} = Mailbox.report(m, "d1", "main", ctx.brief, {:reply, "Built.", %{}})
-    :ok = Table.update(ctx.mtable, said, status: "undelivered")
-    Mailbox.cue(m, %{topic: "sessions:test", ids: []})
-    state_of(m)
-    assert %{status: "carried", replaced_by: ^said} = Table.get(ctx.mtable, id)
-    assert {:ok, %{id: ^said, status: "undelivered"}} = Mailbox.answer_to(m, ctx.brief)
+  # F-965, `Carried.tla`. No process of `main` runs here, so the deliver bound gives up on its rows.
+  describe "a carrier that is not delivered" do
+    setup ctx do
+      {:ok, {:queued, said}} = Mailbox.message(ctx.mailbox, "d1", "main", "Built.")
+      {:ok, said: said}
+    end
+
+    # NotLeft and OneDue (`Break_Carried_LeaveCarried`, `Break_Carried_FreeAll`).
+    test "leaves one of its rows due, which carries the others and is the report", ctx do
+      m = ctx.mailbox
+      said = ctx.said
+      report = report(ctx, "Built.", [])
+      reply = reply(ctx, "Built.", [])
+
+      for id <- [report, reply],
+          do: assert(%{status: "carried", replaced_by: ^said} = row(ctx, id))
+
+      gives_up(ctx, said)
+      assert %{status: "queued", replaced_by: ^said} = row(ctx, reply)
+      assert %{status: "carried", replaced_by: ^reply} = row(ctx, report)
+      assert {:ok, %{id: ^reply, status: "queued"}} = Mailbox.answer_to(m, ctx.brief)
+      assert {:ok, %{id: ^reply, text: "Built."}} = Mailbox.await(m, "main", ctx.brief, 1_000)
+      assert {:ok, :delivered} = Mailbox.told(m, reply, :written)
+      assert {:ok, %{status: "delivered"}} = Mailbox.answer_to(m, ctx.brief)
+    end
+
+    test "ends its rows with it when their agent is gone, and its sender is told once", ctx do
+      rows = [ctx.said, report(ctx, "Built.", []), reply(ctx, "Built.", [])]
+      assert {:ok, ended} = Mailbox.ended(ctx.mailbox, "main")
+      assert Enum.sort(ended) == rows
+      for id <- rows, do: assert(%{status: "ended"} = row(ctx, id))
+      assert [%{to_agent: "d1", text: text}] = notices(ctx)
+      assert text =~ "not delivered: message #{ctx.said} to main: its start was refused"
+    end
+
+    # A restart finds both rows as they were, never one without the other.
+    @tag :capture_log
+    test "ends in one write with what becomes of its rows", ctx do
+      id = report(ctx, "Built.", [])
+
+      Store.query(
+        ctx.mtable,
+        "CREATE TRIGGER cut BEFORE UPDATE ON messages WHEN NEW.id = #{id} " <>
+          "BEGIN SELECT RAISE(ABORT, 'cut'); END",
+        []
+      )
+
+      assert {:unknown, {:exit, _}} = Mailbox.ended(ctx.mailbox, "main")
+      assert %{status: "queued"} = row(ctx, ctx.said)
+      assert %{status: "carried"} = row(ctx, id)
+    end
+
+    # FreedIsNewest (`Break_Carried_FreeStale`).
+    test "leaves no row due that names an older head than a later row", ctx do
+      old = report(ctx, "Built.", head: "a1")
+      new = reply(ctx, "Rebased.", head: "b2")
+      gives_up(ctx, ctx.said)
+      assert %{status: "superseded", replaced_by: ^new} = row(ctx, old)
+      assert {:ok, %{id: ^new, status: "queued"}} = Mailbox.answer_to(ctx.mailbox, ctx.brief)
+    end
+  end
+
+  # `Break_Carried_LeaveLoop`: each row named the other, and neither went.
+  test "a reply that supersedes the row that carries it goes itself", ctx do
+    old = report(ctx, "Done.", head: "a1")
+    new = reply(ctx, "Done.", head: "b2")
+    assert %{status: "superseded", replaced_by: ^new} = row(ctx, old)
+    assert %{status: "queued", head: "b2"} = row(ctx, new)
+    assert {:ok, %{id: ^new, status: "queued"}} = Mailbox.answer_to(ctx.mailbox, ctx.brief)
+  end
+
+  defp row(ctx, id), do: Table.get(ctx.mtable, id)
+
+  defp report(ctx, text, opts) do
+    reply = {:reply, text, %{}}
+    {:ok, {:queued, id}} = Mailbox.report(ctx.mailbox, "d1", "main", ctx.brief, reply, opts)
+    id
+  end
+
+  # The reply to a message of the parent's that went in before everything else was said.
+  defp reply(ctx, text, opts) do
+    {:ok, {:queued, q}} = Mailbox.message(ctx.mailbox, "main", "d1", "Well?")
+    :ok = Table.update(ctx.mtable, q, status: "delivered", created_at: 0, delivered_at: 0)
+
+    {:ok, {:queued, id}} =
+      Mailbox.answered(ctx.mailbox, "d1", row(ctx, q).uuid, {:reply, text}, opts)
+
+    id
+  end
+
+  # The deliver bound of row `id` passes.
+  defp gives_up(ctx, id) do
+    :ok = Table.update(ctx.mtable, id, created_at: 0)
+    Mailbox.cue(ctx.mailbox, %{topic: "sessions:test", ids: []})
+
+    {:ok, _} =
+      await(fn -> if row(ctx, id).status == "undelivered", do: {:ok, id}, else: row(ctx, id) end)
+
+    state_of(ctx.mailbox)
   end
 
   test "a reply naming a newer head supersedes the earlier ones not yet delivered", ctx do

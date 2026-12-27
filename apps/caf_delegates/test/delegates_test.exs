@@ -4038,6 +4038,36 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert %{"id" => ^id, "status" => "finished", "report" => "taken"} = JSON.decode!(state)
   end
 
+  # F-965, `Carried.tla`: the delegate told its parent in its brief's turn what its report says. That
+  # message is given up on, and the report goes in its place: it is delivered, and the delegate ends.
+  test "a delegate whose report a lost message carried has it delivered, and ends by itself",
+       ctx do
+    _acts = with_acts(ctx)
+    hold(ctx)
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
+    stream_row(ctx, id, &is_map_key(&1.requests, "req-#{u}"))
+    text = "done #{u}"
+    {:ok, {:queued, said}} = Mailbox.message(mailbox(ctx), name, "main", text)
+    File.rm!(Path.join(ctx.dir, "hold"))
+    allow(ctx, id, u)
+    assert {:ok, %{status: "finished"}} = cue_until(ctx, id, &(&1.report == "taken"))
+    assert %{status: "carried", replaced_by: ^said, id: report} = answer(ctx, u)
+
+    # Its deliver bound passes: no process of `main` runs here.
+    :ok = Mailbox.Table.update(ctx.mtable, said, created_at: 0)
+    cued(mailbox(ctx), %{topic: "sessions:test", ids: []})
+    assert %{status: "undelivered"} = Mailbox.Table.get(ctx.mtable, said)
+    wait = caller(ctx, u, scaled(10_000))
+    assert_receive {:took, {:ok, %{id: ^report, text: ^text}}}, scaled(10_000)
+    assert {:ok, :delivered} = settle(wait, :written)
+    mailbox_cued(ctx)
+
+    quiet_seen(ctx, id)
+    tick(ctx, 600_000)
+    cue(ctx, current(ctx))
+    ended(ctx, name)
+  end
+
   # F-860b, `OneWake.tla`: a finished quiet delegate is a row the settle walks again, so its
   # bound is kept under the one wake. Past it, the timer alone brings the settle that ends it.
   test "a finished quiet delegate ends at its bound by the one wake, with no cue", ctx do

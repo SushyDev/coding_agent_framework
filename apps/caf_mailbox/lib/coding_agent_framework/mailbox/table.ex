@@ -40,7 +40,9 @@ defmodule CodingAgentFramework.Mailbox.Table do
   A delegate's report or reply names the `head` its worktree had as it was stored (F-642). It
   is `carried` from its store when a row of the delegate's to the same agent already holds its
   text, and `superseded` once a later one naming another head is stored before it went. Both
-  are never delivered, and `replaced_by` names the row that holds the word in their place.
+  are never delivered, and `replaced_by` names the row that holds the word in their place. When a
+  carrier ends without being delivered, the newest of its rows is `queued` again and keeps the
+  carrier's id in `replaced_by` (F-965, `free/2`, `retake/2`).
 
   A row to an agent on another host (F-929, `Transport.Host`) is `sending` with `via` `host`, and so
   is each row that goes in its text, `at` that row's id. It keeps the mark it had last: `host`, the
@@ -136,6 +138,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
   CREATE INDEX IF NOT EXISTS messages_owed ON messages (owed) WHERE owed = 1;
   CREATE INDEX IF NOT EXISTS messages_undelivered ON messages (status)
     WHERE status = 'undelivered';
+  CREATE INDEX IF NOT EXISTS messages_replaced ON messages (replaced_by)
+    WHERE replaced_by IS NOT NULL;
   CREATE INDEX IF NOT EXISTS messages_ask ON messages (kind) WHERE kind = 'ask';
   CREATE INDEX IF NOT EXISTS messages_brief ON messages (to_agent) WHERE kind = 'brief';
   CREATE INDEX IF NOT EXISTS messages_pair ON messages (from_agent, to_agent, created_at);
@@ -594,6 +598,64 @@ defmodule CodingAgentFramework.Mailbox.Table do
 
     now = System.os_time(:millisecond)
     for [superseded] <- Store.query(db, sql, [from, to, head, id, id, now]), do: superseded
+  end
+
+  @doc """
+  Takes up the rows that row `id` carried, once it will not be delivered (F-965, `Carried.tla`'s
+  `Free`). One that a later row naming another head replaces is `superseded` by it. The newest of
+  the rest is `queued`, and carries the others. Answers the ids of the rows it changed. The caller
+  runs it in the transaction that writes row `id`.
+  """
+  @spec free(db, integer) :: [integer]
+  def free(db, id) do
+    rows = select(db, "replaced_by = ?1 AND status = 'carried' ORDER BY id DESC", [id])
+
+    Enum.reduce(rows, nil, fn m, due ->
+      case {newer(db, m), due} do
+        {nil, nil} ->
+          update(db, m.id, status: "queued")
+          m.id
+
+        {nil, due} ->
+          update(db, m.id, replaced_by: due)
+          due
+
+        {newer, due} ->
+          update(db, m.id, status: "superseded", replaced_by: newer)
+          due
+      end
+    end)
+
+    Enum.map(rows, & &1.id)
+  end
+
+  # The newest row stored after `m` that names another head and did not end badly.
+  defp newer(_db, %{head: nil}), do: nil
+
+  defp newer(db, m) do
+    where =
+      "from_agent = ?1 AND to_agent = ?2 AND id > ?3 AND head IS NOT NULL AND head != ?4 AND " <>
+        "status NOT IN ('undelivered', 'ended') ORDER BY id DESC LIMIT 1"
+
+    case select(db, where, [m.from_agent, m.to_agent, m.id, m.head]) do
+      [n] -> n.id
+      [] -> nil
+    end
+  end
+
+  @doc """
+  Row `id` was read after all, once it had ended `undelivered` (F-965, `Carried.tla`'s `Retake`):
+  each row that was due in its place and did not go is `carried` by it again. Answers their ids.
+  The caller runs it in the transaction that writes row `id`.
+  """
+  @spec retake(db, integer) :: [integer]
+  def retake(db, id) do
+    sql =
+      "UPDATE messages SET status = 'carried', updated_at = ?2 WHERE replaced_by = ?1 AND " <>
+        "status IN ('queued', 'undelivered', 'ended') RETURNING id"
+
+    ids = for [m] <- Store.query(db, sql, [id, System.os_time(:millisecond)]), do: m
+    ids ++ Enum.flat_map(ids, &retake(db, &1))
   end
 
   @doc "The row stored under `uuid`, or nil."

@@ -639,6 +639,100 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     assert uuids(ordered()) == [short.uuid]
   end
 
+  # F-965, `Carried.tla`: the agent on the other host is the one that a report is for.
+  describe "the row that carries a report" do
+    # `Break_Carried_FreeUnknown`, `Break_Carried_NoRetake`.
+    test "keeps it while unknown, leaves it due once refused, and has it again once read", ctx do
+      m = send_to(ctx, "Built.")
+      order = ordered()
+      report = report(ctx, "Built.")
+      assert %{status: "carried", replaced_by: said} = Table.get(ctx.table, report)
+      assert said == m.id
+      said(ctx, order, "unknown", "power_lost")
+      becomes(ctx, m, "unknown")
+      passed(ctx)
+      assert %{status: "carried"} = Table.get(ctx.table, report)
+      refute_received {:asked, _, _}
+
+      # Nothing is marked for the agent now, so the report is still due when the late word comes.
+      set(ctx, %{home: {:unknown, :store_busy}})
+      said(ctx, order, "refused", "no_process")
+      becomes(ctx, m, "undelivered")
+      assert %{status: "queued"} = Table.get(ctx.table, report)
+      fact(ctx, "late", %{"message" => m.uuid})
+      becomes(ctx, m, "delivered")
+      assert %{status: "carried", replaced_by: ^said} = Table.get(ctx.table, report)
+
+      set(ctx, %{home: {:host, "box", 1}})
+      passed(ctx)
+      refute_received {:asked, _, _}
+      assert {:ok, %{id: ^said, status: "delivered"}} = Mailbox.answer_to(ctx.mailbox, "b1")
+    end
+
+    test "was refused, and the report goes in its place", ctx do
+      m = send_to(ctx, "Built.")
+      order = ordered()
+      report = report(ctx, "Built.")
+      said(ctx, order, "unknown", "no_replay")
+      becomes(ctx, m, "unknown")
+      said(ctx, order, "refused", "no_process")
+      next = ordered()
+      assert uuids(next) == [Table.get(ctx.table, report).uuid]
+      said(ctx, next, "done")
+      becomes(ctx, %{id: report}, "delivered")
+    end
+
+    test "is too long for the link, and so is the report: each is refused once", ctx do
+      set(ctx, %{home: {:unknown, :store_busy}})
+      m = send_to(ctx, "Built.")
+      report = report(ctx, "Built.")
+      stop_supervised!(:mailbox)
+      set(ctx, %{home: {:host, "box", 1}})
+      test = self()
+
+      refuses = fn _host, order ->
+        send(test, {:refused, order.body["uuid"]})
+        {:refused, {:too_large, 9, 8}}
+      end
+
+      ctx = %{ctx | mailbox: start(ctx, hosts: %{home: &home(ctx, &1), order: refuses})}
+      becomes(ctx, m, "undelivered")
+      fact(ctx, "agent", %{"status" => "running", "run" => "s:1:1"})
+      becomes(ctx, %{id: report}, "undelivered")
+      passed(ctx)
+
+      for id <- [m.id, report] do
+        assert %{attempt: ~s(["refused",["too_large",9,8]]), uuid: uuid} =
+                 Table.get(ctx.table, id)
+
+        assert_received {:refused, ^uuid}
+      end
+
+      refute_received {:refused, _}
+      assert [_] = notices(ctx)
+    end
+
+    test "ends with its agent, and the report too", ctx do
+      set(ctx, %{home: {:unknown, :store_busy}})
+      m = send_to(ctx, "Built.")
+      report = report(ctx, "Built.")
+      # The end is stored before a pass can read where the agent lives, so no order goes.
+      fact(ctx, "agent", %{"status" => "ended", "run" => "s:1:1", "reason" => "exit 0"})
+      set(ctx, %{home: {:host, "box", 1}})
+      passed(ctx)
+      becomes(ctx, m, "ended")
+      becomes(ctx, %{id: report}, "ended")
+      assert [_] = notices(ctx)
+    end
+
+    defp report(ctx, text) do
+      {:ok, {:queued, id}} =
+        Mailbox.report(ctx.mailbox, "main", "d1", "b1", {:reply, text, %{}})
+
+      id
+    end
+  end
+
   test "nothing goes past a brief, which goes with its start's order", ctx do
     brief = %{from: "main", to: "d1", text: "Build it.", uuid: "b1", kind: "brief"}
     brief = Table.store(ctx.table, brief)

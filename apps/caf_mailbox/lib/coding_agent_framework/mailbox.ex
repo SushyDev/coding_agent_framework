@@ -195,6 +195,13 @@ defmodule CodingAgentFramework.Mailbox do
   process is gone, or its agent row says it ended), or its start was refused (`ended/3`), its
   `queued` rows are settled `ended`.
 
+  **A carrier that does not arrive** (F-965, `Carried.tla`). When a row that carries others ends
+  `undelivered` or `ended`, or a newer head supersedes it, the rows it carried are taken up in the
+  same transaction (`Table.free/2`): one of them is due in its place, so its text goes once. With
+  the addressee gone for good that one ends too. A carrier that rests `unknown` may have arrived,
+  so its rows stay `carried`. When another host says that a carrier was read after all, a row due
+  in its place that did not go yet is carried again.
+
   It reads every open row again at its start, at each `cue/2` (of `Stream`, `Sessions`,
   `Delegates`, `Transcripts` and `Intake`'s waiters, as `reads/0` declares; a waiter row's
   transcript only on the last two) and at a waiter row's take bound; after each write
@@ -1795,8 +1802,7 @@ defmodule CodingAgentFramework.Mailbox do
 
   defp handle_request({:ended, to}, _from, s) do
     rows = for %{to_agent: ^to, status: "queued"} = m <- Table.open_rows(s.db), do: m
-    for m <- rows, do: end_row(s, m, "its start was refused")
-    {:reply, {:ok, Enum.map(rows, & &1.id)}, s}
+    {:reply, {:ok, end_rows(s, rows, "its start was refused")}, s}
   end
 
   defp handle_request({:ended_while_sending, to}, _from, s) do
@@ -2250,11 +2256,21 @@ defmodule CodingAgentFramework.Mailbox do
         Table.carrier(s.db, row.from, row.to, row.text, since, row[:turn])
 
     row = if carrier, do: Map.merge(row, %{status: "carried", replaced_by: carrier}), else: row
-    id = put(s, row)
 
-    if is_integer(id) and is_binary(row[:head]) and row.to != operator,
-      do: Table.supersede(s.db, row.from, row.to, row.head, id)
+    # A row may supersede the one that carries it, and is then due itself (F-965).
+    {id, freed} =
+      Store.transaction(s.db, fn ->
+        id = put(s, row)
 
+        old =
+          if is_integer(id) and is_binary(row[:head]) and row.to != operator,
+            do: Table.supersede(s.db, row.from, row.to, row.head, id),
+            else: []
+
+        {id, Enum.flat_map(old, &Table.free(s.db, &1))}
+      end)
+
+    for m <- freed, do: announce(s, m)
     id
   end
 
@@ -3721,20 +3737,14 @@ defmodule CodingAgentFramework.Mailbox do
   # or a message `not_ended/2` let in behind it, and waits for it (F-556). "Since" is read from
   # the end's own time, which only the end writes, never the row's last write (F-165).
   defp deliver(s, rows, {:ended, srow}) do
-    why = ended_why(srow)
-
-    for %{status: "queued"} = m <- rows,
-        before_end?(m, srow.ended_at),
-        do: end_row(s, m, why)
-
+    end_rows(s, rows, ended_why(srow), &before_end?(&1, srow.ended_at))
     s
   end
 
   # F-639: every row still queued, since no later start of the name is under way: one would
   # have written a newer `Delegates` row first.
   defp deliver(s, rows, {:gone, srow}) do
-    why = stopped_why(srow)
-    for %{status: "queued"} = m <- rows, do: end_row(s, m, why)
+    end_rows(s, rows, stopped_why(srow))
     s
   end
 
@@ -3742,7 +3752,7 @@ defmodule CodingAgentFramework.Mailbox do
     cond do
       # EndedFirst: queued rows only; a sending one is settled first.
       match?(%{gone: true, ending: true}, fold) ->
-        for %{status: "queued"} = m <- rows, do: end_row(s, m, session_ended(srow))
+        end_rows(s, rows, session_ended(srow))
         s
 
       # One row in flight per addressee, and a quiet row never by itself (F-488).
@@ -3802,8 +3812,7 @@ defmodule CodingAgentFramework.Mailbox do
         s
 
       ended_there?(agent, fence) and not marked? ->
-        why = ended_why(Map.put(agent, :session_id, agent.session))
-        for m <- rows, do: end_row(s, m, why)
+        end_rows(s, rows, ended_why(Map.put(agent, :session_id, agent.session)))
         s
 
       lives_there?(agent, fence) ->
@@ -3924,6 +3933,17 @@ defmodule CodingAgentFramework.Mailbox do
   defp ordered(s, m, {_refused_or_unknown, why}), do: tried(s, m, why)
 
   defp tried(s, m, why), do: if(m.attempt != Store.text(why), do: write(s, m, attempt: why))
+
+  # Ends the `queued` rows of `rows` that `ends?` holds of, then by the same rule each row that is due
+  # in the place of one of them (F-965). Answers the ids of all.
+  defp end_rows(s, rows, why, ends? \\ fn _row -> true end)
+  defp end_rows(_s, [], _why, _ends?), do: []
+
+  defp end_rows(s, rows, why, ends?) do
+    ended = for %{status: "queued"} = m <- rows, ends?.(m), do: {m.id, end_row(s, m, why)}
+    due = for {_id, changed} <- ended, id <- changed, do: Table.get(s.db, id)
+    Enum.map(ended, &elem(&1, 0)) ++ end_rows(s, due, why, ends?)
+  end
 
   # Both times are wall-clock milliseconds, so within the end's own millisecond the order is
   # not known. A brief there waits: a later start's brief may follow its end that closely, and
@@ -5021,9 +5041,25 @@ defmodule CodingAgentFramework.Mailbox do
     %{s | calls: calls}
   end
 
+  # Every settle's write. What it means for the rows that `m` carried is in the same transaction
+  # (F-965, `Carried.tla`). Answers the ids of those it changed.
   defp write(s, m, fields) do
-    Table.update(s.db, m.id, fields)
-    announce(s, m.id)
+    changed =
+      case {m.status, fields[:status]} do
+        {_, bad} when bad in ["undelivered", "ended"] -> write(s, m, fields, &Table.free/2)
+        {"undelivered", "delivered"} -> write(s, m, fields, &Table.retake/2)
+        _ -> with :ok <- Table.update(s.db, m.id, fields), do: []
+      end
+
+    for id <- [m.id | changed], do: announce(s, id)
+    changed
+  end
+
+  defp write(s, m, fields, carried) do
+    Store.transaction(s.db, fn ->
+      Table.update(s.db, m.id, fields)
+      carried.(s.db, m.id)
+    end)
   end
 
   defp announce(s, id), do: s.notify.(%{topic: "mailbox", ids: [id]})
