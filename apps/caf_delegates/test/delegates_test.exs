@@ -5057,18 +5057,23 @@ defmodule CodingAgentFramework.DelegatesTest do
     {:ok, _} =
       await(fn -> with %{status: "ended"} = row <- session_row(ctx, name), do: {:ok, row} end)
 
-    # Each settle walks only the rows that may still move: the 10 running ones. The stop's own
-    # cue, cast once its answer is sent, may bring one more settle; a cue first ends any under
-    # way.
+    # The settle by a cue walks each running row once, and no settle walks a row that ended. A
+    # wake may bring one more settle at any time, so the trace begins and ends with the process
+    # suspended: it holds whole settles only, and the first is the cue's.
     cue(ctx, delegates)
-    :erlang.trace_pattern({Delegates, :settle, 1}, true, [:local])
-    :erlang.trace_pattern({Delegates, :settle_row, 3}, true, [:local])
-    :erlang.trace(delegates, true, [:call])
-    on_exit(fn -> :erlang.trace_pattern({:_, :_, :_}, false, [:local]) end)
-    cue(ctx, delegates)
-    :erlang.trace(delegates, false, [:call])
-    assert {settles, rows} = walked(delegates, {0, 0})
-    assert settles >= 1 and rows == settles * length(running)
+    :ok = :sys.suspend(delegates, scaled(@hold))
+    session = trace_settles(delegates)
+    Delegates.cue(delegates, %{topic: "stream:test", ids: []})
+    :ok = :sys.resume(delegates, scaled(@hold))
+    state_of(delegates)
+    :ok = :sys.suspend(delegates, scaled(@hold))
+    ref = :trace.delivered(session, delegates)
+    assert_receive {:trace_delivered, ^delegates, ^ref}, scaled(5_000)
+    :trace.session_destroy(session)
+    :ok = :sys.resume(delegates, scaled(@hold))
+    assert [by_cue | by_wakes] = walked(delegates, [])
+    assert Enum.sort(by_cue) == Enum.sort(running)
+    assert Enum.all?(by_wakes, &(&1 -- running == []))
 
     # The list and the cap are as before: every ended row finished with its report taken, and
     # only the running ones hold their parent's cap.
@@ -5103,8 +5108,9 @@ defmodule CodingAgentFramework.DelegatesTest do
       end)
 
     {:ok, _} = await(fn -> queued(delegates) end)
-    assert {:ok, %{id: id, name: name}, rows} = answered_between(task, standin, 1)
-    # Its call at one boundary, the answer of its call of `Sessions` at a later one.
+    assert {:ok, %{id: id, name: name}, rows} = answered_between(task, delegates, standin, 1)
+    # The ask for its bound (F-901), its call and the answer of its call of `Sessions`, each at a
+    # boundary of its own at most.
     assert rows <= 3 and rows < length(running)
     assert %{name: ^name, status: status} = Table.get(ctx.dtable, id)
     assert status in ~w(starting running)
@@ -5770,23 +5776,40 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   # Lets the held row go, one at a time, until the task's call is answered: the answer and how
-  # many rows were let go first. A call that waited behind the whole settle is not answered
-  # while a row is held, so it would run out of the six rows.
-  defp answered_between(task, standin, rows) do
+  # many rows were let go first. A row is held until the start's next message is queued, however
+  # long `Sessions` takes on a loaded host, so the count is of boundaries and not of time. A call
+  # that waited behind the whole settle stays queued, so it would run out of the six rows.
+  defp answered_between(task, delegates, standin, rows) do
     :ok = __MODULE__.HeldTranscripts.release(standin, true)
 
     receive do
       {:holding, ^standin} ->
-        case Task.yield(task, 5_000) do
-          {:ok, {:ok, answer}} -> {:ok, answer, rows}
-          {:ok, other} -> {:not_started, other}
-          nil when rows < 6 -> answered_between(task, standin, rows + 1)
-          nil -> {:not_answered_while_held, Task.shutdown(task, :brutal_kill)}
+        case await(fn -> answered_or_queued(task, delegates) end, scaled(@hold)) do
+          {:ok, {:answered, {:ok, answer}}} -> {:ok, answer, rows}
+          {:ok, {:answered, other}} -> {:not_started, other}
+          {:ok, :queued} when rows < 6 -> answered_between(task, delegates, standin, rows + 1)
+          {:ok, :queued} -> {:not_answered_while_held, Task.shutdown(task, :brutal_kill)}
         end
     after
       scaled(@hold) -> {:settle_done, Task.await(task, 70_000)}
     end
   end
+
+  # The task's answer, or that a call or the answer of a call waits for `delegates`.
+  defp answered_or_queued(task, delegates) do
+    case Task.yield(task, 0) do
+      {:ok, answer} ->
+        {:ok, {:answered, answer}}
+
+      nil ->
+        {:messages, messages} = Process.info(delegates, :messages)
+        if Enum.any?(messages, &call_or_answer?/1), do: {:ok, :queued}
+    end
+  end
+
+  defp call_or_answer?({:"$gen_call", _from, _request}), do: true
+  defp call_or_answer?({ref, _answer}), do: is_reference(ref)
+  defp call_or_answer?(_message), do: false
 
   # Lets the held row go, one at a time, until row `id` has asked for its seat for row `mid`:
   # how many rows were let go first. An ask that waited for the row's own step, or for the
@@ -5806,13 +5829,28 @@ defmodule CodingAgentFramework.DelegatesTest do
     end
   end
 
-  # The settles traced, and the rows they walked.
-  defp walked(pid, {settles, rows}) do
+  # A trace session of the test's own, which tells it of each settle and of each row walked, by
+  # the row's id.
+  defp trace_settles(pid) do
+    session = :trace.session_create(:settles, self(), [])
+    row_id = [{[:_, :"$1", :_], [], [{:message, {:map_get, :id, :"$1"}}]}]
+    1 = :trace.function(session, {Delegates, :settle, 1}, true, [:local])
+    1 = :trace.function(session, {Delegates, :settle_row, 3}, row_id, [:local])
+    1 = :trace.process(session, pid, true, [:call, :arity])
+    session
+  end
+
+  # The settles traced, in order: each as the ids of the rows it walked.
+  defp walked(pid, settles) do
     receive do
-      {:trace, ^pid, :call, {_, :settle, _}} -> walked(pid, {settles + 1, rows})
-      {:trace, ^pid, :call, {_, :settle_row, _}} -> walked(pid, {settles, rows + 1})
+      {:trace, ^pid, :call, {_, :settle, 1}} ->
+        walked(pid, [[] | settles])
+
+      {:trace, ^pid, :call, {_, :settle_row, 3}, id} ->
+        [rows | before] = settles
+        walked(pid, [[id | rows] | before])
     after
-      0 -> {settles, rows}
+      0 -> Enum.reverse(settles)
     end
   end
 
