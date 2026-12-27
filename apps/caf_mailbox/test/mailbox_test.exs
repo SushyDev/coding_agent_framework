@@ -261,6 +261,28 @@ defmodule CodingAgentFramework.MailboxTest do
 
   # F-305: the key is per sender and recipient. One key from two senders to one recipient is
   # two messages.
+  test "notices answers the notices to a name stored after a row, and which are later", ctx do
+    m = ctx.mailbox
+    {:ok, {:queued, _}} = Mailbox.notify(m, "d1", "Before.", key: "run:a:ended", wake: false)
+    {:ok, {:queued, brief}} = Mailbox.message(m, "main", "d1", "Go.")
+    %{uuid: uuid} = Table.get(ctx.mtable, brief)
+    assert Mailbox.notices(m, "d1", uuid) == {:ok, []}
+
+    {:ok, {:queued, one}} = Mailbox.notify(m, "d1", "One.", key: "run:b:ended", wake: false)
+    {:ok, {:queued, _}} = Mailbox.notify(m, "d2", "Other.", key: "run:c:ended", wake: false)
+    {:ok, {:queued, _}} = Mailbox.notify(m, "d1", "Two.", key: "run:d:ended", wake: false)
+    %{uuid: first} = Table.get(ctx.mtable, one)
+
+    assert {:ok, [%{key: "run:b:ended", later: true}, %{key: "run:d:ended", later: true}]} =
+             Mailbox.notices(m, "d1", uuid)
+
+    assert {:ok, [%{key: "run:b:ended", later: false, marks: marks}, %{later: true}]} =
+             Mailbox.notices(m, "d1", uuid, after: first)
+
+    assert first in marks
+    assert Mailbox.notices(m, "d1", "no-such-row") == {:ok, []}
+  end
+
   test "the same key from two senders to one recipient stores two rows", ctx do
     m = ctx.mailbox
     assert {:ok, {:queued, one}} = Mailbox.message(m, "d1", "main", "from d1", key: "done")
