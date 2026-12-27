@@ -31,7 +31,12 @@ defmodule CodingAgentFramework.RecoveriesEndsTest do
     acts = start_supervised!({Acts, acts})
     run = Orders.key(store, %{n: 1, fence: 1})
     launch = headless(ctx, :on_message) ++ [order: run]
-    {:ok, _} = Sessions.start(ctx.sessions, "d1", ctx.account, launch)
+    {:ok, %{session_id: sid}} = Sessions.start(ctx.sessions, "d1", ctx.account, launch)
+
+    # A node marks its start before the run is there. This run has no mark, so the node may find it
+    # only once its first message went in: until then it reads the mark's deadline.
+    in? = &Orders.delivered?(%{fold: &1}, launch[:first].uuid)
+    stream_until(ctx, sid, in?, scaled(10_000))
     own = %{link: link, store: store, db: db, path: path, acts: acts, run: run}
     ctx = ctx |> Map.merge(own) |> Map.merge(%{ahead: ahead, ends_clock: clock})
     # The node finds the run of its order in the rows.

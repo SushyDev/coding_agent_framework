@@ -128,7 +128,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     plans = Map.put(plans, :facts, {:current, @new})
     plans = start_supervised!(Supervisor.child_spec({Agent, fn -> plans end}, id: :plans))
     sessions = start_supervised!({__MODULE__.RefreshSessions, {ctx.sessions, plans}})
-    GenServer.stop(Process.get(:mover))
+    GenServer.stop(Process.get(:mover), :shutdown)
 
     # The app's `usable:`: an account the test flags is refused, as the app would.
     flags = start_supervised!(Supervisor.child_spec({Agent, fn -> [] end}, id: :flags))
@@ -373,7 +373,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
       {:refused, "lacks a feature"}
     end
 
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     MoverSetup.restart(%{ctx | mover_opts: Keyword.put(ctx.mover_opts, :account_check, check)})
 
     assert {:ok, %{act: act}} = refresh()
@@ -418,7 +418,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
   # back to, so the way back runs the old release with the new model, and the act says so.
   test "a refused model is no refresh's target, and no way back's", ctx do
     old = ctx.before.model
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     opts = Keyword.put(ctx.mover_opts, :refused_models, [old, "fable"])
     MoverSetup.restart(%{ctx | mover_opts: opts})
 
@@ -517,7 +517,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
   # The forward launch's own check is read at the call: a program it cannot start is refused
   # before anything is claimed or stopped.
   test "a refresh to a program the launch cannot start is refused with nothing begun", ctx do
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     not_installed = fn _program -> {:refused, {:not_installed, "2.1.330"}} end
     MoverSetup.restart(%{ctx | mover_opts: Keyword.put(ctx.mover_opts, :programs, not_installed)})
 
