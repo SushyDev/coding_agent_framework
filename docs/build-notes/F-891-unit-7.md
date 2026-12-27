@@ -721,6 +721,19 @@ dial, the carrier starts as ever, and the link no longer refuses it.
 | a second removal of one host is taken | a second removal and return |
 | the cue for the host's agents | after an unknown end |
 
+## 7f, first commit. An end that the host refuses
+
+A node can refuse an end for another reason than `no_session`. Before, the instance took no notice: the agent kept
+its seat, and nobody was told why. Now the reason is the row's doubt, `["refused", reason]`, and `unsure/1` shows the
+agent. A person looks at the host, and their word frees the seat. A doubt that is shown already stays. One that
+is not shown, an earlier end with the outcome `unknown`, is replaced, since the node says nothing more after a refusal.
+
+| Guard taken out | The test that fails |
+|---|---|
+| the clause itself | an end that the host refuses keeps the seat with its reason |
+| it replaces a doubt that is not shown | the same |
+| it keeps a doubt that is shown | the same |
+
 ## What was checked
 
 `bin/check-model LinkReturn`: 5 of 5. `LinkReturn_Twice` has 138,896 states and takes 2 seconds. Of its breaks,

@@ -720,6 +720,12 @@ defmodule CodingAgentFramework.HostSeats do
   defp told(db, %{doubt: nil} = row, %{kind: "unknown", order: %{kind: "end"}, body: body}),
     do: set(db, row.id, doubt: ["end", body["reason"]])
 
+  # Nothing more comes, and nobody ends that process. An end that was unknown before shows nothing yet.
+  defp told(db, %{doubt: doubt} = row, %{kind: "refused", order: %{kind: "end"}, body: body}) do
+    if doubt == nil or match?(~s(["end",) <> _, doubt),
+      do: set(db, row.id, doubt: ["refused", body["reason"]])
+  end
+
   defp told(db, row, %{kind: "left", body: body}),
     do: set(db, row.id, doubt: ["left", body["tries"], body["reason"]])
 
