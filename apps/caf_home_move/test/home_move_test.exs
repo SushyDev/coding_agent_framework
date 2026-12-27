@@ -90,6 +90,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
         renames: [{"checkouts", "projects"}],
         user: user(),
         group: String.trim(group),
+        host: "laptop",
         programs: programs(),
         chown: false
       )
@@ -317,7 +318,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     assert both(%{c.move | first: [missing]}) ==
              {:refused, {:first_missing, missing}}
 
-    fields = c.move |> Map.take([:home, :trees, :renames, :user, :group, :programs])
+    fields = c.move |> Map.take([:home, :trees, :renames, :user, :group, :host, :programs])
     first = Path.join(c.account, "settings.json")
 
     assert HomeMove.new(Keyword.new(fields) ++ [first: [first]]) ==
@@ -612,6 +613,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
 
   test "a move whose homes nest, either way, is refused", c do
     fields = [trees: [], renames: [], user: "caf", group: "caf", programs: c.move.programs]
+    fields = [host: "laptop"] ++ fields
     assert HomeMove.new([home: {"/a/b", "/a"}] ++ fields) == {:refused, {:nested, "/a", "/a/b"}}
     assert HomeMove.new([home: {"/a", "/a/b"}] ++ fields) == {:refused, {:nested, "/a", "/a/b"}}
     assert HomeMove.new([home: {"/a/", "/b"}] ++ fields) == {:refused, {:not_absolute, "/a/"}}
@@ -1003,7 +1005,9 @@ defmodule CodingAgentFramework.HomeMoveTest do
       "--user",
       c.move.user,
       "--group",
-      c.move.group
+      c.move.group,
+      "--host",
+      "laptop"
     ]
 
     before = Files.digest(c.root)
@@ -1271,7 +1275,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     assert {:ok, %{check: :ok}} = HomeMove.plan(move)
     assert File.dir?(mnt)
     fields = [trees: [], renames: [], user: "caf", group: "caf", programs: c.move.programs]
-    left_out = [home: {"/a", "/b"}, left_out: ["mnt"]]
+    left_out = [home: {"/a", "/b"}, host: "laptop", left_out: ["mnt"]]
     assert HomeMove.new(left_out ++ fields) == {:refused, {:not_absolute, "mnt"}}
   end
 
@@ -1346,7 +1350,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
   end
 
   test "a tree the group may not read keeps the owner's bits alone", c do
-    fields = Map.take(c.move, [:home, :renames, :user, :group, :programs])
+    fields = Map.take(c.move, [:home, :renames, :user, :group, :host, :programs])
     trees = [{c.account, c.new_account, group_read: false}]
     {:ok, move} = HomeMove.new(Keyword.new(fields) ++ [trees: trees])
     assert move.private == [c.new_account]

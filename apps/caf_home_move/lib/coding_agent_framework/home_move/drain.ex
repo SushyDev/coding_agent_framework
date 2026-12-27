@@ -33,12 +33,23 @@ defmodule CodingAgentFramework.HomeMove.Drain do
       under way) is `{:start, :main | :delegate, id, name, status}`: a restart takes it up and
       starts a process.
 
-      CodingAgentFramework.HomeMove.Drain.check("/home/me/agents", "/run/current-system/sw/bin/ps")
+  **Whose rows** (F-979). Several hosts share one store, so the agents, moves, starts and services
+  are those of `host`, the name this machine has in the store's rows (`HomeMove.Encoded.own/3`):
+  another host's agent runs under a home the move does not touch, and its pid says nothing to the
+  `ps` here. The jobs are every host's. A job is this home's own work wherever it runs: its sync
+  and its fetch are programs here that read and write a worktree of this home. A name no row
+  has, in the tables whose `host` says whose row it is (`HomeMove.Encoded.whose/0`), when they
+  have rows, is `{:refused, {:not_a_host, host, hosts}}`: read by a wrong name, a home full of
+  running agents would pass as drained. The name of another host that has rows there passes this
+  check, and the dry run then lists this machine's own rows as another host's.
+
+      ps = "/run/current-system/sw/bin/ps"
+      CodingAgentFramework.HomeMove.Drain.check("/home/me/agents", ps, "laptop")
       #=> :ok, or {:refused, {:not_drained, [{:agent, "builder", 4242}]}}
   """
 
   alias CodingAgentFramework.{Delegates, Store}
-  alias CodingAgentFramework.HomeMove.Files
+  alias CodingAgentFramework.HomeMove.{Encoded, Files}
   alias CodingAgentFramework.Holder.Process, as: Held
   alias CodingAgentFramework.Mains.Starts
   alias CodingAgentFramework.Store.Places
@@ -47,17 +58,19 @@ defmodule CodingAgentFramework.HomeMove.Drain do
   @open_jobs ~w(asked starting running)
 
   @doc """
-  Checks `home` with `ps`, the path of the `ps` program, taking its lock and giving it back at
-  once (the dry run's check). A lock file that is not there is not made: no app holds it. Answers `:ok`, `{:refused, {:not_drained, running}}` naming each
-  one that runs, or `{:unknown, reason}` when the lock or `caf.db` cannot be read.
+  Checks `home` with `ps`, the path of the `ps` program, and `host`, this machine's name in the
+  store, taking its lock and giving it back at once (the dry run's check). A lock file that is
+  not there is not made: no app holds it. Answers `:ok`, `{:refused, {:not_drained, running}}`
+  naming each one that runs, `{:refused, {:not_a_host, host, hosts}}`, or `{:unknown, reason}`
+  when the lock or `caf.db` cannot be read.
   """
-  @spec check(String.t(), String.t()) :: :ok | {:refused, term} | {:unknown, term}
-  def check(home, ps) do
+  @spec check(String.t(), String.t(), String.t()) :: :ok | {:refused, term} | {:unknown, term}
+  def check(home, ps, host) do
     held = if File.exists?(lock_path(home)), do: hold(home), else: {:ok, nil}
 
     with {:ok, held} <- held do
       try do
-        running(home, ps)
+        running(home, ps, host)
       after
         if held, do: Store.let_go(held)
       end
@@ -106,14 +119,16 @@ defmodule CodingAgentFramework.HomeMove.Drain do
   end
 
   @doc """
-  Whether anything of `home` runs or may start: an agent, service or job, judged with `ps`; an
-  agent's move not ended; a main or delegate start not settled. Each table is read in the file
-  the app keeps it in (`CodingAgentFramework.Store.Places`). Answers `:ok`, `{:refused,
-  {:not_drained, running}}`, or `{:unknown, reason}`, `{:no_database, path, found}` among them.
+  Whether anything of `home` runs or may start on `host`: an agent or service, judged with `ps`;
+  an agent's move not ended; a main or delegate start not settled; or a job on any host. Each
+  table is read in the file the app keeps it in (`CodingAgentFramework.Store.Places`). Answers
+  `:ok`, `{:refused, {:not_drained, running}}`, `{:refused, {:not_a_host, host, hosts}}`, or
+  `{:unknown, reason}`, `{:no_database, path, found}` among them.
   """
-  @spec running(String.t(), String.t()) :: :ok | {:refused, term} | {:unknown, term}
-  def running(home, ps) do
-    with {:ok, rows} <- rows(home) do
+  @spec running(String.t(), String.t(), String.t()) ::
+          :ok | {:refused, term} | {:unknown, term}
+  def running(home, ps, host) do
+    with {:ok, rows} <- rows(home, host) do
       case judged(rows, ps) do
         [] -> :ok
         running -> {:refused, {:not_drained, running}}
@@ -121,12 +136,13 @@ defmodule CodingAgentFramework.HomeMove.Drain do
     end
   end
 
-  defp rows(home) do
+  defp rows(home, host) do
     skip = lock_files(home)
+    services = &services(&1, host)
 
-    with {:ok, caf} <- place(home, "", Places.caf_db(), skip, &caf/1),
+    with {:ok, caf} <- place(home, "", Places.caf_db(), skip, &caf(&1, host)),
          {:ok, services} <-
-           place(home, Places.part(:services), Places.file(:services), [], &services/1),
+           place(home, Places.part(:services), Places.file(:services), [], services),
          {:ok, jobs} <- place(home, Places.part(:jobs), Places.file(:jobs), [], &jobs/1) do
       {:ok, Map.merge(caf, %{services: services, jobs: jobs})}
     end
@@ -180,19 +196,16 @@ defmodule CodingAgentFramework.HomeMove.Drain do
     end
   end
 
-  defp caf(nil), do: {:ok, %{agents: [], moves: [], starts: []}}
+  defp caf(nil, _host), do: {:ok, %{agents: [], moves: [], starts: []}}
 
-  defp caf(db) do
-    with {:ok, agents} <-
-           select(
-             db,
-             "agents",
-             "SELECT name, pid, proc_start FROM agents WHERE pid IS NOT NULL",
-             []
-           ),
-         {:ok, moves} <- moves(db),
-         {:ok, mains} <- pending(db, "main_starts", Starts.pending()),
-         {:ok, delegates} <- pending(db, "delegates", Delegates.Table.pending()) do
+  defp caf(db, host) do
+    agents = "SELECT name, pid, proc_start FROM agents WHERE pid IS NOT NULL"
+
+    with :ok <- known(db, host),
+         {:ok, agents} <- select_own(db, "agents", agents, [], host),
+         {:ok, moves} <- moves(db, host),
+         {:ok, mains} <- pending(db, "main_starts", Starts.pending(), host),
+         {:ok, delegates} <- pending(db, "delegates", Delegates.Table.pending(), host) do
       starts =
         for([id, name, status] <- mains, do: {:start, :main, id, name, status}) ++
           for [id, name, status] <- delegates, do: {:start, :delegate, id, name, status}
@@ -201,30 +214,57 @@ defmodule CodingAgentFramework.HomeMove.Drain do
     end
   end
 
-  # A move not ended holds the agent's rows and may resume it on another account (`Mover`).
-  defp moves(db) do
-    with {:ok, columns} <- query(db, "SELECT name FROM pragma_table_info('agents')", []) do
-      if ["move"] in columns,
-        do: select(db, "agents", "SELECT name, move FROM agents WHERE move IS NOT NULL", []),
-        else: {:ok, []}
+  # Every host's rows, on purpose: whether one of them is `host`'s is what tells a wrong name. Every
+  # such table is read, as a home may have rows in one and none in `agents`.
+  defp known(db, host) do
+    hosts =
+      Enum.reduce_while(Encoded.whose(), {:ok, []}, fn table, {:ok, acc} ->
+        case hosts(db, table) do
+          {:ok, hosts} -> {:cont, {:ok, hosts ++ acc}}
+          error -> {:halt, error}
+        end
+      end)
+
+    with {:ok, hosts} <- hosts do
+      hosts = hosts |> Enum.uniq() |> Enum.sort()
+      if hosts == [] or host in hosts, do: :ok, else: {:refused, {:not_a_host, host, hosts}}
     end
   end
 
-  # A start not settled starts a process once its lease or reset comes, or a restart takes it up.
-  defp pending(db, table, statuses) do
-    marks = Enum.map_join(1..length(statuses), ", ", &"?#{&1}")
-    sql = "SELECT id, name, status FROM #{table} WHERE status IN (#{marks}) ORDER BY id"
-    select(db, table, sql, statuses)
+  defp hosts(db, table) do
+    sql = "SELECT DISTINCT host FROM #{table} WHERE host <> ''"
+
+    with {:ok, columns} <- columns(db, table),
+         {:ok, rows} <- if("host" in columns, do: query(db, sql, []), else: {:ok, []}),
+         do: {:ok, List.flatten(rows)}
   end
 
-  defp services(nil), do: {:ok, []}
+  # A move not ended holds the agent's rows and may resume it on another account (`Mover`).
+  defp moves(db, host) do
+    sql = "SELECT name, move FROM agents WHERE move IS NOT NULL"
 
-  defp services(db),
-    do:
-      select(db, "services", "SELECT name, pid, started FROM services WHERE pid IS NOT NULL", [])
+    with {:ok, columns} <- columns(db, "agents"),
+         do: if("move" in columns, do: select_own(db, "agents", sql, [], host), else: {:ok, []})
+  end
+
+  # A start not settled starts a process once its lease or reset comes, or a restart takes it up.
+  defp pending(db, table, statuses, host) do
+    marks = Enum.map_join(1..length(statuses), ", ", &"?#{&1}")
+    sql = "SELECT id, name, status FROM #{table} WHERE status IN (#{marks})"
+    select_own(db, table, sql, statuses, host)
+  end
+
+  defp services(nil, _host), do: {:ok, []}
+
+  defp services(db, host) do
+    sql = "SELECT name, pid, started FROM services WHERE pid IS NOT NULL"
+    select_own(db, "services", sql, [], host)
+  end
 
   defp jobs(nil), do: {:ok, []}
 
+  # Every host's rows, on purpose (F-979): a job's sync and fetch are programs of this machine
+  # that read and write a worktree of this home, wherever the job runs.
   defp jobs(db),
     do: maps(db, "jobs", "SELECT * FROM jobs WHERE state IN (?1, ?2, ?3)", @open_jobs)
 
@@ -247,6 +287,20 @@ defmodule CodingAgentFramework.HomeMove.Drain do
       error ->
         error
     end
+  end
+
+  # The rows of `host` alone, in the table's order; an older file's table has no host, and every
+  # row of it is this one's.
+  defp select_own(db, table, sql, args, host) do
+    with {:ok, columns} <- columns(db, table) do
+      {own, bound} = Encoded.own(columns, host, length(args) + 1)
+      select(db, table, sql <> own <> " ORDER BY rowid", args ++ bound)
+    end
+  end
+
+  defp columns(db, table) do
+    with {:ok, rows} <- query(db, "SELECT name FROM pragma_table_info(?1)", [table]),
+         do: {:ok, List.flatten(rows)}
   end
 
   # A table an older file lacks holds nothing that runs.

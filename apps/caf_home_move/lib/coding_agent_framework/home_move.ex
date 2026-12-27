@@ -14,7 +14,10 @@ defmodule CodingAgentFramework.HomeMove do
   renamed folder, the longest old first. `first` names files in the new trees that an agent
   reads the moment it starts, such as an account's settings with a hook's program in them: the
   `prove` scans them (F-911). `mountinfo` is where the check reads the mount table
-  (`mount_table/0` when not given).
+  (`mount_table/0` when not given). `host` is the name this machine has in the store's rows, the
+  app's `workstation` (F-979). Several hosts share one store, and only this one's data moves: the
+  drain waits for this host's agents, starts and services, and the rewrite changes this host's
+  rows (`HomeMove.Encoded`, which says what `host` means in each table).
 
   **The hold.** A first call takes both homes' `home.lock` (`HomeMove.Drain.hold/1`) before its
   check and keeps them to its end, the `seal`, so no app starts under the move; the new home's
@@ -37,7 +40,8 @@ defmodule CodingAgentFramework.HomeMove do
        renamed (`Files.rewrite/4`). `Stream`'s event logs are kept as they are (`Stream.logs/1`):
        `Stream` reads them by byte offset and could not tell their bytes moved. The journal
        records each kept log, and each SQLite column of a file not the framework's that holds
-       an old prefix it cannot read (`{:foreign, …}`), both listed in the step's answer. A binary
+       an old prefix it cannot read (`{:foreign, …}`), both listed in the step's answer, and each
+       column whose rows of another host keep an old prefix (`{:other_host, …}`, F-979). A binary
        file that holds an old prefix is left as it is and listed (`Files.binaries/3`), in the
        step's answer and the journal: a build's `_build` and `deps` are rebuilt by their user,
        and nothing is removed.
@@ -117,7 +121,7 @@ defmodule CodingAgentFramework.HomeMove do
       {:ok, move} =
         HomeMove.new(home: {"/home/me/agents", "/var/lib/caf/agents"},
           trees: [{"/home/me/.claude-a", "/var/lib/caf/accounts/a"}],
-          renames: [{"checkouts", "projects"}], user: "caf", group: "caf",
+          renames: [{"checkouts", "projects"}], user: "caf", group: "caf", host: "laptop",
           programs: %{git: "/run/current-system/sw/bin/git", id: "…/id", ps: "…/ps",
             chown: "…/chown", sync: "…/sync", cp: "…/cp", find: "…/find", stat: "…/stat"})
       HomeMove.plan(move)
@@ -134,7 +138,7 @@ defmodule CodingAgentFramework.HomeMove do
 
   @programs [:git, :id, :ps, :chown, :sync, :cp, :find, :stat]
 
-  @enforce_keys [:home, :trees, :renames, :user, :group, :programs]
+  @enforce_keys [:home, :trees, :renames, :user, :group, :host, :programs]
   # `meter` is the run's own (`Progress`), set by `run/2`: no caller gives it.
   defstruct [
     :home,
@@ -142,6 +146,7 @@ defmodule CodingAgentFramework.HomeMove do
     :renames,
     :user,
     :group,
+    :host,
     :programs,
     :meter,
     :mountinfo,
@@ -159,6 +164,7 @@ defmodule CodingAgentFramework.HomeMove do
           renames: [pair],
           user: String.t(),
           group: String.t(),
+          host: String.t(),
           programs: %{
             git: String.t(),
             id: String.t(),
@@ -181,7 +187,8 @@ defmodule CodingAgentFramework.HomeMove do
   @doc """
   A move from `fields`: `home` (`{old, new}`), `trees` (`[{old, new}]`, or `{old, new,
   group_read: false}` for a tree that keeps the owner's bits alone), `renames` (`[{from, to}]`,
-  single folder names inside the home), `user`, `group`, `programs` (`%{git:, id:, ps:, chown:,
+  single folder names inside the home), `user`, `group`, `host` (this machine's name in the
+  store's rows), `programs` (`%{git:, id:, ps:, chown:,
   sync:, cp:, find:, stat:}`, absolute paths; `cp` is GNU `cp`, for a clone, and `find` and `stat`
   are GNU's, for the removal's list, `Listing`), `ctime_filesystems` (the filesystem types the
   removal proves an old place by its list on; `Listing.filesystems/0` unless given) and `chown` (`true` unless given;
@@ -190,10 +197,10 @@ defmodule CodingAgentFramework.HomeMove do
   leaves at their old place, which the check then lets through). Answers `{:ok, move}` or `{:refused,
   reason}`: `{:not_absolute, path}` for a path that is not absolute and plain (no `..`, no
   trailing `/`), `{:nested, a, b}` when `b` is `a` or inside it, `{:bad_rename, name}`,
-  `{:missing, field}`.
+  `{:bad_host, host}` for a `host` that is no name, `{:missing, field}`.
 
       iex> CodingAgentFramework.HomeMove.new(home: {"/a", "/a/b"}, trees: [], renames: [],
-      ...>   user: "caf", group: "caf",
+      ...>   user: "caf", group: "caf", host: "laptop",
       ...>   programs: %{git: "/g", id: "/i", ps: "/p", chown: "/c", sync: "/s", cp: "/cp",
       ...>     find: "/f", stat: "/st"})
       {:refused, {:nested, "/a", "/a/b"}}
@@ -203,12 +210,16 @@ defmodule CodingAgentFramework.HomeMove do
     fields = Keyword.put_new_lazy(fields, :mountinfo, &mount_table/0)
 
     with {:ok, move} <- build(fields),
+         :ok <- host(move.host),
          :ok <- absolute(paths(move) ++ move.left_out ++ move.first ++ Map.values(move.programs)),
          :ok <- not_nested(paths(move)),
          :ok <- renames(move.renames),
          :ok <- first_inside(move),
          do: {:ok, move}
   end
+
+  defp host(host) when is_binary(host) and host != "", do: :ok
+  defp host(host), do: {:refused, {:bad_host, host}}
 
   defp first_inside(move) do
     case Enum.find(move.first, &(not inside?(&1, news(move)))) do
@@ -220,7 +231,7 @@ defmodule CodingAgentFramework.HomeMove do
   defp build(fields) do
     missing =
       Enum.find(
-        [:home, :trees, :renames, :user, :group, :programs],
+        [:home, :trees, :renames, :user, :group, :host, :programs],
         &(not Keyword.has_key?(fields, &1))
       )
 
@@ -284,7 +295,7 @@ defmodule CodingAgentFramework.HomeMove do
   the home, each tree, and the home.
 
       iex> {:ok, move} = CodingAgentFramework.HomeMove.new(home: {"/o", "/n"}, trees: [{"/c", "/d"}],
-      ...>   renames: [{"checkouts", "projects"}], user: "caf", group: "caf",
+      ...>   renames: [{"checkouts", "projects"}], user: "caf", group: "caf", host: "laptop",
       ...>   programs: %{git: "/g", id: "/i", ps: "/p", chown: "/c", sync: "/s", cp: "/cp",
       ...>     find: "/f", stat: "/st"})
       iex> CodingAgentFramework.HomeMove.mapping(move)
@@ -336,6 +347,7 @@ defmodule CodingAgentFramework.HomeMove do
       }
       # A journal written before F-939 has no `left_out`, so an empty one is left out of the line.
       |> Map.merge(if move.left_out == [], do: %{}, else: %{left_out: move.left_out})
+      |> Map.merge(if move.host == nil, do: %{}, else: %{host: move.host})
     )
   end
 
@@ -353,8 +365,9 @@ defmodule CodingAgentFramework.HomeMove do
   `{:cwd_missing, agent, cwd}` for an agent row whose folder is gone already, which the
   verify would refuse, so the operator ends that agent first. It lists `{:kept, path}` for each
   `Stream` log the rewrite keeps, `{:foreign, path, table, column, rows}` for a column of a
-  file not the framework's that holds an old prefix the move cannot read, and the check names
-  each value that refuses the move.
+  file not the framework's that holds an old prefix the move cannot read, `{:other_host, path,
+  table, column, host, rows}` for a column whose rows of another host hold an old prefix, which
+  the move leaves as they are (F-979), and the check names each value that refuses the move.
   """
   @spec plan(t) :: {:ok, %{check: term, actions: list}} | {:unknown, term}
   def plan(%__MODULE__{} = move) do
@@ -605,7 +618,7 @@ defmodule CodingAgentFramework.HomeMove do
 
   defp running(%__MODULE__{home: {old, new}} = move) do
     Enum.reduce_while([old, new], :ok, fn home, :ok ->
-      case Drain.running(home, move.programs.ps) do
+      case Drain.running(home, move.programs.ps, move.host) do
         :ok -> {:cont, :ok}
         other -> {:halt, other}
       end
@@ -741,10 +754,17 @@ defmodule CodingAgentFramework.HomeMove do
         Journal.record(journal(move), entry)
       end
 
+      others = for {:other_host, _, _, _, _, _} = o <- done, do: o
+
+      for {:other_host, path, table, column, host, n} <- others do
+        entry = %{path: path, table: table, column: column, host: host, n: n}
+        Journal.record(journal(move), Map.merge(entry, %{step: "rewrite", kind: "other_host"}))
+      end
+
       {:ok,
        summary(done)
        |> Map.put(:binary_left, binaries)
-       |> Map.merge(%{kept: kept, foreign: foreign})}
+       |> Map.merge(%{kept: kept, foreign: foreign, other_host: others})}
     end
   end
 
@@ -1103,9 +1123,13 @@ defmodule CodingAgentFramework.HomeMove do
              place(move),
              [kept: kept, progress: move.meter, live: true] ++ ids
            ) do
-      {:ok, Enum.reject(all, &match?({:foreign, _, _, _, _}, &1))}
+      {:ok, Enum.reject(all, &left?/1)}
     end
   end
+
+  # What the move leaves as it is and lists, so no check of an old prefix counts it: a file not the
+  # framework's, and a row of another host (F-979).
+  defp left?(found), do: elem(found, 0) in [:foreign, :other_host]
 
   # Old prefixes and opaque values together, then the owners, as the task prints them.
   defp grouped(found) do
@@ -1220,7 +1244,8 @@ defmodule CodingAgentFramework.HomeMove do
   names (no process may hold the row), and `stopped` with a session id, which `resume` takes.
   An `ended` or `refused` row, or a `declared` one, or one `stopped` with no session, is never
   resumed: a home in use for weeks has many whose worktree was removed on purpose. A `cwd`
-  outside the trees, such as another host's, is not the move's. A row whose folder was gone
+  outside the trees is not the move's, and neither is a row of another host, whatever its `cwd`
+  (F-979): that folder is on the other host. A row whose folder was gone
   before the move is in the dry run already, so the operator ends that agent first.
 
   Answers `{:ok, problems}`, `[]` when all hold, or `{:unknown, reason}` when it cannot tell:
@@ -1236,7 +1261,7 @@ defmodule CodingAgentFramework.HomeMove do
     values =
       for path <- Encoded.files(home, &Files.kind/1),
           item <- Files.database(path, full, place.(path)),
-          not match?({:foreign, _, _, _, _}, item),
+          not left?(item),
           do: item
 
     with nil <- Enum.find(values, &match?({:unknown, _}, &1)),
@@ -1268,7 +1293,7 @@ defmodule CodingAgentFramework.HomeMove do
     end
   end
 
-  defp place(%__MODULE__{home: {old, new}}), do: Encoded.place([old, new])
+  defp place(%__MODULE__{home: {old, new}, host: host}), do: Encoded.place([old, new], host)
 
   # Each tree where it is now: at its old place until it moved.
   defp sources(move),
@@ -1305,7 +1330,7 @@ defmodule CodingAgentFramework.HomeMove do
   # The rows that hold to their `cwd` (see `first_problems/1`) whose folder is not there, at its own
   # path or at the one the move maps it to.
   defp missing_cwds(db, roots, move) do
-    with {:ok, rows} <- agent_cwds(db) do
+    with {:ok, rows} <- agent_cwds(db, move.host) do
       missing =
         for [name, cwd, status, session] <- rows,
             status not in Sessions.Table.free() or (status == "stopped" and is_binary(session)),
@@ -1332,14 +1357,16 @@ defmodule CodingAgentFramework.HomeMove do
     end)
   end
 
-  defp agent_cwds(path) do
+  # The agents of this host: another's folders are not on this machine.
+  defp agent_cwds(path, host) do
     sql = "SELECT name, cwd, status, session_id FROM agents WHERE cwd IS NOT NULL"
 
     with true <- File.exists?(path) || {:unknown, {:no_db, path}},
          {:ok, db} <- Exqlite.Sqlite3.open(path, mode: :readonly) do
       try do
-        with {:ok, stmt} <- Exqlite.Sqlite3.prepare(db, sql),
-             {:ok, rows} <- Exqlite.Sqlite3.fetch_all(db, stmt),
+        with {:ok, columns} <- rows(db, "SELECT name FROM pragma_table_info('agents')", []),
+             {own, args} = Encoded.own(List.flatten(columns), host, 1),
+             {:ok, rows} <- rows(db, sql <> own, args),
              do: {:ok, rows},
              else: ({:error, reason} -> {:unknown, {:sqlite, path, reason}})
       after
@@ -1351,13 +1378,19 @@ defmodule CodingAgentFramework.HomeMove do
     end
   end
 
+  defp rows(db, sql, args) do
+    with {:ok, stmt} <- Exqlite.Sqlite3.prepare(db, sql),
+         :ok <- Exqlite.Sqlite3.bind(stmt, args),
+         do: Exqlite.Sqlite3.fetch_all(db, stmt)
+  end
+
   @doc """
   The dry run's check (see the moduledoc), with the journal as `Journal.read/1` gave it: each
   home's lock taken and given back at once. Answers `:ok` or the first refusal:
   `{:not_root, uid}`, `{:no_user, user}`, `{:not_primary_group, facts}`, `{:journal_differs,
   path}`, `{:missing, old}`, `{:target_exists, new}`, `{:no_parent, new}`, `{:not_drained,
   running}`, `{:opaque, list}`, `{:on_another_device, paths}`, `{:first_missing, path}`,
-  `{:sealed_exists, path}`, `{:mount_point, old}`.
+  `{:sealed_exists, path}`, `{:mount_point, old}`, `{:not_a_host, host, hosts}`.
   """
   @spec check(t, nil | map) :: :ok | {:refused, term} | {:unknown, term}
   def check(%__MODULE__{} = move, journal) do
@@ -1504,7 +1537,7 @@ defmodule CodingAgentFramework.HomeMove do
 
   defp drained(%__MODULE__{home: {old, new}} = move) do
     Enum.reduce_while([old, new], :ok, fn home, :ok ->
-      case Drain.check(home, move.programs.ps) do
+      case Drain.check(home, move.programs.ps, move.host) do
         :ok -> {:cont, :ok}
         other -> {:halt, other}
       end
@@ -1538,7 +1571,10 @@ defmodule CodingAgentFramework.HomeMove do
   end
 
   defp places(move, %{plan: plan}) do
-    if plan == plan_line(move), do: :ok, else: {:refused, {:journal_differs, journal(move)}}
+    # A journal written before F-979 names no host, and its move can still go on.
+    if plan in [plan_line(move), plan_line(%{move | host: nil})],
+      do: :ok,
+      else: {:refused, {:journal_differs, journal(move)}}
   end
 
   # The new home, made with the old one's mode (no setuid, setgid or sticky bit), its journal,

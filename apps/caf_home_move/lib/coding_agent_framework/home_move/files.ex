@@ -18,9 +18,11 @@ defmodule CodingAgentFramework.HomeMove.Files do
   value of every column of every table, and the encoded values `HomeMove.Encoded` declares for
   that file, decoded (F-815). A value nobody declared that holds an old prefix in a form a text
   search cannot read is `{:opaque, …}` in a file of the framework's own, which refuses the move,
-  and `{:foreign, path, table, column, rows}` in another, which is listed. A walk is given a
-  `place` function, `HomeMove.Encoded.place/1`'s, that tells it, for a SQLite file, what is
-  declared there and whether the file is the framework's. Any other file is text when it holds no NUL byte and is
+  and `{:foreign, path, table, column, rows}` in another, which is listed. In a file of the
+  framework's own, a row of another host keeps its paths (`HomeMove.Encoded.own/3`, F-979), and
+  `{:other_host, path, table, column, host, rows}` lists it. A walk is given a
+  `place` function, `HomeMove.Encoded.place/2`'s, that tells it, for a SQLite file, what is
+  declared there, whether the file is the framework's, and whose rows it may change. Any other file is text when it holds no NUL byte and is
   valid UTF-8, and binary otherwise (git's objects, packs and index, compiled code), which is
   neither read nor rewritten. A text file is read a megabyte at a time, cut after its last
   newline, so a large one is never held whole. A link's target is read, and never followed. The
@@ -60,6 +62,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
           | {:sqlite, String.t(), String.t(), String.t(), pos_integer}
           | {:owner, String.t(), String.t(), String.t(), pos_integer}
           | {:foreign, String.t(), String.t(), String.t(), pos_integer}
+          | {:other_host, String.t(), String.t(), String.t(), String.t(), pos_integer}
           | {:opaque, term}
           | {:hardlinked, String.t()}
           | {:folder, String.t(), String.t()}
@@ -507,8 +510,13 @@ defmodule CodingAgentFramework.HomeMove.Files do
     end
   end
 
-  @typedoc "What a walk knows of a SQLite file: `HomeMove.Encoded.place/1`."
-  @type place :: (String.t() -> %{declared: [Encoded.column()], ours: boolean})
+  @typedoc "What a walk knows of a SQLite file: `HomeMove.Encoded.place/2`."
+  @type info :: %{
+          required(:declared) => [Encoded.column()],
+          required(:ours) => boolean,
+          optional(:host) => String.t() | nil
+        }
+  @type place :: (String.t() -> info)
 
   defp nowhere(_path), do: %{declared: [], ours: false}
 
@@ -717,11 +725,11 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   @doc """
   What the SQLite file at `path` holds of `mapping`'s old prefixes, as `scan/4` finds it there,
-  `info` being what its place declares (`HomeMove.Encoded.place/1`). Changes nothing: the
+  `info` being what its place declares (`HomeMove.Encoded.place/2`). Changes nothing: the
   move's check reads the framework's own files with it before any step, so a value it cannot
   read refuses the move before anything changes.
   """
-  @spec database(String.t(), mapping, %{declared: list, ours: boolean}) :: [found]
+  @spec database(String.t(), mapping, info) :: [found]
   def database(path, mapping, info), do: sqlite(path, compile(mapping), :scan, info)
 
   defp longest_first(mapping), do: Enum.sort_by(Enum.uniq(mapping), &(-byte_size(elem(&1, 0))))
@@ -924,6 +932,10 @@ defmodule CodingAgentFramework.HomeMove.Files do
     end
   end
 
+  # A row of another host than `?1`; one with no host, NULL or empty, is this host's
+  # (`Encoded.own/3`).
+  @another "\"host\" NOT IN ('', ?1)"
+
   defp tables(db, cx) do
     # `wr`: the table is `WITHOUT ROWID`, as SQLite itself reads its schema.
     tables =
@@ -949,46 +961,93 @@ defmodule CodingAgentFramework.HomeMove.Files do
   defp columns(db, table, wr, cx) do
     with {:ok, rows} <- query(db, "SELECT name, pk FROM pragma_table_info(?1)", [table]) do
       key = row_key(wr, rows)
+      names = for [name, _pk] <- rows, do: name
 
-      collect(rows, fn [column, _pk] ->
-        declared = Enum.find(cx.info.declared, &(&1.table == table and &1.column == column))
+      with {:ok, others?} <- others?(db, table, names, cx) do
+        collect(rows, fn [column, _pk] ->
+          declared = Enum.find(cx.info.declared, &(&1.table == table and &1.column == column))
+          here? = Encoded.here?(table, column)
 
-        with {:ok, plain} <- text_column(db, {table, key}, column, cx),
-             {:ok, more} <- column(db, {table, column, declared}, cx),
-             do: {:ok, plain ++ more}
-      end)
+          own =
+            if here?, do: fn _at -> {"", []} end, else: &Encoded.own(names, cx.info[:host], &1)
+
+          with {:ok, plain} <- text_column(db, {table, key}, column, own, cx),
+               {:ok, more} <- column(db, {table, column, declared}, own, cx),
+               {:ok, left} <- others(db, {table, column}, others? and not here?, cx),
+               do: {:ok, plain ++ more ++ left}
+        end)
+      end
     end
   end
 
+  # Whether `table` has a row of another host, asked once: most tables have none, and then no
+  # column of them is read a second time.
+  defp others?(db, table, names, cx) do
+    case Encoded.own(names, cx.info[:host], 1) do
+      {"", []} ->
+        {:ok, false}
+
+      {_own, host} ->
+        sql = "SELECT 1 FROM #{quote_name(table)} WHERE #{@another} LIMIT 1"
+        with {:ok, rows} <- query(db, sql, host), do: {:ok, rows != []}
+    end
+  end
+
+  # The rows of another host that hold an old prefix, by host, as text, as bytes in a BLOB or in
+  # base64: left as they are, and listed, so what the move did not change is seen (F-979). A
+  # compressed term in such a row is not read.
+  defp others(_db, _at, false, _cx), do: {:ok, []}
+
+  defp others(db, {table, column}, true, cx) do
+    c = quote_name(column)
+    texts = cx.mapping.filter ++ cx.hints.base64
+    blobs = Enum.map(cx.hints.bytes, &{:blob, &1})
+
+    held = fn from, n ->
+      or_false(Enum.map_join(from..(from + n - 1)//1, " OR ", &"instr(#{c}, ?#{&1}) > 0"))
+    end
+
+    sql =
+      "SELECT \"host\", count(*) FROM #{quote_name(table)} WHERE #{@another} AND " <>
+        "((typeof(#{c}) = 'text' AND (#{held.(2, length(texts))})) OR " <>
+        "(typeof(#{c}) = 'blob' AND (#{held.(2 + length(texts), length(blobs))}))) " <>
+        "GROUP BY \"host\" ORDER BY \"host\""
+
+    with {:ok, rows} <- query(db, sql, [cx.info.host] ++ texts ++ blobs),
+         do: {:ok, for([host, n] <- rows, do: {:other_host, cx.path, table, column, host, n})}
+  end
+
   # A declared column: its values decoded, walked and encoded again (`encoded/4`).
-  defp column(db, {table, column, %{} = declared}, cx),
-    do: encoded(db, {table, column}, declared, cx)
+  defp column(db, {table, column, %{} = declared}, own, cx),
+    do: encoded(db, {table, column}, declared, own, cx)
 
   # A column nobody declared: a value holding an old prefix in a form a text search cannot read.
   # A BLOB holding the prefix's bytes, or a TEXT its base64, is counted as found. A BLOB that
   # starts as a compressed term does (131, 80) says nothing by its bytes, and random bytes, a
   # token's hash, start so once in 65,536: it is decoded, and counts only when it is a term
   # with an old path in it (`Encoded.left/2`).
-  defp column(db, {table, column, nil}, cx) do
+  defp column(db, {table, column, nil}, own, cx) do
     {t, c} = {quote_name(table), quote_name(column)}
     {bytes, base64} = {cx.hints.bytes, cx.hints.base64}
     blob = Enum.map_join(1..length(bytes)//1, " OR ", &"instr(#{c}, ?#{&1}) > 0")
     at = length(bytes)
     text = Enum.map_join(1..length(base64)//1, " OR ", &"instr(#{c}, ?#{at + &1}) > 0")
     in_blob = "typeof(#{c}) = 'blob' AND (#{or_false(blob)})"
+    {own_plain, host} = own.(at + length(base64) + 1)
+    {own_zipped, ^host} = own.(at + 1)
 
     plain =
-      "SELECT count(*) FROM #{t} WHERE (#{in_blob}) OR " <>
-        "(typeof(#{c}) = 'text' AND (#{or_false(text)}))"
+      "SELECT count(*) FROM #{t} WHERE ((#{in_blob}) OR " <>
+        "(typeof(#{c}) = 'text' AND (#{or_false(text)})))" <> own_plain
 
     zipped =
       "SELECT #{c} FROM #{t} WHERE typeof(#{c}) = 'blob' AND substr(#{c}, 1, 2) = x'8350' " <>
-        "AND NOT (#{in_blob})"
+        "AND NOT (#{in_blob})" <> own_zipped
 
     args = Enum.map(bytes, &{:blob, &1})
 
-    with {:ok, [[n]]} <- query(db, plain, args ++ base64),
-         {:ok, values} <- query(db, zipped, args) do
+    with {:ok, [[n]]} <- query(db, plain, args ++ base64 ++ host),
+         {:ok, values} <- query(db, zipped, args ++ host) do
       compressed = Enum.count(values, fn [value] -> holds_path?(value, cx.mapping) end)
       {:ok, hidden(cx, table, column, n, compressed)}
     end
@@ -1023,14 +1082,17 @@ defmodule CodingAgentFramework.HomeMove.Files do
   # owner's function, whose stored offset may point at moved bytes even where no path is left
   # (a run cut after the file was rewritten). The check reads the same rows the rewrite does,
   # so nothing the rewrite refuses is unseen by the check; only the rewrite runs the function.
-  defp encoded(db, {table, column}, declared, cx) do
+  # `own` keeps all of it, the function too, to the rows of the move's own host (F-979).
+  defp encoded(db, {table, column}, declared, own, cx) do
     c = quote_name(column)
     {extra, owner} = owner(declared, cx.mode)
     also = Enum.map_join(extra, &", #{quote_name(&1)}")
     {where, args} = rows_holding(c, declared, cx.hints)
-    sql = "SELECT rowid, #{c}#{also} FROM #{quote_name(table)} WHERE #{c} IS NOT NULL#{where}"
+    {mine, host} = own.(length(args) + 1)
+    from = "FROM #{quote_name(table)} WHERE #{c} IS NOT NULL"
+    sql = "SELECT rowid, #{c}#{also} #{from}#{where}#{mine}"
 
-    with {:ok, rows} <- query(db, sql, args) do
+    with {:ok, rows} <- query(db, sql, args ++ host) do
       update = "UPDATE #{quote_name(table)} SET #{c} = ?1 WHERE rowid = ?2"
       seen = rows |> Enum.map(&row(&1, declared, owner, cx)) |> Enum.reject(&(&1 == :as_is))
 
@@ -1181,7 +1243,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
   # back.
   @page 500
 
-  defp text_column(db, {table, key}, column, cx) do
+  defp text_column(db, {table, key}, column, own, cx) do
     {t, c} = {quote_name(table), quote_name(column)}
     olds = cx.mapping.filter
 
@@ -1190,7 +1252,9 @@ defmodule CodingAgentFramework.HomeMove.Files do
       |> Enum.with_index(1)
       |> Enum.map_join(" OR ", fn {_, i} -> "instr(#{c}, ?#{i}) > 0" end)
 
-    holding = "typeof(#{c}) = 'text' AND (#{or_false(any)})"
+    {mine, host} = own.(length(olds) + 1)
+    holding = "typeof(#{c}) = 'text' AND (#{or_false(any)})" <> mine
+    olds = olds ++ host
 
     case key do
       nil ->

@@ -3962,7 +3962,12 @@ starts in `caf.db`, the services and jobs in their parts' own files under `parts
 is not there counts as empty only when its directory holds no other database; otherwise the
 move looked in the wrong place, and the check is unknown. A refused job is named with its host,
 run and deadline and what ends it: an app's start for a job `asked`, a cancel or its deadline
-for one that may run. A refused move or start is named with what settles it. On a first run,
+for one that may run. A refused move or start is named with what settles it. Several hosts share
+one store, so the move names its own (`host`, the app's `workstation`; F-979): the agents, moves,
+starts and services it waits for are that host's, as another's run under a home it does not
+touch. An open job refuses it whatever its host, since a job's sync and fetch are programs here in
+a worktree of this home. A name that none of the store's rows has is refused, with the hosts
+found. On a first run,
 git also reads each checkout under the trees (F-907): the repair runs git in each after the copy
 and the rewrite, so a `.git` folder that is no repository would refuse the move hours in. A run
 that goes on from the journal finds the checkouts moved, and its first run read them. A caller
@@ -3985,6 +3990,13 @@ Each is idempotent. In the framework's own files (`Store.Places.ours?/1`), a val
 not decode, two map keys that would become one, an old path the walk cannot reach, or an
 undeclared column holding an old path as bytes, as a compressed term or in base64 refuses the
 check before anything changes. In another file it is listed and journaled as foreign.
+In those files the rewrite changes the rows of the move's own host alone (F-979), and a row with
+no host is this host's: a path in another host's row is a path there. `HomeMove.Encoded` declares
+what `host` means in each table that has one: whose row it is, as in `agents`, or where the work
+runs, as in `jobs`. In the second kind it also declares the columns that name a place in this
+home whatever the row's host, such as the worktree a job is synced from; those are rewritten in
+every row. A test fails for a table in neither list, so a new one is a decision. What stays in
+another host's rows is listed by table and host in the dry run and in the step's answer.
 `Stream`'s event logs (`Stream.logs/1`) are kept as they are, since `Stream` reads them by
 byte offset with no seam; the rewrite journals each, and the verify allows the old prefix only
 in a kept log the journal records.
