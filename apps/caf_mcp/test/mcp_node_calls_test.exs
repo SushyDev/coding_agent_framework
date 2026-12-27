@@ -348,8 +348,8 @@ defmodule CodingAgentFramework.MCPNodeCallsTest do
       fact("call")
       stop_supervised!(NodeCaller)
       assert Task.await(task, scaled(5_000)) == {:open, @id, nil}
-      # Asked now, nobody can say.
-      assert take(c, nil) == {:refused, :no_link}
+      # Asked now, nobody can say. It is stored, so this is no refusal.
+      for call <- [nil, own()], do: assert(take(c, call) == {:unknown, :no_caller})
     end
 
     test "is refused under an id that is not known, not its own, or no uuid", c do

@@ -6,7 +6,7 @@ the id of its call. For that the node must take an id from the caller and keep t
 ## What was built
 
 - **The model:** rule 8 of `HostCall.tla` in full. New are the age of a kept outcome, a take-up by the id alone, a removed
-  host, the invariants `ToldIsKept` and `CommandNotMailed`, and three breaks.
+  host, the invariants `ToldIsKept`, `CommandNotMailed` and `UnmadeIsTrue`, and four breaks.
 - **`NodeCaller.take/5`** makes a call under the caller's id, or joins the one that has it. The outcome goes into the row
   in the commit that settles its order, and only then is it told.
 - **The exception:** such a call is told to whoever asks, and to nobody else. Its fact says `kept`, and `host_calls` has a
@@ -25,6 +25,10 @@ the id of its call. For that the node must take an id from the caller and keep t
 | `{:refused, {:other_call, id}}` | The id is another agent's, or has another tool or other arguments |
 | `{:refused, {:bad_id, id}}` | It is no uuid in small letters. The instance refuses such a fact, and the link would stand still |
 | `{:refused, {:link_down, since}}` | A read or a call of the moment, while the link is down |
+| `{:unknown, _}` | Nobody can say whether it is stored: `:no_caller` when the node's `NodeCaller` does not run |
+
+Once a call is stored, no answer says that nothing was made. A script that reads so would call again under a new id, and
+act twice.
 
 - **A call asked again after 7 days, with its arguments,** is told to the instance again. The instance drops no row of
   `host_calls`, so it answers the first outcome and makes no second call.
@@ -45,13 +49,14 @@ Nothing calls `take/5` yet. The listener's path and the script are unit 8d2.
 
 ## Checked
 
-- `bin/check-model HostCall`: 25 of 25 configurations as expected, each in at most 4 s. The largest has 29,711 states.
+- `bin/check-model HostCall`: 26 of 26 configurations as expected, each in at most 4 s. The largest has 29,711 states.
 
 | New break | What fails |
 |---|---|
 | `ToldFirst` | `ToldIsKept` |
 | `OpenAged` | `AllHeard` |
 | `CommandMailed` | `CommandNotMailed` |
+| `OpenIsUnmade` | `UnmadeIsTrue` |
 
 - TESTS_LINE
 - `mix format`, the compile in both environments and `mix caf.deps` passed.

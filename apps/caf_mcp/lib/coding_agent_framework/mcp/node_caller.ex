@@ -94,6 +94,9 @@ defmodule CodingAgentFramework.MCP.NodeCaller do
     is no uuid in small letters.
   - `{:refused, {:link_down, since}}`: as for `call/3`. A call that is stored is joined all the same.
 
+  - `{:unknown, _}`: nobody can say whether it is stored, `:no_caller` when this process does not run. Ask again
+    under the same id.
+
   A person who removes this host ends its calls at the instance, and no word of that comes here. So such a
   call stays open, and only the caller's own bound ends its wait.
   """
@@ -101,6 +104,10 @@ defmodule CodingAgentFramework.MCP.NodeCaller do
           {:outcome, map} | {:open, String.t(), integer | nil} | {:refused | :unknown, term}
   def take(server, agent, id, call, bound) do
     case ask(server, {:take, agent, id, call}) do
+      # An earlier ask may have stored it.
+      {:refused, :no_link} ->
+        {:unknown, :no_caller}
+
       :open ->
         receive do
           {:node_kept, ^id, outcome} -> {:outcome, outcome}

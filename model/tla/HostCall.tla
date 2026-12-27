@@ -37,6 +37,8 @@
 (*    call that is asked again after that has its answer once more, from   *)
 (*    the instance's row (rule 2). One may also ask with the id alone. When *)
 (*    the node has no such row, that is refused, and it makes no call.     *)
+(*    "Nothing was made" is said only of a call that was not stored: a     *)
+(*    script that hears it calls again under a new id.                     *)
 (*                                                                         *)
 (* 9. A call of the moment (an interrupt, an answer to a prompt) does not  *)
 (*    act once it is too old. That is read as the fact is applied, and     *)
@@ -111,6 +113,7 @@ Breaks == {
     "ToldFirst",      \* a command is told its answer before the row has it
     "OpenAged",       \* the age drops a call that has no outcome yet
     "CommandMailed",  \* the instance takes a command's call for any other
+    "OpenIsUnmade",   \* a command whose node goes while it waits hears that nothing was made
     "LateActs",       \* the age is read as the fact is applied, and not again before the act
     "RowsStay",       \* a removal leaves the call's row as it is
     "OldHead",        \* a call acts though its commit is not here
@@ -122,7 +125,8 @@ ASSUME /\ Tool \in {"plain", "early", "command"} /\ Break \in Breaks
        /\ {MayPass, MayGiveUp, MayRemove, Moment, Commit} \subseteq BOOLEAN
 
 VARIABLES
-    client,  \* "none", "waits", "broken", "later" (told so), "got" or "denied" (no such id)
+    client,  \* "none", "waits", "broken", "later" (told so), "got", "denied" (no such id)
+             \* or "unmade" (told that nothing was made)
     \* The node.
     row,     \* "none", "open", "later", "writing" or "answered"
     kept,    \* a command's answer, kept in the row
@@ -238,7 +242,9 @@ Wrote ==
 
 NodeRestart ==
     /\ nodes < MaxNodeRestarts /\ row # "none" /\ nodes' = nodes + 1
-    /\ client' = IF client = "waits" THEN "broken" ELSE client
+    /\ client' = CASE client # "waits" -> client
+                   [] Break = "OpenIsUnmade" -> "unmade"
+                   [] OTHER -> "broken"
     /\ row' = CASE row = "open" /\ Tool # "command" /\ Break # "StaysOpen" -> "later"
                 [] row = "writing" -> "answered"
                 [] OTHER -> row
@@ -406,7 +412,7 @@ Refusals == {"stale", "old", "nothere"}
 
 TypeOK ==
     /\ {given, old, here, out} \subseteq BOOLEAN
-    /\ client \in {"none", "waits", "broken", "later", "got", "denied"}
+    /\ client \in {"none", "waits", "broken", "later", "got", "denied", "unmade"}
     /\ row \in {"none", "open", "later", "writing", "answered"}
     /\ {kept, val, mailed} \subseteq {"none", "real", "early", "unknown"} \cup Refusals
     /\ fact \in {"none", "sent", "applied", "lost"}
@@ -445,6 +451,9 @@ OutcomeMailed == mailed # "early"
 
 \* What a command was told is in its row, for the next one that asks, until the row goes.
 ToldIsKept == Tool = "command" /\ client = "got" => kept # "none" \/ row = "none"
+
+\* A call that crossed is never said to be unmade.
+UnmadeIsTrue == client = "unmade" => fact = "none"
 
 \* A command's outcome is never a message.
 CommandNotMailed == Tool = "command" => mail = 0
