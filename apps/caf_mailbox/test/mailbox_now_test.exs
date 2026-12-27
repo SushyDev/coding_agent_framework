@@ -132,8 +132,12 @@ defmodule CodingAgentFramework.MailboxNowTest do
     test = self()
 
     seen = fn
-      s, {:in, {:"$gen_call", _from, request}}, _state -> send(test, {:asked, request}) && s
-      s, _event, _state -> s
+      s, {:in, {:"$gen_call", _from, request}}, _state ->
+        send(test, {:asked, if(is_tuple(request), do: elem(request, 0), else: request)})
+        s
+
+      s, _event, _state ->
+        s
     end
 
     :ok = :sys.install(ctx.stream, {seen, nil})
@@ -152,8 +156,9 @@ defmodule CodingAgentFramework.MailboxNowTest do
     assert %{status: "delivered"} = Table.get(ctx.mtable, one)
 
     {:ok, %{rows: _}} = Stream.rows(ctx.stream)
-    assert_received {:asked, _rows}
-    refute_received {:asked, request} when elem(request, 0) in [:hook, :unhook]
+    assert_received {:asked, :rows}
+    refute_received {:asked, :hook}
+    refute_received {:asked, :unhook}
   end
 
   # F-859: the framework's own word may be a `now` row; without the mode it waits for the turn's end.

@@ -936,6 +936,23 @@ defmodule CodingAgentFramework.MailboxTest do
       assert [%{status: "carried", replaced_by: ^report, text: ^text}] = answers(ctx, uuid)
     end
 
+    # Most tool calls have no message waiting. They never wait for the log to be read.
+    test "costs a tool call with no message nothing of Stream's", ctx do
+      test = self()
+
+      m =
+        between(ctx, fn request, ask ->
+          if is_tuple(request), do: send(test, {:asked, elem(request, 0)})
+          ask.()
+        end)
+
+      assert take(ctx) == {:ok, :none}
+      refute_received {:asked, :hook}
+      {:ok, {:queued, id}} = Mailbox.message(m, "main", "d1", "now this", mode: :now)
+      assert {:ok, %{ids: [^id]}} = take(ctx)
+      assert_received {:asked, :hook}
+    end
+
     test "does not go when the fold refuses it, and goes in later as a line", ctx do
       refuse = fn
         {:hook, _, _, _}, _ask -> {:refused, :late}
