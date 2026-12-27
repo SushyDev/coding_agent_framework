@@ -24,8 +24,9 @@
 (*    From then on the older start's report no longer lands, unless each   *)
 (*    later start was given up.                                            *)
 (* 6. A worktree is removed on its host by an order that names the commit  *)
-(*    fetched last, also when the end is another one. The host removes it, and the branch with it, only if its    *)
-(*    process ended and the branch still ends there.                       *)
+(*    fetched last, also when the end is another one. The host removes it, *)
+(*    and the branch with it, only if its process ended and the branch    *)
+(*    still ends there.                                                   *)
 (* 7. git lets one worktree of a checkout hold a branch. So a start on a   *)
 (*    host where an older worktree still holds it waits until that one is  *)
 (*    removed.                                                             *)
@@ -423,8 +424,8 @@ Hears(f) ==
          THEN /\ told' = [told EXCEPT ![f] = {}] /\ said' = [said EXCEPT ![f] = {}]
               /\ last' = IF Break = "ChoiceStays" THEN last ELSE [last EXCEPT ![f] = {}]
          ELSE UNCHANGED <<told, said, last>>
-    /\ UNCHANGED <<trunk, others, fence, holder, at, doubt, owe, way, kept, base, given, run, use, got, landed,
-                   rem, seen, there>>
+    /\ UNCHANGED <<trunk, others, fence, holder, at, doubt, owe, way, kept, base, given, run, use,
+                   got, landed, rem, seen, there>>
 
 \* A person stops it before it was ordered. The end that the run before told stays its end.
 Stops(f) ==
@@ -496,8 +497,8 @@ Tell(f) ==
              THEN /\ told' = [told EXCEPT ![f] = m[2]] /\ said' = [said EXCEPT ![f] = m[2]]
                   /\ owe' = owe \ {f}
              ELSE UNCHANGED <<told, said, owe>>
-        /\ UNCHANGED <<trunk, others, fence, holder, at, doubt, way, picks, base, given, run, use, go, got,
-                   landed, rem, seen>>
+        /\ UNCHANGED <<trunk, others, fence, holder, at, doubt, way, picks, base, given, run, use,
+                   go, got, landed, rem, seen>>
         /\ UNCHANGED <<copy, mark, late, has, st, tip, tree, rest, read, dirty, aside>>
 
 \* Read and Tell in one step. Read writes only `read` and `heads`. With one run and nothing left
@@ -562,8 +563,8 @@ Fetch(f) ==
     /\ got' = [g \in Fences |->
                  IF g = f \/ (Break = "OneRef" /\ g \in 1..fence /\ at[g] = at[f]) THEN tip[f]
                  ELSE got[g]]
-    /\ UNCHANGED <<trunk, others, fence, holder, at, doubt, owe, way, kept, base, given, run, use, go, told,
-                   landed, rem, seen, said, there>>
+    /\ UNCHANGED <<trunk, others, fence, holder, at, doubt, owe, way, kept, base, given, run, use,
+                   go, told, landed, rem, seen, said, there>>
 
 \* Something committed after the head, so a person names the commit that is the end. A commit that
 \* was fetched before the end was told is older, and is not offered. While the tree is there, so is
@@ -688,7 +689,8 @@ Next ==
     \/ OtherLands
     \/ \E h \in Hosts : PushTrunk(h) \/ TrunkArrives(h) \/ Ask(h)
     \/ \E f \in Fences :
-         \/ PushBase(f) \/ Make(f) \/ Sets(f) \/ Commit(f) \/ Rewrite(f) \/ Files(f) \/ Clean(f) \/ End(f)
+         \/ PushBase(f) \/ Make(f) \/ Sets(f) \/ Commit(f) \/ Rewrite(f) \/ Files(f)
+         \/ Clean(f) \/ End(f)
          \/ Again(f) \/ Marks(f) \/ MarksUnheard(f) \/ MarksFirst(f) \/ GoesOn(f) \/ Stops(f)
          \/ Begins(f) \/ Refuses(f) \/ Hears(f)
          \/ Passes(f) \/ Says(f) \/ FetchBegins(f) \/ FetchEnds(f) \/ FetchCut(f)

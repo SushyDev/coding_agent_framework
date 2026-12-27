@@ -528,10 +528,28 @@ fetched, since that commit was the last one fetched. So a new run takes the choi
 | `WordAny`: a commit fetched before the end is offered | `EndIsEnd` |
 
 `HostGit_Choice` has 56,890 states, 5 s. `slow/HostGit_ChoiceTwo`, with two starts, has 2,744,280 in 109 s.
-`HostGit_Again` grew from 791,443 states to 2,067,365: 62 s at a load of 81 on 24 cores.
+`HostGit_Again` grew from 791,443 states to 2,067,365, too many for the fast set. It is `slow/HostGit_AgainLarge` now.
+The fast one has one commit in place of two: 374,018 states, 7 s. Only the slow one has two commits of a start
+together with lost answers (`Cuts`) or with a third run. `HostGit_Choice` and `HostGit_Word` have two commits, with two
+runs and no lost answer. Every break still fails in the fast set.
 
 *Joined into one step:* `Choose` is the refs and then the row. The refs are only added, under names that no other step
 reads, and the row is compared again in the transaction that changes it.
+
+**Each guard was taken out of the code**, and a test failed for it:
+
+| Taken out | The test that fails |
+|---|---|
+| the told commit's ref | "Choose: the fetched commit is the end, and the told one is kept" |
+| the fetched commit's ref | "Choose: the told commit of a rewritten branch is the end, and the fetched one is kept" |
+| a fetch with nothing new keeps the choice | "a choice stays when the host is asked again and has nothing new" |
+| `ask_again` fetches first | "a kept tree whose branch moved is fetched before it is asked for again" |
+| a resume with the same end is fetched again | "a resume that ends where the run before ended is fetched again" |
+| a new run clears `tip` | "ChoiceStays: a run that goes on after a choice has an end and a fetch of its own" |
+| the removal names `tip` | "Choose: the told commit of a rewritten branch is the end, and the fetched one is kept" |
+| a give-up's cue only for a start that is there | "a give-up with no answer from the link tells the page only of a start that is there" |
+
+**For the panel's unit:** it shows `without`, what the end would lack, before the person chooses, where it can.
 
 ## What was checked
 

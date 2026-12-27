@@ -666,6 +666,16 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     refute_received {:act, _}
   end
 
+  test "a give-up with no answer from the link tells the page only of a start that is there", c do
+    {id, _moves} = runs(c)
+    # A link that ends at the call, so nobody knows what it wrote.
+    ends = fn -> spawn(fn -> receive(do: (_ -> :ok)) end) end
+    assert {:unknown, _} = Acts.give_up(c.db, ends.(), id, tell())
+    assert_received {:act, %{topic: "host_agents:mac", ids: ["a"]}}
+    assert {:unknown, _} = Acts.give_up(c.db, ends.(), id + 1, tell())
+    refute_received {:act, _}
+  end
+
   test "what waits for a person is in the Watch, and passes once it is settled", c do
     {id, moves} = runs(c)
     tip = commit(c, "two")

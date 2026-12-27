@@ -26,8 +26,8 @@ defmodule CodingAgentFramework.HostGit.Starts do
   nothing of the agent runs there is `by_word/2`, and the commit of the next fetch is the end
   (`fetched/4`). A head that comes before that fetch is the end.
 
-  A process that left its group may commit after the end was told, or rewrite the branch. Then the end and
-  what was fetched are two commits, and `choose/3` takes the one that a person names.
+  A process that left its group may commit after the end was told, or rewrite the branch. Then the
+  end and what was fetched are two commits, and `choose/3` takes the one that a person names.
 
   A removal is `removing/2`, then `HostGit.remove/3`, then `removed/3`.
 
@@ -78,13 +78,13 @@ defmodule CodingAgentFramework.HostGit.Starts do
   @type db :: Store.db()
   @typedoc """
   A start. `base` is the commit it was asked to begin at, `ended` the commit its end named, `got`
-  the commit fetched last, or the told one that a person chose instead (`choose/3`). `tip` is the commit
-  fetched last, whatever was chosen, or nil since a new run began: a removal names it. `lost` says that its host answered and does not have the commit. `use` is
-  the number of its worktree's newest use. `again` is `asked` while the host has not marked that use, then
-  `marked`, then `ordered` until the host said what became of the order, else nil.
-  `removal` is `asked`, `refused` or `gone`, or nil.
-  `awaits` says that the next fetch gives the end, by a person's word, and `words` counts those words, so
-  that a fetch is known to have begun after the last one.
+  the commit fetched last, or the told one that a person chose instead (`choose/3`). `tip` is the
+  commit fetched last, whatever was chosen, or nil since a new run began: a removal names it. `lost`
+  says that its host answered and does not have the commit. `use` is the number of its worktree's
+  newest use. `again` is `asked` while the host has not marked that use, then `marked`, then
+  `ordered` until the host said what became of the order, else nil. `removal` is `asked`, `refused`
+  or `gone`, or nil. `awaits` says that the next fetch gives the end, by a person's word, and
+  `words` counts those words, so that a fetch is known to have begun after the last one.
   """
   @type row :: %{
           id: pos_integer,
@@ -234,9 +234,10 @@ defmodule CodingAgentFramework.HostGit.Starts do
   end
 
   @doc """
-  `Choose`: a person takes `take`, the commit `told` or the one `fetched`, for the start's end. The caller gave
-  both a ref before (`HostGit.keep/3`). In the caller's transaction. Refused `{:not_offered, take}` for another
-  commit, `:changed` when the row has other commits by now, and `:again` while the start is ordered to go on.
+  `Choose`: a person takes `take`, the commit `told` or the one `fetched`, for the start's end. The
+  caller gave both a ref before (`HostGit.keep/3`). In the caller's transaction. Refused
+  `{:not_offered, take}` for another commit, `:changed` when the row has other commits by now, and
+  `:again` while the start is ordered to go on.
   """
   @spec choose(db, pos_integer, map) :: {:ok, row} | {:refused, term}
   def choose(db, id, %{told: told, fetched: fetched, take: take}) do
@@ -250,7 +251,8 @@ defmodule CodingAgentFramework.HostGit.Starts do
   end
 
   @doc """
-  A removal that the host refused may be asked once more, by a person's word. In the caller's transaction.
+  A removal that the host refused may be asked once more, by a person's word. In the caller's
+  transaction.
   """
   @spec ask_again(db, pos_integer) :: {:ok, row} | {:refused, term}
   def ask_again(db, id) do
@@ -424,9 +426,9 @@ defmodule CodingAgentFramework.HostGit.Starts do
   end
 
   @doc """
-  `Hears`: the new run began, or may have. So the end that an earlier run told is not the end any more,
-  and the new run's head will be. A choice between two commits counts no more either. In the caller's transaction, with the fact. A start that was not
-  ordered to go on stays as it is.
+  `Hears`: the new run began, or may have. So the end that an earlier run told is not the end any
+  more, and the new run's head will be. A choice between two commits counts no more either. In the
+  caller's transaction, with the fact. A start that was not ordered to go on stays as it is.
   """
   @spec ran(db, pos_integer) :: {:ok, row} | {:refused, term}
   def ran(db, id) do

@@ -112,13 +112,14 @@ defmodule CodingAgentFramework.HostSeats.Acts do
 
   @doc """
   `HostSeats.give_up/2` on `link`, that of the start's host, and the cue. After `:unknown` the start may be given
-  up, so the cue goes out too.
+  up, so the cue goes out too, if there is such a start.
   """
   @spec give_up(Store.db(), GenServer.server(), pos_integer, notify) ::
           {:ok, [pos_integer]} | {:refused, term} | {:unknown, term}
   def give_up(db, link, id, notify) do
     answer = Link.write(link, &HostSeats.give_up(&1, id))
-    if elem(answer, 0) != :refused, do: cue(notify, HostSeats.get(db, id))
+    row = if elem(answer, 0) != :refused, do: HostSeats.get(db, id)
+    if row, do: cue(notify, row)
     answer
   end
 

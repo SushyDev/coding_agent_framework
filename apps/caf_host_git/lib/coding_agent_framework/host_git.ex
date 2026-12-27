@@ -489,10 +489,11 @@ defmodule CodingAgentFramework.HostGit do
   end
 
   @doc """
-  Before a person chooses between the end that was told and the commit that was fetched (`Starts.choose/3`):
-  both get a ref here, `refs/caf/kept/<host>/<start>/told/<commit>` and `…/fetched/<commit>`. Nothing in this
-  library ever removes those. A told commit that is not here is brought by its name, also when no branch of
-  the host has it any more. Answers how many commits each has that the other has not.
+  Before a person chooses between the end that was told and the commit that was fetched
+  (`Starts.choose/3`): both get a ref here, `refs/caf/kept/<host>/<start>/told/<commit>` and
+  `…/fetched/<commit>`. Nothing in this library ever removes those. A told commit that is not here
+  is brought by its name, also when no branch of the host has it any more. Answers how many commits
+  each has that the other has not.
 
   Refused `{:not_here, commit}` when the host has the told commit no more.
   """
@@ -534,8 +535,9 @@ defmodule CodingAgentFramework.HostGit do
   end
 
   @doc """
-  `Remove`: the start's worktree and its branch go from the host, by an order that names the
-  commit fetched here last. A person may have chosen another end (`keep/3`): both are here then. Refused by its row until its end was told and that commit is here
+  `Remove`: the start's worktree and its branch go from the host, by an order that names the commit
+  fetched here last. A person may have chosen another end (`keep/3`): both are here then. Refused by
+  its row until its end was told and that commit is here
   (`Starts.here/1`). A start that was given up before it was made goes too, and is never made after.
 
   Uncommitted work is never deleted. What a setup that failed left is no work: it goes, if the word of
