@@ -174,26 +174,27 @@ end or a person's word.
 
 So the call names the commit itself:
 
-1. An app's tool says `commit: true`. caf can't see which tools need it, and a fetch before each call would cost a
+1. An app's tool says `commit: true` (8a). caf can't see which tools need it, and a fetch before each call would cost a
    connection to the host each time.
 2. The node reads what the agent's branch is at when the call comes, and puts the commit into the fact.
 3. The instance stores the call `owed` and asks for a fetch: `asked` of the seat's row says so, as for a
    person's word, and `Moves.look/2` begins the pass.
-4. The call acts once what was fetched is that very commit. The tool gets it in its arguments, as `commit`, so
-   it acts on that one and not on what the branch is at a moment later.
+4. The call acts once that commit is here: it is what was fetched, or what was fetched contains it. An agent that was
+   told "later" may have committed more meanwhile. The tool gets the call's commit as the argument `caller_commit`,
+   so it acts on that one and not on what the branch is at a moment later.
 5. When 60 s pass without it, the call is refused `{:commit_not_here, commit, why}`. Nothing acted.
-   `why` is what holds the fetch up. When the branch went on meanwhile, it is `{:moved, now}`.
+   `why` is what holds the fetch up. When the branch was rewritten and no longer has the commit, it is `{:rewritten, now}`.
 
 This differs from the proposal to refuse at once and let the agent repeat. The call is stored and has not acted, so
 it can wait here at no risk. An agent that is told to repeat would ask again until the fetch is done. Each
 such call is a turn of the model.
 
-On the workstation the same tool gets `commit` too, read from the caller's worktree. So an app writes one way.
+On the workstation the same tool gets `caller_commit` too, read from the caller's worktree. So an app writes one way.
 
 **`merge` needs another rule.** It names a pull request, whose head is at the forge, and its caller may be an agent of
 this machine. The older head is then the one that was pushed. Before it merges, caf looks whether the
 pull request's branch is that of a start on a host. If that start's newest commit is another one, it refuses
-`{:not_pushed, commit}`. That belongs to the unit that pushes from here what was fetched.
+`{:not_pushed, commit}`. That belongs to 8g.
 
 ## A rule that reads the instance
 
@@ -217,6 +218,7 @@ With the link up, the read-only tools of the table above go as stored calls. The
 | 8c | The node: its calls, the listener, a token at each start, tools with `place: :node`, `later`, the refusals | 480 | 8b, 8b2 |
 | 8d | `caf-call` | 250 | 8c |
 | 8e | `place:` is required | 60 | 8a in use at the app |
+| 8g | Git for an agent on a host: `sync` (new-1), the push of fetched commits from here, and `merge`'s refusal `{:not_pushed, commit}` | – | 8d |
 | 8f | A read over the link, and `reads_instance/2` asks with it. Its model first | 350 | Nothing of 8a to 8e |
 
 The lines are guesses. The instance comes before the node: a fact of a kind it does not know would leave its link
@@ -276,7 +278,7 @@ give-up can fall between them. That call counts as begun before the give-up.
 ### new-1. `unit_git sync` on a host needs trunk to be sent first
 
 The instance pushes trunk to a host. An agent there can't fetch it from the forge. A `sync` is then two steps on two
-sides: trunk goes to the host, and the node rebases. I built nothing. Until it exists the tool is refused by name.
+sides: trunk goes to the host, and the node rebases. I built nothing. Until 8g the tool is refused by name.
 
 ### new-2. An app that goes back to an older build may leave a link stuck
 
