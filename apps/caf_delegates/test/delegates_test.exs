@@ -4898,6 +4898,10 @@ defmodule CodingAgentFramework.DelegatesTest do
   # reads now share one budget per settle. Here no read is answered: each settle reads one row,
   # cut at the shared budget, and its timer, not a cue, brings the next, which reads the
   # longest unread row. A parent's end is answered meanwhile.
+  # The end's state read and its act are each answered within one shared read. With a row's own
+  # budget each would wait for one row, so both for two budgets. The bound is one, and it is not
+  # scaled: a scaled one would be past two, and a pass would prove nothing.
+  @subject_row_budget 7_500
   test "finished rows' reads share one budget per settle, and each is read in turn", ctx do
     assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
     wait = caller(ctx, u, 10_000)
@@ -4915,12 +4919,15 @@ defmodule CodingAgentFramework.DelegatesTest do
     File.write!(sh, "#!/bin/sh\necho \"$4\" >> '#{read}'\nread -r _ < '#{never}'\n")
     File.chmod!(sh, 0o755)
     standin = start_supervised!({__MODULE__.SilentTranscripts, programs(host(), %{sh: sh})})
-    row_budget = 7_500
 
     {{reads, stopped}, log} =
       own_log(fn ->
         delegates =
-          restart(ctx, transcripts: standin, row_budget: row_budget, finished_budget: 500)
+          restart(ctx,
+            transcripts: standin,
+            row_budget: @subject_row_budget,
+            finished_budget: 500
+          )
 
         {:ok, reads} =
           await(
@@ -4933,9 +4940,6 @@ defmodule CodingAgentFramework.DelegatesTest do
             scaled(30_000)
           )
 
-        # The end's state read and its act, each answered within one shared read. With a row's
-        # own budget each would wait for one row, so both for two budgets. The bound is one, and
-        # it is not scaled: a scaled one would be past two.
         {ms, stopped} =
           :timer.tc(
             fn ->
@@ -4945,7 +4949,7 @@ defmodule CodingAgentFramework.DelegatesTest do
             :millisecond
           )
 
-        assert ms < row_budget
+        assert ms < @subject_row_budget
         {reads, stopped}
       end)
 
@@ -4959,7 +4963,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     given = for [_, ms] <- Regex.scan(~r/ran out of the (\d+) ms it was given/, log), do: ms
     assert given != []
     assert Enum.all?(given, &(String.to_integer(&1) <= 500))
-    refute log =~ "of its #{row_budget} ms budget"
+    refute log =~ "of its #{@subject_row_budget} ms budget"
   end
 
   # F-360 (F-355's new-1): after the walk, the idle pass read each running row's state and the
