@@ -267,6 +267,21 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
              {:refused, {:bad_fact, "call"}}
   end
 
+  test "CommandNotMailed: nor is that of one whose fact a person passed over", c do
+    kept = put_in(fact("kb_put").body["kept"], true)
+    # Such a fact may be one that could not be read, so only `true` counts.
+    odd = put_in(fact("kb_put", id: @other).body["kept"], "yes")
+
+    for {told, state} <- [{kept, "told"}, {odd, "mail"}] do
+      {:ok, [order], [], _} = written(c.link, &HostCalls.passed(&1, "mac", told))
+      assert outcome(order) == %{"unknown" => "passed"}
+      # The node lost its store before the answer was settled.
+      written(c.link, &HostCalls.settle(&1, "mac", order, "unknown"))
+      call = %{host: "mac", agent: "app-fix", call: told.body["call"]}
+      assert HostCalls.get(c.db, call).state == state
+    end
+  end
+
   test "a message that was not stored is stored later, under the same key", c do
     stop_supervised!(HostCaller)
     start_caller(c, again_after: 10)
