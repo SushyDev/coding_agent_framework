@@ -3621,6 +3621,7 @@ defmodule CodingAgentFramework.Delegates do
     with {:ok, work} <- framework_work(s, row),
          {:ok, rows} <- end_rows(s, row, Turn.uuid(row)) do
       {state, untaken} = Turn.ends(row, fold, r, rows)
+      keep = &keep.(&1, Map.put(&2, :stamp, mark_stamp(entry, untaken)))
       {reply, own} = headless_state(state)
       names = own ++ work.runs ++ work.waits ++ Enum.map(untaken, &end_name(&1.key))
       since = max(entry.since, min(work.ended || 0, now))
@@ -3663,7 +3664,7 @@ defmodule CodingAgentFramework.Delegates do
 
   # No turn comes any more: the last reply is the report, with the ends its turns took.
   defp headless_gone(s, row, r, fold) do
-    with {:ok, rows} <- end_rows(s, row, Turn.uuid(row)) do
+    with {:ok, rows} <- gone_rows(s, row, Turn.uuid(row)) do
       case Turn.ends(row, fold, r, rows) do
         {{:open, chain}, _untaken} -> open_work(s, row, headless_cut(row, chain), [])
         {finished, _untaken} -> headless_report(s, row, finished)
@@ -4601,6 +4602,13 @@ defmodule CodingAgentFramework.Delegates do
   defp unread_rest(s, asked),
     do: if(s.clock.() - asked < @least_wake, do: s.again_after, else: @rest)
 
+  # F-975 (`Delegate.tla`'s RowMarked): a turn may be over before `Mailbox` marks the row of the end
+  # it took. The mark comes as a `mailbox` cue, which picks this row again, and that ask must not
+  # rest. A row that rests `unknown` is on its way nowhere, so it brings none.
+  defp mark_stamp(entry, untaken),
+    do:
+      if(Enum.any?(untaken, &(&1.status in ~w(queued sending))), do: :unmarked, else: entry.stamp)
+
   # Asked while a turn runs, it is asked again at that turn's end, moved or not.
   defp at_rest(s, agent, stamp), do: if(turn_ended?(s, agent), do: stamp, else: :running)
 
@@ -4613,8 +4621,9 @@ defmodule CodingAgentFramework.Delegates do
     with {:ok, work} <- framework_work(s, row),
          {:ok, rows} <- end_rows(s, row, uuid),
          {{:ok, {:ok, turn}}, s} <- turn_with(s, row, agent, uuid, {turn, rows}) do
-      untaken = for r <- rows, not taken?(r, turn), do: end_name(r.key)
-      names = turn.open ++ work.runs ++ work.waits ++ untaken
+      untaken = Enum.reject(rows, &taken?(&1, turn))
+      keep = &keep.(&1, Map.put(&2, :stamp, mark_stamp(entry, untaken)))
+      names = turn.open ++ work.runs ++ work.waits ++ Enum.map(untaken, &end_name(&1.key))
       since = max(entry.since, min(work.ended || 0, now))
       done = turn_closed?({:ok, turn}) or (turn.reply != nil and turn_ended?(s, agent))
 
@@ -4696,7 +4705,7 @@ defmodule CodingAgentFramework.Delegates do
 
   # The chain of a process that is gone, with the turns that took an end. None comes any more.
   defp gone_chain(s, row, agent, uuid, {:ok, %{open: []}} = turn) do
-    with {:ok, rows} <- end_rows(s, row, uuid),
+    with {:ok, rows} <- gone_rows(s, row, uuid),
          {{:ok, turn}, s} <- turn_with(s, row, agent, uuid, {turn, rows}),
          do: {:ok, turn, s}
   end
@@ -4724,6 +4733,13 @@ defmodule CodingAgentFramework.Delegates do
       _unread ->
         :unread
     end
+  end
+
+  # The same for a process that is gone (`Delegate.tla`'s MarkAwaited): no mark is waited for, as
+  # the log or the transcript itself says which of them a turn took.
+  defp gone_rows(s, row, uuid) do
+    with {:ok, rows} <- end_rows(s, row, uuid),
+         do: {:ok, Enum.map(rows, &%{&1 | status: "delivered"})}
   end
 
   # The name of the work whose end a notice of this key tells, or nil. A rerun is no end.

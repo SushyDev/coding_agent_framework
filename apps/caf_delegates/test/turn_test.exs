@@ -45,6 +45,19 @@ defmodule CodingAgentFramework.Delegates.TurnTest do
     end
   end
 
+  # F-975: a result is an end's only under that end's own uuid, so an earlier turn's is never it.
+  test "an earlier turn's result does not take an end, whatever its row says" do
+    fold = begun(Fold.new(), "b1") |> Fold.event(turn_result("It runs.", "r1", ["b1"]))
+    first = fold.messages["b1"].result
+    fold = begun(fold, "p1") |> Fold.event(turn_result("As I said.", "r2", ["p1"]))
+    fold = Fold.mark(fold, {:message, "e1", "run-1 ended"}, "", 0)
+
+    for status <- ~w(queued sending delivered) do
+      rows = [%{status: status, marks: ["e1"], later: true}]
+      assert {{:finished, ^first}, ^rows} = Turn.ends(@row, fold, first, rows)
+    end
+  end
+
   defp begun(fold, uuid) do
     line = %{"type" => "user", "isReplay" => true, "uuid" => uuid}
     fold |> Fold.mark({:message, uuid, "hi"}, "", 0) |> Fold.take(JSON.encode!(line) <> "\n")

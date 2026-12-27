@@ -327,6 +327,38 @@ defmodule CodingAgentFramework.DelegatesTest.HeldClaim do
   end
 end
 
+defmodule CodingAgentFramework.DelegatesTest.LateMarkMailbox do
+  @moduledoc false
+  # Plays a `Mailbox` that has not marked the row of an end yet, though its turn may be over
+  # (F-975): until `mark/1` it answers each notice's row as `sending`. Every other request goes to
+  # the real `Mailbox`.
+  use GenServer
+
+  def start_link(mailbox), do: GenServer.start_link(__MODULE__, mailbox)
+  def mark(standin), do: GenServer.call(standin, :mark)
+
+  @impl true
+  def init(mailbox), do: {:ok, %{mailbox: mailbox, marked: false}}
+
+  @impl true
+  def handle_call(:mark, _from, s), do: {:reply, :ok, %{s | marked: true}}
+
+  def handle_call(request, _from, s) do
+    answer = GenServer.call(s.mailbox, request, 30_000)
+    late? = is_tuple(request) and elem(request, 0) == :notices and not s.marked
+    {:reply, if(late?, do: unmarked(answer), else: answer), s}
+  end
+
+  @impl true
+  def handle_cast(request, s) do
+    GenServer.cast(s.mailbox, request)
+    {:noreply, s}
+  end
+
+  defp unmarked({:ok, rows}), do: {:ok, Enum.map(rows, &%{&1 | status: "sending"})}
+  defp unmarked(unread), do: unread
+end
+
 defmodule CodingAgentFramework.DelegatesTest.UnansweredMailbox do
   @moduledoc false
   # Plays a `Mailbox` that does not answer one kind of request, which it tells the test of. Every
@@ -1611,8 +1643,11 @@ defmodule CodingAgentFramework.DelegatesTest do
     opts = [key: "run:run-1:ended", kind: :notice]
     {:ok, {:queued, e}} = Mailbox.notify(ctx.mailbox, w.name, "caf-run run-1: ended", opts)
     work(w, %{open: []})
-    assert {:ok, row} = cue_until(ctx, w.id, &(&1.report == "taken"))
     %{uuid: eu} = Mailbox.Table.get(ctx.mtable, e)
+    # The turn may end before its row is marked. The mark's cue then brings the next ask.
+    {:ok, _} = mailbox_until(ctx, e, &(&1.status == "delivered"))
+    stream_row(ctx, w.id, &(&1.idle and get_in(&1.messages, [eu, :result]) != nil))
+    {:ok, row} = mailed_until(ctx, current(ctx), w.id, &(&1.report == "taken"))
     assert %{status: "finished", taken_by: "result", text: text} = row
     assert text == "done #{eu}"
 
@@ -1620,6 +1655,26 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert [%{reply_to: u, kind: "reply"}] = Enum.filter(rows(ctx), &(&1.to_agent == "main"))
     assert u == w.brief
     assert Enum.any?(rows(ctx), &(&1.reply_to == mu and &1.to_agent == "operator"))
+  end
+
+  # `Delegate.tla`'s RowMarked and MarkUncued: the turn that took the end is over, and its row is
+  # not marked delivered yet. The clock stands still, so only the mark's cue brings the report.
+  test "an end's row marked after its turn brings the report by that cue", ctx do
+    late = start_supervised!({__MODULE__.LateMarkMailbox, mailbox(ctx)})
+    w = framework_work(ctx, %{open: ["run-1"]}, mailbox: late)
+    held(ctx, w, ["run run-1"])
+    opts = [key: "run:run-1:ended", kind: :notice]
+    {:ok, {:queued, e}} = Mailbox.notify(ctx.mailbox, w.name, "caf-run run-1: ended", opts)
+    work(w, %{open: []})
+    %{uuid: eu} = Mailbox.Table.get(ctx.mtable, e)
+    stream_row(ctx, w.id, &(&1.idle and get_in(&1.messages, [eu, :result]) != nil))
+    held(ctx, w, ["run run-1"])
+
+    :ok = __MODULE__.LateMarkMailbox.mark(late)
+    # Any other cue finds nothing new of this delegate.
+    for _ <- 1..3, do: cue(ctx, current(ctx))
+    {:ok, row} = mailed_until(ctx, current(ctx), w.id, &(&1.report == "taken"))
+    assert row.text == "done #{eu}"
   end
 
   # The held result is read from `Stream`'s stored fold, so a restart loses nothing of it.
@@ -1680,11 +1735,11 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   # A headless delegate whose brief has its result, with `work` of the framework's.
-  defp framework_work(ctx, work) do
+  defp framework_work(ctx, work, more \\ []) do
     work = start_supervised!({Agent, fn -> Map.merge(%{open: [], ends: []}, work) end}, id: :work)
     runs = fn _name, _ms -> {:ok, %{open: Agent.get(work, & &1.open), ended: nil}} end
     ends = fn _name, _ms -> {:ok, Agent.get(work, & &1.ends)} end
-    opts = [runs: runs, run_ends: ends]
+    opts = [runs: runs, run_ends: ends] ++ more
     restart(ctx, opts)
 
     assert {:ok, %{id: id, name: name, brief_uuid: u}} =
@@ -1694,6 +1749,16 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   defp work(w, work), do: Agent.update(w.work, &Map.merge(&1, work))
+
+  # As the wiring does it: `Mailbox` tells of each row it writes, and `Delegates` gets that cue.
+  defp mailed_until(ctx, delegates, id, ready?) do
+    await(fn ->
+      Delegates.cue(delegates, %{topic: "mailbox", ids: []})
+      state_of(delegates)
+      row = Table.get(ctx.dtable, id)
+      if row && ready?.(row), do: {:ok, row}, else: row
+    end)
+  end
 
   # The report waits, and `look` names what for.
   defp held(ctx, w, names) do
