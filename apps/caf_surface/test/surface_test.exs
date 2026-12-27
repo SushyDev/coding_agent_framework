@@ -1092,7 +1092,7 @@ defmodule CodingAgentFramework.SurfaceTest do
              Mailbox.open_asks(parts.mailbox)
 
     answer = [%{"labels" => ["Rebase"], "text" => "then push"}]
-    assert {:ok, {:queued, a}} = Mailbox.answer(parts.mailbox, id, answer)
+    assert {:ok, {:queued, a}} = answered_past_busy(parts.mailbox, id, answer)
     assert {:refused, :settled} = Mailbox.answer(parts.mailbox, id, answer)
 
     {:ok, %{answer: %{id: ^a, text: "Ask " <> _}}} =
@@ -2308,6 +2308,31 @@ defmodule CodingAgentFramework.SurfaceTest do
       )
 
     answer
+  end
+
+  # F-987: under load the mailbox's store can be busy, and the answer is `{:unknown, :store_busy}`.
+  # An ask takes one answer, so each round first reads whether an earlier one was stored, and
+  # answers only when none was. Any other outcome ends the wait.
+  defp answered_past_busy(mailbox, id, answer) do
+    {:ok, {:outcome, outcome}} =
+      await(
+        fn ->
+          outcome =
+            case Mailbox.asked(mailbox, id) do
+              {:ok, %{answer: nil}} -> Mailbox.answer(mailbox, id, answer)
+              {:ok, %{answer: %{id: a}}} -> {:ok, {:queued, a}}
+              other -> other
+            end
+
+          case outcome do
+            {:unknown, :store_busy} = busy -> {:not_yet, busy}
+            outcome -> {:ok, {:outcome, outcome}}
+          end
+        end,
+        scaled(20_000)
+      )
+
+    outcome
   end
 
   # The delegate's name from a start the next lines rely on (F-331). A start whose lease queued,
