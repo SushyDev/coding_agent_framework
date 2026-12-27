@@ -6226,6 +6226,10 @@ defmodule CodingAgentFramework.Delegates do
   defp held_by(_s, _row, {:stall, _offset, %{turn: turn, held: held}}),
     do: {:refused, {:report, "none", why_not({:turn, turn, held})}}
 
+  # Its turn has not ended, or a row waits to go in, and a run of its is open.
+  defp held_by(_s, _row, {:wait, _offset, open}),
+    do: {:refused, {:report, "none", why_not({:work, for(id <- open, do: work_name(id))})}}
+
   defp held_by(s, row, {:idle, _offset, nil}) do
     names = Map.get(s.open_work[row.id] || %{}, :names, [])
     why = if names == [], do: :reply, else: {:work, names}
