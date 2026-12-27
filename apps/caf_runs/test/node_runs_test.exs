@@ -224,7 +224,11 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
     looked()
     assert NodeRuns.get(Agent.get(ctx.link, & &1.db), "toolu_2").state == "over"
     assert length(facts(ctx, "run_over")) == 2
-    for run <- [runs, waits], do: assert({status, ""} = ended(run)) && assert(status != 0)
+
+    for run <- [runs, waits] do
+      assert {status, ""} = ended(run)
+      assert status != 0
+    end
   end
 
   # Rule 6.
