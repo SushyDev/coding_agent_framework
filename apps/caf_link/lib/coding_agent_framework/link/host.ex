@@ -1,19 +1,20 @@
 defmodule CodingAgentFramework.Link.Host do
   @moduledoc """
   What the instance runs for one other host: whether it is heard (`CodingAgentFramework.Link.Heard`),
-  its side of the link (`CodingAgentFramework.Link`) and the ssh that carries it
-  (`CodingAgentFramework.Link.Carrier`). `CodingAgentFramework.Link.Hosts` starts one for each host.
+  its side of the link (`CodingAgentFramework.Link`), the questions over it
+  (`CodingAgentFramework.Link.Reads`) and the ssh that carries it (`CodingAgentFramework.Link.Carrier`).
+  `CodingAgentFramework.Link.Hosts` starts one for each host.
 
       {:ok, _} = Link.Host.start_link(host: "mac", notify: notify, started: started,
         link: [path: path, commit: c, apply: apply, lost: lost],
         carrier: [host: host, nc: nc, socket: socket, reaper: reaper])
 
-  The three start again together (`:one_for_all`). `Heard` and `Link` each know what the other
+  The four start again together (`:one_for_all`). `Heard` and `Link` each know what the other
   missed, and a new `Link` has no carrier until one dials for it. The rows are in the store, so
   nothing is lost.
 
   Options: `host:`, its name; `link:` and `carrier:`, those of the two modules, less what is set
-  here; `heard:`, those of `Heard` (none by default); `restarts:`, the budget, `%{max_restarts: 3,
+  here; `heard:` and `reads:`, those of `Heard` and `Reads` (none by default); `restarts:`, the budget, `%{max_restarts: 3,
   max_seconds: 5}` by default; `notify:`, which gets `{part, event}` for each event of `:heard`,
   `:link` and `:carrier`; and `started:`, `fun.(part, pid)`, told of each start of a part.
   """
@@ -21,10 +22,11 @@ defmodule CodingAgentFramework.Link.Host do
   use Supervisor
 
   alias CodingAgentFramework.Link
-  alias CodingAgentFramework.Link.{Carrier, Heard}
+  alias CodingAgentFramework.Link.{Carrier, Heard, Reads}
 
   @defaults [
     heard: [],
+    reads: [],
     restarts: %{max_restarts: 3, max_seconds: 5},
     notify: &__MODULE__.quiet/1,
     started: &__MODULE__.quiet/2
@@ -43,7 +45,7 @@ defmodule CodingAgentFramework.Link.Host do
     }
   end
 
-  @doc "Starts the three for one host."
+  @doc "Starts the four for one host."
   @spec start_link(keyword) :: Supervisor.on_start()
   def start_link(opts), do: Supervisor.start_link(__MODULE__, Keyword.merge(@defaults, opts))
 
@@ -53,11 +55,12 @@ defmodule CodingAgentFramework.Link.Host do
   @impl true
   def init(opts) do
     # Each finds the one before it here: a child that starts can't ask its supervisor. The
-    # supervisor runs each start itself, so only it writes, and the table outlives the three.
+    # supervisor runs each start itself, so only it writes, and the table outlives the four.
     now = :ets.new(__MODULE__, [:protected])
 
+    # The reads come before the carrier, so the first hello names what they answer.
     children =
-      for part <- [:heard, :link, :carrier],
+      for part <- [:heard, :link, :reads, :carrier],
           do: %{id: part, start: {__MODULE__, :start_part, [part, now, opts]}}
 
     %{max_restarts: n, max_seconds: s} = opts[:restarts]
@@ -91,6 +94,8 @@ defmodule CodingAgentFramework.Link.Host do
 
     {Link, host: host, notify: told}
   end
+
+  defp part(:reads, now, _host, _notify), do: {Reads, link: :ets.lookup_element(now, :link, 2)}
 
   # `host:` is the carrier's own option here: the `CodingAgentFramework.Host` that ssh goes to.
   defp part(:carrier, now, _host, notify),

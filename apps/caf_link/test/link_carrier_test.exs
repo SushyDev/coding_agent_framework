@@ -297,7 +297,7 @@ defmodule CodingAgentFramework.LinkCarrierTest do
       assert_receive {:host, {:link, {:state, :up}}}, TestHost.scaled(5_000)
 
       parts =
-        for part <- [:heard, :link, :carrier], into: %{} do
+        for part <- [:heard, :link, :reads, :carrier], into: %{} do
           assert_receive {:started, ^part, pid}
           {part, pid}
         end
@@ -306,8 +306,8 @@ defmodule CodingAgentFramework.LinkCarrierTest do
       parts
     end
 
-    # Either one that ends takes the two others with it, and the ssh of the one that dials.
-    Enum.reduce([heard: 1, link: 2], up.(), fn {part, n}, before ->
+    # Each one that ends takes the others with it, and the ssh of the one that dials.
+    Enum.reduce([heard: 1, link: 2, reads: 3], up.(), fn {part, n}, before ->
       ssh = pid(c)
       Process.exit(before[part], :kill)
       now = up.()

@@ -6231,11 +6231,21 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   It does not do what `Recoveries` does on a workstation: no viewers, and no symptom of its own. The
   symptom a person sees is the instance's to raise.
 - **What an instance runs for another host** (F-891, `Link.Host`). Whether the host is heard
-  (`Link.Heard`), the instance's side of the link (`Link`) and the ssh that carries it
-  (`Link.Carrier`), under one supervisor for each host. The three start again together, since each
+  (`Link.Heard`), the instance's side of the link (`Link`), the questions over it (`Link.Reads`) and
+  the ssh that carries it (`Link.Carrier`), under one supervisor for each host. The four start again
+  together, since each
   would miss what another knew. A busy store ends none of them. While `Link` runs, it cuts the link,
   and the carrier dials again. When `Link` starts, it is *closed* and opens the store at a later
   request (`Link.Side`). So no loaded minute spends a restart.
+- **A read over the link** (F-891, `LinkRead.tla`, `Link.Reads`). A question with one answer, on the
+  open connection. Neither side stores it, and it is never sent again. So a cut after it was sent is
+  `unknown`, and no older value stands in for an answer. Each side's hello names the kinds that it
+  answers. A side of a release before the reads names none, is asked none, and its link goes on. The
+  question carries the ms that its asker still waits, never a clock time, and the other side ends its
+  work then. Each kind has places of its own, so no kind takes another's. A kind that a hook waits
+  for waits for the link and for a place, within its bound, as nothing was sent yet. Any other is
+  refused at once. A question and an answer have at most 256 KiB each, since they share the
+  connection with the rows.
 - **One host's failures stay its own** (F-891, `Link.Hosts`). It runs a `Link.Host` for each host,
   each with the config's `restarts` as its budget. A host that spends it stays down, and so does one
   that could not start. No supervisor counts that end (`:temporary`), so neither another host nor the
