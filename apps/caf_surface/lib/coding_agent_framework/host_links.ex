@@ -9,7 +9,9 @@ defmodule CodingAgentFramework.HostLinks do
   and `accounts` are
   `CodingAgentFramework.Logins.Hosts`'. A tool `call`, and the outcome of the order `answer` to one, are
   `CodingAgentFramework.MCP.HostCalls`'. `run`, `run_over` and the outcome of an order `run` are
-  `CodingAgentFramework.Runs.HostRuns`'. Every other is `CodingAgentFramework.Sessions.Hosts`', which
+  `CodingAgentFramework.Runs.HostRuns`'. What a person is asked or told, `asked`, `over`
+  and `allow_unknown`, and the outcome of the order `decide`, are
+  `CodingAgentFramework.Prompts.Hosts`'. Every other is `CodingAgentFramework.Sessions.Hosts`', which
   refuses a kind that it does not know.
 
   **The cues.** `links`, its `ids` the hosts' names, says that what `read/2` answers changed: a
@@ -17,9 +19,21 @@ defmodule CodingAgentFramework.HostLinks do
   unheard. The callbacks' own cues go out as they are.
   """
 
-  alias CodingAgentFramework.{Acts, Host, Hosts, Link, Logins, MCP, Runs, Sessions, Store}
+  alias CodingAgentFramework.{
+    Acts,
+    Host,
+    Hosts,
+    Link,
+    Logins,
+    MCP,
+    Prompts,
+    Runs,
+    Sessions,
+    Store
+  }
 
   @logins ~w(login accounts)
+  @prompts ~w(asked over allow_unknown)
   @outcomes ~w(done refused unknown)
   @runs ~w(run run_over)
 
@@ -79,14 +93,19 @@ defmodule CodingAgentFramework.HostLinks do
     do: Logins.Hosts.apply_fact(db, own, host, fact)
 
   def apply_fact(db, own, host, %{kind: kind, agent: agent, fence: fence} = fact)
-      when own != host and (kind == "call" or kind in @runs) do
-    part = if kind == "call", do: MCP.HostCalls, else: Runs.HostRuns
-
+      when own != host and (kind in ["call", "asked"] or kind in @runs) do
     case fence(db, host, agent) do
-      now when is_integer(now) and now >= fence -> part.apply_fact(db, host, now, fact)
+      now when is_integer(now) and now >= fence -> fenced(db, host, now, fact)
       _ -> {:refused, {:not_ordered, agent, fence}}
     end
   end
+
+  def apply_fact(db, own, host, %{kind: kind} = fact) when own != host and kind in @prompts,
+    do: Prompts.Hosts.apply_fact(db, host, fact)
+
+  def apply_fact(db, own, host, %{kind: word, order: %{kind: "decide"} = order})
+      when own != host and word in @outcomes,
+      do: Prompts.Hosts.settle(db, host, order, word)
 
   def apply_fact(db, own, host, %{kind: word, order: %{kind: "answer"} = order})
       when own != host and word in @outcomes,
@@ -97,6 +116,15 @@ defmodule CodingAgentFramework.HostLinks do
       do: Runs.HostRuns.settle()
 
   def apply_fact(db, own, host, fact), do: Sessions.Hosts.apply_fact(db, own, host, fact)
+
+  # A fact of an agent whose fence is known here.
+  defp fenced(db, host, now, %{kind: "call"} = fact),
+    do: MCP.HostCalls.apply_fact(db, host, now, fact)
+
+  defp fenced(db, host, _now, %{kind: "asked"} = fact),
+    do: Prompts.Hosts.apply_fact(db, host, fact)
+
+  defp fenced(db, host, now, fact), do: Runs.HostRuns.apply_fact(db, host, now, fact)
 
   @doc "The fence that the instance knows of an agent on `host`, or nil when none was ordered."
   @spec fence(Store.db(), String.t(), String.t()) :: integer | nil
@@ -110,6 +138,7 @@ defmodule CodingAgentFramework.HostLinks do
     # An open run's order is written again from its row.
     orders = Enum.reject(orders, &(&1.kind == "run"))
     {answers, orders} = Enum.split_with(orders, &(&1.kind == "answer"))
+    orders = Enum.reject(orders, &(&1.kind == "decide"))
     # The lost store may have given the agent its answer, so each outcome is owed as a message.
     owed =
       for answer <- answers,
@@ -119,8 +148,10 @@ defmodule CodingAgentFramework.HostLinks do
 
     with {:ok, first, cues} <- Logins.Hosts.lost(db, host),
          {:ok, then, more} <- Sessions.Hosts.lost(db, host, orders),
-         {:ok, runs, []} <- Runs.HostRuns.lost(db, host),
-         do: {:ok, first ++ then ++ runs, cues ++ more ++ Enum.uniq(owed)}
+         {:ok, runs, []} <- Runs.HostRuns.lost(db, host) do
+      prompts = Prompts.Hosts.gone(db, host)
+      {:ok, first ++ then ++ runs, cues ++ more ++ Enum.uniq(owed) ++ prompts}
+    end
   end
 
   @doc "What is not known any more once a person passed over a fact: the link's `passed:`."
@@ -128,12 +159,21 @@ defmodule CodingAgentFramework.HostLinks do
   def passed(db, host, %{kind: kind} = fact) when kind in @logins,
     do: Logins.Hosts.passed(db, host, fact)
 
+  def passed(db, host, %{kind: kind} = fact) when kind in @prompts,
+    do: Prompts.Hosts.passed(db, host, fact)
+
   def passed(db, host, %{order: %{kind: "answer"} = order}) do
     {:ok, orders, cues} = MCP.HostCalls.settle(db, host, order, "unknown")
     {:ok, orders, cues, %{}}
   end
 
   def passed(_db, _host, %{order: %{kind: "run"}}), do: {:ok, [], [], %{}}
+
+  def passed(db, host, %{order: %{kind: "decide"} = order}) do
+    {:ok, orders, cues} = Prompts.Hosts.settle(db, host, order, "unknown")
+    {:ok, orders, cues, %{}}
+  end
+
   def passed(db, host, %{kind: "call"} = fact), do: MCP.HostCalls.passed(db, host, fact)
 
   def passed(db, host, %{kind: kind} = fact) when kind in @runs,
@@ -144,15 +184,17 @@ defmodule CodingAgentFramework.HostLinks do
   @doc """
   What a removal of `host` changes beside its seats, the `calls:` of
   `CodingAgentFramework.HostSeats.Removals.remove/3`: the calls and the runs of its agents are over, so each
-  run's lease goes. Answers the cues.
+  run's lease goes, and no request of theirs takes an answer. Answers the cues.
   """
   @spec removed(Store.db(), String.t()) :: [map]
   def removed(db, host),
-    do: MCP.HostCalls.removed(db, host) ++ Runs.HostRuns.removed(db, host)
+    do:
+      MCP.HostCalls.removed(db, host) ++
+        Runs.HostRuns.removed(db, host) ++ Prompts.Hosts.gone(db, host)
 
   @doc "The topics of the cues that the links send."
   @spec writes() :: [String.t()]
-  def writes, do: ~w(links host_agents:* host_calls:* host_runs:*)
+  def writes, do: ~w(links host_agents:* host_calls:* host_prompts:* host_runs:*)
 
   @doc """
   The cue of an event of `CodingAgentFramework.Link.Hosts`, or nil for one that changes nothing a
@@ -229,6 +271,21 @@ defmodule CodingAgentFramework.HostLinks do
         when said: {:ok, term} | {:refused, term} | {:unknown, term}
   def ask(links, host, ask),
     do: with({:ok, link} <- Link.Hosts.part(links, host, :link), do: ask.(link))
+
+  @doc """
+  Nil for a host that is heard. Else `%{since: ms}`, since when it is not, or nil when that is not known, as
+  for a host whose processes don't run. It asks that host's `CodingAgentFramework.Link.Heard` alone.
+  """
+  @spec unheard(GenServer.server(), String.t()) :: nil | %{since: integer | nil}
+  def unheard(links, host) do
+    with {:ok, heard} <- Link.Hosts.part(links, host, :heard),
+         {:ok, %{state: :heard}} <- Link.Heard.read(heard) do
+      nil
+    else
+      {:ok, %{since: since}} -> %{since: since}
+      _ -> %{since: nil}
+    end
+  end
 
   defp ended(links, host, named) do
     with {:ok, states} <- Link.Hosts.read(links) do

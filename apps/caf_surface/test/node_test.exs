@@ -1127,6 +1127,7 @@ defmodule CodingAgentFramework.NodeTest do
     path = Path.join(ctx.dir, "ws.db")
     {:ok, _} = Logins.Table.open(path)
     {:ok, _} = Runs.HostRuns.open(path)
+    {:ok, _} = Prompts.Hosts.open(path)
     {:ok, db} = Sessions.Hosts.open(path)
     fact = &%{kind: &1, n: 1, agent: "d1", fence: 1, body: &2, order: nil}
     tell = &HostLinks.apply_fact(db, "ws", "mac", &1)
@@ -1182,12 +1183,92 @@ defmodule CodingAgentFramework.NodeTest do
     word = %{fact.("refused", %{"reason" => "gone"}) | order: Map.put(answer, :n, 9)}
     assert {:ok, [], ^owed, %{}} = HostLinks.passed(db, "mac", word)
     assert [%{state: "mail"}, %{state: "mail"}] = MCP.HostCalls.due(db, ["mac"])
+
+    # A used allow whose call nobody knows of is a prompt. The session it names may be no agent's.
+
+    body = %{
+      "grant" => 1,
+      "account" => "work",
+      "session" => "s",
+      "call" => "t1",
+      "tool" => "Bash"
+    }
+
+    used = %{fact.("allow_unknown", body) | agent: "", fence: 0}
+    asked = [%{topic: "host_prompts:mac"}]
+    assert HostLinks.apply_fact(db, "mac", "mac", used) == {:refused, {:own_host, "mac"}}
+    assert tell.(used) == {:ok, [], asked}
+    assert tell.(used) == {:ok, [], []}
+
+    assert {:ok, [], ^asked, %{prompt: "unknown"}} =
+             HostLinks.passed(db, "mac", %{used | body: %{}})
+
+    assert [%{tool: "Bash"}, %{tool: nil}] = Prompts.Hosts.shown(db)
+
+    # A request is asked under the agent's fence, and the outcome of its answer goes to its row.
+    body = %{"request" => "r1", "tool" => "Bash", "input" => "{}", "cut" => false}
+    ask = fact.("asked", body)
+    assert tell.(%{ask | fence: 2}) == {:refused, {:not_ordered, "d1", 2}}
+    assert HostLinks.apply_fact(db, "mac", "mac", ask) == {:refused, {:own_host, "mac"}}
+
+    [open, first, second, third] =
+      for n <- 1..4 do
+        assert tell.(put_in(ask.body["request"], "r#{n}")) == {:ok, [], asked}
+        List.last(Prompts.Hosts.shown(db)).id
+      end
+
+    [done, passed, lost] =
+      for id <- [first, second, third], do: hd(Prompts.Hosts.decide(db, id, :allow, "sam"))
+
+    assert tell.(%{fact.("done", %{}) | order: Map.put(done, :n, 10)}) == {:ok, [], asked}
+    word = %{fact.("done", %{}) | order: Map.put(passed, :n, 11)}
+    assert {:ok, [], ^asked, %{}} = HostLinks.passed(db, "mac", word)
+    states = fn -> for id <- [open, first, second, third], do: Prompts.Hosts.get(db, id).state end
+    assert states.() == ~w(open answered unknown answering)
+
+    # No agent's row changes for an order `decide` that was open.
+    assert {:ok, [%{kind: "end"}], cues} = HostLinks.lost(db, "mac", [Map.put(lost, :n, 12)])
+    assert List.last(cues) == hd(asked)
+    assert states.() == ~w(closed answered unknown unknown)
+  end
+
+  # The node of this build has no `decide` yet, so it refuses the answer.
+  test "a request of an agent on a host is a prompt here, and its answer comes back", ctx do
+    %{node: node, c: c, parts: parts, tree: tree} = linked(ctx)
+    {:ok, link} = Link.Hosts.part(parts.links, "mac", :link)
+    assert {:ok, [1]} = Link.write(link, &Sessions.Hosts.orders(&1, "mac", [start_order("d1")]))
+
+    body = %{"request" => "r1", "tool" => "Bash", "input" => ~s({"command":"ls"}), "cut" => false}
+    ask = %{agent: "d1", kind: "asked", fence: 1, body: body}
+    assert {:ok, [_]} = Link.Node.write(CodingAgentFramework.parts(tree).link, [ask])
+
+    asked = fn status ->
+      await(fn ->
+        case CodingAgentFramework.prompts(c.instance, kind: "permission") do
+          {:ok, [%{status: ^status} = prompt]} -> {:ok, prompt}
+          other -> {:not_yet, other}
+        end
+      end)
+    end
+
+    {:ok, prompt} = asked.("open")
+    assert %{host: "mac", agent: "d1", text: "on host mac: Bash ls", unheard: nil} = prompt
+    assert {:ok, :stored} = CodingAgentFramework.answer(c.instance, prompt.id, "deny", "sam")
+    assert {:ok, %{unheard: nil}} = asked.("stale")
+    again = CodingAgentFramework.answer(c.instance, prompt.id, "deny", "sam")
+    assert again == {:refused, {:status, "stale"}}
+
+    stop(node)
+    gone = &match?(%{heard: {:ok, %{state: :unheard}}}, &1)
+    %{heard: {:ok, %{since: since}}} = row_when(c, "mac", gone)
+    assert {:ok, %{unheard: %{since: ^since}}} = asked.("stale")
   end
 
   # F-891, unit 10.
   test "a run of an agent on a host goes to the table of the runs, and a removal ends it", ctx do
     path = Path.join(ctx.dir, "runs.db")
-    for part <- [Logins.Table, Sessions.Hosts, MCP.HostCalls], do: {:ok, _} = part.open(path)
+    parts = [Logins.Table, Sessions.Hosts, MCP.HostCalls, Prompts.Hosts]
+    for part <- parts, do: {:ok, _} = part.open(path)
     {:ok, db} = Runs.HostRuns.open(path)
     [_] = Sessions.Hosts.orders(db, "mac", [start_order("d1")])
 
@@ -1210,7 +1291,13 @@ defmodule CodingAgentFramework.NodeTest do
     assert [^granted] = for(%{kind: "run"} = order <- orders, do: order)
     assert %{"mac toolu_1" => :live} = Runs.HostRuns.states(db, ["mac toolu_1"])
 
-    assert HostLinks.removed(db, "mac") == [%{topic: "host_calls:mac"} | cues]
+    # The removal closes what an agent there asked of a person too.
+    body = %{"request" => "r1", "tool" => "Bash", "input" => "{}", "cut" => false}
+    prompts = [%{topic: "host_prompts:mac"}]
+    assert tell.(%{fact | kind: "asked", body: body}) == {:ok, [], prompts}
+    [%{id: id}] = Prompts.Hosts.shown(db)
+    assert HostLinks.removed(db, "mac") == [%{topic: "host_calls:mac"} | cues] ++ prompts
+    assert %{state: "closed"} = Prompts.Hosts.get(db, id)
     assert %{"mac toolu_1" => :ended} = Runs.HostRuns.states(db, ["mac toolu_1"])
     over = %{fact | kind: "run_over", body: %{"run" => "toolu_1"}}
     assert HostLinks.passed(db, "mac", over) == {:ok, [], cues, %{run: "over"}}

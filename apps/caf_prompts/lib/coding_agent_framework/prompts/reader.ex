@@ -22,9 +22,9 @@ defmodule CodingAgentFramework.Prompts.Reader do
   @reads 4
   @queue 16
   @required ~w(intake_db sessions_db mailbox_db watch_db)a
-  @optional ~w(logins_db stream_db delegates_db mains_db acts_db refusals_db)a
+  @optional ~w(logins_db stream_db delegates_db mains_db acts_db refusals_db hosts_db)a
   # The name `Prompts` gives each file's handle.
-  @handles Enum.zip(~w(idb agents mbdb wdb ldb sdb ddb mdb adb rdb)a, @required ++ @optional)
+  @handles Enum.zip(~w(idb agents mbdb wdb ldb sdb ddb mdb adb rdb hdb)a, @required ++ @optional)
 
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))

@@ -583,6 +583,139 @@ defmodule CodingAgentFramework.PromptsTest do
     assert p.opened_at == 1_000
   end
 
+  # F-891: the test plays the node of the host, and the link that stores an order for it.
+  test "a request of an agent on another host is answered once, and says what became of the answer",
+       ctx do
+    me = self()
+    db = Path.join(ctx.dir, "caf.db")
+    {:ok, _} = Sessions.Hosts.open(db)
+    {:ok, conn} = Prompts.Hosts.open(db)
+
+    order = fn host, write ->
+      orders = write.(conn)
+      send(me, {:orders, host, orders})
+      {:ok, Enum.to_list(1..length(orders)//1)}
+    end
+
+    :ok = stop_supervised(Prompts)
+    opts = ctx.popts ++ [hosts_db: db, host_order: order, tool_input_bound: 24]
+    prompts = start_supervised!({Prompts, opts})
+    _ = :sys.get_state(prompts, scaled(5_000))
+    ctx = %{ctx | prompts: prompts}
+
+    # An answer's own cues may still come, so a new prompt's id is read from its row.
+    hear = fn {:ok, [], [cue]} ->
+      Prompts.cue(prompts, cue)
+      "permission:host:#{List.last(Prompts.Hosts.shown(conn)).id}"
+    end
+
+    ask = fn request, input, cut ->
+      body = %{"request" => request, "tool" => "Bash", "input" => input, "cut" => cut}
+      fact = %{kind: "asked", agent: "d9", fence: 1, age: 0, body: body}
+      hear.(Prompts.Hosts.apply_fact(conn, "mac", fact))
+    end
+
+    id = ask.("r1", ~s({"command":"ls"}), false)
+    assert {:ok, [%{id: ^id, host: "mac", agent: "d9"} = p]} = Prompts.read(prompts)
+    assert "permission:host:" <> _ = id
+    assert %{kind: "permission", status: "open", options: ["allow", "deny"], deadline: nil} = p
+    assert %{tool_name: "Bash", tool_input: ~s({"command":"ls"}), tool_input_cut: false} = p
+    assert p.text == "on host mac: Bash ls"
+
+    assert {:ok, :stored} = Prompts.answer(prompts, id, "allow", "sam")
+    assert_receive {:orders, "mac", [%{agent: "d9", kind: "decide", body: body} = order]}
+    assert body == %{"request" => "r1", "allow" => true, "by" => "sam"}
+    assert {:ok, [%{id: ^id, status: "answering"}]} = Prompts.read(prompts)
+    assert {:refused, :settled} = Prompts.answer(prompts, id, "deny", "kim")
+    refute_received {:orders, _, _}
+
+    {:ok, [], [cue]} = Prompts.Hosts.settle(conn, "mac", order, "done")
+    Prompts.cue(prompts, cue)
+    left_open(ctx, id)
+    assert {:ok, %{prompts: [closed]}} = Prompts.answered(prompts)
+    assert %{id: ^id, status: "answered", by: "sam", choice: "allow", host: "mac"} = closed
+
+    # Cut at the node, or at this inbox's own bound. The text of a cut one is shown as it is.
+    late = ask.("r2", ~s({"command":"echo TOKEN), true)
+    long = ask.("r3", ~s({"command":"echo a long line"}), false)
+    assert {:ok, [%{id: ^late} = late_p, %{id: ^long} = long_p]} = Prompts.read(prompts)
+    assert %{tool_input: ~s({"command":"echo TOKEN), tool_input_cut: true} = late_p
+    assert late_p.text == ~s(on host mac: Bash {"command":"echo TOKEN)
+    assert %{tool_input: ~s({"command":"echo a long ), tool_input_cut: true} = long_p
+    assert long_p.text == "on host mac: Bash echo a long line"
+
+    # Over before the answer came: the person is told until they hide it.
+    assert {:ok, :stored} = Prompts.answer(prompts, late, {"deny", "Not now."}, "sam")
+    assert_receive {:orders, "mac", [%{body: %{"deny" => "Not now."} = body} = order]}
+    refute inspect(body) =~ "TOKEN"
+    {:ok, [], [cue]} = Prompts.Hosts.settle(conn, "mac", order, "refused")
+    Prompts.cue(prompts, cue)
+    assert {:refused, {:status, "stale"}} = Prompts.answer(prompts, late, "allow", "sam")
+    assert {:ok, [%{id: ^late, status: "stale", options: []} = p, _]} = Prompts.read(prompts)
+    assert p.text =~ "The request was over. Your answer changed nothing"
+    assert {:ok, _} = Prompts.hide(prompts, late, "sam")
+
+    # Closed there, by nobody here.
+    over = %{kind: "over", agent: "d9", fence: 1, body: %{"request" => "r3"}}
+    {:ok, [], [cue]} = Prompts.Hosts.apply_fact(conn, "mac", over)
+    Prompts.cue(prompts, cue)
+    left_open(ctx, long)
+    assert {:ok, %{prompts: [%{id: ^long} = closed, _]}} = Prompts.answered(prompts)
+    assert %{status: "closed", by: {:framework, :withdrawn}} = closed
+
+    # Nobody allows what can't be read.
+    fact = %{kind: "asked", agent: "d9", fence: 1, age: 0, body: %{"request" => "r4"}}
+    {:ok, [], cues, _} = Prompts.Hosts.passed(conn, "mac", fact)
+    id = hear.({:ok, [], cues})
+    assert {:ok, [%{options: ["deny"]} = p]} = Prompts.read(prompts, hidden: false)
+    assert p.text == "on host mac: a tool that could not be read"
+    assert {:refused, :input_not_known} = Prompts.answer(prompts, id, "allow", "sam")
+    assert {:ok, :stored} = Prompts.answer(prompts, id, "deny", "sam")
+  end
+
+  # F-891: nobody can answer it, so it stays until a person has seen it and hides it.
+  test "an allow on another host whose call nobody knows of is told until a person hides it",
+       ctx do
+    db = Path.join(ctx.dir, "caf.db")
+    {:ok, conn} = Prompts.Hosts.open(db)
+    :ok = stop_supervised(Prompts)
+    prompts = start_supervised!({Prompts, ctx.popts ++ [hosts_db: db]})
+    _ = :sys.get_state(prompts, scaled(5_000))
+    ctx = %{ctx | prompts: prompts}
+
+    tell = fn host, agent, call ->
+      body = %{
+        "grant" => 1,
+        "account" => "work",
+        "session" => "s",
+        "call" => call,
+        "tool" => "Bash"
+      }
+
+      fact = %{kind: "allow_unknown", agent: agent, fence: 0, age: 0, body: body}
+      {:ok, [], [cue]} = Prompts.Hosts.apply_fact(conn, host, fact)
+      Prompts.cue(prompts, cue)
+      [id] = cued(ctx)
+      id
+    end
+
+    id = tell.("mac", "d9", "toolu_1")
+    other = tell.("pi", "", "toolu_1")
+
+    assert {:ok, [p, %{id: ^other, host: "pi", agent: nil}]} = Prompts.read(prompts)
+    assert %{id: ^id, kind: "denied", status: "unknown", host: "mac", agent: "d9"} = p
+    assert %{options: [], tool_name: "Bash", tool_input: nil, rule: nil, once: nil} = p
+    assert p.text =~ "it is not known whether the Bash call that you allowed once on host mac ran"
+
+    for choice <- ["allow", "deny"] do
+      assert {:refused, {:status, "unknown"}} = Prompts.answer(prompts, id, choice, "sam")
+    end
+
+    assert {:refused, :no_prompt} = Prompts.answer(prompts, "denied:host:99", "deny", "sam")
+    assert {:ok, %{by: "sam"}} = Prompts.hide(prompts, id, "sam")
+    assert {:ok, [%{id: ^other}]} = Prompts.read(prompts, hidden: false)
+  end
+
   # F-891: one account lost on two other hosts is two prompts beside the workstation's own, whose
   # id is the one an earlier build gave it, so its open prompt and a stored answer stay its own.
   test "an account logged out on three hosts is three prompts, each closed by its own host",

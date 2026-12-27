@@ -362,6 +362,7 @@ defmodule CodingAgentFramework do
          {:ok, _} <- Sessions.Hosts.open(db),
          {:ok, _} <- MCP.HostCalls.open(db),
          {:ok, host_runs} <- Runs.HostRuns.open(db),
+         {:ok, _} <- Prompts.Hosts.open(db),
          {:ok, allowance} <- Usage.Allowance.open(db),
          {:ok, mains_allowance} <- Usage.Allowance.open(db),
          {:ok, mains_work} <- Mains.Work.open(db, db, c.workstation),
@@ -1385,6 +1386,7 @@ defmodule CodingAgentFramework do
   | `records` | `ids`: the records' ids a write changed, links' ends included (`Records`) |
   | `links` | `ids`: the names of the other hosts whose link changed (`host_links/1`) |
   | `host_agents:<host>` | `ids`: the names of the agents on another host whose rows changed (`Sessions.Hosts`) |
+  | `host_prompts:<host>` | none: what that host's agents ask or tell a person changed (`Prompts.Hosts`) |
 
   An app's process that subscribes again whenever its tree comes back:
 
@@ -1523,7 +1525,9 @@ defmodule CodingAgentFramework do
   field). `filter` narrows them: `agent:` (that agent's), `subtree:` (that agent's and its
   delegates', at any depth), `kind:` (`"permission"`, `"denied"`, `"stop_cap"`, `"dialog"`,
   `"ask"`), `hidden:` (`false` leaves out the prompts a person set aside, `hide/3`). Each
-  write that opens, moves or closes one is cued on `prompts` (`subscribe/2`). Answers `{:ok,
+  write that opens, moves or closes one is cued on `prompts` (`subscribe/2`). Each has `unheard`: nil, or
+  `%{since: ms}` for one of a host that is not heard, `since` nil when not known. An answer to it waits, and
+  a new request there is not here yet. That is cued on `links`. Answers `{:ok,
   prompts}`, `{:refused, :no_instance}`, `{:refused, {:bad, :filter}}`, or `{:unknown, reason}`.
 
       {:ok, [%{id: id, kind: "permission", agent: "app-unit", options: ["allow", "deny"]}]} =
@@ -1532,7 +1536,19 @@ defmodule CodingAgentFramework do
   @spec prompts(String.t(), keyword) ::
           {:ok, [Prompts.prompt()]} | {:refused, term} | {:unknown, term}
   def prompts(instance, filter \\ []) do
-    with {:ok, prompts} <- part(instance, :prompts_reader), do: Prompts.read(prompts, filter)
+    with {:ok, reader} <- part(instance, :prompts_reader),
+         {:ok, prompts} <- Prompts.read(reader, filter) do
+      hosts = for %{host: host} when host != nil <- prompts, uniq: true, do: host
+      unheard = Map.new(hosts, &{&1, unheard(instance, &1)})
+      {:ok, Enum.map(prompts, &Map.put(&1, :unheard, unheard[&1.host]))}
+    end
+  end
+
+  defp unheard(instance, host) do
+    case tree_part(instance, :links) do
+      {:ok, links} -> HostLinks.unheard(links, host)
+      _ -> %{since: nil}
+    end
   end
 
   @doc """
@@ -1809,6 +1825,8 @@ defmodule CodingAgentFramework do
   the next connection. What it said is not known here, and the instance says so:
 
   - an order it was about has the outcome `unknown`;
+  - an `asked` and an `allow_unknown` are prompts with what can be read of them (`prompts/2`), and an
+    `over` leaves its prompt open;
   - any other fact of an agent makes that agent read as `lost`, with its last state beside it, until
     the node tells its next state;
   - a fact of a login makes that login read as `unknown`.
@@ -3307,6 +3325,8 @@ defmodule CodingAgentFramework do
            mains_db: db,
            acts: pid.(:acts),
            acts_db: db,
+           hosts_db: db,
+           host_order: host_order(pid),
            press: press(c, w),
            restart: restart(c, pid),
            notify: notify,
@@ -3317,7 +3337,9 @@ defmodule CodingAgentFramework do
       # read-only handles of its own, so a slow page holds no answer (F-785).
       {:prompts_reader,
        fn pid ->
-         paths = ~w(intake sessions mailbox refusals watch logins stream delegates mains acts)
+         paths =
+           ~w(intake sessions mailbox refusals watch logins stream delegates mains acts hosts)
+
          name = {:via, Elixir.Registry, {names(c.instance), :prompts_reader}}
 
          {Prompts.Reader,
@@ -3719,17 +3741,22 @@ defmodule CodingAgentFramework do
   end
 
   # F-929: how the mail reaches agents on other hosts, nil when no host has a node. Every agent is
-  # still here. The links start after the mail, so they are found at each call.
+  # still here.
   defp mail(c, pid) do
     if HostLinks.hosts(c.hosts) != [] do
+      write = host_order(pid)
+
       order = fn host, order ->
-        write = &Link.write(&1, fn db -> Sessions.Hosts.orders(db, host, [order]) end)
-        HostLinks.ask(pid.(:links), host, write)
+        write.(host, fn db -> Sessions.Hosts.orders(db, host, [order]) end)
       end
 
       %{home: fn _name -> :here end, order: order}
     end
   end
+
+  # Stores orders for a host. The links start after the parts that ask, so they are found at each call.
+  defp host_order(pid),
+    do: fn host, orders -> HostLinks.ask(pid.(:links), host, &Link.write(&1, orders)) end
 
   # F-891: the logins lent to the hosts with a node, and no part when none is.
   defp lender(c, w) do

@@ -75,6 +75,15 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
     popts = popts ++ [acts: acts, acts_db: db, refusals_db: db]
     # An allow waits 3 s for its read-back here, so the lost answer is read in the test's time.
     popts = popts ++ [refusals: refusals, read_back: scaled(3_000)]
+    {:ok, _} = Sessions.Hosts.open(db)
+    {:ok, hosts} = Prompts.Hosts.open(db)
+    # The test plays the link to another host.
+    order = fn host, write ->
+      send(me, {:orders, host, write.(hosts)})
+      {:ok, [1]}
+    end
+
+    popts = popts ++ [hosts_db: db, host_order: order]
     prompts = start_supervised!({Prompts, popts})
 
     plug = {Intake.Plug, intake: intake, secret: @secret}
@@ -111,6 +120,7 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
          grants: Grants.new(tree, operator: "operator"),
          acts: acts,
          refusals: {Refusals, refusals},
+         prompts: {Prompts, prompts},
          mailbox: nil,
          delegates: nil,
          services: nil,
@@ -125,7 +135,33 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
       )
 
     %{dir: dir, idb: idb, acts: acts, intake: intake, prompts: prompts, port: port, work: work}
-    |> Map.merge(%{mcp: mcp, refusals: refusals})
+    |> Map.merge(%{mcp: mcp, refusals: refusals, hosts: hosts})
+  end
+
+  # F-891: a person alone allows on another host, though a parent may allow its delegate's request here.
+  test "an agent may deny its delegate's request on another host, and allow none", c do
+    body = %{"request" => "r1", "tool" => "Bash", "input" => "{}", "cut" => false}
+    fact = %{kind: "asked", agent: "app-unit", fence: 1, age: 0, body: body}
+    {:ok, [], [_]} = Prompts.Hosts.apply_fact(c.hosts, "mac", fact)
+    {:ok, [], [_]} = Prompts.Hosts.apply_fact(c.hosts, "mac", %{fact | agent: "other"})
+    [%{id: n}, %{id: others}] = Prompts.Hosts.shown(c.hosts)
+    id = "permission:host:#{n}"
+
+    for parent <- ["main", "operator"],
+        do: assert(parent_answer(c, id, "allow", parent) == {:refused, {:operator_only, id}})
+
+    assert {:refused, _} = parent_answer(c, id, "deny", "other")
+    assert parent_answer(c, id, "interrupt") == {:refused, {:bad, :args}}
+    # The request of an agent that is not its own, under its own one's name.
+    another = "permission:host:#{others}"
+    assert parent_answer(c, another, "deny") == {:refused, {:settled, another}}
+    refute_received {:orders, _, _}
+    assert %{state: "open"} = Prompts.Hosts.get(c.hosts, n)
+
+    assert parent_answer(c, id, "deny") == {:ok, :stored}
+    assert_received {:orders, "mac", [%{agent: "app-unit", kind: "decide", body: body}]}
+    assert body == %{"request" => "r1", "deny" => "Your parent denied this.", "by" => "main"}
+    assert parent_answer(c, id, "deny") == {:refused, {:settled, id}}
   end
 
   # The parent's `answer` of `id` with `label`, as its tool call takes it.

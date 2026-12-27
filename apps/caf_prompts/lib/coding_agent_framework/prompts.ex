@@ -12,6 +12,9 @@ defmodule CodingAgentFramework.Prompts do
   | `permission` | `Intake`'s hold of a `PermissionRequest` (a subagent's included; `subagent` names it) | the hold is `held` |
   | `permission` | a headless delegate's `can_use_tool` request, held in its `Stream` fold (F-189's new-2) | the request is `held` |
   | `denied` | `Intake`'s hold of a `PermissionDenied`, the auto mode classifier's denial (F-490d) | the hold is `held` |
+  | `permission` | the request of an agent on another host, as its node told it (F-891, `Prompts.Hosts`) | the node told no end of it, and its agent was not given up |
+  | `permission` | the same row, once its answer was `stale` (the request was over) or `unknown` | never: a person hides it |
+  | `denied` | a call on another host that a person allowed once, and of which nobody knows whether it ran (F-891, `Prompts.Hosts`), shown `unknown` | never: a person hides it |
   | `stop_cap` | `Intake`'s hold of a `Stop` at Claude Code's cap of blocks in a row | the hold is `held` |
   | `dialog` | `Sessions`' agent row on a startup dialog (`trust`, `imports`, a start's menu `start_menu`, F-203; a new account's onboarding screens `theme` and `security_notes`, F-499, which the operator's rule presses) | the row shows it, no press marked |
   | `dialog` | `Sessions`' running row whose screen shows a numbered menu no rule names (F-198, `Sessions.Menu`) | the row's last read of its pane found it, and no press of it was sent |
@@ -30,8 +33,10 @@ defmodule CodingAgentFramework.Prompts do
   A later kind is one more clause of `list/2` and of `answer/5`, and the same data.
 
   Each prompt is `%{id, kind, status, agent, parent, project, subagent, text, options,
-  tool_name, tool_input, tool_input_cut, rule, once, symptom, opened_at, deadline, hidden}`: `id` names its owner's key, so one state is one prompt
+  tool_name, tool_input, tool_input_cut, host, rule, once, symptom, opened_at, deadline, hidden}`: `id` names its owner's key, so one state is one prompt
   (`"permission:<intake id>"`, `"permission:stream:<session>:<request id>"`, `"denied:<intake id>"`,
+  `"permission:host:<row>"` and `"denied:host:<row>"` (another host's, whose name is then its
+  `host`; nil for one of here),
   `"stop_cap:<intake id>"`, `"dialog:<agent>:<start>:<dialog>"`,
   `"dialog:<agent>:<at>:start_menu"` and `"dialog:<agent>:<at>:menu"` (`at` the wall-clock ms
   of the read that found the menu, a start's or a running screen's, so each menu of one start
@@ -46,7 +51,7 @@ defmodule CodingAgentFramework.Prompts do
   `status` is `open`, `answering` (an answer is on its way to the owner; for a remedy answered
   `act`, its act not yet ended),
   or for a dialog `cut` or `unknown` (a restart cut its press: a person clears it,
-  `Sessions.clear_dialog/4`); `agent` is the agent whose session asks (nil for a session no
+  `Sessions.clear_dialog/4`), and for another host's `stale` or `unknown`; `agent` is the agent whose session asks (nil for a session no
   agent row names; a remedy's is its symptom's target when an agent row has that name; a
   login's is nil, since an account waits, not an agent),
   `parent` and `project` its row's; `options` the labels a choice is one of,
@@ -215,6 +220,7 @@ defmodule CodingAgentFramework.Prompts do
 
   alias CodingAgentFramework.Store.{Queued, Skip}
   alias CodingAgentFramework.{Acts, Delegates, Intake, Logins, Mailbox, Mains, Refusals}
+  alias CodingAgentFramework.Prompts.Hosts
   alias CodingAgentFramework.Refusals.Rule
   alias CodingAgentFramework.{Sessions, Stream}
   alias CodingAgentFramework.{Store, Watch}
@@ -246,7 +252,8 @@ defmodule CodingAgentFramework.Prompts do
   # The most bytes of a tool call's input, as JSON, a permission prompt's `tool_input` carries
   # (F-345), so a prompt and its `opened` fact stay small.
   @tool_input_bound 16_384
-  @no_tool %{tool_name: nil, tool_input: nil, tool_input_cut: nil}
+  # What most prompts have none of: the call that asks, and another host that it is on.
+  @no_tool %{tool_name: nil, tool_input: nil, tool_input_cut: nil, host: nil}
 
   @kinds ~w(permission denied stop_cap dialog ask remedy login limit usage_credits unreadable
             restarts)
@@ -267,6 +274,7 @@ defmodule CodingAgentFramework.Prompts do
           tool_name: String.t() | nil,
           tool_input: String.t() | nil,
           tool_input_cut: boolean | nil,
+          host: String.t() | nil,
           rule: Rule.verdict() | nil,
           once:
             :ok
@@ -301,6 +309,7 @@ defmodule CodingAgentFramework.Prompts do
           tool_name: String.t() | nil,
           tool_input: String.t() | nil,
           tool_input_cut: boolean | nil,
+          host: String.t() | nil,
           symptom: symptom | nil,
           opened_at: integer | nil,
           choice: term,
@@ -325,7 +334,9 @@ defmodule CodingAgentFramework.Prompts do
   with `read_back:` (the ms an allow of a `denied` prompt waits for its read-back, `Refusals`'
   default when absent, F-500) and `refusals_db:` (its file: with it, a held denial that can
   only be denied is never listed, since `Refusals` settles it, F-665), `acts_db:` (`acts:`'s
-  file, where a remedy answered `act` is read), `restart:` (a function of a host, its end's `at` and
+  file, where a remedy answered `act` is read), `hosts_db:` (the file with what other hosts' agents ask,
+  `Prompts.Hosts`) with `host_order:` (a function of a host and of what `Link.write/2` takes, which stores an
+  answer's order for that host), `restart:` (a function of a host, its end's `at` and
   who answers, which starts that host again; without it no `restarts` prompt is listed, F-958),
   `notify:` (a function of one cue), `clock:` (wall-clock ms, the instance's, as `Limits`' is, for
   a deadline), `press:` (the press bound a dialog's press waits, as `Sessions`' `Inlet` answers
@@ -350,7 +361,8 @@ defmodule CodingAgentFramework.Prompts do
   @spec reads() :: %{topics: [String.t()], cue: (pid, map -> :ok)}
   def reads,
     do: %{
-      topics: ~w(intake sessions mailbox watch logins stream delegates mains acts),
+      topics: ~w(intake sessions mailbox watch logins stream delegates mains acts host_prompts
+                 host_agents),
       cue: &cue/2
     }
 
@@ -767,7 +779,8 @@ defmodule CodingAgentFramework.Prompts do
          {:ok, ddb} <- maybe(opts[:delegates_db], &Delegates.Table.open_read/1),
          {:ok, mdb} <- maybe(opts[:mains_db], &Mains.Starts.open/1),
          {:ok, adb} <- maybe(opts[:acts_db], &Acts.Table.open/1),
-         {:ok, rdb} <- maybe(opts[:refusals_db], &Refusals.Table.open/1) do
+         {:ok, rdb} <- maybe(opts[:refusals_db], &Refusals.Table.open/1),
+         {:ok, hdb} <- maybe(opts[:hosts_db], &Hosts.open/1) do
       owners = Map.new(~w(intake sessions mailbox watch acts)a, &{&1, Keyword.fetch!(opts, &1)})
       owners = Map.merge(owners, %{delegates: opts[:delegates], mains: opts[:mains]})
       owners = Map.merge(owners, %{refusals: opts[:refusals], read_back: opts[:read_back]})
@@ -785,6 +798,7 @@ defmodule CodingAgentFramework.Prompts do
         mdb: mdb,
         adb: adb,
         rdb: rdb,
+        hdb: hdb,
         # A dialog's press waits the press bound the tree gives (`press:`, F-828), the one
         # `Sessions`' `Inlet` answers; an answer's caller reads the clock to set its deadline.
         owners:
@@ -792,6 +806,7 @@ defmodule CodingAgentFramework.Prompts do
             logins: opts[:logins],
             stream: opts[:stream],
             restart: opts[:restart],
+            host_order: opts[:host_order],
             press: opts[:press],
             clock: clock,
             take: Keyword.get(opts, :take, @take),
@@ -1089,6 +1104,7 @@ defmodule CodingAgentFramework.Prompts do
       tool_name: d["tool_name"],
       tool_input: d["tool_input"],
       tool_input_cut: d["tool_input_cut"],
+      host: d["host"],
       # A fact written before F-590 has none: it reads `nil`.
       symptom: fact_symptom(d["symptom"]),
       opened_at: d["opened_at"],
@@ -1437,11 +1453,12 @@ defmodule CodingAgentFramework.Prompts do
   defp owned(s, p), do: ended_or(s, p, :passed)
 
   # Its agent ended (or its process is gone), else its deadline passed, else `why`.
-  defp ended_or(s, %{agent: agent} = p, why) when is_binary(agent) do
+  defp ended_or(s, %{agent: agent, host: nil} = p, why) when is_binary(agent) do
     row = Agents.get(s.agents, agent)
     if gone?(row), do: {:framework, :ended}, else: due_or(s, p, why)
   end
 
+  # An agent on another host has no row among these.
   defp ended_or(s, p, why), do: due_or(s, p, why)
 
   defp gone?(row), do: row == nil or Agents.ended?(row) or row.status == "stopped"
@@ -1587,6 +1604,7 @@ defmodule CodingAgentFramework.Prompts do
         remedies(rows, asked) ++
         acting(s, rows, acted) ++
         logins(s) ++
+        on_hosts(s) ++
         restarts(s) ++
         limits(rows) ++ starts(s)
 
@@ -2078,6 +2096,68 @@ defmodule CodingAgentFramework.Prompts do
     end
   end
 
+  # What agents on other hosts ask or tell a person (F-891).
+  defp on_hosts(%{hdb: nil}), do: []
+
+  defp on_hosts(s) do
+    for row <- Hosts.shown(s.hdb) do
+      {input, cut} =
+        if row.input, do: cut_input(row.input, s.tool_input_bound), else: {nil, false}
+
+      fields = %{
+        id: "#{row.kind}:host:#{row.id}",
+        kind: row.kind,
+        status: row.state,
+        # A fact of a session that no agent's row names has none.
+        agent: if(row.agent != "", do: row.agent),
+        subagent: row.subagent,
+        host: row.host,
+        text: host_text(row),
+        options: host_options(row),
+        tool_name: row.tool,
+        tool_input: input,
+        tool_input_cut: row.cut or cut,
+        opened_at: row.opened_at,
+        deadline: nil
+      }
+
+      Map.merge(of(nil), fields)
+    end
+  end
+
+  # Nobody allows an input that can't be read.
+  defp host_options(%{state: state}) when state in ["stale", "unknown"], do: []
+  defp host_options(%{input: nil}), do: ["deny"]
+  defp host_options(_row), do: ["allow", "deny"]
+
+  defp host_text(%{kind: "denied"} = row) do
+    "it is not known whether the #{row.tool || "tool"} call that you allowed once on host " <>
+      "#{row.host} ran. The allow is used up"
+  end
+
+  defp host_text(%{request: "passed:" <> _} = row) do
+    "a request on host #{row.host} could not be read, and its agent waits for the answer. " <>
+      "Look at the agent there, or end it"
+  end
+
+  defp host_text(row) do
+    # A cut input is not JSON any more, so its text is shown as it is.
+    input =
+      case JSON.decode(row.input || "null") do
+        {:ok, input} -> input
+        _ -> %{"command" => row.input}
+      end
+
+    data = %{"tool_name" => row.tool || "a tool that could not be read", "tool_input" => input}
+    asks = "on host #{row.host}: " <> hold_text("permission", data).text
+
+    case row.state do
+      "stale" -> asks <> ". The request was over. Your answer changed nothing"
+      "unknown" -> asks <> ". It is not known whether the agent read your answer"
+      _ -> asks
+    end
+  end
+
   defp login_text(%{host: host} = row) do
     why = if row.state == "lost", do: "lost in a session: #{row.problem}", else: row.state
 
@@ -2236,6 +2316,9 @@ defmodule CodingAgentFramework.Prompts do
       ["permission", "stream", session | request] when s.sdb != nil ->
         settled_if(stream_request?(s, session, Enum.join(request, ":")))
 
+      [kind, "host", n] when kind in ["permission", "denied"] and s.hdb != nil ->
+        settled_if(Hosts.get(s.hdb, int(n)) != nil)
+
       [kind, n] when kind in ["permission", "denied", "stop_cap"] ->
         settled_if(Intake.Table.rows_by_id(s.idb, [int(n)]) != [])
 
@@ -2298,6 +2381,9 @@ defmodule CodingAgentFramework.Prompts do
   end
 
   # The choice as its owner takes it, checked against what the prompt offers.
+  defp choose(%{kind: "permission", options: ["deny"]}, "allow", _who),
+    do: {:refused, :input_not_known}
+
   defp choose(%{kind: kind}, "allow", _who) when kind in ["permission", "denied"],
     do: {:ok, :allow}
 
@@ -2389,6 +2475,16 @@ defmodule CodingAgentFramework.Prompts do
     case Stream.answer(owners.stream, session, request, label) do
       {:refused, why} when why in [:no_request, :gone, :not_followed] -> {:refused, :settled}
       {:refused, {:request, _state}} -> {:refused, :settled}
+      other -> other
+    end
+  end
+
+  # Another host's (F-891): the order and the row's `answering` are one commit, which a second answer
+  # finds. Its outcome is the row's, once the node told it.
+  defp hand(owners, %{id: "permission:host:" <> n, host: host}, decision, who) do
+    case owners.host_order.(host, &Hosts.decide(&1, int(n), decision, who)) do
+      {:ok, []} -> {:refused, :settled}
+      {:ok, [_n]} -> {:ok, :stored}
       other -> other
     end
   end
