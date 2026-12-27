@@ -1480,7 +1480,7 @@ defmodule CodingAgentFramework.NodeTest do
     own = Path.join(ctx.dir, "agent")
     on_exit(fn -> HeadlessStandIn.kill_all(own) end)
     more = [claude: HeadlessStandIn.write!(own), heavy: [%{match: "^echo", class: :heavy}]]
-    c = node_config(ctx.dir, "mac", nil, more)
+    c = node_config(ctx.dir, "mac", nil, [projects: @app] ++ more)
     ws = instance_config(ctx.dir, Path.join(ctx.dir, "ws"))
     start(ws)
     me = self()
