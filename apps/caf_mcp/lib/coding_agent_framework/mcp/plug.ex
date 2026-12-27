@@ -22,6 +22,13 @@ defmodule CodingAgentFramework.MCP.Plug do
   sends `instructions`, the agents' rules (`MCP.instructions/0`): the rule on a delivered
   answer (F-468), then the rule on a push (F-483).
 
+  With `take:`, which a node gives it (`CodingAgentFramework.MCP.OnNode.take/6`), it also serves a command
+  (`CodingAgentFramework.MCP.Command`), under the same token. `POST /call` answers a new id.
+  `POST /call/<tool>?id=<id>&wait=<ms>` has the tool's arguments as its body, and `POST /call?id=<id>&wait=<ms>`
+  takes a call up. Its answer is the outcome's JSON: 200 for `ok`, 409 for `refused` and 410 for `unknown`. Any
+  other is a text: 202 for a call with no outcome yet, 503 when nothing was made, 504 when nobody can say, and
+  400 for a request out of shape.
+
       iex> plug = CodingAgentFramework.MCP.Plug
       iex> conn = Plug.Test.conn(:post, "/mcp", "{}") |> plug.call(plug.init(mcp: self()))
       iex> conn.status
@@ -36,6 +43,9 @@ defmodule CodingAgentFramework.MCP.Plug do
 
   @header "x-caf-token"
   @max_body 8_000_000
+  @longest_wait 60_000
+  @over %{"ok" => 200, "refused" => 409, "unknown" => 410}
+  @not_over %{open: 202, unmade: 503, unsure: 504, bad: 400}
   @protocol "2025-06-18"
   # The raw fields of an answer that go as their own text item (`content/2`).
   @raw %{
@@ -49,21 +59,20 @@ defmodule CodingAgentFramework.MCP.Plug do
   def init(opts) do
     mcp = Keyword.fetch!(opts, :mcp)
     here = &MCP.answer(mcp, &1, &2, &3, &4, &5)
-    %{mcp: mcp, call: Keyword.get(opts, :call, here)}
+    %{mcp: mcp, call: Keyword.get(opts, :call, here), take: opts[:take]}
   end
 
   @impl true
   def call(conn, %{mcp: mcp} = opts) do
     given = get_req_header(conn, @header)
 
-    with {:path, ["mcp"]} <- {:path, conn.path_info},
+    with {:path, {:ok, path}} <- {:path, served(conn.path_info, opts)},
          {:from, {127, 0, 0, 1}} <- {:from, conn.remote_ip},
          {:token, [token]} <- {:token, given},
          {:ok, agent} <- MCP.who(mcp, token),
          {:method, "POST"} <- {:method, conn.method},
-         {:ok, body, conn} <- read_body(conn, length: @max_body),
-         {:ok, %{"jsonrpc" => "2.0", "method" => method} = msg} <- JSON.decode(body) do
-      answer(conn, opts, agent, method, msg)
+         {:ok, body, conn} <- read_body(conn, length: @max_body) do
+      asked(path, conn, opts, agent, body)
     else
       {:path, _} -> send_resp(conn, 404, "")
       {:method, _} -> send_resp(conn, 405, "")
@@ -75,6 +84,65 @@ defmodule CodingAgentFramework.MCP.Plug do
       _ -> send_resp(conn, 400, "")
     end
   end
+
+  defp served(["mcp"], _opts), do: {:ok, :mcp}
+  defp served(["call"], %{take: take}) when take != nil, do: {:ok, {:call, nil}}
+  defp served(["call", tool], %{take: take}) when take != nil, do: {:ok, {:call, tool}}
+  defp served(_path, _opts), do: :error
+
+  defp asked(:mcp, conn, opts, agent, body) do
+    case JSON.decode(body) do
+      {:ok, %{"jsonrpc" => "2.0", "method" => method} = msg} ->
+        answer(conn, opts, agent, method, msg)
+
+      _ ->
+        send_resp(conn, 400, "")
+    end
+  end
+
+  defp asked({:call, tool}, conn, opts, agent, body) do
+    conn = fetch_query_params(conn)
+
+    case conn.query_params do
+      %{"id" => id, "wait" => wait} ->
+        with {:ok, wait} <- wait(wait),
+             {:ok, call} <- call_of(tool, body),
+             do: told(conn, opts.take.(agent, id, call, wait, fn -> client(conn) end)),
+             else: (bad -> told(conn, bad))
+
+      none when none == %{} and tool == nil ->
+        send_resp(conn, 200, MCP.NodeCaller.new_id())
+
+      _ ->
+        told(conn, {:bad, "A call has `id` and `wait`."})
+    end
+  end
+
+  defp wait(text) do
+    case Integer.parse(text) do
+      {ms, ""} when ms in 1..@longest_wait -> {:ok, ms}
+      _ -> {:bad, "`wait` is 1 to #{@longest_wait} ms."}
+    end
+  end
+
+  defp call_of(nil, _body), do: {:ok, nil}
+
+  defp call_of(tool, body) do
+    case JSON.decode(body) do
+      # An alias is made as its tool, as at `/mcp`.
+      {:ok, %{} = args} -> {:ok, {MCP.Renamed.tool(tool), args}}
+      _ -> {:bad, "The arguments are no JSON object."}
+    end
+  end
+
+  defp told(conn, {:over, kind, json}),
+    do:
+      conn
+      |> put_resp_content_type("application/json")
+      |> send_resp(@over[kind], JSON.encode!(json))
+
+  defp told(conn, {how, text}),
+    do: conn |> put_resp_content_type("text/plain") |> send_resp(@not_over[how], text)
 
   # A notification has no id and gets no answer.
   defp answer(conn, _opts, _agent, _method, msg) when not is_map_key(msg, "id"),

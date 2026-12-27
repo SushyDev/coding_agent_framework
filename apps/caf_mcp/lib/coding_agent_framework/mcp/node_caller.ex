@@ -451,7 +451,9 @@ defmodule CodingAgentFramework.MCP.NodeCaller do
 
   defp now, do: System.system_time(:millisecond)
 
-  defp uuid do
+  @doc "A new id for a call."
+  @spec new_id :: String.t()
+  def new_id do
     <<a::48, _::4, b::12, _::2, c::62>> = :crypto.strong_rand_bytes(16)
     <<u::128>> = <<a::48, 4::4, b::12, 2::2, c::62>>
     hex = u |> Integer.to_string(16) |> String.downcase() |> String.pad_leading(32, "0")
@@ -469,7 +471,7 @@ defmodule CodingAgentFramework.MCP.NodeCaller do
   end
 
   defp store(call, {pid, _}, s) do
-    id = uuid()
+    id = new_id()
     state = if s.late, do: "later", else: "open"
 
     case write(s, &NodeCalls.call(&1, id, call, state)) do

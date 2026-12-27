@@ -102,7 +102,7 @@ defmodule CodingAgentFramework.Sessions.Node do
   - `write:`, a function of a function of the store that answers facts, which runs it in one
     transaction and answers `{:ok, numbers}` or why not;
   - `sessions:`, `stream:`, and `press:`, the bound that `Sessions.stop/3` takes;
-  - `launch:`, a function of a start (`Orders.read/1`) that answers `{:ok, account, launch}`, what
+  - `launch:`, a function of an agent's name and its start (`Orders.read/1`) that answers `{:ok, account, launch}`, what
     this host adds to it (`claude:`, `env:` with the start's variables), or `{:refused, reason}`.
     It is called within `write:` too, so it waits for nothing;
   - `mcp:`, a function of an agent's name and its start's key (`Orders.key/2`) that answers `{:ok, path}`, the
@@ -819,7 +819,7 @@ defmodule CodingAgentFramework.Sessions.Node do
 
           # The orders read before may be older than this transaction, so it looks again.
           with :ok <- wanted(db, s, order, job),
-               {:ok, deadline} <- deadline(s, job, view.now) do
+               {:ok, deadline} <- deadline(s, order.agent, job, view.now) do
             act = %{state: :begun, boot: s.boot, deadline: deadline, run: run_of(job, view.row)}
             %{p | mark: %{n => act}, job: {n, job, act}}
           else
@@ -852,12 +852,12 @@ defmodule CodingAgentFramework.Sessions.Node do
 
   # A start may be called again for `timeout:` ms after its mark, and the last call answers by the
   # deadline. So an end behind it waits no longer than this.
-  defp deadline(s, {:start, start}, now) do
-    with {:ok, _account, _launch} <- s.launch.(start),
+  defp deadline(s, agent, {:start, start}, now) do
+    with {:ok, _account, _launch} <- s.launch.(agent, start),
          do: {:ok, now + setup_time(s, start) + s.timeout + Sessions.start_wait(s.timeout, nil)}
   end
 
-  defp deadline(_s, _job, _now), do: {:ok, nil}
+  defp deadline(_s, _agent, _job, _now), do: {:ok, nil}
 
   defp setup_time(s, start) do
     if project = project(s, start), do: project.setup_timeout + @around_setup, else: 0
@@ -976,7 +976,7 @@ defmodule CodingAgentFramework.Sessions.Node do
 
     # What a cut setup left comes first: nothing is refused while it lives.
     with :ok <- swept(s, agent, act.setup),
-         {:ok, account, launch} <- s.launch.(start),
+         {:ok, account, launch} <- s.launch.(agent, start),
          {said, cwd} when said in [:ok, :setting] <- s.tree.(agent, start),
          :ok <- set_up(s, agent, start, {said, cwd}, by - s.timeout),
          {:ok, mcp} <- s.mcp.(agent, start.order) do
@@ -1104,6 +1104,7 @@ defmodule CodingAgentFramework.Sessions.Node do
       kind: :delegate,
       parent: start.parent,
       project: start.project,
+      branch: start.branch,
       model: start.model,
       permission_mode: start.permission_mode,
       size: start.viewer,

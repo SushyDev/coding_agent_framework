@@ -408,6 +408,9 @@ defmodule CodingAgentFramework.Sessions do
   the answer may call again with the same key, and at most one process is made. Any other value
   is refused `{:bad, :order}`. A start that names none leaves the row with none.
 
+  `branch:` beside `cwd:` names the branch of a worktree that another part made there. The row keeps
+  it, and nothing here makes, keeps or removes that tree. With `worktree:` it is not read.
+
   `size:` is the viewer's `{columns, rows}` for this start alone, in place of this `Sessions`' own
   (F-891: the order of a start on a node carries it). Any other value is refused `{:bad, :size}`.
 
@@ -4464,7 +4467,11 @@ defmodule CodingAgentFramework.Sessions do
   defp place(state, name, launch) do
     case Keyword.fetch(launch, :worktree) do
       :error ->
-        with {:ok, cwd} <- cwd(launch), do: {:ok, %{cwd: cwd, tree: nil}}
+        branch = launch[:branch]
+
+        with {:ok, cwd} <- cwd(launch),
+             :ok <- if(branch, do: Worktree.branch(branch), else: :ok),
+             do: {:ok, %{cwd: cwd, tree: nil, branch: branch}}
 
       {:ok, %{project: project, branch: branch}} ->
         with {:ok, project} <- Worktree.project(project),
@@ -4477,7 +4484,8 @@ defmodule CodingAgentFramework.Sessions do
              path = Worktree.path(root, project, name),
              true <- state.sweeps.at[:path] != path or {:refused, {:worktree, :removing}},
              [] <- Table.holding(state.db, state.host.name, path, name) do
-          {:ok, %{cwd: path, tree: %{project: project, branch: branch, root: root}}}
+          tree = %{project: project, branch: branch, root: root}
+          {:ok, %{cwd: path, tree: tree, branch: branch}}
         else
           [_ | _] = rows -> {:refused, {:held, Enum.map(rows, & &1.name)}}
           failed -> failed
@@ -4921,7 +4929,7 @@ defmodule CodingAgentFramework.Sessions do
       title: launch[:title],
       start_order: launch[:order],
       repo: place.tree && place.tree.project.repo,
-      branch: place.tree && place.tree.branch
+      branch: place.branch
     }
   end
 
@@ -5052,8 +5060,9 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   # What a row's `worktree` says once its agent ended with its tree (F-640): kept, until its
-  # main releases it. An end written again says it once.
-  defp kept(%{branch: branch, worktree: worktree}) when is_binary(branch) do
+  # main releases it. An end written again says it once. A row with no `repo` has a tree that
+  # is not this `Sessions`' to keep.
+  defp kept(%{repo: repo, worktree: worktree}) when is_binary(repo) do
     cond do
       worktree in [nil, ""] -> "kept"
       worktree == "kept" or String.ends_with?(worktree, "; kept") -> worktree

@@ -41,6 +41,8 @@ defmodule CodingAgentFramework.SessionsNodeTest do
 
     # The row says what the order decided, and which order made it.
     assert %{start_order: key, parent: "main", model: "opus", status: "running"} = row(ctx)
+    # The commit of its tool calls is this branch's, whatever its worktree has checked out.
+    assert %{branch: "unit/a", repo: nil} = row(ctx)
     assert key == Orders.key(ctx.store, %{n: 1, fence: 1})
     assert Enum.join(HeadlessStandIn.argv(ctx.dir, row(ctx).session_id), " ") =~ "plan"
 
@@ -51,6 +53,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     assert %{outcome: {4, "done"}} = fact(facts, 4)
     assert for(%{outcome: {3, word}} <- facts, do: word) == []
     assert %{kind: "gone", body: %{"exited" => []}} = List.last(facts)
+    assert %{status: "stopped", worktree: nil} = row(ctx)
     assert HeadlessStandIn.taken(ctx.dir) == ["message #{first}", "message #{second}", "end"]
 
     # A look with nothing new, and one of a node that starts again, tell nothing.
@@ -259,8 +262,8 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     File.chmod!(dies, 0o755)
 
     launch = fn
-      %{account: "none"} -> {:refused, :no_account}
-      start -> launches(ctx, dies).(start)
+      _agent, %{account: "none"} -> {:refused, :no_account}
+      agent, start -> launches(ctx, dies).(agent, start)
     end
 
     node = start_node(ctx, launch: launch)
@@ -695,8 +698,8 @@ defmodule CodingAgentFramework.SessionsNodeTest do
   test "an agent's start that hangs holds up no other agent", ctx do
     {claude, gate} = gated(ctx, ctx.claude)
 
-    launch = fn start ->
-      launches(ctx, if(start.model == "slow", do: claude, else: ctx.claude)).(start)
+    launch = fn agent, start ->
+      launches(ctx, if(start.model == "slow", do: claude, else: ctx.claude)).(agent, start)
     end
 
     node = start_node(ctx, launch: launch)
@@ -1245,7 +1248,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
 
   defp launches(ctx, claude) do
     own = Keyword.take(headless(ctx, :on_message), [:env, :tool_timeout])
-    fn _start -> {:ok, ctx.account, [claude: claude] ++ own} end
+    fn _agent, _start -> {:ok, ctx.account, [claude: claude] ++ own} end
   end
 
   defp start(uuid) do
