@@ -1127,6 +1127,12 @@ defmodule CodingAgentFramework.Mailbox do
   meanwhile has no waiter, so it is typed, in a step of the `Inlet` of its own. Option
   `timeout:` (ms, `hold:` and 20 000 by default).
 
+  A turn may end after this process read it and before the `Inlet` does (F-986). The waiter
+  that then holds it is passed too, once and within `hold:`: past that, or when one more turn
+  began and ended, the answer is the `Inlet`'s `{:refused, {:turn, :waiter}}`. An agent whose
+  release is not known yet (`Sessions`' "The release") is refused `:no_release` with its
+  waiter kept, as no message could be typed to it.
+
       Mailbox.reload_plugins(mailbox, "app-main")
       #=> {:ok, :reloaded}
   """
@@ -1184,7 +1190,9 @@ defmodule CodingAgentFramework.Mailbox do
   2. **The wait.** In `Mailbox`'s own step, as the reload's pass is: with a row open to the
      agent it waits for that row to go first by the waiter; with a turn under way, for its end;
      with the turn ended and a waiter holding, the waiter is passed (it exits 0 and wakes
-     nothing). Past `wait:` ms (60 000) with nothing typed: `{:refused, :busy}`.
+     nothing). With the release not known yet it waits for that, and passes no waiter (F-986).
+     Past `wait:` ms (60 000) with nothing typed: `{:refused, :busy}`, or `{:refused,
+     :no_release}` when the release was all it waited for.
   3. **The keys**, in one step of the `Inlet` (`Inlet.command/4`), into an idle turn with an
      empty box. The reading's digest from just before is kept. A refusal of the turn or the
      screen is the wait's again; any other refusal or unknown is the answer.
@@ -1939,6 +1947,10 @@ defmodule CodingAgentFramework.Mailbox do
       s.typed == nil ->
         {:reply, {:refused, :no_inlet}, s}
 
+      # Before the pass: the session would be left with no waiter, and nothing can be typed.
+      row.release == nil ->
+        {:reply, {:refused, :no_release}, s}
+
       true ->
         case pass(s, name, row) do
           {_, _} = answer ->
@@ -1949,17 +1961,22 @@ defmodule CodingAgentFramework.Mailbox do
             turn = fn -> turn_now(reads, name, row.pid) end
             opts = [release: row.release, turn: turn, timeout: timeout]
             inlet = s.typed.inlet
-            # Only a pass is waited on: any other refusal is the answer, as before F-241.
-            deadline = if passed == :passed, do: now() + hold
+            mailbox = self()
+            type = fn -> write.(inlet, name, opts) end
+            back = fn -> GenServer.call(mailbox, {:reload_pass, name, row}, @step) end
+            deadline = now() + hold
 
             Task.start(fn ->
-              GenServer.reply(from, guarded(fn -> reload(write, inlet, name, opts, deadline) end))
+              GenServer.reply(from, guarded(fn -> reload(passed, type, back, deadline) end))
             end)
 
             {:noreply, s}
         end
     end
   end
+
+  # The pass a reload comes back for (`Reload.tla`'s `SecondPass`).
+  defp handle_request({:reload_pass, name, row}, _from, s), do: {:reply, pass(s, name, row), s}
 
   # The switch's checks of the row read here; its wait, keys and read-back in a task that
   # answers the caller itself, each pass back in this process's step (`switch_pass`).
@@ -4584,20 +4601,31 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
-  # The reload's write. With no pass, the Inlet's answer. After one, until `deadline`, a refusal
-  # of the turn or of the screen is read again (`ReloadKeys`): the passed waiter's hold is
-  # ending. Past it, unknown with nothing typed (`ReloadBound`).
-  defp reload(write, inlet, name, opts, nil), do: write.(inlet, name, opts)
+  # The reload's write, `type`. With no pass, the Inlet's answer; but a waiter it read, whose
+  # turn ended since this process read it, is looked at for a pass by `back`, once
+  # (`InletRefuses`, `SecondPass`): a loop would follow the session's turns.
+  defp reload(:as_is, type, back, deadline) do
+    with {:refused, {:turn, :waiter}} = refused <- type.() do
+      case if(now() < deadline, do: back.(), else: refused) do
+        :passed -> reload(:passed, type, back, deadline)
+        :as_is -> type.()
+        answer -> answer
+      end
+    end
+  end
 
-  defp reload(write, inlet, name, opts, deadline) do
-    case write.(inlet, name, opts) do
+  # After a pass, until `deadline`, a refusal of the turn or of the screen is read again
+  # (`ReloadKeys`): the passed waiter's hold is ending. Past it, unknown with nothing typed
+  # (`ReloadBound`).
+  defp reload(:passed, type, back, deadline) do
+    case type.() do
       {:refused, {kind, _}} = refused when kind in [:turn, :screen] ->
         if now() >= deadline do
           {:unknown, {:held, elem(refused, 1)}}
         else
           receive do
           after
-            @look -> reload(write, inlet, name, opts, deadline)
+            @look -> reload(:passed, type, back, deadline)
           end
         end
 
@@ -4629,11 +4657,11 @@ defmodule CodingAgentFramework.Mailbox do
 
   # Waits for an idle turn with no row open and no waiter, in `Mailbox`'s step (`SwitchPass`),
   # then types in the Inlet's (`SwitchKeys`, `SwitchEnter`). Past `deadline` with nothing typed
-  # it is busy (`SwitchBusy`).
+  # it is refused with what it waited for (`SwitchBusy`).
   defp switch_wait(mailbox, reads, row, change, bounds, deadline) do
-    again = fn ->
+    again = fn why ->
       if now() >= deadline do
-        {:refused, :busy}
+        {:refused, why}
       else
         receive do
         after
@@ -4643,17 +4671,17 @@ defmodule CodingAgentFramework.Mailbox do
     end
 
     case pass_call(mailbox, row) do
-      :wait ->
-        again.()
+      {:wait, why} ->
+        again.(why)
 
-      :typable ->
+      {:typable, release} ->
         with {:ok, line} when line != nil <- line_now(reads, row) do
-          case switch_keys(reads, row, change) do
+          case switch_keys(reads, %{row | release: release}, change) do
             {:ok, how} when how in [:sent, :pressed] ->
               read_back(reads, row, change, line.line_digest, now() + bounds.read_back)
 
             {:refused, {kind, _}} when kind in [:turn, :screen] ->
-              again.()
+              again.(:busy)
 
             other ->
               other
@@ -4673,7 +4701,7 @@ defmodule CodingAgentFramework.Mailbox do
   defp pass_call(mailbox, row) do
     GenServer.call(mailbox, {:switch_pass, row.name, row.pid}, @step)
   catch
-    :exit, _ -> :wait
+    :exit, _ -> {:wait, :busy}
   end
 
   defp switch_keys(reads, row, change) do
@@ -4690,25 +4718,29 @@ defmodule CodingAgentFramework.Mailbox do
   # waiter that holds the ended turn is passed (Reload.tla's `SwitchPass`).
   defp switch_pass(s, name, pid) do
     if Enum.any?(Table.open_rows(s.db), &(&1.to_agent == name)) do
-      :wait
+      {:wait, :busy}
     else
       case turn_now(s, name, pid) do
-        :ok -> :typable
-        {:refused, :waiter} -> waiter_pass(s, name)
+        :ok -> released_pass(s, Agents.get(s.agents, name), :ok)
+        {:refused, :waiter} -> released_pass(s, Agents.get(s.agents, name), :waiter)
         {:refused, why} when why in [:no_row, :other_process] -> {:refused, :ended}
-        {:refused, _turn} -> :wait
+        {:refused, _turn} -> {:wait, :busy}
       end
     end
   end
 
-  defp waiter_pass(s, name) do
-    row = Agents.get(s.agents, name)
+  # The release is read here, not with the switch's checks: a start whose read of it failed
+  # gets it later. Until then no waiter is passed, as nothing could be typed (`PassedHasWayIn`).
+  defp released_pass(_s, %{release: nil}, _turn), do: {:wait, :no_release}
+  defp released_pass(_s, row, :ok), do: {:typable, row.release}
+  defp released_pass(s, row, :waiter), do: waiter_pass(s, row)
 
+  defp waiter_pass(s, row) do
     case Intake.pass_waiter(s.waiter.intake, row.account, row.session_id, timeout: @step) do
-      {:ok, :passed} -> :typable
-      {:refused, :no_waiter} -> :typable
+      {:ok, :passed} -> {:typable, row.release}
+      {:refused, :no_waiter} -> {:typable, row.release}
       # A text is in flight to it: that row goes first.
-      {:refused, :in_flight} -> :wait
+      {:refused, :in_flight} -> {:wait, :busy}
       other -> other
     end
   end
