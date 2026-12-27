@@ -1130,8 +1130,9 @@ defmodule CodingAgentFramework.Mailbox do
   A turn may end after this process read it and before the `Inlet` does (F-986). The waiter
   that then holds it is passed too, once and within `hold:`: past that, or when one more turn
   began and ended, the answer is the `Inlet`'s `{:refused, {:turn, :waiter}}`. An agent whose
-  release is not known yet (`Sessions`' "The release") is refused `:no_release` with its
-  waiter kept, as no message could be typed to it.
+  release is not known yet (`Sessions`' "The release") is refused `:no_release`, and one whose
+  release has no screen reading `{:unknown_release, release}` (`Inlet.typable/1`). Both keep
+  their waiter, as no message could be typed to them.
 
       Mailbox.reload_plugins(mailbox, "app-main")
       #=> {:ok, :reloaded}
@@ -1192,7 +1193,8 @@ defmodule CodingAgentFramework.Mailbox do
      with the turn ended and a waiter holding, the waiter is passed (it exits 0 and wakes
      nothing). With the release not known yet it waits for that, and passes no waiter (F-986).
      Past `wait:` ms (60 000) with nothing typed: `{:refused, :busy}`, or `{:refused,
-     :no_release}` when the release was all it waited for.
+     :no_release}` when the release was all it waited for. A release with no screen reading
+     is refused `{:unknown_release, release}` at once, its waiter kept.
   3. **The keys**, in one step of the `Inlet` (`Inlet.command/4`), into an idle turn with an
      empty box. The reading's digest from just before is kept. A refusal of the turn or the
      screen is the wait's again; any other refusal or unknown is the answer.
@@ -1936,6 +1938,7 @@ defmodule CodingAgentFramework.Mailbox do
   # itself: the turn read again in the Inlet's step, as a typed row's is (`type_line/4`).
   defp handle_request({:operator_command, write, name, hold, timeout}, from, s) do
     row = s.agents |> Agents.get(name) |> Agents.unheld(div(now(), 1000))
+    typable = row && Inlet.typable(row.release)
 
     cond do
       row == nil ->
@@ -1948,8 +1951,8 @@ defmodule CodingAgentFramework.Mailbox do
         {:reply, {:refused, :no_inlet}, s}
 
       # Before the pass: the session would be left with no waiter, and nothing can be typed.
-      row.release == nil ->
-        {:reply, {:refused, :no_release}, s}
+      typable != :ok ->
+        {:reply, typable, s}
 
       true ->
         case pass(s, name, row) do
@@ -4721,19 +4724,25 @@ defmodule CodingAgentFramework.Mailbox do
       {:wait, :busy}
     else
       case turn_now(s, name, pid) do
-        :ok -> released_pass(s, Agents.get(s.agents, name), :ok)
-        {:refused, :waiter} -> released_pass(s, Agents.get(s.agents, name), :waiter)
+        turn when turn in [:ok, {:refused, :waiter}] -> typable_pass(s, name, turn)
         {:refused, why} when why in [:no_row, :other_process] -> {:refused, :ended}
         {:refused, _turn} -> {:wait, :busy}
       end
     end
   end
 
-  # The release is read here, not with the switch's checks: a start whose read of it failed
-  # gets it later. Until then no waiter is passed, as nothing could be typed (`PassedHasWayIn`).
-  defp released_pass(_s, %{release: nil}, _turn), do: {:wait, :no_release}
-  defp released_pass(_s, row, :ok), do: {:typable, row.release}
-  defp released_pass(s, row, :waiter), do: waiter_pass(s, row)
+  # No waiter is passed for a release that can't be typed into (`PassedHasWayIn`). It is read
+  # here, not with the switch's checks: a start whose read of it failed gets it later.
+  defp typable_pass(s, name, turn) do
+    row = Agents.get(s.agents, name)
+
+    case Inlet.typable(row.release) do
+      :ok when turn == :ok -> {:typable, row.release}
+      :ok -> waiter_pass(s, row)
+      {:refused, :no_release} -> {:wait, :no_release}
+      refused -> refused
+    end
+  end
 
   defp waiter_pass(s, row) do
     case Intake.pass_waiter(s.waiter.intake, row.account, row.session_id, timeout: @step) do

@@ -35,6 +35,8 @@
 (* no way in: a row has no waiter and is not typed. So no waiter is passed *)
 (* before the release is known (PassedHasWayIn): the reload is refused in  *)
 (* Mailbox's step, and the switch waits for the release within its bound.  *)
+(* A release that Screen has no reading for can't be typed into either:    *)
+(* it stays not `known` here, and both acts are refused with it by name.   *)
 (* A session may still rest with neither: a waiter's own deadline ends it. *)
 (*                                                                         *)
 (* Models Mailbox.reload_plugins/3 (its checks and the pass in Mailbox's   *)
