@@ -11,7 +11,7 @@ the id of its call. For that the node must take an id from the caller and keep t
   in the commit that settles its order, and only then is it told.
 - **The exception:** such a call is told to whoever asks, and to nobody else. Its fact says `kept`, and `host_calls` has a
   column for it. The instance needs that when a node loses its store: the link itself then ends the order as `unknown`,
-  and any other call would get a message.
+  and any other call would get a message. A fact that a person passed over keeps the mark too.
 - **The age:** the row goes 7 days after its outcome (`kept_for:`), at the node's next look at its orders. A row with no
   outcome never goes by age.
 

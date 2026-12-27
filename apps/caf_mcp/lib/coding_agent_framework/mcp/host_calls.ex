@@ -60,6 +60,8 @@ defmodule CodingAgentFramework.MCP.HostCalls do
   # What an outcome may take of a line of the link, which holds 1,048,576 bytes.
   @longest 1_000_000
 
+  # No row may go while a `kept` call can be asked again, at any age: its row is what answers with the
+  # first outcome and makes no second call.
   @schema """
   CREATE TABLE IF NOT EXISTS host_calls (id INTEGER PRIMARY KEY, host TEXT NOT NULL,
     agent TEXT NOT NULL, call TEXT NOT NULL, fence INTEGER NOT NULL, tool TEXT NOT NULL,
@@ -192,6 +194,8 @@ defmodule CodingAgentFramework.MCP.HostCalls do
       when is_binary(id) do
     tool = if is_binary(body["tool"]), do: body["tool"], else: "unknown"
     call = %{host: host, agent: agent, call: id, fence: fence, tool: tool, args: %{}}
+    # The fact may be one that could not be read, so nothing but `true` counts.
+    call = Map.put(call, :kept, if(body["kept"] == true, do: 1))
 
     cond do
       not (id =~ @id) -> {:ok, [], [], %{call: nil}}
