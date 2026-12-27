@@ -1353,6 +1353,35 @@ defmodule CodingAgentFramework.DelegatesTest do
       assert %{word_due: 0} = Mailbox.Table.get(ctx.mtable, m)
     end
 
+    # F-437's own end: the turn is told as the message's reply alone, and no notice of it is
+    # waited for. The bound runs from the turn's end, and the delegate ends at it.
+    test "leaves a delegate that ends by itself at its quiet bound", ctx do
+      acts = with_acts(ctx)
+      {name, m, fifo} = own_turn(ctx)
+      [%{id: id}] = Table.latest_among(ctx.dtable, "test", [name])
+      %{id: two, uuid: uuid} = hook_in(ctx, "main", name, "And the docs?")
+      File.write!(fifo, "end\n")
+      %{id: reply} = answer(ctx, uuid)
+      mailbox_cued(ctx)
+      {:ok, _} = mailbox_until(ctx, two, &(&1.word_due == 0))
+      assert %{word_due: 0} = Mailbox.Table.get(ctx.mtable, m)
+
+      # The parent has no transport here: the test delivers what is due to it.
+      due = Enum.filter(rows(ctx), &(&1.to_agent == "main" and &1.status == "queued"))
+      assert reply in Enum.map(due, & &1.id)
+      for row <- due, do: :ok = Mailbox.Table.update(ctx.mtable, row.id, status: "delivered")
+
+      since = quiet_seen(ctx, id)
+      tick(ctx, 600_000 - 1)
+      cue(ctx, current(ctx))
+      assert %{status: "running"} = session_row(ctx, name)
+      assert :sys.get_state(current(ctx)).quiet[id].since == since
+      tick(ctx, 1)
+      cue(ctx, current(ctx))
+      ended(ctx, name)
+      assert [%{act: "end", target: ^name}] = ends(acts)
+    end
+
     # Somebody else's message in that turn: they get its reply, and the parent its word, whose
     # work the turn ended. The turn is not told quietly as well.
     test "of somebody else leaves the parent its one word", ctx do
@@ -1465,6 +1494,8 @@ defmodule CodingAgentFramework.DelegatesTest do
       assert {:ok, [^m]} = Mailbox.settle_tool_context(ctx.mailbox, [m], :delivered)
       progress = "done #{u}"
       assert %{kind: "reply", text: ^progress} = answer(ctx, uuid)
+      # `Mailbox`'s own cue, as the app passes it on: the delegate's row rests until one comes.
+      mailbox_cued(ctx)
       {:ok, _} = mailbox_until(ctx, m, &(&1.word_due == 0))
       assert [%{reply_to: ^u}] = holding(ctx, "the command ended")
     end

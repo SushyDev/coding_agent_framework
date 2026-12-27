@@ -423,7 +423,8 @@ defmodule CodingAgentFramework.MailboxNowTest do
     :ok = Agents.update(agents, id, status: "running", pid: 4_242)
     {:ok, _} = Stream.follow(ctx.stream, "hs", "h1", "/none")
     init = JSON.encode!(%{type: "system", subtype: "init", session_id: "hs"}) <> "\n"
-    File.write!(Stream.log(ctx.dir, "hs"), init, [:append])
+    # The second init begins a turn: before its first message a session reads idle.
+    File.write!(Stream.log(ctx.dir, "hs"), init <> init, [:append])
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "main", "h1", "Turn.", mode: :now)
     %{uuid: uuid} = Table.get(ctx.mtable, one)
 
