@@ -263,7 +263,7 @@ defmodule CodingAgentFramework.MoverTest do
   # F-915: its resume would be refused after the stop, so nothing is begun.
   test "a move of a session on a refused model is refused, and the session runs on", ctx do
     %{pid: pid} = main(ctx)
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     opts = Keyword.put(ctx.mover_opts, :refused_models, ["opus"])
     MoverSetup.restart(%{ctx | mover_opts: opts})
 
@@ -670,7 +670,7 @@ defmodule CodingAgentFramework.MoverTest do
     end
 
     gate = start_supervised!({MailboxGate, mailbox: ctx.mailbox, answer: answer})
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     MoverSetup.restart(%{ctx | mover_opts: Keyword.put(ctx.mover_opts, :mailbox, gate)})
 
     assert {:ok, _} = move(ctx, "main")
@@ -699,7 +699,7 @@ defmodule CodingAgentFramework.MoverTest do
         else: Accounts.ready(ctx.accounts, a)
     end
 
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     MoverSetup.restart(%{ctx | mover_opts: Keyword.put(ctx.mover_opts, :usable, usable)})
 
     {:ok, account} = Accounts.ready(ctx.accounts, "work")
@@ -763,7 +763,7 @@ defmodule CodingAgentFramework.MoverTest do
     end
 
     opts = ctx.mover_opts |> Keyword.put(:usable, usable) |> Keyword.put(:resume_wait, 1_000)
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     MoverSetup.restart(%{ctx | mover_opts: opts})
 
     {:ok, account} = Accounts.ready(ctx.accounts, "work")
@@ -979,7 +979,7 @@ defmodule CodingAgentFramework.MoverTest do
 
     sessions = start_supervised!({__MODULE__.UnsureSessions, {ctx.sessions, unsure?}})
     opts = ctx.mover_opts |> Keyword.put(:sessions, sessions) |> Keyword.put(:resume_wait, 1_000)
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     MoverSetup.restart(%{ctx | mover_opts: opts})
 
     assert {:ok, %{act: act}} = move(ctx, "main")
@@ -1006,7 +1006,7 @@ defmodule CodingAgentFramework.MoverTest do
     assert state_of(mover()).launch_timeout == 30_000
     test = self()
     main(ctx)
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     MoverSetup.restart(%{ctx | mover_opts: Keyword.put(ctx.mover_opts, :launch_timeout, 1_234)})
 
     MoverSetup.set_launch(ctx, fn row, opts ->
@@ -1078,7 +1078,7 @@ defmodule CodingAgentFramework.MoverTest do
     end
 
     sessions = start_supervised!({__MODULE__.UnsureSessions, {ctx.sessions, unsure?}})
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     MoverSetup.restart(%{ctx | mover_opts: Keyword.put(ctx.mover_opts, :sessions, sessions)})
 
     assert {:ok, %{act: act}} = move(ctx, "main")
@@ -1148,7 +1148,7 @@ defmodule CodingAgentFramework.MoverTest do
     late? = &match?({{:start, "main", %{name: "spare"}, _, sid, _}, _} when is_binary(sid), &1)
     held = fn -> Agent.update(ctx.clock, &(&1 + 31_000)) end
     late = start_supervised!({__MODULE__.LateSessions, {ctx.sessions, late?, held, self()}})
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     MoverSetup.restart(%{ctx | mover_opts: Keyword.put(ctx.mover_opts, :sessions, late)})
 
     assert {:ok, %{act: act}} = move(ctx, "main")
@@ -1204,7 +1204,7 @@ defmodule CodingAgentFramework.MoverTest do
 
   # A headless delegate on `work`, idle, under a `Mover` restarted with `opts` changed.
   defp moving_with(ctx, opts) do
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     MoverSetup.restart(%{ctx | mover_opts: opts.(ctx.mover_opts)})
     {:ok, account} = Accounts.ready(ctx.accounts, "work")
     assert {:ok, %{pid: pid, session_id: sid}} = headless(ctx, "d1", account)
@@ -1435,7 +1435,7 @@ defmodule CodingAgentFramework.MoverTest do
     end
 
     opts = Keyword.put(ctx.mover_opts, :usable, usable)
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     MoverSetup.restart(%{ctx | mover_opts: opts})
 
     # Refused at the pick: the act claimed the key and ends failed.
@@ -1450,7 +1450,7 @@ defmodule CodingAgentFramework.MoverTest do
     # act stays open to the begin's deadline, then the sweep settles it as not begun (F-788).
     begin? = &match?({:begin_move, _name, _move}, &1)
     sessions = start_supervised!({__MODULE__.UnsureSessions, {ctx.sessions, begin?}})
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     MoverSetup.restart(%{ctx | mover_opts: Keyword.put(opts, :sessions, sessions)})
     Agent.update(mode, fn _ -> :ok end)
     unsure = %{id: 1, offset: 11}
@@ -1462,7 +1462,7 @@ defmodule CodingAgentFramework.MoverTest do
     assert %{account: "work", move: nil, status: "running"} = row(ctx, "main")
 
     # Moved: the key is held while the pick is held, and still while the resume's launch is.
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     MoverSetup.restart(%{ctx | mover_opts: opts})
     Agent.update(mode, fn _ -> :hold end)
     launch = hold_launch(ctx)
@@ -1525,7 +1525,7 @@ defmodule CodingAgentFramework.MoverTest do
   test "a move whose resume fails leaves the row stopped with its session, and a resume takes it",
        ctx do
     opts = Keyword.put(ctx.mover_opts, :resume_wait, 1_000)
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     MoverSetup.restart(%{ctx | mover_opts: opts})
 
     no_model = fn row ->
@@ -1609,7 +1609,7 @@ defmodule CodingAgentFramework.MoverTest do
 
     {:ok, cut} = Acts.claim(ctx.acts, "operator", "main", %{cut: 1}, :move)
     {:ok, :acted} = Acts.acted(ctx.acts, cut)
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     state_of(MoverSetup.restart(ctx))
 
     assert {:ok, %{status: "settled", outcome: "failed", reason: "not_begun"}} =
@@ -1776,7 +1776,7 @@ defmodule CodingAgentFramework.MoverTest do
          end}
       )
 
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
 
     opts =
       Keyword.merge(ctx.mover_opts,
@@ -1800,7 +1800,7 @@ defmodule CodingAgentFramework.MoverTest do
 
   # The `Mover` again, with these reads of the session's groups and commands.
   defp reads(ctx, groups, commands) do
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     more = [groups: fn _session -> groups end, commands: fn "main" -> commands end]
     MoverSetup.restart(%{ctx | mover_opts: Keyword.merge(ctx.mover_opts, more)})
   end
@@ -1812,7 +1812,7 @@ defmodule CodingAgentFramework.MoverTest do
     plans = start_supervised!(Supervisor.child_spec({Agent, fn -> plans end}, id: :stops))
     sessions = {__MODULE__.StopSessions, {ctx.sessions, plans, ctx.clock, self()}}
     sessions = start_supervised!(sessions)
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     MoverSetup.restart(%{ctx | mover_opts: Keyword.put(ctx.mover_opts, :sessions, sessions)})
   end
 
@@ -2027,7 +2027,7 @@ defmodule CodingAgentFramework.MoverTest do
       cuts: %{}
     ]
 
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     MoverSetup.restart(%{ctx | mover_opts: Keyword.merge(ctx.mover_opts, more)})
 
     {:ok, account} = Accounts.ready(ctx.accounts, "work")
@@ -2140,8 +2140,10 @@ defmodule CodingAgentFramework.MoverTest do
     Map.merge(ctx, %{act: act, main: main})
   end
 
+  # As its supervisor stops it: after `:normal` the step under way would live on, and ask its stop
+  # beside the next one's.
   defp again(ctx) do
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     MoverSetup.restart(ctx)
   end
 
@@ -2355,7 +2357,7 @@ defmodule CodingAgentFramework.MoverTest do
       end
     end
 
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     opts = Keyword.merge(ctx.mover_opts, account_check: check, check_bound: bound)
     MoverSetup.restart(%{ctx | mover_opts: opts})
   end
@@ -2462,7 +2464,7 @@ defmodule CodingAgentFramework.MoverTest do
     end
 
     gate = start_supervised!({MailboxGate, mailbox: ctx.mailbox, answer: answer})
-    GenServer.stop(mover())
+    GenServer.stop(mover(), :shutdown)
     MoverSetup.restart(%{ctx | mover_opts: Keyword.put(ctx.mover_opts, :mailbox, gate)})
     ref
   end
