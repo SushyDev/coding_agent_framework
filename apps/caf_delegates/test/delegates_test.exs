@@ -4615,11 +4615,14 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     refute alive?(pid)
 
-    assert %{status: "finished", report: "unreported", reason: "row_unreadable"} =
-             Table.get(ctx.dtable, id)
+    # Its last reply can't be read either, and its parent is told so, once.
+    {:ok, row} = cue_until(ctx, id, &(&1.report == "taken"))
+    assert %{status: "finished", taken_by: "open_work", reason: "row_unreadable"} = row
+    assert row.text =~ "the operator ended it, and its last reply was not read"
+    cue(ctx, current(ctx))
+    assert [%{to_agent: "main"}] = Enum.filter(rows(ctx), &(&1.text == row.text))
 
     # Asked again, it has nothing left to stop; and the project's cap is one.
-    cue(ctx, current(ctx))
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
     assert Delegates.fix_check(:end, state) == {:ok, :already_stopped}
     assert {:ok, _} = start(ctx, "app", "unit/two")

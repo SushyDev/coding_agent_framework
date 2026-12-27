@@ -6442,7 +6442,8 @@ reading for delegates:
   writes it. Each call for that session answers `{:unknown, {:row_unreadable, session}}`, and the other
   sessions are read as before. `Mailbox` keeps the session's messages as they are. `agents` and `look`
   show `row_unreadable`. The operator's forced stop alone ends the process, by SIGTERM, and answers
-  `{:stopped, :row_unreadable}`. Nothing removes such a row yet.
+  `{:stopped, :row_unreadable}`. A notice tells the parent that the last reply was not read (F-975).
+  Nothing removes such a row yet.
 - **Writes are lines, claimed once.** A message, an answer, an interrupt or an end is one JSON
   line. Its row is marked first (a message's in `Mailbox`, an answer's, an interrupt's or an
   end's in `Stream`), then the line goes to a spool file `out/<uuid>.json`, and the
@@ -7617,10 +7618,12 @@ not be stopped by anyone, so the operator's forced stop ends it whatever its rep
 - It skips the check for rows open to the delegate, and an unsettled agent row (`not_settled`).
 - It keeps the rest: a move under way refuses it, an already stopped delegate answers
   `already_stopped`, a headless stop still compares the log's offset, and the session is ended
-  only once its turn reads ended. A forced stop never cuts a turn (`NoCutTurn`). One exception: a
-  live headless delegate whose event log was cut, whose turn nobody can read (F-974, `StreamCut.tla`).
-- A row with no report is written `finished` with report `unreported`, as a parent's stop of an
-  unreported delegate writes it, so a cue after its end does not resume it.
+  only once its turn reads ended. A forced stop never cuts a turn (`NoCutTurn`). The exception is a
+  live headless delegate whose turn nobody can read: its event log was cut (F-974,
+  `StreamCut.tla`), or its stored row can't be read (F-978).
+- A row with no report and no reply held is written `finished` with report `unreported`, as a
+  parent's stop of an unreported delegate writes it, so a cue after its end does not resume it. A
+  reply that is held, or that can't be read, goes to the parent in a notice (F-975).
 - A report taken from the delegate is not lost: a held one stays held and is delivered as
   before, and its agent row is ended only after that (`EndsAfterDelivery`).
 
