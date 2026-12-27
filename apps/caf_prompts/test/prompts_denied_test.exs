@@ -286,7 +286,11 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
              "retry" => true
            }
 
-    # The agent's retry runs through the rule its session read back.
+    # The agent's retry runs through the rule its session read back. The stand-in applies the
+    # rule just after the post that read it back, so the retry waits for that.
+    {:ok, _} =
+      await(fn -> {:ok, HeadlessStandIn.taken(c.dir)} end, &("applied" in &1))
+
     say(claude, "u2", "bash mix test --only unit")
     until(claude, ~s("uuid":"r-u2"))
     assert "ran mix test --only unit" in HeadlessStandIn.taken(c.dir)

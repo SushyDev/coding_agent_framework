@@ -11,7 +11,7 @@ defmodule CodingAgentFramework.TestFilesTest do
     # The test's own directory, said to be a `tmpfs` with these mount options.
     defp choose(dir, options, more \\ []) do
       mounts = "disk / ext4 rw 0 0\ntmpfs #{dir} tmpfs #{options} 0 0\n"
-      TestFiles.choose([env: %{}, dir: dir, mounts: mounts, room: 0] ++ more)
+      TestFiles.choose(more ++ [env: %{}, dir: dir, mounts: mounts, room: 0])
     end
 
     @tag :linux_proc
