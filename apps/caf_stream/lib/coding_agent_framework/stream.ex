@@ -253,7 +253,8 @@ defmodule CodingAgentFramework.Stream do
   Ends the session. It cuts a running turn and drops what has not gone in, so it goes in only
   after the turn ended with no message under way or found undelivered; once it is marked, a
   message is refused as `:ending`. The caller (`Sessions`) checks first that the report is
-  delivered.
+  delivered. While the place of the offset in the log is gone, no row can say that the turn ended,
+  so it is refused `{:log_place_gone, offset}`.
   """
   def end_session(stream, session, opts \\ []), do: write(stream, session, :end_session, opts)
 
@@ -400,7 +401,8 @@ defmodule CodingAgentFramework.Stream do
          {:ok, line_term} <- with_id(term),
          {:ok, line} <- Line.encode(line_term),
          :ok <- Fold.check(d.fold, line_term),
-         :ok <- live(s, d) do
+         :ok <- live(s, d),
+         :ok <- in_place(term, log(s.home, session), d) do
       # Mark (AnswerAsked for an answer): the row first, before anything is written.
       d = put_in(d.fold, Fold.mark(d.fold, line_term, line, System.os_time(:millisecond)))
       s = save(s, session, d)
@@ -601,6 +603,18 @@ defmodule CodingAgentFramework.Stream do
       {:error, why} -> {:unknown, {:log, why}}
     end
   end
+
+  # An end cuts a turn that runs, and a row whose place is gone can't say that none does. It is
+  # refused, since nothing was written.
+  defp in_place(:end_session, log, d) do
+    case place(log, d.fold.offset) do
+      {:ok, :stands} -> :ok
+      {:ok, :gone} -> {:refused, {:log_place_gone, d.fold.offset}}
+      {:unknown, why} -> {:refused, {:unread, why}}
+    end
+  end
+
+  defp in_place(_term, _log, _d), do: :ok
 
   defp placed(d, _session, :stands), do: %{d | fold: Fold.stands(d.fold)}
 

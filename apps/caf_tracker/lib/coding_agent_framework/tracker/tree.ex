@@ -36,6 +36,9 @@ defmodule CodingAgentFramework.Tracker.Tree do
   - A headless delegate's `start_errors` (F-893) names the MCP servers and plugins its newest
     init says failed to load, from its `Stream` row (`Stream.Fold.start_errors/1`), else `[]`.
     They stay once the agent ended, so a reader still sees what it ran without.
+  - A headless delegate's `log_cuts` (F-974) says that its event log lost its end, so events of
+    it may be lost: `%{count, offset, open}` from its `Stream` row (`Stream.Fold.place_gone/1`),
+    else nil. While `open`, nothing of what it does is read. It stays, as `start_errors` does.
   - **An interactive delegate** (role `parent`) has no `Stream` row: its state is its session
     file's, as a main session's is (F-153's new-6).
   - **A session on a startup dialog** (its row `dialog`, F-140) is `dialog`, never `idle`
@@ -220,6 +223,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
       retrying: retrying(full, state, ev),
       compacting: compacting(full, state, ev),
       start_errors: start_errors(full, ev),
+      log_cuts: log_cuts(full, ev),
       session_name: full[:session_name],
       cwd: full[:cwd],
       transcript: transcript(ev.transcripts[key(full)]),
@@ -594,6 +598,15 @@ defmodule CodingAgentFramework.Tracker.Tree do
       errors
     else
       _ -> []
+    end
+  end
+
+  defp log_cuts(row, ev) do
+    with true <- Agents.headless?(row),
+         %{cuts: %{count: n} = cuts} when n > 0 <- own_stream(row, ev) do
+      cuts
+    else
+      _ -> nil
     end
   end
 

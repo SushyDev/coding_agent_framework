@@ -2230,7 +2230,7 @@ defmodule CodingAgentFramework.Sessions do
   # Stream's fold, read now, says its turn ended and no row to it is `sending`. Its `queued` rows
   # stay for the process the move resumes; an `end_session` would have them settled ended.
   defp ask_end(state, %{role: "delegate"} = row, :move, _force) do
-    with {:ok, fold} <- followed(state, row, true) |> unread(),
+    with {:ok, fold} <- read_now(state, row) |> unread(),
          :ended <- Turn.stream(fold),
          :ok <- open(state, row.name, :sending) do
       Holder.Process.signal(state.procs, %{pid: row.pid, start: row.proc_start}, "TERM")
@@ -5809,6 +5809,13 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   defp prepare(_state, way, _name), do: {:ok, way.cli.argv}
+
+  # Stream's row of the delegate after a read of its own log (F-974). `followed/3`'s read is of
+  # every log and answers ok when this one's failed, with the row as it was before.
+  defp read_now(%{stream: nil}, _row), do: {:unknown, :no_stream}
+
+  defp read_now(state, row),
+    do: Stream.read_session(state.stream, row.session_id, timeout: @stream)
 
   # Stream's row of the delegate, read first when `read?`.
   defp followed(state, row, read?) do

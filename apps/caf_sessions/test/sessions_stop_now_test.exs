@@ -46,6 +46,31 @@ defmodule CodingAgentFramework.SessionsStopNowTest do
     end
   end
 
+  # F-974, `StreamCut.tla`: its last row says that its turn ended, and nothing says it still is.
+  test "a delegate whose log was cut is ended by a stop now, and by no other", ctx do
+    launch = headless(ctx, :on_message)
+    {:ok, %{pid: pid, session_id: id}} = Sessions.start(ctx.sessions, "d1", ctx.account, launch)
+    turn_ended(ctx, id)
+    {:ok, %{offset: offset}} = Stream.read_session(ctx.stream, id)
+    log = Path.join(Stream.dir(ctx.dir, id), "events.jsonl")
+    File.write!(log, binary_part(File.read!(log), 0, div(offset, 2)))
+    gone = {:unknown, {:log_place_gone, offset}}
+
+    assert Sessions.stop(ctx.sessions, "d1", press: @press, for: :move) ==
+             {:refused, {:unread, gone}}
+
+    for force <- [false, true] do
+      assert Sessions.stop(ctx.sessions, "d1", press: @press, force: force) ==
+               {:refused, {:log_place_gone, offset}}
+    end
+
+    assert %{status: "running"} = Table.get(ctx.table, "test", "d1")
+    assert alive?(pid)
+
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "d1", press: @press, for: :now)
+    refute alive?(pid)
+  end
+
   test "a stop now signals no process but the one its row names by pid and start time", ctx do
     {:ok, %{pid: pid}} =
       Sessions.start(ctx.sessions, "d1", ctx.account, headless(ctx, :on_message))

@@ -272,6 +272,7 @@ defmodule CodingAgentFramework.StreamTest do
         assert Stream.read_session(s, "p2") == gone
         assert {:ok, %{failed: [{"p2", ^gone}]}} = Stream.read(s)
         assert Stream.hook(s, "p2", ["n1"], timeout: scaled(5_000)) == gone
+        assert Stream.end_session(s, "p2") == {:refused, elem(gone, 1)}
         File.rm!(log)
         assert Stream.read_session(s, "p2") == gone
       end)
