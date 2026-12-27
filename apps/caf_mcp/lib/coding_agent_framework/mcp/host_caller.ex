@@ -12,7 +12,7 @@ defmodule CodingAgentFramework.MCP.HostCaller do
   - `mail`: the outcome is stored as a message to the agent, under the key `mcp-call:<id>`.
 
   The agent's fence is read once more just before the call. One that was given up meanwhile gets
-  `{:refused, {:old_fence, now}}`, unless the call had begun.
+  `{:refused, {:old_fence, now}}`, unless the call had begun. Its age is read then too.
 
   A step that could not be done, since a store was busy or a part was gone, is logged and done again
   `again_after:` ms later. That repeats no act, because of the call log's row.
@@ -104,9 +104,10 @@ defmodule CodingAgentFramework.MCP.HostCaller do
   defp do_step(s, %{state: "owed"} = row) do
     now = s.fence.(s.db, row.host, row.agent)
     given_up = if now != row.fence, do: {:refused, {:old_fence, now}}
+    opts = [refusal: given_up, age: fn -> HostCalls.age(row) end, commit: row.head]
 
     with {:ok, outcome, early?} <-
-           MCP.call_once(s.mcp, row.agent, row.call, row.tool, row.args, given_up),
+           MCP.call_once(s.mcp, row.agent, row.call, row.tool, row.args, opts),
          do: s.write.(row.host, &HostCalls.answered(&1, row, outcome, early?))
   end
 

@@ -37,7 +37,7 @@ defmodule CodingAgentFramework.Link.Node do
     at INTEGER NOT NULL);
   """
   @order [:n, :agent, :kind, :fence, :body, :at]
-  @fact [:n, :agent, :kind, :fence, :about, :body]
+  @fact [:n, :agent, :kind, :fence, :about, :body, :at]
 
   @doc "Starts the node's side."
   @spec start_link(keyword) :: GenServer.on_start()
@@ -116,7 +116,8 @@ defmodule CodingAgentFramework.Link.Node do
     Side.atomic(s.db, fn ->
       {numbers, last} =
         Enum.map_reduce(fun.(s.db), s.written, fn fact, last ->
-          Side.fits!(last + 1, Map.put_new(fact, :about, nil))
+          # The longest age that the row can be sent with.
+          Side.fits!(last + 1, fact |> Map.put_new(:about, nil) |> Map.put(:age, -now()))
           fields = [about: fact[:about], body: Store.text(fact.body), at: now()]
           Store.insert(s.db, "node_facts", [n: last + 1] ++ head(fact) ++ fields)
           {last + 1, last + 1}
@@ -159,8 +160,11 @@ defmodule CodingAgentFramework.Link.Node do
 
   @impl true
   def rows(s, n, limit) do
-    for fact <- Store.select(s.db, "node_facts", @fact, "n > ?1 ORDER BY n LIMIT ?2", [n, limit]),
-        do: {fact.n, %{Map.delete(fact, :n) | body: JSON.decode!(fact.body)}}
+    for fact <- Store.select(s.db, "node_facts", @fact, "n > ?1 ORDER BY n LIMIT ?2", [n, limit]) do
+      {%{n: n, at: at}, row} = Map.split(fact, [:n, :at])
+      # Read as it is sent, so a row that is sent again says its age then.
+      {n, Map.merge(row, %{body: JSON.decode!(fact.body), age: now() - at})}
+    end
   end
 
   @impl true
