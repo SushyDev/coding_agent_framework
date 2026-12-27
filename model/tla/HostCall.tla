@@ -1,0 +1,355 @@
+------------------------------ MODULE HostCall ------------------------------
+(***************************************************************************)
+(* One tool call of an agent on another host, answered by the instance     *)
+(* (F-891, unit 8). The agent calls the node's own listener. The call      *)
+(* crosses as a fact, the instance acts, and the answer crosses back as an *)
+(* order. The rules:                                                       *)
+(*                                                                         *)
+(* 1. The node stores the call's row and its fact in one commit, under an  *)
+(*    id of the call's own. Only then is the call made.                    *)
+(* 2. The instance stores the call `owed` with the cursor over the facts,  *)
+(*    once for each id. A call under an older fence is refused by name     *)
+(*    there, and once more just before it acts. It changes nothing.        *)
+(* 3. The row in the call log is written, under the same id, before the    *)
+(*    act. A worker that finds such a row does not act: it answers what    *)
+(*    the row says, or that the outcome is not known.                      *)
+(* 4. The answer's order and the instance's row are one commit, written    *)
+(*    after the call log has the outcome.                                  *)
+(* 5. The node writes the answer to the call's connection only while the   *)
+(*    call is open. It marks that before it writes. Past the bound, or     *)
+(*    when the node starts again, the call is `later`. The row says so     *)
+(*    before the agent is told.                                            *)
+(* 6. An answer that finds no open call is refused, and one that may not   *)
+(*    have been read is unknown. For both the instance sends the outcome   *)
+(*    as a message, stored under the call's key. So an agent may hear an   *)
+(*    outcome twice, by its connection and by a message, and never not at  *)
+(*    all.                                                                 *)
+(* 7. A tool that answers at once (Later.tla) sends its outcome as that    *)
+(*    message by itself. Its early answer is never sent as a message: it   *)
+(*    would take the key, and the outcome would be dropped.                *)
+(* 8. A small command that waits (a landing, a proof) names its own id. It *)
+(*    asks again under that id when its connection breaks, and joins the   *)
+(*    call. Its answer is kept in the node's row, so no message follows.   *)
+(*                                                                         *)
+(* Models modules that do not exist yet, all unit 8: the node's calls and  *)
+(* their listener, the instance's `host_calls` and the process that makes  *)
+(* them. It uses CodingAgentFramework.MCP and MCP.Table as they are, but   *)
+(* for the id in the call log.                                             *)
+(*                                                                         *)
+(* What it abstracts. That orders and facts come once and in turn, and may *)
+(* come late, is Link.tla's. A cut is a step that does not come yet, and   *)
+(* one more reason for the bound. A power loss is a restart of the node    *)
+(* here: each row is synced, and the connection is gone either way. How a  *)
+(* message reaches the agent is HostMail.tla's. How an early answer waits  *)
+(* for its claim is Later.tla's. The look at the fence and the call log's  *)
+(* row are one step here. In the code a give-up can come between the two,  *)
+(* and then it came as the call began. A repeat of a call by the agent     *)
+(* itself, under a new id, is a new call, as today (LateCall.tla).         *)
+(*                                                                         *)
+(* Fairness: every step of the framework, and a command that asks again.   *)
+(* None for the bound, a restart, a client that goes, a give-up, a lost    *)
+(* store or a person's pass.                                               *)
+(*                                                                         *)
+(* Break: "none" is the design. Every other value changes one rule and has *)
+(* a Break_HostCall_<value>.cfg that TLC must fail.                        *)
+(***************************************************************************)
+EXTENDS Naturals
+
+CONSTANTS
+    Tool,            \* "plain", "early" (it answers at once), or "command" (it asks again)
+    MaxNodeRestarts,
+    MaxRestarts,     \* restarts of the instance
+    MaxGone,         \* times the client's connection ends with the node up
+    MaxWipes,        \* times the node's store is lost
+    MayPass,         \* TRUE: a person may pass over the call's fact
+    MayGiveUp,
+    Break            \* "none", or the rule changed (see Breaks)
+
+Breaks == {
+    "none",
+    "StaleActs",      \* a call under an older fence acts
+    "ActsAgain",      \* a worker that finds the call log's row acts again
+    "CutIsSilent",    \* and one that finds it cut writes no answer
+    "LaterFirst",     \* the agent is told "later" before the row says so
+    "StaysOpen",      \* a node that starts again leaves the call open
+    "RefusedDropped", \* an answer that found no open call is not sent as a message
+    "UnknownDropped", \* nor one that may not have been read
+    "NoKey",          \* the message has no key
+    "EarlyMailed",    \* an early answer that was refused is sent as the message
+    "AskIsNew",       \* a command that asks again makes another call
+    "IdPerStore"      \* the instance takes an id that it knows as new, after a lost store
+}
+
+ASSUME /\ Tool \in {"plain", "early", "command"} /\ Break \in Breaks
+       /\ {MaxNodeRestarts, MaxRestarts, MaxGone, MaxWipes} \subseteq Nat
+       /\ {MayPass, MayGiveUp} \subseteq BOOLEAN
+
+VARIABLES
+    client,  \* "none", "waits", "broken", "later" (told so) or "got"
+    \* The node.
+    row,     \* "none", "open", "later", "writing" or "answered"
+    kept,    \* a command's answer, kept in the row
+    fact,    \* the call's fact: "none", "sent", "applied" or "lost" with the store
+    ord,     \* the answer's order: "none", "sent", "done", "refused", "unknown" or "closed"
+    \* The instance.
+    owed,    \* its row: "none", "owed", "answered", "mail" (a message is owed) or "told"
+    val,     \* what the answer says: "none", "real", "early", "unknown" or "stale"
+    log,     \* the call log's row: "none", "called", "later", "answered" or "cut"
+    work,    \* the worker, in memory: "none", "before", "acted" or "said"
+    mail,    \* the messages stored under the call's key
+    mailed,  \* what the first of them says
+    given,   \* the agent was given up: the call's fence is an older one
+    \* Ghosts and bounds.
+    acts, stale, nodes, restarts, gones, wipes, passed
+
+node == <<row, kept>>
+inst == <<owed, val, log, work, mail, mailed>>
+ghosts == <<acts, stale>>
+bounds == <<nodes, restarts, gones, wipes, passed>>
+vars == <<client, node, fact, ord, inst, given, ghosts, bounds>>
+
+Init ==
+    /\ client = "none" /\ row = "none" /\ kept = "none" /\ fact = "none" /\ ord = "none"
+    /\ owed = "none" /\ val = "none" /\ log = "none" /\ work = "none" /\ mail = 0
+    /\ mailed = "none" /\ given = FALSE /\ acts = 0 /\ stale = FALSE
+    /\ nodes = 0 /\ restarts = 0 /\ gones = 0 /\ wipes = 0 /\ passed = FALSE
+
+-----------------------------------------------------------------------------
+\* The agent and the node.
+
+\* Rule 1.
+Call ==
+    /\ client = "none" /\ client' = "waits" /\ row' = "open" /\ fact' = "sent"
+    /\ UNCHANGED <<kept, ord, inst, given, ghosts, bounds>>
+
+\* The bound, or a link that is not heard: the row first, then the word to the agent.
+Bound ==
+    /\ Tool # "command" /\ row = "open" /\ client = "waits"
+    /\ IF Break = "LaterFirst" THEN client' = "later" /\ UNCHANGED row
+       ELSE row' = "later" /\ UNCHANGED client
+    /\ UNCHANGED <<kept, fact, ord, inst, given, ghosts, bounds>>
+
+SayLater ==
+    /\ row = "later" /\ client = "waits" /\ client' = "later"
+    /\ UNCHANGED <<node, fact, ord, inst, given, ghosts, bounds>>
+
+\* The client gives up, or its turn is interrupted.
+Gone ==
+    /\ client = "waits" /\ gones < MaxGone /\ client' = "broken" /\ gones' = gones + 1
+    /\ UNCHANGED <<node, fact, ord, inst, given, ghosts, nodes, restarts, wipes, passed>>
+
+\* A command asks again under its id. A node that lost its store takes it as the first time.
+AskAgain ==
+    /\ Tool = "command" /\ client = "broken" /\ client' = "waits"
+    /\ IF Break = "AskIsNew"
+         THEN /\ row' = "open" /\ kept' = "none" /\ fact' = "sent" /\ ord' = "none"
+              /\ owed' = "none" /\ val' = "none" /\ log' = "none" /\ work' = "none"
+         ELSE /\ IF row = "none" THEN row' = "open" /\ fact' = "sent" ELSE UNCHANGED <<row, fact>>
+              /\ UNCHANGED <<kept, ord, owed, val, log, work>>
+    /\ UNCHANGED <<mail, mailed, given, ghosts, bounds>>
+
+ReadKept ==
+    /\ Tool = "command" /\ client = "waits" /\ kept # "none" /\ client' = "got"
+    /\ UNCHANGED <<node, fact, ord, inst, given, ghosts, bounds>>
+
+\* The answer's order comes. Whether the client waits is read just before the write.
+TakeAnswer ==
+    /\ ord = "sent"
+    /\ CASE Tool = "command" /\ row # "none" ->
+              /\ row' = "answered" /\ kept' = val /\ ord' = "done"
+         [] row = "open" /\ (client = "waits" \/ Break \in {"LaterFirst", "StaysOpen"}) ->
+              /\ row' = "writing" /\ UNCHANGED <<kept, ord>>
+         \* A store that was lost knows no such call, and keeps no row for it: the command asks again.
+         [] OTHER ->
+              /\ row' = (IF row = "none" THEN "none" ELSE "answered") /\ ord' = "refused"
+              /\ UNCHANGED kept
+    /\ UNCHANGED <<client, fact, inst, given, ghosts, bounds>>
+
+\* The write returns once the socket took it. A client that is gone meanwhile fails the write.
+Write ==
+    /\ row = "writing" /\ client = "waits" /\ client' = "got"
+    /\ UNCHANGED <<node, fact, ord, inst, given, ghosts, bounds>>
+
+Wrote ==
+    /\ row = "writing" /\ client # "waits" /\ row' = "answered"
+    /\ ord' = IF client = "got" \/ Break \in {"LaterFirst", "StaysOpen"} THEN "done" ELSE "unknown"
+    /\ UNCHANGED <<client, kept, fact, inst, given, ghosts, bounds>>
+
+NodeRestart ==
+    /\ nodes < MaxNodeRestarts /\ row # "none" /\ nodes' = nodes + 1
+    /\ client' = IF client = "waits" THEN "broken" ELSE client
+    /\ row' = CASE row = "open" /\ Tool # "command" /\ Break # "StaysOpen" -> "later"
+                [] row = "writing" -> "answered"
+                [] OTHER -> row
+    /\ ord' = IF row = "writing" THEN "unknown" ELSE ord
+    /\ UNCHANGED <<kept, fact, inst, given, ghosts, restarts, gones, wipes, passed>>
+
+\* The store is lost. An order that had no applied outcome is unknown (Link.tla, rule 8).
+Wipe ==
+    /\ wipes < MaxWipes /\ row # "none" /\ wipes' = wipes + 1
+    /\ client' = IF client = "waits" THEN "broken" ELSE client
+    /\ row' = "none" /\ kept' = "none"
+    /\ fact' = IF fact = "sent" THEN "lost" ELSE fact
+    /\ ord' = IF ord \in {"none", "closed"} THEN ord ELSE "unknown"
+    /\ UNCHANGED <<inst, given, ghosts, nodes, restarts, gones, passed>>
+
+-----------------------------------------------------------------------------
+\* The instance.
+
+\* Rule 2. An id that is known makes no second call. It has its answer once more, if there is one.
+Apply ==
+    /\ fact = "sent" /\ ord \in {"none", "closed"} /\ fact' = "applied"
+    /\ CASE owed = "none" \/ Break = "IdPerStore" ->
+              IF given /\ Break # "StaleActs"
+                THEN owed' = "answered" /\ val' = "stale" /\ ord' = "sent" /\ UNCHANGED <<log, work>>
+                ELSE owed' = "owed" /\ log' = "none" /\ work' = "none" /\ UNCHANGED <<val, ord>>
+         [] owed = "owed" -> UNCHANGED <<owed, val, ord, log, work>>
+         [] OTHER -> ord' = "sent" /\ UNCHANGED <<owed, val, log, work>>
+    /\ UNCHANGED <<client, node, mail, mailed, given, ghosts, bounds>>
+
+\* A person passes over the call's fact (Link.tla, rule 11). Nothing acts.
+Pass ==
+    /\ MayPass /\ ~passed /\ fact = "sent" /\ owed = "none"
+    /\ passed' = TRUE /\ fact' = "applied"
+    /\ owed' = "answered" /\ val' = "unknown" /\ ord' = "sent"
+    /\ UNCHANGED <<client, node, log, work, mail, mailed, given, ghosts, nodes, restarts, gones,
+                   wipes>>
+
+\* What the worker answers to a call that the log knows.
+Said ==
+    CASE log = "answered" -> IF Tool = "early" THEN "early" ELSE "real"
+      [] log = "later" -> "early"
+      [] OTHER -> "unknown"
+
+\* Rule 3.
+Begin ==
+    /\ owed = "owed" /\ work = "none"
+    /\ CASE given /\ log = "none" /\ Break # "StaleActs" ->
+              /\ owed' = "answered" /\ val' = "stale" /\ ord' = "sent"
+              /\ UNCHANGED <<log, work, stale>>
+         [] log = "none" \/ Break = "ActsAgain" ->
+              /\ log' = "called" /\ work' = "before" /\ stale' = (stale \/ given)
+              /\ UNCHANGED <<owed, val, ord>>
+         [] log = "cut" /\ Break = "CutIsSilent" ->
+              /\ owed' = "told" /\ UNCHANGED <<val, ord, log, work, stale>>
+         [] OTHER ->
+              /\ owed' = "answered" /\ val' = Said /\ ord' = "sent"
+              /\ UNCHANGED <<log, work, stale>>
+    /\ UNCHANGED <<client, node, fact, mail, mailed, given, acts, bounds>>
+
+Act ==
+    /\ work = "before" /\ work' = "acted" /\ acts' = acts + 1
+    /\ log' = IF Tool = "early" THEN "later" ELSE log
+    /\ UNCHANGED <<client, node, fact, ord, owed, val, mail, mailed, given, stale, bounds>>
+
+\* A message under the call's key: a second one is not stored.
+Store(what) ==
+    /\ mail' = IF mail = 0 \/ Break = "NoKey" THEN mail + 1 ELSE mail
+    /\ mailed' = IF mail = 0 THEN what ELSE mailed
+
+\* The outcome of a plain call goes to the log, that of an early one to the mail and then the log.
+Log ==
+    /\ work = "acted" /\ Tool # "early" /\ log' = "answered" /\ work' = "said"
+    /\ UNCHANGED <<client, node, fact, ord, owed, val, mail, mailed, given, ghosts, bounds>>
+
+EarlyTold ==
+    /\ work = "acted" /\ Tool = "early" /\ log = "later"
+    /\ Store("real") /\ log' = "answered"
+    /\ UNCHANGED <<client, node, fact, ord, owed, val, work, given, ghosts, bounds>>
+
+\* Rule 4.
+Reply ==
+    /\ owed = "owed" /\ (work = "said" \/ (Tool = "early" /\ work = "acted"))
+    /\ owed' = "answered" /\ val' = (IF Tool = "early" THEN "early" ELSE "real") /\ ord' = "sent"
+    /\ UNCHANGED <<client, node, fact, log, work, mail, mailed, given, ghosts, bounds>>
+
+\* The worker of an early call that is over leaves; a plain one leaves with its reply.
+Leave ==
+    /\ owed # "owed" /\ work # "none" /\ (Tool = "early" => log = "answered") /\ work' = "none"
+    /\ UNCHANGED <<client, node, fact, ord, owed, val, log, mail, mailed, given, ghosts, bounds>>
+
+\* Rules 6 to 8, in the commit that applies the order's outcome.
+Hear ==
+    /\ ord \in {"done", "refused", "unknown"} /\ ord' = "closed"
+    /\ LET drops == \/ ord = "done" \/ Tool = "command"
+                    \/ (val = "early" /\ Break # "EarlyMailed")
+                    \/ (ord = "refused" /\ Break = "RefusedDropped")
+                    \/ (ord = "unknown" /\ Break = "UnknownDropped")
+       IN owed' = IF owed = "answered" THEN (IF drops THEN "told" ELSE "mail") ELSE owed
+    /\ UNCHANGED <<client, node, fact, val, log, work, mail, mailed, given, ghosts, bounds>>
+
+\* The message, then the row. A restart between the two stores it again under the same key.
+Mail ==
+    /\ owed = "mail" /\ (mail = 0 \/ Break = "NoKey" \/ Tool = "early") /\ mail < 2
+    /\ Store(val)
+    /\ UNCHANGED <<client, node, fact, ord, owed, val, log, work, given, ghosts, bounds>>
+
+MailTold ==
+    /\ owed = "mail" /\ mail > 0 /\ owed' = "told"
+    /\ UNCHANGED <<client, node, fact, ord, val, log, work, mail, mailed, given, ghosts, bounds>>
+
+\* MCP's start marks a call cut, and tells one that is `later` unknown, as today.
+Restart ==
+    /\ restarts < MaxRestarts /\ owed # "none" /\ restarts' = restarts + 1 /\ work' = "none"
+    /\ log' = CASE log = "called" -> "cut" [] log = "later" -> "answered" [] OTHER -> log
+    /\ IF log = "later" THEN Store("unknown") ELSE UNCHANGED <<mail, mailed>>
+    /\ UNCHANGED <<client, node, fact, ord, owed, val, given, ghosts, nodes, gones, wipes, passed>>
+
+GiveUp ==
+    /\ MayGiveUp /\ ~given /\ fact # "none" /\ given' = TRUE
+    /\ UNCHANGED <<client, node, fact, ord, inst, ghosts, bounds>>
+
+-----------------------------------------------------------------------------
+
+Framework ==
+    \/ SayLater \/ ReadKept \/ TakeAnswer \/ Write \/ Wrote \/ Apply \/ Begin \/ Act \/ Log
+    \/ EarlyTold \/ Reply \/ Leave \/ Hear \/ Mail \/ MailTold \/ AskAgain
+
+Next ==
+    \/ Call \/ Framework
+    \/ Bound \/ Gone \/ NodeRestart \/ Wipe \/ Pass \/ Restart \/ GiveUp
+
+Spec == Init /\ [][Next]_vars /\ WF_vars(Framework)
+
+TypeOK ==
+    /\ client \in {"none", "waits", "broken", "later", "got"}
+    /\ row \in {"none", "open", "later", "writing", "answered"}
+    /\ {kept, val, mailed} \subseteq {"none", "real", "early", "unknown", "stale"}
+    /\ fact \in {"none", "sent", "applied", "lost"}
+    /\ ord \in {"none", "sent", "done", "refused", "unknown", "closed"}
+    /\ owed \in {"none", "owed", "answered", "mail", "told"}
+    /\ log \in {"none", "called", "later", "answered", "cut"}
+    /\ work \in {"none", "before", "acted", "said"}
+    /\ mail \in 0..2 /\ acts \in 0..3
+
+\* A call is carried out at most once.
+OnceActed == acts <= 1
+
+\* None is carried out for an agent that was given up before it began.
+NoStaleAct == ~stale
+
+\* What is said is true: a real outcome is of an act, and a refusal is of none.
+SaidIsTrue ==
+    /\ val \in {"real", "early"} => acts > 0
+    /\ val = "stale" => acts = 0
+    /\ mailed = "real" => acts > 0
+
+\* One message at most.
+OneMessage == mail <= 1
+
+\* An agent that was told "later" has a row that says so.
+LaterIsStored == client = "later" => row \in {"later", "answered", "none"}
+
+\* The message carries an outcome, never an early answer.
+OutcomeMailed == mailed # "early"
+
+\* The outcome is heard: by the connection, or as a message. A command reads it in the end. Only a
+\* call whose fact went with the node's store has none, and it never acted.
+Heard ==
+    \/ client = "got" /\ Tool # "early"
+    \/ mail > 0
+    \/ client = "got" /\ val \in {"stale", "unknown"}
+    \/ fact = "lost" /\ acts = 0
+AllHeard == (client = "waits") ~> Heard
+
+=============================================================================
