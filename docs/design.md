@@ -4295,6 +4295,11 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   nested checkout copies whose folder is no longer on the workstation. Each removal takes the
   copy's turn, so one is refused while a run holds the copy, and a copy removed is made again
   by its next sync, so no removal loses work.
+  A numbered copy stays, and its row forgets the removed tree and each git worktree in it, also
+  while a run holds the copy (F-923, `Copies.forget/2`, `CopyPick.tla`'s `Swept`). So a worktree
+  made at the same path later is a new one, and its first sync cleans. A sync says on the row which
+  worktree it comes from, and writes the name at its end only while that is still there. The sweep
+  comes to this only once the tree is known to be gone.
   A host's copies are also evicted (F-667, `Evict.tla`). Its entry declares `copies_max`, the
   most copies it keeps (100 by default), and `copies_floor`, the fewest bytes free in its
   `dir` (20 GiB by default; `Hosts.copies/1`). `Copies.Table` keeps each copy's last use,
@@ -8833,6 +8838,10 @@ that the run does not name, and no cut build),
 `NoStepMark` (a setup step is not marked before it starts), `MarkOffFirst`,
 `RemovalUnmarks` (a refused eviction takes the mark off), `KeepsTrees` and
 `ServiceInCopy` (a service starts in a numbered copy, and a clean removes its data).
+`CopyPick_Sweep.cfg` adds the sweep of a worktree at any time, with another made at its path. Its
+breaks: `SweepKeepsName`, `SweepSkipsHeld` (a held copy's row keeps the name), `UnreadIsGone` (a
+path that could not be read counts as removed) and `LateName` (a sync that ends after the sweep
+writes the name back).
 
 `Dialog.tla` (F-140) models a startup dialog: the pane read while a start has no session
 file, the row `dialog` waiting on a person through its deadline and a restart, the app's

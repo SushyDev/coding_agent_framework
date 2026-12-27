@@ -255,7 +255,8 @@ defmodule CodingAgentFramework.SessionsSweepTest do
       File.chmod!(ssh, 0o755)
       {:ok, mac} = Programs.new(Host.ssh("mac", ssh, "mac", program!(:kill)), programs().paths)
       dir = Path.join(ctx.dir, "copies")
-      copies = start_supervised!({Copies, dir: dir, programs: programs()})
+      own = %{"app" => "/src/app_alpha"}
+      copies = start_supervised!({Copies, dir: dir, programs: programs(), checkouts: own})
 
       config = %{
         hosts: %{"mac" => %{programs: mac, dir: Path.join(ctx.dir, "mac")}},
@@ -266,11 +267,7 @@ defmodule CodingAgentFramework.SessionsSweepTest do
       # copies whose folder is gone (F-460).
       checkout = Path.join(ctx.dir, "checkout")
 
-      of = fn row ->
-        {:ok, own} = Copies.Held.of_worktree(config, row.project, row.name, 10_000)
-        {:ok, gone} = Copies.Held.gone_nested(config, row.project, checkout, 10_000)
-        {:ok, own ++ gone}
-      end
+      of = &Copies.Held.swept(config, &1, checkout, 10_000)
 
       spec =
         {Sessions,
@@ -307,6 +304,25 @@ defmodule CodingAgentFramework.SessionsSweepTest do
       for folder <- [own, vendor, gone], do: refute(File.exists?(folder))
       assert File.exists?(kept)
       assert [%{name: "+checkout+.claude+worktrees+kept"}] = Copies.turns(ctx.copies)
+    end
+
+    test "a numbered copy stays and forgets the removed tree, also while a run holds it", ctx do
+      {path, copy} = copied!(ctx, "c6", "unit/c6")
+      numbered = %{copy | name: "+copy-1"}
+      synced!(ctx, numbered, path)
+      named = fn -> Copies.numbered(ctx.copies, "mac", copy.project) end
+      assert {:ok, [%{worktree: ^path}]} = named.()
+      assert {:ok, :taken} = Copies.take(ctx.copies, numbered, "r-6")
+
+      assert {:ok, 1} = Sessions.sweep(ctx.copier, ["c6"])
+
+      # The one act is the named copy's. No copy of a project goes while a run holds one (F-662), so a
+      # later sweep removes it.
+      assert {:ok, [%{outcome: "failed", reason: why}]} = settled(ctx, 1, "remove_copy")
+      assert why == ~s(["project_busy","+copy-1"])
+      assert {:ok, [%{name: "+copy-1", worktree: nil}]} = named.()
+      turns = Copies.turns(ctx.copies)
+      assert %{holder: "r-6"} = Enum.find(turns, &(&1.name == "+copy-1"))
     end
 
     test "the sweep removes the tree, then its copy on the other host, each an act", ctx do

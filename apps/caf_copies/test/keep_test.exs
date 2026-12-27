@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.Copies.KeepTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Copies, Host, Programs}
+  alias CodingAgentFramework.{Copies, Host, Programs, Shell}
   alias CodingAgentFramework.Copies.{Held, Keep, Pick}
 
   doctest Keep
@@ -64,6 +64,60 @@ defmodule CodingAgentFramework.Copies.KeepTest do
     sync(c, c.copy, c.two)
     assert left(c.copy, @stays ++ @goes) == @stays
     assert File.read!(Path.join(path(c.copy), "a.txt")) == "two\n"
+  end
+
+  # The sweep comes while a run still holds the copy, and the new worktree has the old one's path.
+  test "a worktree made again at a removed one's path finds a cleaned copy", c do
+    beta = %{c.copy | tree: "lib_beta"}
+    sync(c, beta, c.one)
+    sync(c, c.copy, c.one)
+    fill(c.copy, ["tmp/t", "_build/a"])
+    fill(beta, ["tmp/t"])
+    assert {:ok, 0} = Copies.forget(c.copies, c.two)
+    assert {:ok, 0} = Copies.forget(c.copies, String.trim_trailing(c.one, "e"))
+
+    assert {:ok, :taken} = Copies.take(c.copies, c.copy, "held")
+    assert {:ok, 1} = Copies.forget(c.copies, c.one)
+    assert {:ok, :given} = Copies.give_back(c.copies, c.copy, "held")
+    assert left(c.copy, ["tmp/t", "_build/a"]) == ["tmp/t", "_build/a"]
+
+    sync(c, beta, c.one)
+    sync(c, c.copy, c.one)
+    assert left(c.copy, ["tmp/t", "_build/a"]) == ["_build/a"]
+    assert left(beta, ["tmp/t"]) == []
+
+    # A git worktree in the removed one goes with it.
+    fill(c.copy, ["tmp/t"])
+    assert {:ok, 1} = Copies.forget(c.copies, Path.dirname(c.one))
+    sync(c, c.copy, c.one)
+    assert left(c.copy, ["tmp/t"]) == []
+  end
+
+  test "a sync that ends after the sweep of its worktree writes no name", c do
+    sync(c, c.copy, c.one)
+    {:ok, {_path, lock}} = Copies.place(c.copy)
+    holder = Path.join(c.dir, "holder")
+    File.mkdir_p!(holder)
+    held = Path.join(holder, "held")
+    args = [lock, program!(:sh), "-c", ~s(echo held > "$0"; ) <> echo_tail!(holder), held]
+    Task.start(fn -> Shell.run(host(), program!(:flock), args, timeout: scaled(30_000)) end)
+    assert {:ok, _} = read_when(held, "held")
+
+    sync = Task.async(fn -> sync(c, c.copy, c.one, scaled(20_000)) end)
+
+    syncing = fn ->
+      if match?([%{state: "syncing"}], Copies.turns(c.copies)), do: {:ok, :syncing}
+    end
+
+    assert {:ok, :syncing} = await(syncing)
+    assert {:ok, 1} = Copies.forget(c.copies, c.one)
+    end_recorded(holder)
+    Task.await(sync, scaled(30_000))
+    assert {:ok, [%{worktree: nil}]} = Copies.numbered(c.copies, "box", "p")
+
+    fill(c.copy, ["tmp/t"])
+    sync(c, c.copy, c.one)
+    assert left(c.copy, ["tmp/t"]) == []
   end
 
   test "a tree beside the project's own has a list of its own", c do
@@ -264,10 +318,11 @@ defmodule CodingAgentFramework.Copies.KeepTest do
 
   defp opts, do: [timeout: scaled(30_000), lock_wait: scaled(5_000)]
 
-  defp sync(c, copy, wt) do
+  defp sync(c, copy, wt, lock_wait \\ scaled(5_000)) do
     run = "r#{System.unique_integer([:positive])}"
     assert {:ok, :taken} = Copies.take(c.copies, copy, run)
-    assert {:ok, _} = Copies.sync(c.copies, copy, run, wt, opts())
+    opts = Keyword.put(opts(), :lock_wait, lock_wait)
+    assert {:ok, _} = Copies.sync(c.copies, copy, run, wt, opts)
     assert {:ok, :given} = Copies.give_back(c.copies, copy, run)
   end
 

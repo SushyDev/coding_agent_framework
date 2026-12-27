@@ -670,6 +670,19 @@ defmodule CodingAgentFramework.Copies do
       else: {:refused, {:not_numbered, name}}
   end
 
+  @doc """
+  Takes the removed worktree at `path`, and each git worktree in it, off the row of every numbered
+  copy that names it, on every host, held or not (F-923, `CopyPick.tla`'s `Swept`). Another worktree
+  made at that path is then a new one for the copy, and its first sync cleans. It writes rows alone:
+  a run that holds the copy keeps it, and nothing is reached on a host. A sync of the removed worktree
+  that still runs writes no name at its end. Call it only once the worktree is known to be gone.
+  Answers how many copies named it.
+
+      {:ok, 1} = Copies.forget(copies, "/w/fix-1")
+  """
+  @spec forget(GenServer.server(), String.t()) :: {:ok, non_neg_integer} | {:unknown, term}
+  def forget(copies, path), do: call(copies, {:forget, path})
+
   defp left(deadline), do: max(deadline - System.monotonic_time(:millisecond), 1)
 
   defp host_needs(%Host{reach: :local} = host), do: @host_needs ++ Host.awake_needs(host)
@@ -1868,7 +1881,9 @@ defmodule CodingAgentFramework.Copies do
           {current, worktree, head} = current
           {_previous, others} = sent(row.sent, tree)
           sent = Enum.join(others ++ in_tree(tree, current), <<0>>)
-          entry = %{worktree: worktree, commit: if(head != :none, do: head)}
+          # The sweep may have removed the worktree since the sync began (`forget/2`).
+          named = if Table.trees(row)[tree]["from"] == worktree, do: worktree
+          entry = %{worktree: named, commit: if(head != :none, do: head)}
           trees = if row.trees, do: row |> Table.trees() |> Map.put(tree, entry) |> JSON.encode!()
           put(s, key, %{row | state: "synced", sent: sent, used: now(), trees: trees})
 
@@ -1891,6 +1906,20 @@ defmodule CodingAgentFramework.Copies do
   # watch from the take or the last step stays, and finds the row `starting`.
   defp handle_request({:starting, key, run}, _from, s),
     do: with_turn(s, key, run, ["synced"], &put(s, key, %{&1 | state: "starting", used: now()}))
+
+  defp handle_request({:forget, path}, _from, s) do
+    of = &(is_binary(&1) and (&1 == path or String.starts_with?(&1, path <> "/")))
+
+    named =
+      for %{name: name} = row <- Table.all(s.db),
+          Keep.numbered?(name),
+          trees = Table.trees(row),
+          left = Map.new(trees, fn {tree, e} -> {tree, Map.reject(e, &of.(elem(&1, 1)))} end),
+          left != trees,
+          do: put(s, row_key(row), %{row | trees: JSON.encode!(left)})
+
+    {:reply, {:ok, length(named)}, s}
+  end
 
   defp handle_request({:mark_cut, key}, _from, s) do
     row = Table.get(s.db, key)
@@ -2065,7 +2094,8 @@ defmodule CodingAgentFramework.Copies do
   # What a sync from `worktree` removes first, and the row's trees while it runs (F-923,
   # CopyPick.tla's SyncBegin). A tree that holds another worktree's files, or nobody knows what,
   # is cleaned. Its name goes from the row now, so a cut sync leaves none. A tree with a build
-  # that may be half done keeps nothing, and says so until the sync is whole.
+  # that may be half done keeps nothing, and says so until the sync is whole. `from` is the sync's own
+  # mark: at its end it writes the name only while that is there.
   defp begun(s, %{project: project, name: name} = row, tree, worktree) do
     trees = Table.trees(row)
     entry = Map.get(trees, tree, %{})
@@ -2077,11 +2107,11 @@ defmodule CodingAgentFramework.Copies do
         {nil, nil}
 
       entry["cut"] ->
-        {[[]], JSON.encode!(Map.put(trees, tree, %{cut: true}))}
+        {[[]], JSON.encode!(Map.put(trees, tree, %{cut: true, from: worktree}))}
 
       true ->
         cleans = if entry["worktree"] != worktree, do: Keep.cleans(kept, drop)
-        {cleans, JSON.encode!(Map.put(trees, tree, %{}))}
+        {cleans, JSON.encode!(Map.put(trees, tree, %{from: worktree}))}
     end
   end
 

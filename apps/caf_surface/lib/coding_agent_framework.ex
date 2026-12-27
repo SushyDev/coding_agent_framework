@@ -3857,22 +3857,18 @@ defmodule CodingAgentFramework do
   end
 
   # F-323: a swept tree's copies on every host, each removed by the sweep as an act of its own,
-  # and the project's nested checkout copies whose folder is gone (F-460). `pid.(:copies)` is
-  # read at the sweep, since `Copies` starts after `Sessions`.
+  # and the project's nested checkout copies whose folder is gone (F-460). The numbered copies stay and
+  # forget the tree (F-923). `pid.(:copies)` is read at the sweep, since `Copies` starts after
+  # `Sessions`.
   @copy_removal 30_000
-  defp worktree_copies(c, config, %{project: project, name: name}) do
-    with {:ok, own} <- Copies.Held.of_worktree(config, project, name, @copy_removal),
-         {:ok, gone} <- gone_nested(c, config, project),
-         do: {:ok, own ++ gone}
-  end
+  defp worktree_copies(c, config, %{project: project} = tree) do
+    checkout =
+      with {:ok, data} <- Map.fetch(c.projects, project),
+           repo when is_binary(repo) <- Mains.project(c.home, project, data).repo,
+           do: repo,
+           else: (_ -> nil)
 
-  defp gone_nested(c, config, project) do
-    with {:ok, data} <- Map.fetch(c.projects, project),
-         repo when is_binary(repo) <- Mains.project(c.home, project, data).repo do
-      Copies.Held.gone_nested(config, project, repo, @copy_removal)
-    else
-      _ -> {:ok, []}
-    end
+    Copies.Held.swept(config, tree, checkout, @copy_removal)
   end
 
   # The tables the `Tracker` reads: the lease parts' always, the agents' parts' when they run.
