@@ -16,7 +16,7 @@ defmodule CodingAgentFramework.MCPNodeCallsTest do
     path = Path.join(test_dir(), "node.db")
     {:ok, db} = NodeCalls.open(path)
     me = self()
-    link = start_supervised!({Agent, fn -> %{db: db, orders: [], down: false} end})
+    link = start_supervised!({Agent, fn -> %{db: db, orders: [], down: false, up: true} end})
 
     write = fn fun ->
       Agent.get(link, fn
@@ -36,7 +36,7 @@ defmodule CodingAgentFramework.MCPNodeCallsTest do
     c = %{
       db: db,
       link: link,
-      opts: [path: path, write: write, orders: orders, up?: fn -> true end]
+      opts: [path: path, write: write, orders: orders, up?: fn -> Agent.get(link, & &1.up) end]
     }
 
     Map.put(c, :caller, start(c))
@@ -104,6 +104,11 @@ defmodule CodingAgentFramework.MCPNodeCallsTest do
   defp orders(c, orders) do
     Agent.update(c.link, &%{&1 | orders: orders})
     NodeCaller.look(c.caller)
+  end
+
+  defp link(c, up?) do
+    Agent.update(c.link, &%{&1 | up: up?})
+    NodeCaller.link(c.caller)
   end
 
   defp calls(c), do: Store.query(c.db, "SELECT id, state FROM node_calls ORDER BY rowid", [])
@@ -241,7 +246,7 @@ defmodule CodingAgentFramework.MCPNodeCallsTest do
     stop_supervised!(NodeCaller)
     c = %{c | caller: start(c, down_after: @subject_down)}
     {pid, %{"call" => id}} = made(c)
-    NodeCaller.link(c.caller, :down)
+    link(c, false)
     assert {:later, ^id, since} = said(pid)
     assert is_integer(since)
 
@@ -254,7 +259,8 @@ defmodule CodingAgentFramework.MCPNodeCallsTest do
     {pid, %{"call" => next, "after" => [^id]}} = made(c)
     assert said(pid) == {:later, next, since}
 
-    NodeCaller.link(c.caller, :up)
+    # The link came up, and this process was not told.
+    Agent.update(c.link, &%{&1 | up: true})
     {pid, %{"call" => last}} = made(c, when_down: :refuse)
     orders(c, [order(1, last)])
     client(pid, :waiting)

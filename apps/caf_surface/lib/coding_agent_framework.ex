@@ -2254,9 +2254,7 @@ defmodule CodingAgentFramework do
   defp listener_fds(%Config{agents: false}), do: :ok
 
   defp listener_fds(c) do
-    keys = if c.role == :node, do: [:intake_http], else: @listeners
-
-    Enum.find_value(keys, :ok, fn key ->
+    Enum.find_value(@listeners, :ok, fn key ->
       case listener_fd(c, key) do
         {:ok, _} -> nil
         refused -> refused
@@ -2536,17 +2534,20 @@ defmodule CodingAgentFramework do
 
   # What only a node has. The link's store is the node's one file, so a write there and the fact
   # that tells it are one commit.
-  defp node_parts(%{c: c, db: db} = w, %{waiting: waiting}) do
+  defp node_parts(%{c: c, db: db} = w, %{waiting: waiting, grants: grants}) do
     [
       # The other two start after it: each is looked up at its event, and reads at its own start.
       {:link,
        fn pid ->
          told = fn
-           {:state, :up} ->
-             heard(c)
-             if facts = pid.(:login_facts), do: Logins.Facts.up(facts), else: :ok
+           {:state, state} ->
+             if calls = pid.(:calls), do: MCP.NodeCaller.link(calls)
+             if state == :up, do: heard(c)
+             facts = if state == :up, do: pid.(:login_facts)
+             if facts, do: Logins.Facts.up(facts), else: :ok
 
            {:took, _n} ->
+             if calls = pid.(:calls), do: MCP.NodeCaller.look(calls)
              if orders = pid.(:orders), do: Sessions.Node.look(orders), else: :ok
 
            _event ->
@@ -2554,6 +2555,24 @@ defmodule CodingAgentFramework do
          end
 
          {Link.Node, path: db, commit: c.commit, notify: told}
+       end},
+      # The calls that the instance makes for the agents here.
+      {:calls,
+       fn pid ->
+         {MCP.NodeCaller,
+          path: db,
+          write: &Link.Node.write(pid.(:link), &1),
+          orders: fn -> Link.Node.orders(pid.(:link), 0) end,
+          up?: fn -> link_up?(pid) end}
+       end},
+      # Before `:orders`, since a start needs its token.
+      {:mcp, &node_mcp(c, w, grants, &1)},
+      {:mcp_http,
+       fn pid ->
+         with {:ok, on} <- on_node(c, w, pid) do
+           plug = {MCP.Plug, mcp: on.mcp, call: &MCP.OnNode.call(on, &1, &2, &3, &4, &5)}
+           listener(c, :mcp_http, plug: plug, port: c.ports.mcp)
+         end
        end},
       {:orders,
        fn pid ->
@@ -2579,6 +2598,7 @@ defmodule CodingAgentFramework do
            press: press(c, w),
            waiting: waiting,
            launch: &node_launch(c, w, &1),
+           mcp: &issue(pid.(:mcp), &1, start: &2),
            tree: &node_git(c, w, pid.(:reaper), :tree, &1, &2),
            left: &Holder.Process.left(w.programs, &1, timeout: 10_000),
            head: fn agent, run ->
@@ -2614,7 +2634,7 @@ defmodule CodingAgentFramework do
            accounts: c.accounts,
            write: &Link.Node.write(pid.(:link), &1),
            check: &Logins.check(pid.(:logins), &1, timeout: 35_000),
-           up?: fn -> match?({:ok, %{state: :up}}, Link.Node.status(pid.(:link))) end
+           up?: fn -> link_up?(pid) end
          }
        end},
       # On a node only a failed turn marks a login: no screen is read there.
@@ -2634,6 +2654,62 @@ defmodule CodingAgentFramework do
       {:listener,
        fn pid -> {Link.Listener, path: Link.Listener.path(c.home), node: pid.(:link)} end}
     ]
+  end
+
+  defp link_up?(pid), do: match?({:ok, %{state: :up}}, Link.Node.status(pid.(:link)))
+
+  # The tools of the agents here. Each part that only an instance has is nil, and `MCP.OnNode` lets no call
+  # that needs one come here.
+  defp node_mcp(c, w, grants, pid) do
+    none = ~w(mailbox delegates services tracker stream transcripts)a
+    {:ok, own} = Own.new(w.holder)
+
+    with {:ok, extensions} <- Config.extensions(c, pid),
+         {:ok, git} <- node_unit_git(c, w, pid) do
+      {MCP,
+       Enum.map(none, &{&1, nil}) ++
+         [
+           dir: Config.path(c, "mcp"),
+           db: Config.path(c, Places.node_db()),
+           port: c.ports.mcp,
+           grants: grants,
+           workstation: c.workstation,
+           place: &Sessions.Agents.place(w.agents, &1),
+           tool_timeout: c.tool_timeout,
+           margin: c.margin,
+           efforts: ClaudeCLI.efforts(),
+           acts: pid.(:acts),
+           extensions: extensions,
+           deps_bump: deps_bumper(c, w.programs, pid),
+           unit_git: git,
+           own: {Own, own}
+         ]}
+    end
+  end
+
+  # What reads a branch's commit here. Its ops are the instance's.
+  defp node_unit_git(c, w, pid) do
+    row = &Sessions.Agents.get(w.agents, &1)
+    opts = [programs: w.programs, env: c.env.tools, acts: pid.(:acts), row: row]
+
+    with {:ok, git} <- UnitGit.new([project: fn _ -> {:refused, :on_node} end] ++ opts),
+         do: {:ok, {UnitGit, git}}
+  end
+
+  defp on_node(c, w, pid) do
+    with {:ok, extensions} <- Config.extensions(c, pid),
+         {:ok, tools} <- MCP.extensions(extensions, c.tool_timeout, c.margin),
+         {:ok, {mod, git}} <- node_unit_git(c, w, pid) do
+      {:ok,
+       %MCP.OnNode{
+         mcp: pid.(:mcp),
+         app: Map.new(tools, &{&1.name, &1}),
+         caller: fn -> pid.(:calls) end,
+         fence: &Sessions.Orders.fence(Sessions.Agents.get(w.agents, &1)),
+         commit: &mod.commit(git, &1),
+         bound: c.tool_timeout - c.margin
+       }}
+    end
   end
 
   # What this host adds to a start that the instance decided. The login is the account's own copy

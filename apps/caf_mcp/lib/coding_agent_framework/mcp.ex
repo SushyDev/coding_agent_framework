@@ -1308,7 +1308,8 @@ defmodule CodingAgentFramework.MCP do
   of a project, called after each merge answered `{:ok, _}`, before the answer: the app wakes
   the services that follow that project's trunk. `:logins` (optional, F-482) is
   `{CodingAgentFramework.Logins, pid}`, which the `login_*` tools call; without it they are
-  refused `:no_logins`. `:deps_bump` (optional, F-698) is `{CodingAgentFramework.DepsBump,
+  refused `:no_logins`. `:db` (optional, F-891) is the file of its tables, `mcp.db` in `:dir` by default; a
+  node gives its own one file. `:deps_bump` (optional, F-698) is `{CodingAgentFramework.DepsBump,
   bump}`, which `deps_bump` calls; without it that tool is refused `:no_deps_bump`. `:tmux` (optional, F-447) is the host's `CodingAgentFramework.Tmux` server
   that `screen` captures from, and `:release` a function of an agent's name that answers the
   Claude Code version its session runs, or nil; without `:tmux`, `screen` is refused
@@ -1429,6 +1430,8 @@ defmodule CodingAgentFramework.MCP do
   Makes `agent` a new token, in place of any earlier one, and writes its MCP config. Answers
   `{:ok, path}`, `{:refused, {:bad, :agent}}`, or `{:unknown, reason}` when the write fails or
   the call outlives `timeout:` (ms, 5 s by default; a move's resume gives its own, F-581).
+  `start:` is the key of the start that it is for. The same start gets its token again, since a node may
+  make a start twice whose first try is running already.
 
       MCP.issue(mcp, "app-fix", timeout: 30_000)
       #=> {:ok, "/srv/caf/mcp/app-fix.json"}
@@ -1437,7 +1440,7 @@ defmodule CodingAgentFramework.MCP do
           {:ok, String.t()} | {:refused, term} | {:unknown, term}
   def issue(mcp, agent, opts \\ []) do
     if is_binary(agent) and agent =~ @agent,
-      do: ask(mcp, {:issue, agent}, Keyword.get(opts, :timeout, @step)),
+      do: ask(mcp, {:issue, agent, opts[:start]}, Keyword.get(opts, :timeout, @step)),
       else: {:refused, {:bad, :agent}}
   end
 
@@ -1655,16 +1658,43 @@ defmodule CodingAgentFramework.MCP do
   defp in_time(ctx, tool, args) do
     age = ctx.age.()
 
-    if age in 0..@moment_ms or not moment?(ctx, tool, args),
+    if age in 0..@moment_ms or not moment?(ctx.app, tool, args),
       do: :ok,
       else: {:refused, {:too_old, age}}
   end
 
-  defp moment?(_ctx, "unit_git", args), do: args["op"] == "remove_worktree"
-  defp moment?(%{app: app}, tool, _args) when is_map_key(app, tool), do: app[tool].moment
-  defp moment?(_ctx, tool, _args), do: tool in @moment
+  @doc """
+  Whether a call is of the moment, so that it must not come late. `app` has the app's tools by name.
+
+      iex> CodingAgentFramework.MCP.moment?(%{}, "interrupt", %{"agent" => "app-fix"})
+      true
+  """
+  @spec moment?(map, String.t(), map) :: boolean
+  def moment?(_app, "unit_git", args), do: args["op"] == "remove_worktree"
+  def moment?(app, tool, _args) when is_map_key(app, tool), do: app[tool].moment
+  def moment?(_app, tool, _args), do: tool in @moment
+
+  @doc """
+  Whether `tool` is one of the framework's own.
+
+      iex> {CodingAgentFramework.MCP.own?("message"), CodingAgentFramework.MCP.own?("board_cards")}
+      {true, false}
+  """
+  @spec own?(String.t()) :: boolean
+  def own?(tool), do: Enum.any?(@tools, &(&1.name == tool))
+
+  @doc """
+  The tools that only the operator may use. Each is refused `:operator_only` to an agent.
+
+      iex> "login_send" in CodingAgentFramework.MCP.operator_tools()
+      true
+  """
+  @spec operator_tools() :: [String.t()]
+  def operator_tools, do: @operator
 
   # A login's code is a secret for its few minutes: the call log keeps that one was sent.
+  # A node refuses this tool before it stores anything. An argument masked here of a tool that an agent
+  # may use has to be masked in `NodeCalls` and `HostCalls` too: both keep the arguments, and the link does.
   defp logged("login_send", %{"text" => _} = args), do: %{args | "text" => "(not kept)"}
   defp logged(_tool, args), do: args
 
@@ -2453,7 +2483,7 @@ defmodule CodingAgentFramework.MCP do
   end
 
   defp act(_ctx, _caller, _id, tool, _args) do
-    if Enum.any?(@tools, &(&1.name == tool)),
+    if own?(tool),
       do: {:refused, {:bad, :args}},
       else: {:refused, Renamed.refusal(tool)}
   end
@@ -3801,7 +3831,7 @@ defmodule CodingAgentFramework.MCP do
          ext = Keyword.get(opts, :extensions, []),
          {:ok, app} <- extensions(ext, tool_timeout, margin),
          :ok <- File.mkdir_p(Path.join(dir, "agents")),
-         {:ok, db} <- Table.open(Path.join(dir, "mcp.db")) do
+         {:ok, db} <- Table.open(Keyword.get(opts, :db, Path.join(dir, "mcp.db"))) do
       ctx =
         Map.new(
           ~w(grants acts mailbox delegates services workstation tracker stream)a ++
@@ -3929,31 +3959,15 @@ defmodule CodingAgentFramework.MCP do
     do: Skip.call(state, fn -> handle_request(request, from, state) end)
 
   # No token ever calls as the operator.
-  defp handle_request({:issue, agent}, _from, s) when agent == s.ctx.grants.operator,
+  defp handle_request({:issue, agent, _start}, _from, s) when agent == s.ctx.grants.operator,
     do: {:reply, {:refused, {:reserved, agent}}, s}
 
-  defp handle_request({:issue, agent}, _from, s) do
-    token = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+  defp handle_request({:issue, agent, start}, _from, s) do
     path = Path.join([s.dir, "agents", agent <> ".json"])
 
-    server = %{
-      "type" => "http",
-      "url" => "http://127.0.0.1:#{s.port}/mcp",
-      "headers" => %{"x-caf-token" => token}
-    }
-
-    tmp = path <> ".tmp"
-    text = JSON.encode!(%{"mcpServers" => %{@server => server}})
-
-    # The file first: a token is kept only once its agent can read it.
-    with :ok <- File.write(tmp, text),
-         :ok <- File.chmod(tmp, 0o600),
-         :ok <- File.rename(tmp, path) do
-      Table.put_token(s.db, agent, token)
-      {:reply, {:ok, path}, s}
-    else
-      {:error, reason} -> {:reply, {:unknown, {path, reason}}, s}
-    end
+    if start != nil and Table.started(s.db, agent) == start and File.regular?(path),
+      do: {:reply, {:ok, path}, s},
+      else: issue_new(agent, start, path, s)
   end
 
   defp handle_request({:who, token}, _from, s) when is_binary(token) do
@@ -4018,4 +4032,27 @@ defmodule CodingAgentFramework.MCP do
        do: "#{inspect(elem(message, 0))} tuple"
 
   defp kind(_message), do: "term"
+
+  defp issue_new(agent, start, path, s) do
+    token = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+
+    server = %{
+      "type" => "http",
+      "url" => "http://127.0.0.1:#{s.port}/mcp",
+      "headers" => %{"x-caf-token" => token}
+    }
+
+    tmp = path <> ".tmp"
+    text = JSON.encode!(%{"mcpServers" => %{@server => server}})
+
+    # The file first: a token is kept only once its agent can read it.
+    with :ok <- File.write(tmp, text),
+         :ok <- File.chmod(tmp, 0o600),
+         :ok <- File.rename(tmp, path) do
+      Table.put_token(s.db, agent, token, start)
+      {:reply, {:ok, path}, s}
+    else
+      {:error, reason} -> {:reply, {:unknown, {path, reason}}, s}
+    end
+  end
 end

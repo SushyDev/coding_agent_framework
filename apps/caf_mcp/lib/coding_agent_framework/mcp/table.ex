@@ -23,7 +23,8 @@ defmodule CodingAgentFramework.MCP.Table do
   alias CodingAgentFramework.Store
 
   @schema """
-  CREATE TABLE IF NOT EXISTS mcp_tokens (agent TEXT PRIMARY KEY, hash BLOB NOT NULL UNIQUE);
+  CREATE TABLE IF NOT EXISTS mcp_tokens (agent TEXT PRIMARY KEY, hash BLOB NOT NULL UNIQUE,
+    start TEXT);
   CREATE TABLE IF NOT EXISTS mcp_calls (
     id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL, tool TEXT NOT NULL,
     args TEXT NOT NULL, state TEXT NOT NULL, outcome TEXT, called_at INTEGER NOT NULL,
@@ -31,7 +32,7 @@ defmodule CodingAgentFramework.MCP.Table do
   """
 
   # F-853 and F-891: a file made before them gains the columns `client` and `key`.
-  @added [mcp_calls: ["client TEXT", "key TEXT"]]
+  @added [mcp_calls: ["client TEXT", "key TEXT"], mcp_tokens: ["start TEXT"]]
   @indexes """
   CREATE UNIQUE INDEX IF NOT EXISTS mcp_calls_key ON mcp_calls (agent, key) WHERE key IS NOT NULL;
   """
@@ -62,15 +63,22 @@ defmodule CodingAgentFramework.MCP.Table do
     :ok
   end
 
-  @doc "Keeps `token`'s hash as `agent`'s, in place of any earlier one."
-  @spec put_token(db, String.t(), String.t()) :: :ok
-  def put_token(db, agent, token) do
-    Store.query(db, "INSERT OR REPLACE INTO mcp_tokens (agent, hash) VALUES (?1, ?2)", [
-      agent,
-      {:blob, hash(token)}
-    ])
+  @doc "Keeps `token`'s hash as `agent`'s, in place of any earlier one, and the start it is for."
+  @spec put_token(db, String.t(), String.t(), String.t() | nil) :: :ok
+  def put_token(db, agent, token, start \\ nil) do
+    sql = "INSERT OR REPLACE INTO mcp_tokens (agent, hash, start) VALUES (?1, ?2, ?3)"
+    Store.query(db, sql, [agent, {:blob, hash(token)}, start])
 
     :ok
+  end
+
+  @doc "The start that `agent`'s token is for, or nil."
+  @spec started(db, String.t()) :: String.t() | nil
+  def started(db, agent) do
+    case Store.query(db, "SELECT start FROM mcp_tokens WHERE agent = ?1", [agent]) do
+      [[start]] -> start
+      [] -> nil
+    end
   end
 
   @doc "The agent whose token is `token`, or nil."
