@@ -40,7 +40,7 @@ defmodule CodingAgentFramework.JobsTest do
       write) shift; while [ $# -gt 1 ]; do
           case $1 in */*) #{program!(:mkdir)} -p "${1%/*}" ;; esac; echo "$2" > "$1"; shift 2; done; exit 0 ;;
       writewait) echo "$3" > "$2"; set -- wait ;;
-      deaf) trap '' HUP TERM; set -- wait ;;
+      deaf) trap '' HUP TERM; : > "#{dir}/deaf"; set -- wait ;;
       chatty) i=0; while [ $i -lt 5000 ]; do echo "line $i of a long log, padded to forty"; i=$((i+1)); done; exit 0 ;;
       big) echo 1 > big.bin; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21; do
           #{program!(:cat)} big.bin big.bin > big.new; #{program!(:mv)} big.new big.bin; done; exit 0 ;;
@@ -1119,7 +1119,11 @@ defmodule CodingAgentFramework.JobsTest do
 
   # F-921, LostJob.tla's `Orphan`: the wrapper of a job is killed alone, and its command ignores
   # the terminal's hang-up. Answers once the wrapper's socket is gone, with the command's pid.
+  # The pid file comes before the command's trap, and a hang-up between the two ends it. So this
+  # waits for the file that comes after the trap.
   defp orphaned(c, id) do
+    deaf = Path.join(c.dir, "deaf")
+    {:ok, _} = await(fn -> if File.exists?(deaf), do: {:ok, :deaf} end, scaled(5_000))
     {:ok, [pid]} = pid(c, 1)
     base = Path.join(c.dir, "ws/jobs/#{id}")
     [wrapper | _] = (base <> ".pid") |> File.read!() |> String.split()
