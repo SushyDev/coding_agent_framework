@@ -3344,9 +3344,9 @@ any reply does (new-4).
     these the one whose newest grant is oldest, its lease released or not. It is not the one
     expected to end first: estimates move, so the choice could go back and forth while each
     host is filled again. A kept host gets no newer grant and the others only newer ones, so
-    the choice stays. A host that is held, vetoed, quiet, away or late is passed over. So is one with no lease for
-    10 minutes that is still full by its measure, as its load is not the pool's. A landing still
-    goes to the kept host. So the wait is at most the bound, the longest run there and the
+    the choice stays. A host that is held, vetoed, quiet, away or late is passed over. So is one
+    with no lease for 10 minutes that is still full by its measure, as its load is not the
+    pool's. A landing still goes to the kept host. So the wait is at most the bound, the longest run there and the
     landings granted meanwhile. It has no limit under landings without end, and a host that
     goes out, or a restart, starts all but the bound again. The workstation is never kept.
     **Pressure is per host**: a pool grant is vetoed by

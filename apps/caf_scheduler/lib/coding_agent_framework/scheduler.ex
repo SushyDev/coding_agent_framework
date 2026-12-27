@@ -171,9 +171,9 @@ defmodule CodingAgentFramework.Scheduler do
   since its first ask, one pool host is kept for it: every other request but a landing finds that
   host out, `{:kept, request_id}`, and its own reason there is `{:full, :kept}`, or `{:full,
   :kept_landing}` once landings alone still run there. The oldest such request that has a host
-  gets one, and only one host is kept in the whole pool. Each pass and each grant works it out again from the queue, the leases and the clock; nothing is stored. So it ends
-  with the request, and a restart loses it until the caller asks again with its `first:`. A host
-  that is held, quiet, vetoed, away, late or busy with the request's own copy is not kept, and the
+  gets one, and only one host is kept in the whole pool. Each pass and each grant works it out
+  again from the queue, the leases and the clock; nothing is stored. So it ends with the
+  request, and a restart loses it until the caller asks again with its `first:`. A host that is held, quiet, vetoed, away, late or busy with the request's own copy is not kept, and the
   next one is. A request with its turn does not wait for a faster host. The wait is then at most
   `whole_after:`, the longest run on the host and the landings granted there meanwhile. A host that
   goes out, or a restart, starts the last two again, and landings without end leave no bound.
@@ -185,8 +185,8 @@ defmodule CodingAgentFramework.Scheduler do
   same facts, and passes only when they are not the mark's, or when a time has come at which an
   answer changes though no fact does: a beat late, a window's start or end, a request's age, a
   wait for a faster host, a whole run's turn. One timer runs to the first such time. A write of
-  the check itself is read again before the pass. No mark is kept while the store was busy, an owner, a history, the
-  beats or an account gave no answer, a lease outlasts its estimate, or a request held back for
+  the check itself is read again before the pass. No mark is kept while the store was busy, an
+  owner, a history, the beats or an account gave no answer, a lease outlasts its estimate, or a request held back for
   a faster host has others ahead of it: then each check passes. Every `heal:` ms the next check
   passes whatever it read, and logs what that changed, as a fact or a time was missed.
 
