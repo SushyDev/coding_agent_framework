@@ -24,7 +24,7 @@ defmodule CodingAgentFramework.NodeTest do
 
   alias CodingAgentFramework.{Accounts, Accounts.Declared, Acts, Accounts.LiveKeys, Prompts}
   alias CodingAgentFramework.{Intake, LoginEvents, Sessions, Store, Stream, Tmux, Transcripts}
-  alias CodingAgentFramework.Watch
+  alias CodingAgentFramework.{MCP, Watch}
 
   # The app's rules, as a node's config names them. `hold` asks the test, by its registered name.
   defmodule Rules do
@@ -509,15 +509,16 @@ defmodule CodingAgentFramework.NodeTest do
   # What an instance needs beside its hosts, once one of them has a node.
   defp noded(hosts), do: [hosts: hosts, pool: %{revision: "abc"}, commit: "c1"]
 
-  test "an instance that lends a login has three parts more, and is refused a loan of none",
+  test "an instance that lends a login has four parts more, and is refused a loan of none",
        ctx do
     lend = ["work"]
     c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), noded(lending(lend)))
     parts = order(start(c))
     # A node's host is a pool host, which has a beat.
-    assert Enum.sort(parts -- @before_split) == [:lender, :links, :stuck_links, {:beat, "mac"}]
-    # Last but for their detector, so their end restarts no other part.
-    assert Enum.take(parts, -2) == [:links, :stuck_links]
+    more = [:host_caller, :lender, :links, :stuck_links, {:beat, "mac"}]
+    assert Enum.sort(parts -- @before_split) == more
+    # Last but for what makes their calls and their detector, so their end restarts no other part.
+    assert Enum.take(parts, -3) == [:links, :host_caller, :stuck_links]
 
     fields = Map.from_struct(c)
 
@@ -1089,6 +1090,31 @@ defmodule CodingAgentFramework.NodeTest do
 
     assert {:ok, [], [^cue], %{agent: %{lost: true}}} = HostLinks.passed(db, "mac", running)
     assert %{lost: true} = Sessions.Hosts.agent(db, "mac", "d1")
+
+    # A tool call is asked of the agent's fence, and goes to the table of the calls.
+    {:ok, _} = MCP.HostCalls.open(path)
+    [id, other] = for _ <- 1..2, do: Stream.uuid()
+    call = fact.("call", %{"call" => id, "tool" => "agents", "args" => %{}})
+    owed = [%{topic: "host_calls:mac"}]
+    assert tell.(%{call | fence: 2}) == {:refused, {:not_ordered, "d1", 2}}
+    assert HostLinks.apply_fact(db, "mac", "mac", call) == {:refused, {:own_host, "mac"}}
+    assert tell.(call) == {:ok, [], owed}
+    [row] = MCP.HostCalls.due(db, ["mac"])
+    [answer] = MCP.HostCalls.answered(db, row, %{"ok" => []}, false)
+
+    # A store that was lost with its answer open leaves the outcome owed, and no agent's row changes.
+    assert {:ok, [_end], cues} = HostLinks.lost(db, "mac", [answer])
+    assert List.last(cues) == hd(owed)
+    assert [%{call: ^id, state: "mail"}] = MCP.HostCalls.due(db, ["mac"])
+
+    # So does one whose word a person passed over.
+    second = put_in(call.body["call"], other)
+    assert tell.(second) == {:ok, [], owed}
+    [row] = for %{call: ^other} = row <- MCP.HostCalls.due(db, ["mac"]), do: row
+    [answer] = MCP.HostCalls.answered(db, row, %{"ok" => []}, false)
+    word = %{fact.("refused", %{"reason" => "gone"}) | order: Map.put(answer, :n, 9)}
+    assert {:ok, [], ^owed, %{}} = HostLinks.passed(db, "mac", word)
+    assert [%{state: "mail"}, %{state: "mail"}] = MCP.HostCalls.due(db, ["mac"])
   end
 
   # No cue comes for it: nothing on the node changed when the order arrived.

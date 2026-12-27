@@ -1486,7 +1486,44 @@ defmodule CodingAgentFramework.MCP do
         ) :: written
         when written: term,
              client: :waiting | {:gone, :closed | :reset} | {:unknown, term}
-  def answer(mcp, agent, tool, args, write, client) do
+  def answer(mcp, agent, tool, args, write, client),
+    do: answer(mcp, agent, tool, args, write, client, nil)
+
+  @doc """
+  Makes the call `key` of `agent`, an agent on another host, at most once (F-891, `HostCall.tla`, rule
+  3). Its row in the call log has the key and is written before the act. A call whose row is there is
+  answered from it: with its outcome, or `unknown`, `cut`, when a restart came before the outcome.
+
+  `refusal`, when it is not nil, is the outcome of a call that did not begin yet, and nothing acts.
+
+  Answers `{:ok, outcome, early?}`, the outcome as `json/1` says it. `early?` says that the call answered
+  at once and that its outcome comes as a message (`MCP.Later`), under `key`. Any other answer says that
+  the call log could not be written. Then ask again: no act began.
+
+      MCP.call_once(mcp, "app-fix", id, "message", args)
+      #=> {:ok, %{"ok" => %{"queued" => 12}}, false}
+  """
+  @spec call_once(GenServer.server(), String.t(), String.t(), String.t(), map, term | nil) ::
+          {:ok, %{String.t() => term}, boolean} | {:refused, term} | {:unknown, term}
+  def call_once(mcp, agent, key, tool, args, refusal \\ nil) when is_binary(key) do
+    # A report that `run_delegate` took counts as written: the call log has it.
+    write = &{:ok, &1}
+    client = refusal && fn -> refusal end
+
+    case answer(mcp, agent, tool, args, write, client, key) do
+      {:ok, {:not_called, why}} -> why
+      {:ok, {:had, "answered", outcome}} -> {:ok, JSON.decode!(outcome), false}
+      {:ok, {:had, "later", outcome}} -> {:ok, JSON.decode!(outcome), true}
+      {:ok, {:had, _called_or_cut, _}} -> {:ok, json({:unknown, :cut}), false}
+      {:ok, {how, outcome}} -> {:ok, json(outcome), how == :early}
+    end
+  end
+
+  # What `write` gets of a call with a key says how it came to it.
+  defp said(nil, _how, outcome), do: outcome
+  defp said(_key, how, outcome), do: {how, outcome}
+
+  defp answer(mcp, agent, tool, args, write, client, key) do
     tool = Renamed.tool(tool)
     # The call is open, for a reconnect of `caf` (F-781d), from its row's write until its
     # answer's write has returned, been refused or raised: then it closes, by this ref. The
@@ -1495,9 +1532,18 @@ defmodule CodingAgentFramework.MCP do
     ref = make_ref()
 
     try do
-      case ask(mcp, {:called, ref, agent, tool, JSON.encode!(logged(tool, args))}) do
+      case ask(mcp, {:called, ref, agent, tool, JSON.encode!(logged(tool, args)), key}) do
+        {:had, _state, _outcome} = had ->
+          write.(had)
+
         {:ok, id, ctx, agent} ->
+          ctx = Map.put(ctx, :key, key)
+
           case client && client.() do
+            {:refused, _} = refusal ->
+              ask(mcp, {:answered, id, JSON.encode!(json(refusal)), nil})
+              write.(said(key, :refused, refusal))
+
             {:gone, _} = gone ->
               outcome = {:refused, :caller_gone}
               ask(mcp, {:answered, id, JSON.encode!(json(outcome)), seen(gone)})
@@ -1510,7 +1556,8 @@ defmodule CodingAgentFramework.MCP do
               case later(mcp, ctx, agent, {id, seen}, tool, acted) do
                 # The worker wrote the row `later` before it handed this answer on (`Later.tla`).
                 {:early, fields} ->
-                  write.({:ok, Map.merge(fields, %{call: id, outcome: :message})})
+                  early = {:ok, Map.merge(fields, %{call: key || id, outcome: :message})}
+                  write.(said(key, :early, early))
 
                 outcome ->
                   {outcome, taken} = taken(outcome)
@@ -1518,14 +1565,14 @@ defmodule CodingAgentFramework.MCP do
                   # The outcome stands whether or not its row is written; one left `called`
                   # reads `cut`.
                   ask(mcp, {:answered, id, JSON.encode!(json(kept(tool, outcome))), seen})
-                  written = write.(outcome)
+                  written = write.(said(key, :answered, outcome))
                   if taken, do: settle(ctx, taken, written)
                   written
               end
           end
 
         not_called ->
-          write.(not_called)
+          write.(said(key, :not_called, not_called))
       end
     after
       GenServer.cast(mcp, {:closed, ref})
@@ -1540,15 +1587,16 @@ defmodule CodingAgentFramework.MCP do
 
   defp later(mcp, ctx, agent, {id, seen}, tool, {:later, work, bound}) do
     {mod, server} = ctx.mailbox
+    name = ctx.key || id
 
     Later.run(work, bound, %{
-      later: &ask(mcp, {:later, id, JSON.encode!(json({:ok, &1})), seen}),
+      later: &ask(mcp, {:later, id, JSON.encode!(json(early(&1, ctx.key))), seen}),
       tell: fn outcome ->
         encoded = JSON.encode!(json(outcome))
-        text = Later.text(id, tool, encoded)
+        text = Later.text(name, tool, encoded)
 
         # `:now`: the caller's turn often still runs, and it acts on the outcome (F-859).
-        opts = [key: Later.key(id), mode: :now, timeout: ctx.step]
+        opts = [key: Later.key(name), mode: :now, timeout: ctx.step]
 
         case mod.notify(server, agent, text, opts) do
           {:ok, _} ->
@@ -1566,6 +1614,11 @@ defmodule CodingAgentFramework.MCP do
   end
 
   defp later(_mcp, _ctx, _agent, _call, _tool, outcome), do: outcome
+
+  # The row of a call with a key keeps the early answer as the agent gets it, since a restart answers
+  # from the row.
+  defp early(fields, nil), do: {:ok, fields}
+  defp early(fields, key), do: {:ok, Map.merge(fields, %{call: key, outcome: :message})}
 
   # The row's `client`: what the check read of the caller's connection, nil with no check.
   defp seen(nil), do: nil
@@ -2346,10 +2399,12 @@ defmodule CodingAgentFramework.MCP do
   # client's tool timeout less the margin unless the tool names a shorter one.
   defp act(%{app: app} = ctx, caller, _id, tool, args) when is_map_key(app, tool) do
     %{^tool => t} = app
-    {t, args} = if t.commit, do: about_commit(ctx, t, args), else: {t, args}
     deadline = t.timeout || ctx.tool_timeout - ctx.margin
 
-    with :ok <- Grants.may_call?(ctx.grants, caller, t.scope) do
+    with :ok <- Grants.may_call?(ctx.grants, caller, t.scope),
+         :ok <- placed(ctx.key, t) do
+      {t, args} = if t.commit, do: about_commit(ctx, t, args), else: {t, args}
+
       # A call the tool's `later` picks answers at once (F-709); not the operator's, which no
       # message reaches. The worker's bound is past the run's, so the run's answer comes first.
       if t[:later] != nil and caller != ctx.grants.operator and t.later.(args) == true do
@@ -2369,6 +2424,14 @@ defmodule CodingAgentFramework.MCP do
       do: {:refused, {:bad, :args}},
       else: {:refused, Renamed.refusal(tool)}
   end
+
+  # Whether the instance makes this call of an agent on another host. The commit such a call is about
+  # comes with it, and is never read from git here.
+  defp placed(nil, _t), do: :ok
+  defp placed(_key, %{place: nil, name: name}), do: {:refused, {:no_place, name}}
+  defp placed(_key, %{place: :node, name: name}), do: {:refused, {:on_node, name}}
+  defp placed(_key, %{commit: true, name: name}), do: {:refused, {:no_caller_commit, name}}
+  defp placed(_key, _t), do: :ok
 
   # The commit is read in the call's own process, so it is under the call's deadline.
   defp about_commit(ctx, t, args) do
@@ -3802,10 +3865,10 @@ defmodule CodingAgentFramework.MCP do
     encoded = JSON.encode!(json({:unknown, :cut}))
     rows = Enum.filter(Table.laters(s.db), &(&1.id in s.cut))
 
-    step = fn %{id: id, agent: agent, tool: tool}, s ->
-      opts = [key: Later.key(id), mode: :now]
+    step = fn %{id: id, agent: agent, tool: tool, name: name}, s ->
+      opts = [key: Later.key(name), mode: :now]
 
-      case mod.notify(server, agent, Later.text(id, tool, encoded), opts) do
+      case mod.notify(server, agent, Later.text(name, tool, encoded), opts) do
         {:unknown, _} -> :ok
         _told_or_refused -> Table.answered(s.db, id, encoded, nil)
       end
@@ -3861,18 +3924,23 @@ defmodule CodingAgentFramework.MCP do
   defp handle_request({:who, _}, _from, s), do: {:reply, {:refused, :unknown_token}, s}
 
   # The operator's name is `Grants`', so its row names it as any agent's row names its agent.
-  defp handle_request({:called, ref, :operator, tool, args}, from, s) do
+  defp handle_request({:called, ref, :operator, tool, args, key}, from, s) do
     case Grants.operator(s.ctx.grants) do
       nil -> {:reply, {:refused, :no_operator}, s}
-      name -> handle_call({:called, ref, name, tool, args}, from, s)
+      name -> handle_call({:called, ref, name, tool, args, key}, from, s)
     end
   end
 
   # Opened only once its row is written: a busy store raises first, and the state is kept.
-  defp handle_request({:called, ref, agent, tool, args}, {pid, _tag}, s) do
-    id = Table.called(s.db, agent, tool, args)
-    open = Map.put(s.open, ref, {pid, Process.monitor(pid), agent, tool})
-    {:reply, {:ok, id, s.ctx, agent}, %{s | open: open}}
+  defp handle_request({:called, ref, agent, tool, args, key}, {pid, _tag}, s) do
+    case Table.called(s.db, agent, tool, args, key) do
+      {:had, _state, _outcome} = had ->
+        {:reply, had, s}
+
+      id ->
+        open = Map.put(s.open, ref, {pid, Process.monitor(pid), agent, tool})
+        {:reply, {:ok, id, s.ctx, agent}, %{s | open: open}}
+    end
   end
 
   defp handle_request({:answered, id, outcome, client}, _from, s),

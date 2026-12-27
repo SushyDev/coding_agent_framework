@@ -1,0 +1,205 @@
+defmodule CodingAgentFramework.MCP.HostCalls do
+  @moduledoc """
+  `host_calls`: the tool calls that agents on other hosts made, as each host's node told them (F-891,
+  unit 8; `model/tla/HostCall.tla`). A table of the instance's store. Only the link's transaction
+  writes it, through these functions, so a row is one commit with the cursor or with its order.
+  `CodingAgentFramework.MCP.HostCaller` makes the calls.
+
+  A call crosses as a fact `call`, its body `%{"call" => id, "tool" => name, "args" => object}`. The id
+  is a uuid that the node made. The answer crosses as an order `answer`, its body `%{"call" => id,
+  "outcome" => outcome}`, with the outcome as `CodingAgentFramework.MCP.json/1` says it.
+
+  The states of a row:
+
+  - `owed`: the call is to be made;
+  - `answered`: its outcome is kept, and the order `answer` was written in the same commit;
+  - `mail`: that answer was refused, or it is not known whether the agent read it. The outcome is owed
+    as a message;
+  - `told`: nothing is owed any more.
+
+  An `early` answer (`CodingAgentFramework.MCP.Later`) is never owed as a message. Its outcome comes as
+  one by itself, under the same key, and the early answer would take that key.
+
+      iex> alias CodingAgentFramework.MCP.HostCalls
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "host_calls.db")
+      iex> {:ok, db} = HostCalls.open(path)
+      iex> id = "0c5ed4b1-7d0f-4b0e-9a53-3a1f0c0a7a11"
+      iex> body = %{"call" => id, "tool" => "agents", "args" => %{}}
+      iex> fact = %{agent: "app-fix", kind: "call", fence: 2, body: body}
+      iex> HostCalls.apply_fact(db, "mac", 2, fact)
+      {:ok, [], [%{topic: "host_calls:mac"}]}
+      iex> [%{call: ^id, state: "owed"} = row] = HostCalls.due(db, ["mac"])
+      iex> [%{kind: "answer", fence: 2}] = HostCalls.answered(db, row, %{"ok" => []}, false)
+      iex> HostCalls.due(db, ["mac"])
+      []
+  """
+
+  alias CodingAgentFramework.Store
+
+  @columns ~w(host agent call fence tool args state outcome early)a
+  @here "host = ?1 AND agent = ?2 AND call = ?3"
+  # A uuid alone: the outcome's message has the key `mcp-call:<id>`, as that of a call made here, whose
+  # id is a number.
+  @id ~r/\A[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/
+  # What an outcome may take of a line of the link, which holds 1,048,576 bytes.
+  @longest 1_000_000
+
+  @schema """
+  CREATE TABLE IF NOT EXISTS host_calls (id INTEGER PRIMARY KEY, host TEXT NOT NULL,
+    agent TEXT NOT NULL, call TEXT NOT NULL, fence INTEGER NOT NULL, tool TEXT NOT NULL,
+    args TEXT NOT NULL, state TEXT NOT NULL, outcome TEXT, early INTEGER NOT NULL DEFAULT 0,
+    at INTEGER NOT NULL, UNIQUE (host, agent, call));
+  CREATE INDEX IF NOT EXISTS host_calls_due ON host_calls (id) WHERE state IN ('owed', 'mail');
+  """
+
+  @type row :: map
+  @type outcome :: %{String.t() => term}
+
+  @doc "Opens the instance's store with the table, before a `Link` writes it."
+  @spec open(String.t()) :: {:ok, Store.db()} | {:refused, term}
+  def open(path), do: Store.open(path, @schema)
+
+  @doc """
+  Applies a fact `call`. `now` is the fence that the instance knows of the agent.
+
+  An id that is known makes no second call: its answer's order is written again when it has an outcome,
+  since the node may have lost the first one with its store. A call under an older fence is refused
+  `{:old_fence, now}` and never made. A body out of shape is `{:refused, {:bad_fact, "call"}}`.
+  """
+  @spec apply_fact(Store.db(), String.t(), integer, map) ::
+          {:ok, [map], [map]} | {:refused, term}
+  def apply_fact(db, host, now, %{
+        agent: agent,
+        fence: fence,
+        body: %{"call" => id, "tool" => tool, "args" => args}
+      })
+      when is_binary(id) and is_binary(tool) and is_map(args) do
+    call = %{host: host, agent: agent, call: id, fence: fence, tool: tool, args: args}
+
+    case id =~ @id and get(db, call) do
+      false -> {:refused, {:bad_fact, "call"}}
+      nil when fence < now -> {:ok, [settled(db, call, refused({:old_fence, now}))], []}
+      nil -> {:ok, [], owed(db, call)}
+      %{outcome: nil} -> {:ok, [], []}
+      row -> {:ok, [order(row)], []}
+    end
+  end
+
+  def apply_fact(_db, _host, _now, _fact), do: {:refused, {:bad_fact, "call"}}
+
+  @doc "The outcome that says why a call was not made, as the agent reads it."
+  @spec refused(tuple) :: outcome
+  def refused(why), do: CodingAgentFramework.MCP.json({:refused, why})
+
+  defp owed(db, call) do
+    insert(db, call, "owed", nil)
+    cues(call.host)
+  end
+
+  defp settled(db, call, outcome) do
+    insert(db, call, "answered", JSON.encode!(outcome))
+    order(%{call | args: nil} |> Map.put(:outcome, outcome))
+  end
+
+  defp insert(db, call, state, outcome) do
+    row = %{call | args: JSON.encode!(call.args)}
+    more = [state: state, outcome: outcome, at: System.system_time(:millisecond)]
+    Store.insert(db, "host_calls", Map.to_list(row) ++ more, "")
+  end
+
+  defp order(%{agent: agent, fence: fence, call: id, outcome: outcome}),
+    do: %{agent: agent, kind: "answer", fence: fence, body: %{"call" => id, "outcome" => outcome}}
+
+  defp cues(host), do: [%{topic: "host_calls:#{host}"}]
+
+  @doc """
+  Keeps the outcome of an `owed` call and answers its order: `[]` when the row has an outcome already.
+  An outcome too long for the link keeps its `ok`, `refused` or `unknown`, since the act was made. Its
+  value is then `%{"too_large" => bytes, "call" => id}`, and the call log has the whole of it.
+  """
+  @spec answered(Store.db(), row, outcome, boolean) :: [map]
+  def answered(db, row, outcome, early?) do
+    {outcome, text} = fit(row.call, outcome, JSON.encode!(outcome))
+
+    sql =
+      "UPDATE host_calls SET state = 'answered', outcome = ?4, early = ?5 " <>
+        "WHERE #{@here} AND state = 'owed' RETURNING id"
+
+    case Store.query(db, sql, key(row) ++ [text, if(early?, do: 1, else: 0)]) do
+      [_] -> [order(%{row | outcome: outcome})]
+      [] -> []
+    end
+  end
+
+  defp fit(id, outcome, text) when byte_size(text) > @longest do
+    [kind] = Map.keys(outcome)
+    short = %{kind => %{"too_large" => byte_size(text), "call" => id}}
+    {short, JSON.encode!(short)}
+  end
+
+  defp fit(_id, outcome, text), do: {outcome, text}
+
+  @doc """
+  The order `answer` is over, as the word `done`, `refused` or `unknown` says. Any but `done` leaves
+  the outcome owed as a message. `order` is the row of the order.
+  """
+  @spec settle(Store.db(), String.t(), map, String.t()) :: {:ok, [], [map]}
+  def settle(db, host, %{agent: agent, body: %{"call" => id}}, word) do
+    sql =
+      "UPDATE host_calls SET state = CASE WHEN ?4 = 'done' OR early = 1 THEN 'told' " <>
+        "ELSE 'mail' END WHERE #{@here} AND state = 'answered'"
+
+    Store.query(db, sql, [host, agent, id, word])
+    {:ok, [], cues(host)}
+  end
+
+  @doc """
+  A person passed over the fact of a call, so it is not made: its outcome is `unknown`, `passed`. The
+  last value is the state of its row, as the link's `passed:` answers it. A fact whose id can't be read
+  leaves no row, and its agent hears nothing.
+  """
+  @spec passed(Store.db(), String.t(), map) :: {:ok, [map], [], map}
+  def passed(db, host, %{agent: agent, fence: fence, body: %{"call" => id} = body})
+      when is_binary(id) do
+    tool = if is_binary(body["tool"]), do: body["tool"], else: "unknown"
+    call = %{host: host, agent: agent, call: id, fence: fence, tool: tool, args: %{}}
+
+    cond do
+      not (id =~ @id) -> {:ok, [], [], %{call: nil}}
+      row = get(db, call) -> {:ok, [], [], %{call: row.state}}
+      true -> {:ok, [settled(db, call, %{"unknown" => "passed"})], [], %{call: "answered"}}
+    end
+  end
+
+  def passed(_db, _host, _fact), do: {:ok, [], [], %{call: nil}}
+
+  @doc "The outcome of `row`, which was `mail`, is stored as a message."
+  @spec told(Store.db(), row) :: []
+  def told(db, row) do
+    sql = "UPDATE host_calls SET state = 'told' WHERE #{@here} AND state = 'mail'"
+    Store.query(db, sql, key(row))
+  end
+
+  @doc "The rows of `hosts` that are `owed` or `mail`, oldest first."
+  @spec due(Store.db(), [String.t()]) :: [row]
+  def due(db, hosts) do
+    where = "state IN ('owed', 'mail') AND host IN (SELECT value FROM json_each(?1)) ORDER BY id"
+    rows(db, where, [JSON.encode!(hosts)])
+  end
+
+  @doc "The row of a call, named by its `host`, `agent` and `call`, or nil."
+  @spec get(Store.db(), map) :: row | nil
+  def get(db, call), do: db |> rows(@here, key(call)) |> List.first()
+
+  defp rows(db, where, args) do
+    sql = "SELECT #{Enum.join(@columns, ", ")} FROM host_calls WHERE #{where}"
+
+    for values <- Store.query(db, sql, args) do
+      row = Store.row(@columns, values)
+      outcome = row.outcome && JSON.decode!(row.outcome)
+      %{row | args: JSON.decode!(row.args), outcome: outcome, early: row.early == 1}
+    end
+  end
+
+  defp key(call), do: [call.host, call.agent, call.call]
+end

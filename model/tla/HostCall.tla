@@ -239,7 +239,7 @@ Pass ==
 
 \* What the worker answers to a call that the log knows.
 Said ==
-    CASE log = "answered" -> IF Tool = "early" THEN "early" ELSE "real"
+    CASE log = "answered" -> "real"
       [] log = "later" -> "early"
       [] OTHER -> "unknown"
 

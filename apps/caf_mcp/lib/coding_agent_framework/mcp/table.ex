@@ -11,7 +11,8 @@ defmodule CodingAgentFramework.MCP.Table do
     row still `later` at its start the outcome unknown (`laters/1`). Its `client` is what the
     endpoint read of the caller's connection just before the act (F-853): `waiting`, `gone:
     closed`, `gone: reset`, or `unknown: ` and why. It is nil for a call with no connection
-    (the operator's) and for a row written before F-853.
+    (the operator's) and for a row written before F-853. Its `key` is the id of a call that an agent on
+    another host made (F-891), unique for the agent, and nil for any other. So its row is written once.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> {:ok, db} = CodingAgentFramework.MCP.Table.open(path)
@@ -26,17 +27,20 @@ defmodule CodingAgentFramework.MCP.Table do
   CREATE TABLE IF NOT EXISTS mcp_calls (
     id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL, tool TEXT NOT NULL,
     args TEXT NOT NULL, state TEXT NOT NULL, outcome TEXT, called_at INTEGER NOT NULL,
-    answered_at INTEGER, client TEXT);
+    answered_at INTEGER, client TEXT, key TEXT);
   """
 
-  # F-853: a file made before it gains the column `client`.
-  @added [mcp_calls: ["client TEXT"]]
+  # F-853 and F-891: a file made before them gains the columns `client` and `key`.
+  @added [mcp_calls: ["client TEXT", "key TEXT"]]
+  @indexes """
+  CREATE UNIQUE INDEX IF NOT EXISTS mcp_calls_key ON mcp_calls (agent, key) WHERE key IS NOT NULL;
+  """
 
   @type db :: Store.db()
 
   @doc "Opens (and creates) the file at `path`."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
-  def open(path), do: Store.open(path, @schema, added: @added)
+  def open(path), do: Store.open(path, @schema, added: @added, then: @indexes)
 
   @doc """
   The highest call id written so far, 0 for none: a start reads it before its first call, so
@@ -78,17 +82,26 @@ defmodule CodingAgentFramework.MCP.Table do
     end
   end
 
-  @doc "Writes a call's row `called` and answers its id."
-  @spec called(db, String.t(), String.t(), String.t()) :: integer
-  def called(db, agent, tool, args) do
-    [[id]] =
-      Store.query(
-        db,
-        "INSERT INTO mcp_calls (agent, tool, args, state, called_at) VALUES (?1, ?2, ?3, 'called', ?4) RETURNING id",
-        [agent, tool, args, now()]
-      )
+  @doc """
+  Writes a call's row `called` and answers its id. For a `key` that the agent has a row of already, it
+  writes nothing and answers `{:had, state, outcome}` of that row.
+  """
+  @spec called(db, String.t(), String.t(), String.t(), String.t() | nil) ::
+          integer | {:had, String.t(), String.t() | nil}
+  def called(db, agent, tool, args, key \\ nil) do
+    sql =
+      "INSERT INTO mcp_calls (agent, tool, args, state, called_at, key) " <>
+        "VALUES (?1, ?2, ?3, 'called', ?4, ?5) ON CONFLICT DO NOTHING RETURNING id"
 
-    id
+    case Store.query(db, sql, [agent, tool, args, now(), key]) do
+      [[id]] ->
+        id
+
+      [] ->
+        sql = "SELECT state, outcome FROM mcp_calls WHERE agent = ?1 AND key = ?2"
+        [[state, outcome]] = Store.query(db, sql, [agent, key])
+        {:had, state, outcome}
+    end
   end
 
   @doc """
@@ -123,16 +136,18 @@ defmodule CodingAgentFramework.MCP.Table do
     :ok
   end
 
-  @doc "The calls still `later`, oldest first: each one's id, agent and tool."
-  @spec laters(db) :: [%{id: integer, agent: String.t(), tool: String.t()}]
+  @doc "The calls still `later`, oldest first: each one's id, agent, tool and `name`, the id its agent knows."
+  @spec laters(db) :: [
+          %{id: integer, agent: String.t(), tool: String.t(), name: integer | String.t()}
+        ]
   def laters(db) do
-    for [id, agent, tool] <-
+    for [id, agent, tool, key] <-
           Store.query(
             db,
-            "SELECT id, agent, tool FROM mcp_calls WHERE state = 'later' ORDER BY id",
+            "SELECT id, agent, tool, key FROM mcp_calls WHERE state = 'later' ORDER BY id",
             []
           ),
-        do: %{id: id, agent: agent, tool: tool}
+        do: %{id: id, agent: agent, tool: tool, name: key || id}
   end
 
   @doc "Every call's row, oldest first, for a view or a test."

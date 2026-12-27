@@ -1,0 +1,311 @@
+defmodule CodingAgentFramework.MCPHostCallsTest do
+  # The calls of agents on other hosts (F-891, unit 8b), named after the invariants of
+  # `model/tla/HostCall.tla` they hold. The test plays the link: it applies a node's facts and keeps the
+  # orders that a write answers. The mail and the app's tools tell the test what they were given.
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost, only: [await: 1, scaled: 1, state_of: 1, test_dir: 0]
+  import ExUnit.CaptureLog
+
+  alias CodingAgentFramework.{Grants, MCP, Store}
+  alias CodingAgentFramework.MCP.{HostCaller, HostCalls}
+
+  doctest CodingAgentFramework.MCP.HostCalls
+
+  defmodule StandIn do
+    @moduledoc false
+    # The mail keeps one message for each key.
+    def notify(test, to, text, opts) do
+      send(test, {:mail, self(), to, opts[:key], text})
+      receive(do: ({:stored, answer} -> answer), after: (30_000 -> {:unknown, :no_word}))
+    end
+
+    def commit(test, caller), do: send(test, {:git_was_read, caller})
+  end
+
+  @id "0c5ed4b1-7d0f-4b0e-9a53-3a1f0c0a7a11"
+  @other "0c5ed4b1-7d0f-4b0e-9a53-3a1f0c0a7a12"
+
+  setup do
+    me = self()
+    tree = fn -> [%{name: "app-fix", project: "app", parent: nil}] end
+
+    # The act waits for the test's word.
+    act = fn caller, args ->
+      send(me, {:act, self(), caller, args})
+      receive(do: ({:done, answer} -> answer), after: (30_000 -> {:unknown, :no_word}))
+    end
+
+    here = &Map.merge(tool(&1, act), %{place: :instance})
+
+    tools = [
+      here.("kb_put"),
+      Map.put(here.("kb_early"), :later, fn _ -> true end),
+      Map.put(here.("kb_land"), :commit, true),
+      tool("kb_nowhere", act),
+      Map.put(tool("kb_there", act), :place, :node)
+    ]
+
+    names = ~w(delegates mains services tracker stream unit_git mailbox)a
+    parts = for name <- names, do: {name, {StandIn, me}}
+
+    mcp =
+      [dir: test_dir(), port: 4791, grants: Grants.new(tree, operator: "op"), acts: :unused] ++
+        [workstation: "ws", transcripts: nil, place: fn _ -> {:refused, :no_worktree} end] ++
+        [tool_timeout: 600_000, margin: 60_000, efforts: ~w(low)] ++
+        [extensions: [%{name: "kb", scope: %{projects: ["app"]}, tools: tools}]] ++ parts
+
+    path = Path.join(test_dir(), "ws.db")
+    {:ok, db} = HostCalls.open(path)
+    fence = :atomics.new(1, [])
+    :atomics.put(fence, 1, 2)
+
+    write = fn "mac", fun ->
+      orders = Store.transaction(db, fn -> fun.(db) end)
+      for order <- orders, do: send(me, {:order, order})
+      {:ok, orders}
+    end
+
+    caller = [path: path, hosts: ["mac"], mailbox: {StandIn, me}, write: write]
+    caller = caller ++ [fence: fn _db, "mac", "app-fix" -> :atomics.get(fence, 1) end]
+
+    c = %{db: db, fence: fence, mcp_opts: mcp, caller_opts: caller}
+    start_mcp(c)
+    start_caller(c)
+    c
+  end
+
+  defp tool(name, act) do
+    schema = %{type: "object", properties: %{}}
+    %{name: name, description: "Its #{name}.", schema: schema, call: act}
+  end
+
+  defp start_mcp(c), do: start_supervised!({MCP, c.mcp_opts})
+
+  defp start_caller(c, more \\ []) do
+    {_, mcp, _, _} = List.keyfind(Supervisor.which_children(sup()), MCP, 0)
+    start_supervised!({HostCaller, more ++ [mcp: mcp] ++ c.caller_opts})
+  end
+
+  defp sup, do: ExUnit.fetch_test_supervisor() |> elem(1)
+
+  defp caller_pid do
+    {_, pid, _, _} = List.keyfind(Supervisor.which_children(sup()), HostCaller, 0)
+    pid
+  end
+
+  defp fact(tool, more \\ []) do
+    {id, more} = Keyword.pop(more, :id, @id)
+    body = %{"call" => id, "tool" => tool, "args" => %{"a" => 1}}
+    Map.merge(%{agent: "app-fix", kind: "call", fence: 2, body: body}, Map.new(more))
+  end
+
+  # A fact of the node, applied and cued as the link does it.
+  defp tell(c, fact) do
+    now = :atomics.get(c.fence, 1)
+
+    {:ok, orders, _} =
+      Store.transaction(c.db, fn -> HostCalls.apply_fact(c.db, "mac", now, fact) end)
+
+    HostCaller.cue(caller_pid())
+    orders
+  end
+
+  defp settle(c, order, word) do
+    Store.transaction(c.db, fn -> HostCalls.settle(c.db, "mac", order, word) end)
+    HostCaller.cue(caller_pid())
+  end
+
+  defp acts(tool, answer) do
+    assert_receive {:act, pid, "app-fix", %{"a" => 1}}, scaled(5_000), tool
+    send(pid, {:done, answer})
+  end
+
+  defp ordered do
+    assert_receive {:order, %{kind: "answer", agent: "app-fix", fence: 2} = order}, scaled(5_000)
+    order
+  end
+
+  defp outcome(order), do: order.body["outcome"]
+
+  defp mailed(answer \\ {:ok, {:queued, 1}}) do
+    assert_receive {:mail, pid, "app-fix", key, text}, scaled(5_000)
+    send(pid, {:stored, answer})
+    {key, text}
+  end
+
+  defp state(c, id \\ @id),
+    do: HostCalls.get(c.db, %{host: "mac", agent: "app-fix", call: id}).state
+
+  defp when_state(c, state),
+    do: await(fn -> if state(c) == state, do: {:ok, state}, else: {:not_yet, state(c)} end)
+
+  # The caller has looked, and no process of it is at a row.
+  defp idle do
+    pid = caller_pid()
+    await(fn -> if state_of(pid).at == %{}, do: {:ok, pid}, else: :not_yet end)
+  end
+
+  test "OnceActed: a call is made once, and a fact that comes again gets the same answer", c do
+    assert tell(c, fact("kb_put")) == []
+    # The same fact while the call goes on.
+    assert tell(c, fact("kb_put")) == []
+    acts("kb_put", {:ok, 7})
+    order = ordered()
+    assert order.body == %{"call" => @id, "outcome" => %{"ok" => 7}}
+
+    # A node that lost its store tells it once more.
+    assert tell(c, fact("kb_put")) == [order]
+    settle(c, order, "done")
+    idle()
+    assert state(c) == "told"
+    refute_received {:act, _, _, _}
+    refute_received {:mail, _, _, _, _}
+  end
+
+  test "OnceActed: a call that a restart cut is unknown, and is not made again", c do
+    tell(c, fact("kb_put"))
+    assert_receive {:act, _pid, _, _}, scaled(5_000)
+    stop_supervised!(HostCaller)
+    start_caller(c)
+    assert outcome(ordered()) == %{"unknown" => "cut"}
+    refute_received {:act, _, _, _}
+  end
+
+  test "an outcome that the call log has is answered from it after a restart", c do
+    me = self()
+
+    # The link takes nothing, so the outcome is in the call log alone.
+    down = fn "mac", _fun ->
+      send(me, :link_is_down)
+      {:refused, :no_link}
+    end
+
+    stop_supervised!(HostCaller)
+
+    capture_log(fn ->
+      start_caller(c, write: down)
+      tell(c, fact("kb_put"))
+      acts("kb_put", {:refused, :full})
+      assert_receive :link_is_down, scaled(5_000)
+      stop_supervised!(HostCaller)
+    end)
+
+    assert state(c) == "owed"
+    start_caller(c)
+    assert outcome(ordered()) == %{"refused" => "full"}
+    refute_received {:act, _, _, _}
+  end
+
+  test "NoStaleAct: a call under an older fence is refused by name, as it comes and as it begins",
+       c do
+    old = %{"refused" => ["old_fence", 3]}
+    :atomics.put(c.fence, 1, 3)
+    assert [%{kind: "answer", fence: 2} = order] = tell(c, fact("kb_put"))
+    assert outcome(order) == old
+
+    # This one was applied before the agent was given up.
+    second = fact("kb_put", id: @other)
+    {:ok, [], [_]} = HostCalls.apply_fact(c.db, "mac", 2, second)
+    HostCaller.cue(caller_pid())
+    assert %{body: %{"call" => @other}} = order = ordered()
+    assert outcome(order) == old
+    refute_received {:act, _, _, _}
+  end
+
+  test "AllHeard: an answer that was refused, or may not have been read, comes as one message",
+       c do
+    for {word, id} <- [{"refused", @id}, {"unknown", @other}] do
+      tell(c, fact("kb_put", id: id))
+      acts("kb_put", {:ok, word})
+      settle(c, ordered(), word)
+      text = ~s(Outcome of your kb_put call #{id}: {"ok":"#{word}"})
+      assert mailed() == {"mcp-call:" <> id, text}
+    end
+
+    when_state(c, "told")
+    idle()
+    refute_received {:mail, _, _, _, _}
+  end
+
+  test "a message that was not stored is stored later, under the same key", c do
+    stop_supervised!(HostCaller)
+    start_caller(c, again_after: 10)
+    tell(c, fact("kb_put"))
+    acts("kb_put", {:ok, 7})
+    order = ordered()
+
+    log =
+      capture_log(fn ->
+        settle(c, order, "refused")
+        {key, _} = mailed({:unknown, :busy})
+        assert {^key, _} = mailed()
+        when_state(c, "told")
+      end)
+
+    assert log =~ "waits 10 ms"
+  end
+
+  test "OutcomeMailed: an early answer is no message, and its outcome is one with the call's id",
+       c do
+    tell(c, fact("kb_early"))
+    order = ordered()
+    assert outcome(order) == %{"ok" => %{"call" => @id, "outcome" => "message"}}
+    settle(c, order, "refused")
+    acts("kb_early", {:ok, 7})
+    assert mailed() == {"mcp-call:" <> @id, ~s(Outcome of your kb_early call #{@id}: {"ok":7})}
+    idle()
+    assert state(c) == "told"
+    refute_received {:mail, _, _, _, _}
+  end
+
+  test "a restart of MCP tells an early call's outcome unknown, under the call's own id", c do
+    tell(c, fact("kb_early"))
+    ordered()
+    assert_receive {:act, act, _, _}, scaled(5_000)
+    stop_supervised!(HostCaller)
+    stop_supervised!(MCP)
+    start_mcp(c)
+    text = ~s(Outcome of your kb_early call #{@id}: {"unknown":"cut"})
+    assert mailed() == {"mcp-call:" <> @id, text}
+    Process.exit(act, :kill)
+  end
+
+  test "a tool with another place or none is refused by name, and git is not read here", c do
+    reasons = %{
+      "kb_nowhere" => "no_place",
+      "kb_there" => "on_node",
+      "kb_land" => "no_caller_commit"
+    }
+
+    for {{tool, reason}, n} <- Enum.with_index(reasons) do
+      tell(c, fact(tool, id: String.replace_suffix(@id, "1", "#{n}")))
+      assert outcome(ordered()) == %{"refused" => [reason, tool]}
+    end
+
+    refute_received {:git_was_read, _}
+    refute_received {:act, _, _, _}
+  end
+
+  test "an answer too long for the link keeps its word, and says its size", c do
+    tell(c, fact("kb_put"))
+    acts("kb_put", {:ok, String.duplicate("a", 1_100_000)})
+    assert outcome(ordered()) == %{"ok" => %{"too_large" => 1_100_009, "call" => @id}}
+  end
+
+  test "a call whose fact a person passed over is unknown, and a fact out of shape is refused",
+       c do
+    bad = fact("kb_put", body: %{"call" => @id})
+    assert HostCalls.apply_fact(c.db, "mac", 2, bad) == {:refused, {:bad_fact, "call"}}
+    # A number is the id of a call made here, and its message would take that one's key.
+    number = fact("kb_put", id: "42")
+    assert HostCalls.apply_fact(c.db, "mac", 2, number) == {:refused, {:bad_fact, "call"}}
+    assert HostCalls.passed(c.db, "mac", number) == {:ok, [], [], %{call: nil}}
+
+    assert {:ok, [order], [], %{call: "answered"}} = HostCalls.passed(c.db, "mac", bad)
+    assert outcome(order) == %{"unknown" => "passed"}
+    assert HostCalls.passed(c.db, "mac", bad) == {:ok, [], [], %{call: "answered"}}
+    settle(c, order, "refused")
+    assert {_, ~s(Outcome of your unknown call ) <> _} = mailed()
+  end
+end
