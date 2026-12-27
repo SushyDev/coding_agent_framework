@@ -724,7 +724,7 @@ defmodule CodingAgentFramework.Scheduler do
     * `leases`, the unreleased rows, oldest first: `fence` (its id), `request`, `run`, `class`,
       `owner` (the request's `module`, the agent a run's wrapper asks for), `holder`, `pid` (a
       run's, from its holder `"<pid> <start>"`), `host`, `units`, `age` (ms since its grant),
-      `lost_at` and `end_asked`;
+      `lost_at` and `end_asked`. A class a later build wrote is `{:unknown, text}` (F-982);
     * `waiting`, the queued requests by class, then first ask: `id`, `class`, `owner`, `place`
       (its key), `age`, `to` (the hosts it may go to: its own, or each pool member) and `why`,
       `Queue.why_not/6` with the grant's own gates: `{:turn, id}`, `{:full, keys}`, this host's
@@ -2993,7 +2993,7 @@ defmodule CodingAgentFramework.Scheduler do
       fence: row.id,
       request: row.request_id,
       run: row.run,
-      class: String.to_existing_atom(row.class),
+      class: class(row.class),
       owner: row.module,
       holder: row.holder,
       pid: pid(row.holder),
@@ -3004,6 +3004,10 @@ defmodule CodingAgentFramework.Scheduler do
       end_asked: row.end_asked
     }
   end
+
+  # F-982: a class a later build wrote is shown by its text; its lease holds its units as any.
+  defp class(text),
+    do: Enum.find(Queue.classes(), {:unknown, text}, &(Atom.to_string(&1) == text))
 
   # A run's holder key is its wrapper's `"<pid> <start>"` (`Runs.Plug`).
   defp pid({"run", key}) do

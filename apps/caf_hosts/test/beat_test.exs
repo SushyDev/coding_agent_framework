@@ -10,7 +10,7 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Hosts, Hosts.Beat, TestSshd}
+  alias CodingAgentFramework.{Hosts, Hosts.Beat, Hosts.Beats, Store, TestSshd}
 
   @revision "0123456789abcdef"
 
@@ -278,6 +278,48 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
   defp good_again do
     assert_receive {:beat, "box", outcome}, scaled(15_000)
     if match?({:ok, _}, outcome), do: :ok, else: good_again()
+  end
+
+  # F-982: a beat's names as a later build would have stored them.
+  test "a stored beat with unknown names bars its own host, and no other host's beat", c do
+    entry = %{host: c.sshd.host, dir: "/caf", env: [{"PATH", c.bin}], pool: true}
+    pool = %{revision: @revision, interval: 200, timeout: 10_000, expiry: 20_000}
+    path = Path.join(c.dir, "hosts")
+    opts = [hosts: %{"box" => entry, "new" => entry}, dir: path, pool: pool]
+    File.mkdir_p!(path)
+
+    {:ok, db} = Beats.open(Path.join(path, "beats.db"))
+    measured = %{os: :linux, cores: 4, memory: 8, load: 1.5, free_cores: 2, free_memory: 6}
+    measured = Map.merge(measured, %{pressure: %{cpu: 1.0, memory: 0.0}, revision: @revision})
+    times = %{beat_at: 0, late_at: 10, expires_at: 20}
+    for name <- ["box", "new"], do: :ok = Beats.put(db, name, measured, [], times)
+
+    Store.query(
+      db,
+      "UPDATE host_beats SET os = ?1, pressure = ?2, veto = ?3 WHERE host = 'new'",
+      [
+        "f982os",
+        ~s({"cpu":1.0,"f982 heat":2.0}),
+        ~s([["unread","f982 fan"],["f982 heat",2.0,1.0]])
+      ]
+    )
+
+    hosts = start_supervised!({Hosts, opts})
+    assert %{"box" => box, "new" => %{pool: %{beat: new}}} = Hosts.states(hosts, 5)
+    assert %{pool: %{beat: %{os: :linux, veto: []}, state: :fresh}} = box
+    assert new.os == {:unknown, "f982os"}
+    assert new.pressure == %{:cpu => 1.0, "f982 heat" => 2.0}
+
+    assert new.veto == [
+             {:unknown, ["os", "f982os"]},
+             {:unread, {:unknown, "f982 fan"}},
+             {:unknown, ["f982 heat", 2.0, 1.0]}
+           ]
+
+    # Only the os is unknown: that alone bars the host.
+    Store.query(db, "UPDATE host_beats SET veto = '[]' WHERE host = 'new'", [])
+    assert %{"new" => %{pool: %{beat: new}}} = Hosts.states(hosts, 5)
+    assert new.veto == [{:unknown, ["os", "f982os"]}]
   end
 
   test "a host entry without pool: true has no beat and no row", c do

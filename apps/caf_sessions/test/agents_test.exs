@@ -19,6 +19,11 @@ defmodule CodingAgentFramework.AgentsTest do
 
   setup {SessionsSetup, :sessions}
 
+  test "a move's phase that a later build wrote reads unknown, by its text" do
+    row = %{move: "f982 packing", move_from: "a", move_to: "b", move_act: 3, move_deadline: 9}
+    assert %{phase: {:unknown, "f982 packing"}, from: "a", to: "b"} = Agents.move(row)
+  end
+
   test "an earlier build's held_sessions is taken into agents once, ids and kinds kept" do
     path = Path.join(CodingAgentFramework.TestHost.test_dir(), "old.db")
 

@@ -8,6 +8,13 @@ defmodule CodingAgentFramework.MCP.AgentViewTest do
 
   doctest AgentView
 
+  # F-982: `Sessions.Agents.move/1` reads a phase a later build wrote as `{:unknown, text}`.
+  test "a move in an unknown phase is shown as such, in the line and in the detail" do
+    move = %{phase: {:unknown, "f982 packing"}, to: "spare", waits: nil}
+    assert AgentView.line(%{name: "a", move: move}, 0) =~ "move=unknown(f982 packing)"
+    assert %{"phase" => %{"unknown" => "f982 packing"}} = MCP.json(AgentView.move(move, 0))
+  end
+
   @now 1_796_000_000_000
   @none %{count: 0, since: nil, source: "stream", groups: nil}
 

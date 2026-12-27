@@ -9,7 +9,7 @@ defmodule CodingAgentFramework.SchedulerViewTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.Scheduler
+  alias CodingAgentFramework.{Scheduler, Store}
 
   @gb 1_000_000_000
   @held "the operator works on it"
@@ -121,6 +121,24 @@ defmodule CodingAgentFramework.SchedulerViewTest do
     assert {:ok, :released} = Scheduler.release_host(s, "host_a")
     assert_receive {:lease, "job:r1", {:ok, %{host: "host_a"}}}, scaled(5_000)
     assert {:ok, %{waiting: [], leases: [_, _]}} = Scheduler.view(s)
+  end
+
+  test "a lease of a class a later build wrote is shown, and keeps its slot", ctx do
+    s = start_supervised!({Scheduler, ctx.opts ++ [resources: %{"slot" => 1}]})
+    holder = {"run", "4242 Mon Dec 14 07:00:00 2026"}
+    assert {:ok, %{id: fence}} = Scheduler.request(s, local("run:t1", :delegate, holder))
+
+    {:ok, db} = Scheduler.Table.open(ctx.opts[:db])
+    Store.query(db, "UPDATE leases SET class = 'f982 nightly' WHERE id = ?1", [fence])
+
+    assert {:queued, _} =
+             Scheduler.request(
+               s,
+               local("run:t2", :delegate, {"run", "4243 Mon Dec 14 07:00:01 2026"})
+             )
+
+    assert {:ok, %{leases: [lease], waiting: [_]}} = Scheduler.view(s)
+    assert %{fence: ^fence, class: {:unknown, "f982 nightly"}} = lease
   end
 
   test "a heavy run held by free memory says so; memory freed grants it", ctx do

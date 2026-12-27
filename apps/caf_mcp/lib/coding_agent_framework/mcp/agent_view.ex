@@ -228,7 +228,7 @@ defmodule CodingAgentFramework.MCP.AgentView do
       flag("log_cuts", log_cuts(a[:log_cuts])),
       flag("row_unreadable", a[:row_unreadable] || nil),
       # F-690: a move under way, and how many things its drain waits on.
-      flag("move", a[:move] && a.move.phase),
+      flag("move", a[:move] && phase(a.move.phase)),
       flag("move_waits_on", move_waits(a[:move])),
       flag("tool", cut(tool, :tool)),
       flag("last", ago(a[:last_event_at], now))
@@ -258,6 +258,10 @@ defmodule CodingAgentFramework.MCP.AgentView do
 
   defp move_waits(%{waits: %{"blockers" => [_ | _] = b}}), do: length(b)
   defp move_waits(_move), do: nil
+
+  # F-982: a phase that a later build wrote, which this one's `Mover` does not step.
+  defp phase({:unknown, text}), do: "unknown(#{text})"
+  defp phase(phase), do: phase
 
   defp flag(_key, nil), do: nil
   defp flag(key, value), do: "#{key}=#{value}"

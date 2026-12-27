@@ -43,6 +43,8 @@ defmodule CodingAgentFramework.Intake.Table do
   @columns ~w(id host account key event session_id data problem hold decision written_at actor
               prompt deadline held_at)a
 
+  @scopes %{"agent" => :agent, "project" => :project}
+
   @schema """
   CREATE TABLE IF NOT EXISTS intake_events (
     id INTEGER PRIMARY KEY, host TEXT NOT NULL, account TEXT NOT NULL, key TEXT NOT NULL,
@@ -573,14 +575,15 @@ defmodule CodingAgentFramework.Intake.Table do
 
   @doc """
   A host's pauses, each `%{scope: :agent | :project, name, how, reason, set_by, set_at}`; `how`
-  is `hold`, `pass` or `block` (with its `reason`).
+  is `hold`, `pass` or `block` (with its `reason`). A scope that is not in `@scopes`, which a
+  later build wrote, is `{:unknown, text}` (F-982): a new scope is added there.
   """
   @spec pauses(db, String.t()) :: [map]
   def pauses(db, host) do
     columns = [:scope, :name, :how, :reason, :set_by, :set_at]
 
     for row <- Store.select(db, "intake_pauses", columns, "host = ?1 ORDER BY set_at", [host]),
-        do: %{row | scope: String.to_existing_atom(row.scope)}
+        do: %{row | scope: Map.get(@scopes, row.scope, {:unknown, row.scope})}
   end
 
   @doc "Writes a pause in place of the one of the same scope and name."
@@ -597,11 +600,13 @@ defmodule CodingAgentFramework.Intake.Table do
     :ok
   end
 
-  @doc "Removes a pause; true when there was one."
-  @spec delete_pause(db, String.t(), :agent | :project, String.t()) :: boolean
+  @doc "Removes a pause, its scope as `pauses/2` reads it; true when there was one."
+  @spec delete_pause(db, String.t(), :agent | :project | {:unknown, String.t()}, String.t()) ::
+          boolean
   def delete_pause(db, host, scope, name) do
+    scope = with {:unknown, text} <- scope, do: text
     sql = "DELETE FROM intake_pauses WHERE host = ?1 AND scope = ?2 AND name = ?3 RETURNING name"
-    Store.query(db, sql, [host, Atom.to_string(scope), name]) != []
+    Store.query(db, sql, [host, to_string(scope), name]) != []
   end
 
   @doc "A host's account's rows, and `read_at`: its last start or newest row; `:unread` before a start."
