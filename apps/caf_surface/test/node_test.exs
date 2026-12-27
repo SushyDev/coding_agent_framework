@@ -1485,7 +1485,10 @@ defmodule CodingAgentFramework.NodeTest do
 
     path = made(ctx.dir, c, 7)
     # The tree of start 7 is not the tree of start 8.
-    assert {:ok, [2, 3]} = Link.write(pair.link, for(id <- [8, 7], do: start_order("d1", id)))
+    # The node has no server for this project, so the prefix that the order names is not set.
+    prefix = %{"CAF_DB_PREFIX" => "caf_other_"}
+    orders = for id <- [8, 7], do: put_in(start_order("d1", id).body["variables"], prefix)
+    assert {:ok, [2, 3]} = Link.write(pair.link, orders)
     assert %{kind: "refused", body: %{"reason" => "not_made"}} = outcome(pair, 2)
     assert %{kind: "done"} = outcome(pair, 3)
     assert %{cwd: ^path, project: "app", account: "work", status: "running", pid: pid} = row(c)
@@ -1495,6 +1498,7 @@ defmodule CodingAgentFramework.NodeTest do
     assert File.read!(header) =~ ~r/\Ax-caf-token: \S+\n\z/
     {shown, 0} = System.cmd(program!(:ps), ["eww", "-o", "command=", "-p", "#{pid}"])
     assert shown =~ "CAF_CALL_HEADER=#{header}"
+    refute shown =~ "caf_other_"
     script = Path.join(c.home, "bin/caf-call")
     assert shown =~ "CAF_CALL=#{script}"
     assert File.exists?(script)

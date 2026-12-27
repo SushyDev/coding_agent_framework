@@ -2793,9 +2793,10 @@ defmodule CodingAgentFramework do
       header = MCP.header(Config.path(c, "mcp"), agent)
       call = [{"CAF_CALL", MCP.Command.path(c.home)}, {"CAF_CALL_HEADER", header}]
 
-      # The prefix is this host's own, whatever the order says, since `test_db_reset` is made here.
-      given = Map.to_list(Map.merge(start.variables, Map.new(dbs)))
-      own = given ++ call ++ [{"CAF_RUN", Runs.wrapper(w.runs)}]
+      # The prefix is this host's own, whatever the order says, since `test_db_reset` is made here. With no
+      # server for the project there is none: nothing here would clean what is made under the order's.
+      given = start.variables |> Map.delete("CAF_DB_PREFIX") |> Map.merge(Map.new(dbs))
+      own = Map.to_list(given) ++ call ++ [{"CAF_RUN", Runs.wrapper(w.runs)}]
       env = Map.update(c.env, :tools, own, &(&1 ++ own))
       {:ok, account, [claude: c.claude, env: env, tool_timeout: c.tool_timeout]}
     end
