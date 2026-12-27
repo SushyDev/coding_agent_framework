@@ -27,7 +27,8 @@ defmodule CodingAgentFramework.Link.Side do
 
   **Events**, by `notify:`, each after its commit: `{:state, state}`, `{:took, n}` (the other
   side's row `n` is stored or applied here), `{:cue, cue}` (one that a callback answered),
-  `{:said, n}` (the other side has ours up to `n`) and `{:cut, reason}`.
+  `{:said, n}` (the other side has ours up to `n`) and `{:cut, reason}`. And `:removed`, once a person
+  removed the host, and at each start after that. Its state reads `:removed` from then on.
 
   A store that stays busy cuts the link with `:store_busy`, and nothing is lost: the rows are
   sent again after the next hello. `write` answers it as a refusal.
@@ -160,6 +161,7 @@ defmodule CodingAgentFramework.Link.Side do
   defp open(s) do
     case s.role.open(s.opts) do
       {:ok, side} ->
+        if side[:removed], do: s.notify.(:removed)
         {:ok, %{s | side: side}}
 
       {:refused, {:sqlite, {:busy, _, _}}} = busy ->
@@ -210,6 +212,8 @@ defmodule CodingAgentFramework.Link.Side do
       {:ok, {answer, side, cues}} ->
         cue(s, cues)
         s = %{s | side: side}
+        # Before the cut, so no time without a word is counted for it.
+        s.notify.(:removed)
         {:reply, {:ok, answer}, if(s.carrier, do: cut(s, :removed), else: s)}
 
       refused ->
@@ -242,6 +246,8 @@ defmodule CodingAgentFramework.Link.Side do
 
     status =
       Map.merge(Map.take(s, [:state, :commit, :hello]), %{node: s.side.node, waiting: waiting})
+
+    status = if s.side[:removed], do: %{status | state: :removed}, else: status
 
     {:reply, {:ok, Map.merge(cursors, status)}, s}
   rescue

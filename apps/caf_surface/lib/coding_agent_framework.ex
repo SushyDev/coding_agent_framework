@@ -1750,7 +1750,8 @@ defmodule CodingAgentFramework do
 
   So show `state` with `heard`: processes that run say nothing of the host. A link whose state is
   `{:stuck, n, reason}` is heard and takes no fact from the host, until a newer build of the
-  instance takes that one or a person passes over it (`pass_fact/4`). Answers `{:refused,
+  instance takes that one or a person passes over it (`pass_fact/4`). For a host that a person removed,
+  `heard`, `link` and `dial` each read `:removed`, and nothing dials it. Answers `{:refused,
   :no_instance}` when none runs.
 
       {:ok, [%{host: "mac", state: :running, heard: {:ok, %{state: :unheard, since: _}},

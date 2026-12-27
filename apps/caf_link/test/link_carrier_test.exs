@@ -384,15 +384,25 @@ defmodule CodingAgentFramework.LinkCarrierTest do
     refute inspect(reason) =~ @mark
   end
 
-  test "a host that was removed is let go, and each dial after it says so", c do
+  test "a host that was removed is let go, and no ssh goes to it again", c do
     mode(c, :join)
     listen(c)
-    carrier = carry_with(c)
+    # The test stands in for the reaper, which is told of each ssh as it starts.
+    carrier = carry_with(c, reaper: self())
     assert_receive {:carrier, {:hello, 1}}, TestHost.scaled(5_000)
+    assert_received {:"$gen_cast", {:hold, _pgid, _dial}}
     {:ok, []} = Link.remove(c.pair.link, fn _db, orders -> {:ok, orders, []} end)
-    assert_receive {:carrier, {:cut, 1, :removed, _}}, TestHost.scaled(5_000)
-    again(carrier)
-    assert_receive {:carrier, {:cut, 2, :removed, _}}, TestHost.scaled(5_000)
+    assert_receive {:carrier, {:cut, 1, :removed, nil}}, TestHost.scaled(5_000)
+    assert {:ok, %{dial: :removed, dials: 1, last: :removed}} = Carrier.status(carrier)
+    refute_received {:timer, {:dial, _}, _}
+
+    # After a restart the link is asked, and no ssh starts.
+    stop_supervised!(Carrier)
+    carrier = carry_with(c, reaper: self())
+    assert_receive {:carrier, {:cut, 1, :removed, nil}}, TestHost.scaled(5_000)
+    assert {:ok, %{dial: :removed, cuts: 0}} = Carrier.status(carrier)
+    refute_received {:timer, {:dial, _}, _}
+    refute_received {:"$gen_cast", {:hold, _pgid, _dial}}
   end
 
   test "the real ssh and nc carry a fact, and each says why it could not", c do

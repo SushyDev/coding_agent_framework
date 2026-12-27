@@ -58,7 +58,9 @@ defmodule CodingAgentFramework.Link.Dial do
     words = ssh_words(opts)
     args = ["-N", "-U", opts.socket]
 
+    # The link is asked first: no ssh goes to a host that was removed.
     with {:link, link} when link != nil <- {:link, s.link},
+         {:connect, s, :ok} <- {:connect, s, wanted(link)},
          {:ok, ssh} <- Shell.start(opts.host, opts.nc, args, ssh: words, reaper: s.reaper),
          s = %{s | ssh: ssh},
          {:connect, s, :ok} <- {:connect, s, Link.connect(s.link, self())} do
@@ -72,6 +74,15 @@ defmodule CodingAgentFramework.Link.Dial do
       {:connect, s, {:refused, :removed}} -> {:stop, {:shutdown, :removed}, s}
       {:connect, s, _} -> {:stop, {:shutdown, :no_link}, s}
       {:refused, reason} -> {:stop, {:shutdown, reason}, s}
+    end
+  end
+
+  # A store that can't be read does not say that the host is still wanted.
+  defp wanted(link) do
+    case Link.status(link) do
+      {:ok, %{state: :removed}} -> {:refused, :removed}
+      {:ok, _} -> :ok
+      no -> no
     end
   end
 

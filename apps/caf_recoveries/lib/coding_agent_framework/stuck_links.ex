@@ -22,8 +22,8 @@ defmodule CodingAgentFramework.StuckLinks do
 
   A link that is stuck is not stuck at every moment: each new connection tries the
   fact again. So a state does not pass because the link reads as down, or up, or can't be read. It
-  passes once the link took the fact, went past it, or belongs to another store, or once the config
-  names no node on that host. What it compares is in the symptom's evidence, so a restart forgets
+  passes once the link took the fact, went past it, or belongs to another store, once a person removed
+  the host, or once the config names no node on that host. What it compares is in the symptom's evidence, so a restart forgets
   nothing.
 
   The embedding app's tree starts one per instance, after the links. It checks at its start and at each
@@ -90,9 +90,10 @@ defmodule CodingAgentFramework.StuckLinks do
   @doc """
   Whether the link with this `status` is past the fact `at`, `%{node, n}`. `n` is `"lost"` for a store
   whose loss the instance could not take, and that one is over once the link has the new store's id.
-  Pure.
+  The link of a host that was removed takes no fact any more, so there each is over. Pure.
   """
   @spec over?(%{node: String.t(), n: pos_integer | String.t()}, map) :: boolean
+  def over?(_at, %{state: :removed}), do: true
   def over?(%{node: node}, %{node: other}) when node != other, do: true
   def over?(%{n: n}, %{taken: taken}), do: is_integer(n) and taken >= n
 

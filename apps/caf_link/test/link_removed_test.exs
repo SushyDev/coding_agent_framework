@@ -55,7 +55,7 @@ defmodule CodingAgentFramework.LinkRemovedTest do
     assert_received {:link_close, _, :removed}
     send(pair.link, {:link_in, self(), line})
 
-    assert %{state: :down, taken: 1} = status(pair, :link)
+    assert %{state: :removed, taken: 1} = status(pair, :link)
     assert read(pair, :link, "SELECT n FROM seen") == [[1]]
     link = pair.link
     refute_received {:link_out, ^link, _}
@@ -75,7 +75,9 @@ defmodule CodingAgentFramework.LinkRemovedTest do
       assert Link.connect(pair.link, self()) == {:refused, :removed}
       assert Link.write(pair.link, [row("start")]) == {:refused, :removed}
       assert remove(pair) == {:refused, :removed}
-      assert %{state: :down, written: 0} = status(pair, :link)
+      assert_received {:link, :removed}
+      refute_received {:link, :removed}
+      assert %{state: :removed, written: 0} = status(pair, :link)
     end
   end
 

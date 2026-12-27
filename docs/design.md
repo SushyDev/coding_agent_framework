@@ -6177,7 +6177,9 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
 - **A person removes a host** (F-891, `HostSeat.tla`, rule 9, `HostSeats.Removals`). They are shown
   what it closes, and it is refused when that has changed. It changes the instance's records alone:
   nothing on the host is called or deleted, and the host may go on with each order it has stored. Its
-  link takes no carrier and no order from then on. Open orders are unknown, starts are over, and an
+  link takes no carrier and no order from then on, and is asked before each ssh, so none goes there. It
+  reads as `removed` and not as cut. A message that waits for an agent there, or is sent to it later, ends,
+  and its sender is told that it was not sent. Open orders are unknown, starts are over, and an
   agent that had a seat is noted, since it may still run there. It holds no name and no branch. A
   start keeps its branch while its last commit is on that host alone, until a person gives it up.
 - **A person passes over a fact that can't be taken** (F-925, `Link.tla`, rule 11). A stuck link

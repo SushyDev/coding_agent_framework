@@ -569,6 +569,15 @@ A host that is quiet or asleep is never removed by itself.
 knows only what the node confirmed, and that word may be what was lost. So no open order is ever called "never
 sent", and a start among them may have run. `HostSeat.tla` does not model this.
 
+**No ssh goes there.** `Dial` asks the link before it starts ssh. After `removed` the carrier sets no timer and
+reads `dial: :removed`. After a restart it asks once more, and starts no ssh. `Link.status/1`, `Link.Heard.read/1` and
+`host_links/1` read `removed` too: no time counts as unheard, no notice is due, and the symptom `stuck_link` passes.
+`host_down` stays as it was. It says that the processes here ended, which is true of a removed host as well.
+
+**A message to an agent there** ends once, and its sender reads that the host was removed and the message was not
+sent. `HostSeats.home/2` answers `{:unknown, {:removed, host}}`, for one that waited and for one sent later. A row that
+was marked, and whose order the link then refused, goes the same way. What the link had is `unknown`, as before.
+
 **A fact that meets the removal.** Before the transaction it is applied and confirmed. After it, neither: the
 node hears nothing, so it keeps the fact.
 
@@ -630,6 +639,13 @@ The old `HostGit_Again` is `slow/HostGit_AgainLarge` now. It was not run again u
 | a commit that is here needs no give-up | a host that is not removed is asked for the commit |
 | `ask_again/3` and `choose/5` are refused | the host takes no start |
 | a message that was read and not answered gets its word | with no answer the sender is told once |
+| the link is asked before ssh; no timer after `removed` | a host that was removed is let go, and no ssh goes to it again |
+| the link reads `removed`, and says so at each start | a removed host gets no carrier and no order |
+| the link says so at the removal, before the cut | a host that a person removed is not unheard; the cut of a removal starts no count |
+| `Heard` takes it, keeps it, and drops its count | the same two |
+| a stuck fact is over there | a stuck link whose host a person removed is stuck no more |
+| `home/2` names the removed host; the rows end | the tests of `mailbox_removed_test.exs` |
+| a marked row, and what rides it, go back when the link refuses | a marked message that the link of a removed host refuses |
 
 ## What was checked
 

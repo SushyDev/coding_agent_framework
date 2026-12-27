@@ -56,10 +56,17 @@ defmodule CodingAgentFramework.MailboxHostsTest do
   defp world(ctx), do: Agent.get(ctx.world, & &1)
   defp set(ctx, more), do: Agent.update(ctx.world, &Map.merge(&1, more))
 
-  # The link: up; `:down`, which writes nothing; or `:mute`, which writes and gives no answer.
+  # The link: up; `:down`, which writes nothing; `:removed`, which refuses; or `:mute`, which writes and gives no answer.
   defp order(ctx, test, host, order) do
     link = world(ctx).link
-    answer = if link == :down, do: {:unknown, :timeout}, else: written(ctx, host, order)
+
+    answer =
+      case link do
+        :down -> {:unknown, :timeout}
+        :removed -> {:refused, :removed}
+        _ -> written(ctx, host, order)
+      end
+
     send(test, {:asked, order, answer})
     if link == :mute, do: {:unknown, :timeout}, else: answer
   end
@@ -874,6 +881,20 @@ defmodule CodingAgentFramework.MailboxHostsTest do
       "F-972 measure at load #{load} on #{cores} cores, ms with #{@measured} #{status} rows: " <>
         inspect(times, charlists: :as_lists)
     )
+  end
+
+  # The mark was written and the order was not, since the host was removed between the two.
+  test "a marked message that the link of a removed host refuses was not sent", ctx do
+    set(ctx, %{link: :down})
+    quiet = send_to(ctx, "two", wake: false)
+    m = send_to(ctx, "one")
+    assert %{rides: [_]} = ordered(:unknown)
+    set(ctx, %{link: :removed, home: {:unknown, {:removed, "box"}}})
+    Mailbox.cue(ctx.mailbox, %{topic: "host_agents:box", ids: ["d1"]})
+    for %{id: id} <- [m, quiet], do: assert(%{status: "ended"} = becomes(ctx, %{id: id}, "ended"))
+    passed(ctx)
+    assert [text] = Enum.filter(notices(ctx), &(&1 =~ "message #{m.id} to d1"))
+    assert text =~ "not sent: message #{m.id} to d1: host box was removed."
   end
 
   # What a build does that has no `host` transport, after a step back: `settle/2`'s last clause.

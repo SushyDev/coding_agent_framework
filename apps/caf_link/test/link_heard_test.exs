@@ -71,6 +71,29 @@ defmodule CodingAgentFramework.LinkHeardTest do
     assert_received {:heard, {:notice, 0}}
   end
 
+  test "a host that a person removed is not unheard, and nothing is told of it" do
+    h = heard(told: {:notice, 60_000})
+    assert_received {:timer, unheard, _}
+    assert_received {:timer, notice, _}
+    pair = start(notify: &Heard.event(h.pid, &1))
+    {:ok, []} = Link.remove(pair.link, fn _db, orders -> {:ok, orders, []} end)
+    assert %{state: :removed, since: nil, age: nil} = read(h)
+    # The timers that were set before it.
+    for timer <- [unheard, notice], do: send(h.pid, timer)
+    assert %{state: :removed} = read(h)
+    refute_received {:heard, _}
+  end
+
+  test "the cut of a removal starts no count" do
+    h = heard()
+    assert_received {:timer, {:unheard, 1}, _}
+    pair = start(notify: &Heard.event(h.pid, &1)) |> connect() |> carry_all()
+    {:ok, []} = Link.remove(pair.link, fn _db, orders -> {:ok, orders, []} end)
+    assert_received {:link_close, _, :removed}
+    assert %{state: :removed} = read(h)
+    refute_received {:timer, _, _}
+  end
+
   test "a host that reads `old` or `ahead` is heard, and one with no hello is not" do
     ahead = %{v: 1, commit: "c1", node: "other", era: 1, stored: 3, written: 0, dropped: 0}
 

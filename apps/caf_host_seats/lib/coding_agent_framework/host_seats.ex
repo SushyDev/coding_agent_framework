@@ -899,19 +899,24 @@ defmodule CodingAgentFramework.HostSeats do
   its node says what became of a message. `:here` for a name that no host ever had.
 
   A start that waits is `{:unknown, :starting}`: its message goes nowhere yet. One that was given up,
-  and was not asked for elsewhere, is `{:unknown, :given_up}`.
+  and was not asked for elsewhere, is `{:unknown, :given_up}`. One whose host was removed is
+  `{:unknown, {:removed, host}}`, also once that host is back: a message can't reach that run any more.
   """
   @spec home(db, String.t()) ::
-          :here | {:host, String.t(), pos_integer} | {:unknown, :starting | :given_up}
+          :here
+          | {:host, String.t(), pos_integer}
+          | {:unknown, :starting | :given_up | {:removed, String.t()}}
   def home(db, name) do
     sql =
-      "SELECT host, fence, state FROM host_seats WHERE agent = ?1 ORDER BY fence DESC LIMIT 1"
+      "SELECT host, fence, state, reason IS 'removed' OR #{@removed} FROM host_seats " <>
+        "WHERE agent = ?1 ORDER BY fence DESC LIMIT 1"
 
     case Store.query(db, sql, [name]) do
       [] -> :here
-      [[_host, _fence, "waiting"]] -> {:unknown, :starting}
-      [[_host, _fence, "given_up"]] -> {:unknown, :given_up}
-      [[host, fence, _state]] -> {:host, host, fence}
+      [[host, _fence, _state, 1]] -> {:unknown, {:removed, host}}
+      [[_host, _fence, "waiting", 0]] -> {:unknown, :starting}
+      [[_host, _fence, "given_up", 0]] -> {:unknown, :given_up}
+      [[host, fence, _state, 0]] -> {:host, host, fence}
     end
   end
 

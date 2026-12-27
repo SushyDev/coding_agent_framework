@@ -101,6 +101,8 @@ defmodule CodingAgentFramework.HostLinks do
 
       iex> CodingAgentFramework.HostLinks.cue({"box", :ended})
       %{topic: "links", ids: ["box"]}
+      iex> CodingAgentFramework.HostLinks.cue({"box", {:link, :removed}})
+      %{topic: "links", ids: ["box"]}
       iex> CodingAgentFramework.HostLinks.cue({"box", {:link, {:took, 3}}})
       nil
   """
@@ -109,6 +111,7 @@ defmodule CodingAgentFramework.HostLinks do
   def cue({host, state}) when state in [:running, :ended], do: changed(host)
   def cue({host, {:heard, _}}), do: changed(host)
   def cue({host, {:link, {:state, _}}}), do: changed(host)
+  def cue({host, {:link, :removed}}), do: changed(host)
   # The end of a connection, or of a dial that got none. Each has its reason.
   def cue({host, {:carrier, {:cut, _n, _reason, _wait}}}), do: changed(host)
   def cue(_event), do: nil
