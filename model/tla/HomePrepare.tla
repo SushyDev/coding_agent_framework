@@ -1,0 +1,396 @@
+------------------------------ MODULE HomePrepare ------------------------------
+(***************************************************************************)
+(* The prepare of a home's move by clone (F-912): `mix caf.move --prepare` *)
+(* runs while agents run. It lists each old tree, clones each file into    *)
+(* the early tree (`<new>.caf-move-early`), compares the clone with        *)
+(* its source by digest, and rewrites the clone there. Under the hold,     *)
+(* the move clones again only what may have changed since T0, the moment   *)
+(* the prepare began.  It removes what is gone, clones the databases,      *)
+(* and then renames the early tree into place. The steps after it          *)
+(* (repair, chown, prove, seal) are HomeMove's.                            *)
+(*                                                                         *)
+(* Models CodingAgentFramework.HomeMove's prepare and its `move N`         *)
+(* under the hold, which F-912 builds after this spec: the listing,        *)
+(* the record of each file cloned, digested and rewritten, and the rule    *)
+(* a file stays by.                                                        *)
+(*                                                                         *)
+(* A file is an inode with a version and a flag: it holds an old path,     *)
+(* or not. `chg` is "its ctime is at or after T0". Every write, chmod,     *)
+(* chown, link, unlink and rename of the file sets it, and nothing         *)
+(* clears it. A folder renamed or moved in from outside the trees          *)
+(* changes its files' paths and leaves their ctimes. A path is a folder    *)
+(* and a name. The move renames folder "r" to "p" in the new tree,         *)
+(* as it renames `checkouts` to `projects`. `New` is that one map,         *)
+(* used for the clone, the removals and the compare.                       *)
+(*                                                                         *)
+(* A file stays as cloned early when its record says done (cloned,         *)
+(* equal to its source by digest, then rewritten), its path still          *)
+(* holds the inode the listing recorded, and its ctime is before           *)
+(* T0 (`Keep`). Anything else is cloned again and rewritten under          *)
+(* the hold. The listing, the clone, the digest and the rewrite are        *)
+(* separate steps, in any order with the agents' acts, as a live walk      *)
+(* is. A record is written per file, never per folder. A clone may be      *)
+(* bad (`bad`): its digest differs from a source that did not change,      *)
+(* and the prepare refuses.                                                *)
+(*                                                                         *)
+(* A prepare cut and run again starts anew (`Restart`): it removes         *)
+(* the early tree that carries its own mark, takes a new T0, and lists     *)
+(* again. It never goes on with half of an older record: that record's     *)
+(* marks were taken against the old T0. Under the hold, every step reads   *)
+(* only the source and the record, and the agents are drained. So the      *)
+(* hold is one step here: a cut of it is the same step run again.          *)
+(*                                                                         *)
+(* The databases are never cloned early: an agent writes them through a    *)
+(* mapping (`MmapWrite`), which may set no ctime. Each is cloned under     *)
+(* the hold, always.                                                       *)
+(*                                                                         *)
+(* Assumptions this spec does not model; the code checks each at run time  *)
+(* or names it:                                                            *)
+(*   - A rename sets the renamed inode's ctime (Linux's ext4, btrfs, xfs   *)
+(*     and tmpfs do; POSIX does not say). The prepare probes it on each    *)
+(*     filesystem and refuses one that does not.                           *)
+(*   - The clock is not stepped back between T0 and the hold. The hold     *)
+(*     refuses a stamp older than T0's, and a prepare from before a boot.  *)
+(*   - A page dirtied through a mapping before T0, and written again after *)
+(*     it before writeback, takes no new fault, so no new ctime. Only      *)
+(*     SQLite writes so here: its `-shm` always, a database only with      *)
+(*     `mmap_size` > 0. Every SQLite file and its `-wal`, `-shm` and       *)
+(*     `-journal` is cloned under the hold, always.                        *)
+(*   - A clone under the hold is compared by digest too, and a bad one     *)
+(*     refuses; this spec takes those clones as good.                      *)
+(*   - A folder's time proves nothing: under the hold, the compare of the  *)
+(*     lists checks every folder's and link's mode, owner and target.      *)
+(*   - The record holds each file's digest as cloned and as rewritten, so  *)
+(*     the last compare tells a rewritten file from a damaged one.         *)
+(*   - The early tree's top folder is 0700 from its first moment, and a    *)
+(*     restart or give-up removes only a tree with this prepare's mark.    *)
+(*                                                                         *)
+(* Breaks, each removing one guard:                                        *)
+(*   ByPath         a file stays by its path, whatever inode is there now  *)
+(*   SeenAtListing  a file counts as done at its listing, before its clone *)
+(*   DoneAtClone    a file counts as done at its clone, before its rewrite *)
+(*   NoDigest       a clone is rewritten and counts as done with no digest *)
+(*   FolderAtFirst  a folder's files count as done once its first one is   *)
+(*   NoRemovals     a name gone from the source stays in the early tree    *)
+(*   EarlyDatabase  the database is cloned early and kept                  *)
+(*   Resume         a prepare run again lists anew, keeping the old record *)
+(*   OldName        a file cloned under the hold goes under its old folder *)
+(***************************************************************************)
+EXTENDS Naturals, FiniteSets
+
+CONSTANTS
+    Break,  \* "none", or the guard removed (see Breaks)
+    MaxActs \* how many acts the agents do during the prepare
+
+Breaks == {"none", "ByPath", "SeenAtListing", "DoneAtClone", "NoDigest", "FolderAtFirst",
+           "NoRemovals", "EarlyDatabase", "Resume", "OldName"}
+
+ASSUME Break \in Breaks
+ASSUME MaxActs \in Nat
+
+Dirs == {"r", "s"}
+Names == {1, 2}
+Paths == Dirs \X Names
+
+\* Where a path's file goes in the new tree: folder "r" is renamed "p".
+New(p) == IF p[1] = "r" THEN <<"p", p[2]>> ELSE p
+NewPaths == {New(p) : p \in Paths}
+EarlyPaths == Paths \cup NewPaths
+
+Inodes == 1..5
+Out == 4       \* a file in a folder outside the trees, untouched since before T0
+None == 0      \* no file at the path
+Unlisted == 99 \* a path the listing has not reached
+MaxV == 1
+
+\* A file's record: "again" is a clone whose digest differed from a changed source.
+Stages == {"none", "cloned", "digested", "again", "done"}
+
+VARIABLES
+    phase,  \* "prepare"; "done": the hold ran and the early tree is in place; or "refused"
+    src,    \* each old path's inode, or None
+    ver,    \* each inode's version
+    old,    \* whether an inode's bytes hold an old path
+    chg,    \* whether an inode's ctime is at or after T0
+    used,   \* the inodes that exist, in the trees or outside them
+    listed, \* what the listing recorded at each path: Unlisted, None or an inode
+    stage,  \* the record of each path's file
+    early,  \* the early tree: at each of its paths, a clone or Absent
+    dbv,    \* the database's version
+    edb,    \* the early tree's database
+    acts,   \* the agents' acts so far
+    runs    \* the prepares run again
+
+vars == <<phase, src, ver, old, chg, used, listed, stage, early, dbv, edb, acts, runs>>
+
+Absent == [there |-> FALSE, ino |-> None, v |-> 0, old |-> FALSE, bad |-> FALSE]
+
+\* The bytes of inode `i` as they are now, rewritten or not.
+Clone(i, rewritten) ==
+    [there |-> TRUE, ino |-> i, v |-> ver[i], old |-> old[i] /\ ~rewritten, bad |-> FALSE]
+
+NoDatabase == [there |-> FALSE, v |-> 0, held |-> FALSE]
+
+TypeOK ==
+    /\ phase \in {"prepare", "done", "refused"}
+    /\ src \in [Paths -> {None} \cup Inodes]
+    /\ ver \in [Inodes -> 0..MaxV]
+    /\ old \in [Inodes -> BOOLEAN]
+    /\ chg \in [Inodes -> BOOLEAN]
+    /\ used \subseteq Inodes
+    /\ listed \in [Paths -> {Unlisted, None} \cup Inodes]
+    /\ stage \in [Paths -> Stages]
+    /\ early \in [EarlyPaths -> [there : BOOLEAN, ino : {None} \cup Inodes, v : 0..MaxV,
+                                 old : BOOLEAN, bad : BOOLEAN]]
+    /\ dbv \in 0..MaxV
+    /\ edb \in [there : BOOLEAN, v : 0..MaxV, held : BOOLEAN]
+    /\ acts \in 0..MaxActs
+    /\ runs \in 0..1
+
+Init ==
+    /\ phase = "prepare"
+    /\ src = [p \in Paths |-> IF p = <<"r", 1>> THEN 1
+                              ELSE IF p = <<"r", 2>> THEN 2
+                              ELSE IF p = <<"s", 1>> THEN 3
+                              ELSE None]
+    /\ ver = [i \in Inodes |-> 0]
+    /\ old = [i \in Inodes |-> i \in {1, Out}]
+    /\ chg = [i \in Inodes |-> FALSE]
+    /\ used = {1, 2, 3, Out}
+    /\ listed = [p \in Paths |-> Unlisted]
+    /\ stage = [p \in Paths |-> "none"]
+    /\ early = [q \in EarlyPaths |-> Absent]
+    /\ dbv = 0
+    /\ edb = NoDatabase
+    /\ acts = 0
+    /\ runs = 0
+
+InTree(i) == \E p \in Paths : src[p] = i
+
+-----------------------------------------------------------------------------
+(* The agents, while the prepare runs. *)
+
+Act ==
+    /\ phase = "prepare"
+    /\ acts < MaxActs
+    /\ acts' = acts + 1
+
+UnchangedPrepare == UNCHANGED <<phase, listed, stage, early, edb, runs>>
+
+\* A change of the file's bytes, mode or owner.
+Write(i) ==
+    /\ Act
+    /\ InTree(i)
+    /\ ver[i] < MaxV
+    /\ ver' = [ver EXCEPT ![i] = @ + 1]
+    /\ \E b \in BOOLEAN : old' = [old EXCEPT ![i] = b]
+    /\ chg' = [chg EXCEPT ![i] = TRUE]
+    /\ UNCHANGED <<src, used, dbv>>
+    /\ UnchangedPrepare
+
+Create(p) ==
+    /\ Act
+    /\ src[p] = None
+    /\ \E i \in Inodes \ used :
+        /\ src' = [src EXCEPT ![p] = i]
+        /\ used' = used \cup {i}
+        /\ chg' = [chg EXCEPT ![i] = TRUE]
+        /\ \E b \in BOOLEAN : old' = [old EXCEPT ![i] = b]
+    /\ UNCHANGED <<ver, dbv>>
+    /\ UnchangedPrepare
+
+Delete(p) ==
+    /\ Act
+    /\ src[p] # None
+    /\ src' = [src EXCEPT ![p] = None]
+    /\ UNCHANGED <<ver, old, chg, used, dbv>>
+    /\ UnchangedPrepare
+
+\* A rename of the file sets its ctime; a file at the target is unlinked.
+Rename(p, q) ==
+    /\ Act
+    /\ p # q
+    /\ src[p] # None
+    /\ src' = [src EXCEPT ![q] = src[p], ![p] = None]
+    /\ chg' = [chg EXCEPT ![src[p]] = TRUE]
+    /\ UNCHANGED <<ver, old, used, dbv>>
+    /\ UnchangedPrepare
+
+\* A folder renamed onto an empty one: its files change paths and keep their ctimes.
+FolderRename(d, e) ==
+    /\ Act
+    /\ d # e
+    /\ \A n \in Names : src[<<e, n>>] = None
+    /\ \E n \in Names : src[<<d, n>>] # None
+    /\ src' = [p \in Paths |-> IF p[1] = e THEN src[<<d, p[2]>>]
+                               ELSE IF p[1] = d THEN None
+                               ELSE src[p]]
+    /\ UNCHANGED <<ver, old, chg, used, dbv>>
+    /\ UnchangedPrepare
+
+\* A folder moved in from outside the trees, onto an empty one: its file keeps its ctime.
+FolderIn(d) ==
+    /\ Act
+    /\ ~InTree(Out)
+    /\ \A n \in Names : src[<<d, n>>] = None
+    /\ src' = [src EXCEPT ![<<d, 1>>] = Out]
+    /\ UNCHANGED <<ver, old, chg, used, dbv>>
+    /\ UnchangedPrepare
+
+\* A write of the database through a mapping: no new ctime.
+MmapWrite ==
+    /\ Act
+    /\ dbv < MaxV
+    /\ dbv' = dbv + 1
+    /\ UNCHANGED <<src, ver, old, chg, used>>
+    /\ UnchangedPrepare
+
+-----------------------------------------------------------------------------
+(* The prepare. *)
+
+UnchangedTrees == UNCHANGED <<src, ver, old, chg, used, dbv, acts>>
+
+List(p) ==
+    /\ phase = "prepare"
+    /\ listed[p] = Unlisted
+    /\ listed' = [listed EXCEPT ![p] = src[p]]
+    /\ stage' = IF Break = "SeenAtListing" /\ src[p] # None
+                THEN [stage EXCEPT ![p] = "done"]
+                ELSE stage
+    /\ UNCHANGED <<phase, early, edb, runs>>
+    /\ UnchangedTrees
+
+\* The clone reads the path as it is now, which may differ from what the listing saw. It may
+\* be bad: its bytes differ from what it read.
+CloneEarly(p) ==
+    /\ phase = "prepare"
+    /\ listed[p] \notin {Unlisted, None}
+    /\ src[p] # None
+    /\ stage[p] = "none"
+    /\ \E b \in BOOLEAN :
+        early' = [early EXCEPT ![New(p)] = [Clone(src[p], FALSE) EXCEPT !.bad = b]]
+    /\ stage' = [stage EXCEPT ![p] = IF Break = "DoneAtClone" THEN "done" ELSE "cloned"]
+    /\ UNCHANGED <<phase, listed, edb, runs>>
+    /\ UnchangedTrees
+
+\* The clone and its source, by digest, now. A clone that differs from a source that did not
+\* change since T0 is a bad clone, and the prepare refuses. One that differs from a changed
+\* source is cloned again under the hold.
+Digest(p) ==
+    LET e == early[New(p)]
+        same == e.ino = src[p] /\ e.v = ver[e.ino] /\ ~e.bad
+        bad == e.bad /\ e.ino = src[p] /\ ~chg[e.ino]
+    IN /\ phase = "prepare"
+       /\ stage[p] = "cloned"
+       /\ phase' = IF bad THEN "refused" ELSE phase
+       /\ stage' = [stage EXCEPT ![p] = IF same THEN "digested" ELSE IF bad THEN @ ELSE "again"]
+       /\ UNCHANGED <<listed, early, edb, runs>>
+       /\ UnchangedTrees
+
+\* A record is per file: "FolderAtFirst" marks the whole folder at its first file.
+RewriteEarly(p) ==
+    /\ phase = "prepare"
+    /\ stage[p] = "digested" \/ (Break = "NoDigest" /\ stage[p] = "cloned")
+    /\ early' = [early EXCEPT ![New(p)].old = FALSE]
+    /\ stage' = [q \in Paths |->
+                    IF q = p \/ (Break = "FolderAtFirst" /\ q[1] = p[1] /\ src[q] # None)
+                    THEN "done"
+                    ELSE stage[q]]
+    /\ UNCHANGED <<phase, listed, edb, runs>>
+    /\ UnchangedTrees
+
+DatabaseEarly ==
+    /\ phase = "prepare"
+    /\ Break = "EarlyDatabase"
+    /\ ~edb.there
+    /\ edb' = [there |-> TRUE, v |-> dbv, held |-> FALSE]
+    /\ UNCHANGED <<phase, listed, stage, early, runs>>
+    /\ UnchangedTrees
+
+\* A prepare run again, after a cut at any step: it removes its own early tree and takes a new
+\* T0. "Resume" keeps the old record and the early tree instead.
+Restart ==
+    /\ phase = "prepare"
+    /\ runs = 0
+    /\ runs' = 1
+    /\ chg' = [i \in Inodes |-> FALSE]
+    /\ listed' = [p \in Paths |-> Unlisted]
+    /\ IF Break = "Resume"
+       THEN UNCHANGED <<stage, early, edb>>
+       ELSE /\ stage' = [p \in Paths |-> "none"]
+            /\ early' = [q \in EarlyPaths |-> Absent]
+            /\ edb' = NoDatabase
+    /\ UNCHANGED <<phase, src, ver, old, used, dbv, acts>>
+
+-----------------------------------------------------------------------------
+(* The hold. The agents are drained, so no act comes after it, and the move *)
+(* deals with each path by the source and the record alone: the order of    *)
+(* the paths does not matter, and a cut is the same step run again. So the  *)
+(* whole hold is one step, ending with the early tree renamed into place.   *)
+
+Keep(p) ==
+    /\ stage[p] = "done"
+    /\ src[p] # None
+    /\ ~chg[src[p]]
+    /\ listed[p] = src[p] \/ Break = "ByPath"
+
+Fresh(p) == src[p] # None /\ ~Keep(p)
+
+\* The source path whose file goes to `q` in the new tree.
+Source(q) == CHOOSE p \in Paths : New(p) = q
+
+AfterHold(q) ==
+    IF q \in NewPaths
+    THEN LET p == Source(q) IN
+         IF src[p] = None
+         THEN IF Break = "NoRemovals" THEN early[q] ELSE Absent
+         ELSE IF Fresh(p) /\ ~(Break = "OldName" /\ q # p)
+         THEN Clone(src[p], TRUE)
+         ELSE early[q]
+    ELSE IF Break = "OldName" /\ Fresh(q) THEN Clone(src[q], TRUE) ELSE early[q]
+
+Move ==
+    /\ phase = "prepare"
+    /\ phase' = "done"
+    /\ early' = [q \in EarlyPaths |-> AfterHold(q)]
+    /\ edb' = IF Break = "EarlyDatabase" /\ edb.there
+              THEN edb
+              ELSE [there |-> TRUE, v |-> dbv, held |-> TRUE]
+    /\ UNCHANGED <<listed, stage, runs>>
+    /\ UnchangedTrees
+
+Next ==
+    \/ \E i \in Inodes : Write(i)
+    \/ \E p \in Paths : Create(p) \/ Delete(p) \/ List(p) \/ CloneEarly(p) \/ Digest(p)
+                        \/ RewriteEarly(p)
+    \/ \E p, q \in Paths : Rename(p, q)
+    \/ \E d, e \in Dirs : FolderRename(d, e)
+    \/ \E d \in Dirs : FolderIn(d)
+    \/ MmapWrite \/ DatabaseEarly \/ Restart \/ Move
+    \/ (phase \in {"done", "refused"} /\ UNCHANGED vars)
+
+Spec == Init /\ [][Next]_vars
+
+-----------------------------------------------------------------------------
+(* What the early tree holds once it is renamed into place. *)
+
+\* Each source file is at its new path, with the bytes of the inode there now and no bad clone;
+\* no path is left that the source does not have; and the database is the one of the hold.
+CopyWhole ==
+    phase = "done" =>
+        /\ \A p \in Paths :
+            IF src[p] = None
+            THEN ~early[New(p)].there
+            ELSE /\ early[New(p)].there
+                 /\ early[New(p)].ino = src[p]
+                 /\ early[New(p)].v = ver[src[p]]
+                 /\ ~early[New(p)].bad
+        /\ \A q \in EarlyPaths \ NewPaths : ~early[q].there
+        /\ edb.there /\ edb.v = dbv
+
+\* No file the move placed holds an old path.
+RewriteWhole == phase = "done" => \A q \in EarlyPaths : early[q].there => ~early[q].old
+
+NoEarlyDatabase == phase = "done" => edb.held
+
+=============================================================================
