@@ -41,6 +41,8 @@ defmodule CodingAgentFramework.SessionsNodeTest do
 
     # The row says what the order decided, and which order made it.
     assert %{start_order: key, parent: "main", model: "opus", status: "running"} = row(ctx)
+    # The commit of its tool calls is this branch's, whatever its worktree has checked out.
+    assert %{branch: "unit/a", repo: nil} = row(ctx)
     assert key == Orders.key(ctx.store, %{n: 1, fence: 1})
     assert Enum.join(HeadlessStandIn.argv(ctx.dir, row(ctx).session_id), " ") =~ "plan"
 
@@ -51,6 +53,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     assert %{outcome: {4, "done"}} = fact(facts, 4)
     assert for(%{outcome: {3, word}} <- facts, do: word) == []
     assert %{kind: "gone", body: %{"exited" => []}} = List.last(facts)
+    assert %{status: "stopped", worktree: nil} = row(ctx)
     assert HeadlessStandIn.taken(ctx.dir) == ["message #{first}", "message #{second}", "end"]
 
     # A look with nothing new, and one of a node that starts again, tell nothing.

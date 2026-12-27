@@ -1104,6 +1104,7 @@ defmodule CodingAgentFramework.Sessions.Node do
       kind: :delegate,
       parent: start.parent,
       project: start.project,
+      branch: start.branch,
       model: start.model,
       permission_mode: start.permission_mode,
       size: start.viewer,
