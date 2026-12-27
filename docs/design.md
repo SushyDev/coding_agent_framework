@@ -702,7 +702,8 @@ framework's hooks deciding:
     as a cut sync does. No marker is written, so the next run tries again. A why with a status
     carries it (F-647): `exit_<n>` is the step's own, `status_<n>` the side's when it ended
     with no verdict, 255 being ssh's. The run's stream says it with the side's last lines
-    (`StatedEnd`, below). The verdict, `caf-setup: ran` or `skipped`, is the side's last
+    (`StatedEnd`, below). A step must leave no process behind: one that outlives its command may write
+    in the copy when another run has it. The verdict, `caf-setup: ran` or `skipped`, is the side's last
     line, printed once the marker is written or matched. A side whose last line is the verdict
     reads as that verdict with status 0, or with 128 and over: a signal that ended the side
     after it, or ssh's 255 when the side's outer shell was killed on the host (F-651). The step
@@ -4299,8 +4300,12 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   `dir` (20 GiB by default; `Hosts.copies/1`). `Copies.Table` keeps each copy's last use,
   `used`: its last sync that completed, or its last start. A run of a new copy (one with no
   last use) evicts once it holds its turn and before any tree is synced (`Copies.evict/4`
-  from `Held.ready/4`), so no new process runs it. It removes the oldest copies first while
-  the host passes either bound, `df -P -k` read after each removal, at most 16 a pass. A
+  from `Held.ready/4`), so no new process runs it. It removes copies while
+  the host passes either bound: first the numbered ones above the number their project declares
+  (`copies`, F-923), then all others, each by oldest last use. A named copy has no place of its own in
+  that order: its name does not tell a deploy build's or a stopped service's from a worktree's, and one
+  that no run uses any more becomes the oldest. The number is no limit on runs. `df -P -k` is read
+  after each removal, and a pass tries at most 16. A
   removal takes the copy's turn as `copies:remove`, then reads whether a job or service may
   run there, then runs one host step under the copy's lock, taken at once or not at all: the
   folder is renamed to `<project>/.gone-…`, out of a seed's reach, and the lock file removed;

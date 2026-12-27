@@ -145,6 +145,16 @@ defmodule CodingAgentFramework.SurfaceTest do
     end
   end
 
+  # F-923: without them a copy that changes worktrees keeps nothing, and no copy is above a number.
+  test "what a project says of its copies reaches Copies", ctx do
+    keep = %{own: ["_build", "deps"]}
+    says = &Map.merge(&1, %{copy_keep: keep, copies: 3})
+    {:ok, config} = Config.new(update_in(ctx.fields, [:projects, "app"], says))
+
+    assert %{keeps: %{"app" => ^keep}, numbers: %{"app" => 3}} =
+             :sys.get_state(start(config).copies)
+  end
+
   # F-915: each part that gives Claude Code a model has the config's list.
   test "refused_models reaches every part that launches or switches a model", ctx do
     parts = start(%{ctx.config | refused_models: ["fable"]})

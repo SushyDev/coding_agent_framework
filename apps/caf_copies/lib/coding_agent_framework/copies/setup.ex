@@ -20,6 +20,10 @@ defmodule CodingAgentFramework.Copies.Setup do
   its program an absolute path, and `key` names one or more files, relative to the tree, whose
   content decides whether the step is needed, such as a lockfile.
 
+  **A step leaves no process behind.** One that outlives its command may write in the copy after the
+  step ended, also when another run or another worktree has the copy by then. A build server that a
+  tool starts by itself must be stopped, or turned off, by the step.
+
   **The digest** is read on the host, from the synced tree, under the group's lock: the host's
   `git hash-object` of each key file, after a fingerprint of the step's `dir`, `argv` and `key`.
   The workstation's files are not read for it, since they may change between the sync and the

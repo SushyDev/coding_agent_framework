@@ -303,7 +303,8 @@ defmodule CodingAgentFramework.Copies do
   each of its groups (`own_tree/2`; without it, no project has one); `:setups`, each
   project's setup steps (F-617, `Copies.Setup`'s shape, already checked; `setup_of/2`);
   `:keeps`, what stays in each project's numbered copies (F-923, `Copies.Keep`'s shape, already
-  checked; without it, nothing stays); and `:in_use`, a function of a host's name answering
+  checked; without it, nothing stays); `:numbers`, the numbered copies each project declares, which
+  orders an eviction (F-923, `evict/4`); and `:in_use`, a function of a host's name answering
   `{:ok, [{project, copy}]}`, the copies a job or service may still run in, or `{:unknown,
   reason}` (F-667, `evict/4`; without it, no copy is evicted).
   """
@@ -1167,8 +1168,9 @@ defmodule CodingAgentFramework.Copies do
   end
 
   @doc """
-  Evicts copies of `copy`'s host, oldest last use first, for the run that holds `copy`'s turn
-  and has not synced it yet (F-667, `model/tla/Evict.tla`). Only a new copy evicts, one with no
+  Evicts copies of `copy`'s host for the run that holds `copy`'s turn and has not synced it yet
+  (F-667, `model/tla/Evict.tla`): the numbered copies above their project's declared number first
+  (`:numbers`, F-923), then all others, each of the two by oldest last use. Only a new copy evicts, one with no
   last use: `{:ok, :not_new}` otherwise. `limits` is the host's `%{max: count, floor: bytes}`:
   copies go while the host has more than `max` copies (`copy` counted) or less than `floor`
   bytes free in its directory, read by the host's `df` after each removal. At most
@@ -1193,14 +1195,18 @@ defmodule CodingAgentFramework.Copies do
     timeout = Keyword.fetch!(opts, :timeout)
 
     with {:ok, _} <- place(copy),
-         {:ok, %{in_use: in_use}} <- call(copies, :config),
+         {:ok, %{in_use: in_use, numbers: numbers}} <- call(copies, :config),
          {:ok, rows} when is_list(rows) <- call(copies, {:host_rows, key(copy)}) do
       own = key(copy)
       free = clear(copy, copy.project, timeout)
       st = %{count: length(rows), free: free, evicted: [], kept: []}
 
+      # A copy named by hand is not told from a worktree's: it may be a deploy build's or a stopped
+      # service's. So its last use alone orders it.
       candidates =
-        rows |> Enum.reject(&(row_key(&1) == own)) |> Enum.sort_by(&{&1.used || 0, &1.name})
+        rows
+        |> Enum.reject(&(row_key(&1) == own))
+        |> Enum.sort_by(&{not Keep.above?(&1.name, numbers[&1.project]), &1.used || 0, &1.name})
 
       pass(
         copies,
@@ -1593,7 +1599,13 @@ defmodule CodingAgentFramework.Copies do
       checkouts = Keyword.get(opts, :checkouts, %{})
       state = %{db: db, local: local, dir: dir, shim: shim, notify: notify, checkouts: checkouts}
       state = Map.merge(state, %{setups: Keyword.get(opts, :setups, %{}), in_use: opts[:in_use]})
-      state = Map.put(state, :keeps, Keyword.get(opts, :keeps, %{}))
+
+      declared = %{
+        keeps: Keyword.get(opts, :keeps, %{}),
+        numbers: Keyword.get(opts, :numbers, %{})
+      }
+
+      state = Map.merge(state, declared)
       # `watched`: each held turn's key to the monitor of its holder's process and its run;
       # `ended`: a holder's end whose write met a busy store, settled at the copy's next take.
       state = Map.merge(state, %{watched: %{}, ended: %{}})
@@ -1667,7 +1679,9 @@ defmodule CodingAgentFramework.Copies do
   end
 
   defp handle_request(:config, _from, s),
-    do: {:reply, {:ok, Map.take(s, [:local, :dir, :shim, :git_config, :homes, :in_use])}, s}
+    do:
+      {:reply, {:ok, Map.take(s, [:local, :dir, :shim, :git_config, :homes, :in_use, :numbers])},
+       s}
 
   defp handle_request(:turns, _from, s), do: {:reply, Table.all(s.db), s}
 

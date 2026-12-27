@@ -139,6 +139,17 @@ defmodule CodingAgentFramework.ConfigTest do
         do: assert(with_keep.(bad) == {:refused, {:bad, :copy_keep, {"app", why}}})
   end
 
+  test "a project's number of copies is one or more, and is refused by name" do
+    project = %{origin: "git@github.com:me/app_alpha.git", trunk: "main"}
+    fields = [user: "me"] ++ @fields
+    with_number = &Config.new([projects: %{"app" => Map.put(project, :copies, &1)}] ++ fields)
+
+    assert {:ok, %Config{projects: %{"app" => %{copies: 3}}}} = with_number.(3)
+
+    for bad <- [0, -1, "3", 1.5],
+        do: assert(with_number.(bad) == {:refused, {:bad, :copies, {"app", bad}}})
+  end
+
   # F-188: every setting the tree reads is a key, checked here, each refusal naming it.
   defmodule Board do
     @behaviour CodingAgentFramework.Extension
