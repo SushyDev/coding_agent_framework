@@ -149,6 +149,12 @@ defmodule CodingAgentFramework.Delegates do
   the framework's notice in place of a report (`taken_by` `open_work`): it names the work still
   open and holds the last reply.
 
+  **An interactive report waits for the framework's work too** (F-960, StandsWithNothingDue): a
+  run, a job or a held wait of the delegate's, and an end of one that no turn has taken in. The
+  reply of the turn that takes the end is the report, or the chain's last reply when the work
+  ended with nothing to tell. It needs `runs:` and `run_ends:`. `open_bound:` counts a held
+  wait's time and not a run's.
+
   **An ended delegate**: once no process of it may live, a failed one at once (it is never
   resumed again), one whose start was refused after its call reached `Sessions` at once too
   (its process ran and was stopped, and it has no report; F-153's new-7), and a finished one
@@ -597,7 +603,8 @@ defmodule CodingAgentFramework.Delegates do
     it, refuses it as `:end` does. A running interactive delegate with report `none` that its
     stop's act refuses answers `{:refused, {:report, "none", why}}` (F-738): `why.why` is
     `"open"` (with `rows:`, each row due to it), `"turn"` (with `turn:`, and `held:` for a
-    permission request), `"reply"`, `"session"`, `"moving"` or `"headless"`, and `why.next` is
+    permission request), `"work"` (with `work:`, the names of its open runs, jobs and held waits,
+    F-960), `"reply"`, `"session"`, `"moving"` or `"headless"`, and `why.next` is
     what its parent can do. A quiet row still `queued` is never a cause: it ends with the
     delegate. A state the act could not read is `{:unknown, :state_unread}`.
 
@@ -3045,10 +3052,19 @@ defmodule CodingAgentFramework.Delegates do
         names = Map.get(s.open_work[row.id] || %{}, :names, [])
         if names == [], do: idle, else: {:wait, offset, names}
 
+      # `Watchdog.tla`'s WorkNotStall: its turn ended with work open, and the open bound ends that
+      # wait. Without the bound, as after a brief's turn with no reply text, a stall is told.
+      {:stall, offset, %{turn: :background, held: 0}} = stall ->
+        if bounded?(s.open_work[row.id]), do: {:wait, offset, []}, else: stall
+
       state ->
         state
     end
   end
+
+  defp bounded?(nil), do: false
+  defp bounded?(%{key: {:ends, _at}, names: names}), do: names != []
+  defp bounded?(_chain), do: true
 
   # Whether a notice is due by the pass's first read. `:rests` for a due row that waited for a
   # lease when last asked of: it is asked of again at its entry's `at`, and told nothing before.

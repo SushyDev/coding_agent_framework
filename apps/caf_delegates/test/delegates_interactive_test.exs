@@ -2305,16 +2305,36 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
   end
 
-  # F-673, `Watchdog.tla`: a delegate waits on its background work, its session file reading
-  # `shell`, with no tool call and no turn end. Past the stall bound its parent is told once
-  # (StallToldOnce), a restart included; an event starts the time again (StallOnlyPastBound);
-  # a later stall is a new one, told too.
+  # F-960, `Watchdog.tla`'s WorkNotStall (Break WorkCounts): the open bound ends the wait for
+  # work a turn left open, and its notice tells the parent. No stall is told before it.
+  test "a delegate that waits for its background command is not stalled", ctx do
+    ctx = restart_with(ctx, ctx.dopts ++ [stall_bound: 60_000, open_bound: 300_000])
+    {id, name, _u, _path} = open_turn(ctx)
+    shell!(ctx, Agents.get(ctx.agents, name).session_id)
+    open_seen(ctx, id)
+
+    for _ <- 1..4 do
+      Agent.update(ctx.clock, &(&1 + 60_000))
+      settle(ctx)
+    end
+
+    assert stalls(ctx) == []
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    taken? = &(&1.status == "finished" and &1.report == "taken")
+    assert {:ok, %{taken_by: "open_work"}} = cue_until(ctx, id, taken?)
+    assert stalls(ctx) == []
+  end
+
+  # F-673, `Watchdog.tla`: a delegate's turn runs with no tool call and no turn end. Past the
+  # stall bound its parent is told once (StallToldOnce), a restart included; an event starts
+  # the time again (StallOnlyPastBound); a later stall is a new one, told too.
   test "a stalled delegate is told to its parent once per stall", ctx do
     opts = ctx.dopts ++ [stall_bound: 60_000]
     ctx = restart_with(ctx, opts)
     {id, name, _u, _path} = open_turn(ctx)
     %{session_id: sid} = Agents.get(ctx.agents, name)
-    shell!(ctx, sid)
+    shell!(ctx, sid, "busy")
     hook!(ctx, sid)
     first = stall_seen(ctx, id, :none)
 
@@ -2330,7 +2350,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     settle(ctx)
     assert [%{to_agent: "main", wake: 1, text: text}] = stalls(ctx)
     assert text =~ "Delegate #{name} has stalled: no tool call and no turn end for at least 60 s"
-    assert text =~ "its turn ended with background work still running"
+    assert text =~ "its turn reads running"
 
     settle(ctx)
     ctx = restart_with(ctx, opts)
@@ -2357,7 +2377,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     ctx = restart_with(ctx, Keyword.merge(ctx.dopts, stall_bound: 60_000))
     {id, name, _u, _path} = open_turn(ctx)
     %{session_id: sid} = Agents.get(ctx.agents, name)
-    shell!(ctx, sid)
+    shell!(ctx, sid, "busy")
     hook!(ctx, sid)
     first = stall_seen(ctx, id, :none)
 
@@ -2403,7 +2423,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     ctx = restart_with(ctx, Keyword.merge(ctx.dopts, stall_bound: 60_000))
     {id, name, _u, _path} = open_turn(ctx)
     %{session_id: sid} = Agents.get(ctx.agents, name)
-    shell!(ctx, sid)
+    shell!(ctx, sid, "busy")
     hook!(ctx, sid)
     stall_seen(ctx, id, :none)
     %{idle: %{^id => %{since: since}}} = state_of(ctx.delegates)
@@ -2493,7 +2513,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     opts = [stall_bound: 60_000, open_bound: 100_000, scheduler: sched, runs: runs]
     opts = ctx.dopts ++ opts
     ctx = restart_with(ctx, opts)
-    shell!(ctx, sid)
+    shell!(ctx, sid, "busy")
     hook!(ctx, sid)
 
     {:ok, _} = await(fn -> if Map.has_key?(settle(ctx).open_work, id), do: {:ok, true} end)

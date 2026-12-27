@@ -1152,6 +1152,20 @@ as before. One whose report waits still counts for its parent's cap: it works.
 `run_delegate` at its own limit answers `last_reply` and `open`, not a bare timeout. A row
 reported before this rule keeps its report and gets no second one.
 
+An interactive report waits for work of the framework's too (F-960, `StandsWithNothingDue`): a
+run, a job or a held wait of the delegate's that is open, and an end of one that no turn has
+taken in yet. The turn that takes the end closes the chain, and its reply is the report. When
+the work ends with nothing to tell, the last reply of the chain is the report. `Delegates` asks
+the parts first and `Mailbox`'s rows after, both fresh. A part forgets an end only once its row
+is stored, so an end between the two reads is seen; the other way round it is lost
+(`Break_Delegate_LooksOnce`). A rerun's notice closes nothing (`RerunCloses`). A run's own time
+does not count toward `open_bound:`. A held wait's does (`WaitUncounted`), and so does the time
+of an end whose row rests `unknown` (`RestHolds`). Past the bound a held wait brings the notice,
+which names `wait <id>`; a resting row brings the last reply as the report. A parent's `end`
+meanwhile is refused with `why: "work"` and the names in `work`. The parts are asked once in
+60 s, and at once when a turn has ended since. So work that ends with no notice is seen up to
+60 s later. A headless report does not wait for these yet.
+
 The command's end
 (`task_notification`, and `background_tasks_changed` listing none) starts a turn of Claude
 Code's own, which opens with a new `system`/`init` and ends with a `result` that names no
@@ -5378,6 +5392,11 @@ read with no answer decides nothing. Breaks: `WaitCounts` (the pass ignores the 
 `QueueOnly` (a job that goes on counts, as before F-918).
 The stall watchdog asks only of a row whose stall bound is due, and again 60 s
 later while its run is still open (F-877).
+
+**Background work that a turn left open is not a stall** (F-960, `Watchdog.tla`'s `WorkNotStall`,
+`Break_Watchdog_WorkCounts`). The delegate waits for its command, and `open_bound:` ends that
+wait with a notice that names the command. So no stall is told while that bound counts. Where
+it does not count, as when the brief's turn ended with no reply text, a stall is told as before.
 
 **A parent's stop of a delegate with no report** (F-454, `Delegate.tla`'s `StopUnreported`
 and `NoReportLost`): an interactive delegate's report is the reply of the turn its brief began.
