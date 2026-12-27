@@ -643,6 +643,55 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     facts_until(ctx, node, &fact(&1, 1))
   end
 
+  # NodeLook.tla. `behind:` is read in the middle of an agent's step, so it plays the busy store there.
+  describe "a store that is busy in the middle of a look" do
+    test "leaves the act that the look began known, and it is made once", ctx do
+      me = self()
+
+      tree = fn agent, _start ->
+        send(me, {:made, agent, self()})
+        receive do: (:go -> {:ok, headless(ctx, :on_message)[:cwd]})
+      end
+
+      node = start_node(ctx, tree: tree, behind: busy_once("d2"))
+      two_starts(ctx)
+      assert_receive {:made, "d1", act}, scaled(5_000)
+      assert_receive :busy, scaled(5_000)
+      # The next look goes on with the agent that met it.
+      assert_receive {:made, "d2", other}, scaled(5_000)
+      jobs = for {_ref, {agent, _n, _job, pid}} <- state_of(node).jobs, do: {agent, pid}
+      assert Enum.sort(jobs) == [{"d1", act}, {"d2", other}]
+      for pid <- [act, other], do: send(pid, :go)
+      facts = facts_until(ctx, node, &(fact(&1, 1) && fact(&1, 2)))
+      assert [%{outcome: {1, "done"}}, %{outcome: {2, "done"}}] = [fact(facts, 1), fact(facts, 2)]
+      refute_received {:made, _, _}
+      assert Process.alive?(node)
+    end
+
+    test "leaves the end of an old setup known", ctx do
+      Store.query(ctx.db, Setups.schema(), [])
+
+      Setups.keep(
+        ctx.db,
+        "d1",
+        Orders.key(ctx.store, %{n: 9, fence: 1}),
+        "b1",
+        {99_999_999, "never"}
+      )
+
+      {slow, gate} = gated(ctx, program!(:ps))
+      deaf = put_in(programs().host.kill, program!(true))
+      setup = %{setup_of(ctx, "") | programs: put_in(deaf.paths.ps, slow)}
+      node = start_node(ctx, setup: setup, behind: busy_once("d2"))
+      order(ctx, 2, "start", start(Stream.uuid()), "d2")
+      assert_receive :busy, scaled(5_000)
+      assert [{_ref, {"d1", nil, {:setup, 0}, _pid}}] = Map.to_list(state_of(node).jobs)
+      File.write!(gate, "")
+      facts_until(ctx, node, &(told?(&1, "gone", 1) && fact(&1, 2)))
+      assert Process.alive?(node)
+    end
+  end
+
   # The stop answers at its deadline, and `Sessions` is killed before it wrote that the stop was
   # late. The next `Sessions` reads a stop that a restart cut, and the row runs again.
   test "an end that is unknown stays owed when a restart lost the late stop", ctx do
@@ -905,6 +954,32 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     assert {:ok, _} = await(read, scaled(20_000))
   end
 
+  # Both are there before the node looks.
+  defp two_starts(ctx) do
+    for {n, agent} <- [{1, "d1"}, {2, "d2"}] do
+      body = JSON.encode!(start(Stream.uuid()))
+      row = [n: n, agent: agent, kind: "start", fence: 1, body: body, at: 0]
+      Store.insert(ctx.db, "node_orders", row)
+    end
+
+    Sessions.Node.look(Process.get(:node))
+  end
+
+  # The store is busy at the first read about `agent`.
+  defp busy_once(agent) do
+    me = self()
+    first = :atomics.new(1, [])
+
+    fn db, order ->
+      if order.agent == agent and :atomics.add_get(first, 1, 1) == 1 do
+        send(me, :busy)
+        raise Store.Busy
+      end
+
+      Link.Node.behind(db, order)
+    end
+  end
+
   # It looks only when the test says so.
   defp own_sessions(ctx) do
     child = {Sessions, Keyword.put(ctx.opts, :look, 600_000)}
@@ -955,7 +1030,9 @@ defmodule CodingAgentFramework.SessionsNodeTest do
       again_after: 200
     ]
 
-    node = start_supervised!({Sessions.Node, Keyword.merge(opts, more)})
+    # One that crashes stays away, so no test passes over it.
+    child = Supervisor.child_spec({Sessions.Node, Keyword.merge(opts, more)}, restart: :temporary)
+    node = start_supervised!(child)
     Process.put(:node, node)
     node
   end

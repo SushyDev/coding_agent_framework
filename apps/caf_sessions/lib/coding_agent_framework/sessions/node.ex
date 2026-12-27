@@ -19,6 +19,9 @@ defmodule CodingAgentFramework.Sessions.Node do
   process never waits for one. An `end` behind a start waits at most until the start's deadline, and
   one `now` also for each message it takes back, `Stream.take_back/4`'s bound each.
 
+  **A busy store ends a look, and forgets nothing** (`model/tla/NodeLook.tla`). The look keeps each act
+  that it began and the answer of the agent it was at. The next look, `again_after:` later, goes on.
+
   **The branch is read after the end** (`Sessions.Heads`, `model/tla/HostGit.tla`): once a run is over
   and nothing waits to be done, one act looks whether a process of its group is left, and then reads
   the branch. The groups come first, so no commit of theirs comes after the read. No start of the agent
@@ -447,19 +450,20 @@ defmodule CodingAgentFramework.Sessions.Node do
         keys = for %{kind: "start"} = order <- orders, do: Orders.key(s.store, order)
         s = %{s | ran: Map.take(s.ran, keys)}
         busy = for {_, {agent, _, _, _}} <- s.jobs, do: agent
-        {s, left} = setups(s, by_agent, busy)
+        # All that is read for every agent comes before the first act.
+        rows = Setups.all(s.db)
         telling = telling(s)
         s = %{s | heads: Map.take(s.heads, telling)}
-        agents = Enum.uniq(Map.keys(by_agent) ++ telling) -- (busy ++ left)
         numbers = Enum.map(orders, & &1.n)
         s = %{s | hooks: Map.take(s.hooks, numbers)}
 
-        agents
-        |> Enum.reduce(s, fn agent, s ->
-          at = %{agent: agent, orders: by_agent[agent] || [], numbers: numbers}
-          one(s, Map.merge(at, %{hold: false, asked: false}))
-        end)
-        |> waiting(orders)
+        with {:ok, {s, left}} <- setups(s, rows, by_agent, busy),
+             agents = Enum.uniq(Map.keys(by_agent) ++ telling) -- (busy ++ left),
+             {:ok, s} <- ones(s, agents, by_agent, numbers) do
+          waiting(s, orders)
+        else
+          {:busy, s, e} -> not_yet(s, e)
+        end
 
       no ->
         not_yet(s, no)
@@ -468,10 +472,32 @@ defmodule CodingAgentFramework.Sessions.Node do
     e in Store.Busy -> not_yet(s, e)
   end
 
+  defp ones(s, agents, by_agent, numbers) do
+    each(agents, s, fn agent, s ->
+      at = %{agent: agent, orders: by_agent[agent] || [], numbers: numbers}
+      one(s, Map.merge(at, %{hold: false, asked: false}))
+    end)
+  end
+
+  # One agent after the other, until the store is busy. What was done before that agent stays: an act
+  # that began runs, and this process must know it (`NodeLook.tla`, `Known`). An act begins last in its
+  # agent's step, so the step that is dropped here began none.
+  defp each(items, acc, step) do
+    Enum.reduce_while(items, {:ok, acc}, fn item, {:ok, acc} ->
+      try do
+        {:cont, {:ok, step.(item, acc)}}
+      rescue
+        e in Store.Busy -> {:halt, {:busy, acc, e}}
+      end
+    end)
+  end
+
   # Ends what the setup of a settled start left. Answers the agents whose orders wait for that.
-  defp setups(s, by_agent, busy) do
-    for row <- Setups.all(s.db), row.agent not in busy, reduce: {s, []} do
-      {s, left} ->
+  defp setups(s, rows, by_agent, busy) do
+    rows = Enum.reject(rows, &(&1.agent in busy))
+
+    done =
+      each(rows, {s, []}, fn row, {s, left} ->
         open = open(s.db, by_agent[row.agent] || [])
         s = again(s)
 
@@ -479,7 +505,9 @@ defmodule CodingAgentFramework.Sessions.Node do
         if Enum.any?(open, &(&1.kind == "start" and Orders.key(s.store, &1) == row.run)),
           do: {s, left},
           else: setup_left(s, left, row, Enum.filter(open, &(&1.kind == "end")))
-    end
+      end)
+
+    with {:busy, {s, _left}, e} <- done, do: {:busy, s, e}
   end
 
   defp open(db, orders) do
