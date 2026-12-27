@@ -787,6 +787,38 @@ defmodule CodingAgentFramework.NodeTest do
     assert Enum.map(rows, &Map.take(&1, [:actor, :act, :outcome])) == acts
   end
 
+  # The app's own list says what the framework may do, and hides nothing that is only shown.
+  test "an own list of remedies shows each kind with no remedy, and allows no other act", ctx do
+    own = Map.take(Watch.default_remedies(), ["end_owed"])
+    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), remedies: own)
+    watch = CodingAgentFramework.parts(start(c)).watch
+
+    symptom = fn kind ->
+      %{kind: kind, target: "host:mac", state: "#{kind}:1", source: "test", since: 1}
+    end
+
+    assert {:ok, _} = Watch.record(watch, symptom.("stuck_link"))
+
+    assert {:ok, [%{status: "open"}]} =
+             CodingAgentFramework.symptoms(c.instance, kind: "stuck_link")
+
+    assert Watch.record(watch, symptom.("lost_viewer")) ==
+             {:refused, {:unknown_kind, "lost_viewer"}}
+
+    # Every kind that was added has no act.
+    {:ok, list} = CodingAgentFramework.remedies(c.instance, :list)
+    assert for({kind, %{remedy: r}} when r != nil <- list, do: kind) == ["end_owed"]
+  end
+
+  test "an own entry for a kind that is only shown is kept", ctx do
+    own = %{"host_down" => %{remedy: "mine", cap: 3}}
+    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), remedies: own)
+    start(c)
+
+    assert {:ok, %{"host_down" => %{remedy: "mine", cap: 3}, "stuck_link" => %{remedy: nil}}} =
+             CodingAgentFramework.remedies(c.instance, :list)
+  end
+
   # The open `restarts` prompts, once they are as `ready` says. Each change of them is cued.
   defp asked(c, ready) do
     {:ok, prompts} = CodingAgentFramework.prompts(c.instance, kind: "restarts")

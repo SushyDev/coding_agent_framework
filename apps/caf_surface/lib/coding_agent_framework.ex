@@ -2964,9 +2964,10 @@ defmodule CodingAgentFramework do
        fn _ ->
          {
            Watch,
-           # F-958: a config's own list must not lose the prompt of a host that is down.
+           # F-958: a config's own list says which acts are allowed. A kind with no act is only
+           # shown, so such a list hides none of them.
            db: db,
-           remedies: Map.merge(Map.take(Watch.default_remedies(), ["host_down"]), c.remedies),
+           remedies: Map.merge(Map.filter(Watch.default_remedies(), &shown?/1), c.remedies),
            bound: c.remedy_bound,
            notify: notify,
            name: {:via, Elixir.Registry, {names(c.instance), :watch}}
@@ -3544,6 +3545,8 @@ defmodule CodingAgentFramework do
 
     if HostLinks.hosts(c.hosts) == [], do: [], else: [{:links, links}, {:stuck_links, stuck}]
   end
+
+  defp shown?({_kind, %{remedy: remedy}}), do: remedy == nil
 
   # F-958: how an answer starts a host that is down, nil when no host has a node, so no prompt of an
   # older config is left. The links start after `Prompts`, so they are found at each call.
