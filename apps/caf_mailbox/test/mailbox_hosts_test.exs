@@ -239,9 +239,13 @@ defmodule CodingAgentFramework.MailboxHostsTest do
       set(ctx, %{home: {:host, "box", 1}})
       fact(ctx, "agent", %{"status" => "running", "run" => "s:1:1"})
 
-      assert %{kind: "now"} = first = ordered()
+      # One pass marks both, and each goes in a task of its own: either may be written first.
+      orders = [ordered(), ordered()]
+
+      assert [%{kind: "message"} = at_end, %{kind: "now"} = first] =
+               Enum.sort_by(orders, & &1.kind)
+
       assert uuids(first) == [now.uuid, quiet.uuid]
-      assert %{kind: "message"} = at_end = ordered()
       assert uuids(at_end) == [turn.uuid, aside.uuid]
       said(ctx, first, "done")
       assert uuids(ordered()) == [long.uuid]
