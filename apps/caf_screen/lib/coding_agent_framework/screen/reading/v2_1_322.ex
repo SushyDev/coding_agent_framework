@@ -132,6 +132,8 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
           "Esc to cancel · Tab to amend",
           "Enter to select · ↑/↓ to navigate · Esc to cancel"
         ],
+        # A permission menu with an option other than Yes or No marked draws this alone (F-993).
+        cancel: "Esc to cancel",
         ask: %{header: ~r/\A *☐ [^☐☒✔←→]+\z/u, free_text: "Type something."}
       },
       # Not captured (F-664): the CLI's own text, which its auto mode confirm draws once its

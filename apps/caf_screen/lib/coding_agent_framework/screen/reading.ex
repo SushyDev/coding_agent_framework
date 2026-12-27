@@ -45,8 +45,9 @@ defmodule CodingAgentFramework.Screen.Reading do
       login is lost, each to its reason (`:expired`, `:logged_out`);
     * `exited`: the line Claude Code leaves on the screen when it exits;
     * `resume`: what starts the line under `exited`;
-    * `menu`: what makes a menu no dialog names (F-198): its `footer`, what starts its last
-      line; `Screen` reads any numbered menu with it, by its shape alone. Its `ask` is Claude
+    * `menu`: what makes a menu no dialog names (F-198): its `footers`, each what starts its
+      last line, and its `cancel`, a last line read only whole (F-993); `Screen` reads any
+      numbered menu with them, by its shape alone. Its `ask` is Claude
       Code's own question: its `header` line, its `free_text` option, and whether a rule inside
       the dialog parts its options (`inner_rule`, true when not given);
     * `countdown`: a clock a dialog's detail line counts down on, drawn again every second
@@ -55,7 +56,8 @@ defmodule CodingAgentFramework.Screen.Reading do
     * `dialogs`: each dialog `Screen` knows, by its kind: its `title` (a line inside it), its
       `footer` (what starts its last line), whether its options are `numbered`, their `indent`
       (the spaces before the selection mark), and, for a dialog that lists paths, the heading
-      above them (`paths`), and the character of its rule (`rule`) when it is not `─`. Two
+      above them (`paths`), the character of its rule (`rule`) when it is not `─`, and a `cancel`
+      line, a last line read only whole (F-993). Two
       kinds that share a footer differ by their title or their rule.
     * `first_run`: each screen of a new account's onboarding `Screen` knows (F-499), by its kind,
       drawn with no rule and no box under it: its `title` (a whole line), and either its options
@@ -79,7 +81,8 @@ defmodule CodingAgentFramework.Screen.Reading do
           required(:numbered) => boolean,
           required(:indent) => pos_integer,
           optional(:paths) => String.t(),
-          optional(:rule) => String.t()
+          optional(:rule) => String.t(),
+          optional(:cancel) => String.t()
         }
 
   @type first_run :: %{
