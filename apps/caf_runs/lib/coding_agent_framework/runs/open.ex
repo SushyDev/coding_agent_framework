@@ -25,13 +25,16 @@ defmodule CodingAgentFramework.Runs.Open do
 
   @typedoc """
   The two processes, and for `agent/3` `commands:`, a function of the agent's name and a time in ms
-  that answers its open background commands as `Backgrounds.running/3`. For `ends/3`, `waits:`.
+  that answers its open background commands as `Backgrounds.running/3`. For `ends/3`, `waits:` and
+  `calls:`.
   """
   @type parts :: %{
           required(:scheduler) => GenServer.server() | nil,
           required(:follow) => GenServer.server() | nil,
           optional(:commands) => (String.t(), pos_integer -> {:ok, [map]} | {atom, term}),
-          optional(:waits) => (String.t(), pos_integer -> {:ok, [integer]} | {atom, term})
+          optional(:waits) => (String.t(), pos_integer -> {:ok, [integer]} | {atom, term}),
+          optional(:calls) => (String.t(), pos_integer ->
+                                 {:ok, [integer | String.t()]} | {atom, term})
         }
 
   @doc """
@@ -96,23 +99,27 @@ defmodule CodingAgentFramework.Runs.Open do
 
   @doc """
   What agent `name` is still to be told the end of (F-938, `Owed.tla`'s RunTold): each run of its on
-  another host that has ended with its notice not stored yet, and each wait the framework holds for
-  it. `{:ok, ids}`, or `{:unknown, reason}` when a part did not answer. Read after `agent/3`: a run
-  open there is not here, and one that ends between the two reads is in one of them. `waits:` in
-  `parts` is a function of the name and a time in ms that answers as `Waits.due/3`; without it no
-  wait is seen.
+  another host that has ended with its notice not stored yet, each wait the framework holds for it,
+  and each tool call of its that was told its outcome comes later (F-983). `{:ok, ids}`, or
+  `{:unknown, reason}` when a part did not answer. Read after `agent/3`: a run open there is not
+  here, and one that ends between the two reads is in one of them. `waits:` in `parts` is a function
+  of the name and a time in ms that answers as `Waits.due/3`, and `calls:` one that answers as
+  `MCP.later_calls/3`; without one of them, none of its kind is seen.
 
       Runs.Open.ends(parts, "fix-1", timeout: 2_000)
-      #=> {:ok, ["run-7", "wait:12"]}
+      #=> {:ok, ["run-7", "wait:12", "call:42"]}
   """
   @spec ends(parts, String.t(), keyword) :: {:ok, [String.t()]} | {:unknown, term}
   def ends(parts, name, opts \\ []) do
     ends = now() + Keyword.get(opts, :timeout, @timeout)
-    waits = parts[:waits] || fn _name, _timeout -> {:ok, []} end
+    none = fn _name, _timeout -> {:ok, []} end
+    {waits, calls} = {parts[:waits] || none, parts[:calls] || none}
 
     with {:ok, runs} <- Runs.Follow.untold_runs(parts.follow, timeout: left(ends)),
-         {:ok, held} <- waits.(name, left(ends)) do
-      {:ok, for(r <- runs, own?(r, name), do: r.id) ++ Enum.map(held, &"wait:#{&1}")}
+         {:ok, held} <- waits.(name, left(ends)),
+         {:ok, later} <- calls.(name, left(ends)) do
+      own = for r <- runs, own?(r, name), do: r.id
+      {:ok, own ++ Enum.map(held, &"wait:#{&1}") ++ Enum.map(later, &"call:#{&1}")}
     else
       unread -> {:unknown, reason(unread)}
     end

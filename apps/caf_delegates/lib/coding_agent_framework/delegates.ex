@@ -150,10 +150,11 @@ defmodule CodingAgentFramework.Delegates do
   open and holds the last reply.
 
   **A report waits for the framework's work too** (F-960, F-975, StandsWithNothingDue): a
-  run, a job or a held wait of the delegate's, and an end of one that no turn has taken in. The
-  reply of the turn that takes the end is the report, or the chain's last reply when the work
-  ended with nothing to tell. It needs `runs:` and `run_ends:`. `open_bound:` counts a held
-  wait's time and not a run's. A headless one's held result stays in `Stream`'s stored fold, so
+  run, a job or a held wait of the delegate's, a tool call of its that was told its outcome comes
+  later (F-983), and an end of one that no turn has taken in. The reply of the turn that takes the
+  end is the report, or the chain's last reply when the work ended with nothing to tell. It needs
+  `runs:` and `run_ends:`. `open_bound:` counts the time of a held wait and of such a call, and
+  not a run's. A headless one's held result stays in `Stream`'s stored fold, so
   a restart loses none (`Delegates.Turn.ends/4`).
 
   **An ended delegate**: once no process of it may live, a failed one at once (it is never
@@ -4800,10 +4801,12 @@ defmodule CodingAgentFramework.Delegates do
   defp report_keys(s, %{progress: progress, uuid: uuid}),
     do: progress_keys(s, {:ok, %{progress: [%{uuid: uuid} | progress]}})
 
-  # Its open runs and ends still to be told (`runs`), its held waits, and its last run's end.
+  # Its open runs and ends still to be told (`runs`), its held waits, and its last run's end. A call
+  # told "later" (F-983) goes with the waits: its row stays when its message can't be stored, so its
+  # time must count toward the bound.
   defp framework_work(s, row) do
     with {:ok, %{open: ids, ended: ended}} <- word_runs(s, row) do
-      {waits, runs} = Enum.split_with(ids, &String.starts_with?(&1, "wait:"))
+      {waits, runs} = Enum.split_with(ids, &String.starts_with?(&1, ["wait:", "call:"]))
       {:ok, %{ids: runs, runs: work_names(runs), waits: work_names(waits), ended: ended}}
     end
   end
@@ -4841,6 +4844,7 @@ defmodule CodingAgentFramework.Delegates do
 
   defp work_name("command:" <> id), do: "command #{id}"
   defp work_name("wait:" <> id), do: "wait #{id}"
+  defp work_name("call:" <> id), do: "call #{id}"
   defp work_name("job:" <> id), do: "job #{id}"
   defp work_name("run:" <> id), do: "run #{id}"
   defp work_name(id), do: "run #{id}"
@@ -4871,6 +4875,8 @@ defmodule CodingAgentFramework.Delegates do
       ["run", _ | _] = parts -> if List.last(parts) != "rerun", do: "run #{inner(parts)}"
       ["job", _ | _] = parts -> if List.last(parts) == "ended", do: "job #{inner(parts)}"
       ["wait", _host, id] -> "wait #{id}"
+      # The outcome of a call that was told "later" (`MCP.Later.key/1`).
+      ["mcp-call", id] -> "call #{id}"
       _other -> nil
     end
   end

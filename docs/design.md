@@ -436,7 +436,9 @@ answered, then comes as one message from the framework, `Outcome of your <tool> 
 the message is stored. The message is stored under the key `mcp-call:<id>`, and `Mailbox`
 stores one row per key. At start, `MCP` sends each row still `later` the outcome `unknown{cut}`
 under that key, so a worker the restart killed loses no outcome, and one that ran on adds no
-second message. The message is a `now` row (F-859), so a caller whose turn still runs reads it at
+second message. The message is stored before the row closes (`OwedOrStored`), so a delegate's
+report can wait for such a call: it looks at the row first and at the message after (F-983).
+The message is a `now` row (F-859), so a caller whose turn still runs reads it at
 its next tool call. An outcome `Mailbox` did not store is logged with its call's id. The operator's calls answer their outcome as before, since no message reaches
 the operator. An extension's tool opts in with `later`, a function of the args. A plain
 `records` read stays synchronous.
@@ -1175,7 +1177,10 @@ is stored, so an end between the two reads is seen; the other way round it is lo
 does not count toward `open_bound:`. A held wait's does (`WaitUncounted`), and so does the time
 of an end whose row rests `unknown` (`RestHolds`). Past the bound a held wait brings the notice,
 which names `wait <id>`; a resting row brings the last reply as the report. A parent's `end`
-meanwhile is refused with `why: "work"` and the names in `work`. The parts are asked once in
+meanwhile is refused with `why: "work"` and the names in `work`. A tool call of the delegate's
+that was told its outcome comes later is held work too, as a held wait is (F-983). It is open
+while its row in `mcp_calls` is `later` (`MCP.later_calls/3`), and its message `mcp-call:<id>` is
+its end. The notice at the bound names it `call <id>`. The parts are asked once in
 60 s, and at once when a turn has ended since. So work that ends with no notice is seen up to
 60 s later.
 

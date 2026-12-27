@@ -7,10 +7,11 @@ defmodule CodingAgentFramework.MCP.Table do
   - `mcp_calls`: one row per tool call, written `called` with its caller, tool and arguments
     before it acts, then `answered` with its outcome. A row still `called` when `MCP` starts is
     marked `cut` (`cut/2`): a restart ended its call, and what it did is unknown. A call that
-    answered at once is `later` (F-709) until its outcome's message is stored; `MCP` sends each
-    row still `later` at its start the outcome unknown (`laters/1`). Its `client` is what the
-    endpoint read of the caller's connection just before the act (F-853): `waiting`, `gone:
-    closed`, `gone: reset`, or `unknown: ` and why. It is nil for a call with no connection
+    answered at once is `later` (F-709) until its outcome's message is stored, so its agent is owed
+    that message for as long (`laters/2`, F-983). `MCP` sends each row still `later` at its start
+    the outcome unknown (`laters/1`). Its `client` is what the endpoint read of the caller's
+    connection just before the act (F-853): `waiting`, `gone: closed`, `gone: reset`, or
+    `unknown: ` and why. It is nil for a call with no connection
     (the operator's) and for a row written before F-853. Its `key` is the id of a call that an agent on
     another host made (F-891), unique for the agent, and nil for any other. So its row is written once.
 
@@ -35,6 +36,7 @@ defmodule CodingAgentFramework.MCP.Table do
   @added [mcp_calls: ["client TEXT", "key TEXT"], mcp_tokens: ["start TEXT"]]
   @indexes """
   CREATE UNIQUE INDEX IF NOT EXISTS mcp_calls_key ON mcp_calls (agent, key) WHERE key IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS mcp_calls_later ON mcp_calls (agent, id) WHERE state = 'later';
   """
 
   @type db :: Store.db()
@@ -156,6 +158,13 @@ defmodule CodingAgentFramework.MCP.Table do
             []
           ),
         do: %{id: id, agent: agent, tool: tool, name: key || id}
+  end
+
+  @doc "The calls of `agent` still `later`, oldest first, by the ids that it knows them by (F-983)."
+  @spec laters(db, String.t()) :: [integer | String.t()]
+  def laters(db, agent) do
+    sql = "SELECT id, key FROM mcp_calls WHERE agent = ?1 AND state = 'later' ORDER BY id"
+    for [id, key] <- Store.query(db, sql, [agent]), do: key || id
   end
 
   @doc "Every call's row, oldest first, for a view or a test."

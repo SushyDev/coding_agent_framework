@@ -1012,6 +1012,19 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert row.text =~ "It runs; I'll report."
   end
 
+  # F-983: a tool call that was told its outcome comes later is held work, and the message with
+  # its outcome is its end.
+  test "a report waits for a call's later outcome, and is the reply to it", ctx do
+    {ctx, w} = framework_turn(ctx, %{ends: ["call:42"]})
+    held(ctx, w, ["call 42"])
+    m = told(ctx, w, "mcp-call:42", "Outcome of your records call 42: {}", :msg)
+    work(w, %{ends: []})
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    held(ctx, w, ["call 42"])
+    taken_in(ctx, w, m, :idle, [reply("m2", "It is pushed: done."), turn_end()])
+    assert %{taken_by: "turn_end", text: "It is pushed: done."} = reported(ctx, w)
+  end
+
   # A held wait's end is told as a message, not a notice, and it is an end all the same.
   test "a report waits for a held wait, and is the reply to its end", ctx do
     {ctx, w} = framework_turn(ctx, %{ends: ["wait:7"]})

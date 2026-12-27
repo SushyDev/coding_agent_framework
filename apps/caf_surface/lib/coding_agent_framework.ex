@@ -550,7 +550,7 @@ defmodule CodingAgentFramework do
     commands = &commands(c.instance, &1, &2)
     waits = &Waits.due(named(c.instance, :waits), &1, timeout: &2)
     parts = %{scheduler: pid.(:scheduler), follow: pid.(:runs_follow), commands: commands}
-    Map.put(parts, :waits, waits)
+    Map.merge(parts, %{waits: waits, calls: &MCP.later_calls(pid.(:mcp), &1, timeout: &2)})
   end
 
   # Both start after the `Mover`, so each call reads its name.
