@@ -337,6 +337,7 @@ defmodule CodingAgentFramework.Delegates do
   until its row's deadline plus `check_wait:`; past it the row is refused `{:unchecked, bound}`
   (F-932, `Limit.tla`'s PickUnsure); it wakes once at its bound, so no cue is needed. With `again_after:` (ms, default 5 000), a seat pass that a
   busy store skipped, or whose reads did not all answer, runs again that long after (F-860).
+  So does the ask for a report's runs and held waits when a part did not answer it (F-975).
   With `long_settle:` (ms, default 10 000), a settle that ran longer logs where its time went
   (`CodingAgentFramework.Delegates.SettleTime`, F-903).
   With `row_budget:` (ms, default 7 500), the bound of one row's
@@ -3649,7 +3650,7 @@ defmodule CodingAgentFramework.Delegates do
       end
     else
       # Asked again after `again_after:`, not a rest later: at a start the parts come up after this.
-      _unread -> s |> keep.(%{at: now + @rest, stamp: nil}) |> unheard()
+      _unread -> keep.(s, %{at: now + s.again_after, stamp: :unread})
     end
   end
 
@@ -4631,7 +4632,7 @@ defmodule CodingAgentFramework.Delegates do
       end
     else
       # Asked again after `again_after:`, not a rest later: at a start the parts come up after this.
-      _unread -> s |> keep.(%{at: now + @rest, stamp: nil}) |> unheard()
+      _unread -> keep.(s, %{at: now + s.again_after, stamp: :unread})
     end
   end
 

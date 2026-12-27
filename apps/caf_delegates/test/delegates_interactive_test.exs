@@ -961,6 +961,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, w.id)
     work(w, %{down: false})
+    Agent.update(ctx.clock, &(&1 + 50))
 
     {:ok, %{taken_by: "turn_end", text: "It runs; I'll report."}} =
       await(fn ->

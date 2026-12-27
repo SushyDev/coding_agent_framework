@@ -5444,6 +5444,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
 
     Agent.update(parts, fn _ -> {:ok, %{open: [], ended: nil}} end)
+    tick(ctx, 50)
 
     {:ok, %{taken_by: "result"}} =
       await(fn ->
