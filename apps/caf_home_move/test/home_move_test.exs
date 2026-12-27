@@ -1191,7 +1191,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     #!#{program!(:sh)}
     root=$1
     case "$*" in
-      *-maxdepth*)
+      *-maxdepth* | *-regex*)
         exec #{program!(:find)} "$@";;
       *-delete*)
         : > #{mounted}

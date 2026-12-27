@@ -168,6 +168,49 @@ defmodule CodingAgentFramework.HomeMoveHoldTest do
     assert File.read!(Path.join(c.a.new, "later.txt")) =~ folder(elem(hd(c.a.move.trees), 1), y)
   end
 
+  test "F-912: two folders of one project folder name that map apart are refused by name", c do
+    # `checkouts-x` encodes as `checkouts/x` does, and its new place encodes apart: the move
+    # cannot tell whose the account's project folder is.
+    ambiguous = fn side ->
+      old = Path.join(side.old, "checkouts")
+      name = Files.encode(Path.join(old, "x"))
+      {:ambiguous_folders, [{name, [old <> "-x", Path.join(old, "x")]}]}
+    end
+
+    # Today's move: in the plan's check, in the prepare, and in the run, before it begins.
+    File.mkdir!(Path.join(c.b.old, "checkouts-x"))
+    assert HomeMove.check(c.b.move, nil) == {:refused, ambiguous.(c.b)}
+    assert Prepare.run(c.b.move) == {:refused, ambiguous.(c.b)}
+    assert HomeMove.run(c.b.move) == {:refused, ambiguous.(c.b)}
+    refute File.exists?(c.b.new)
+
+    # A prepared move whose folder came after its prepare: refused under the hold, nothing
+    # changed but the old home's lock, which the run takes as today's does.
+    assert {:ok, _} = Prepare.run(c.a.move)
+    File.mkdir!(Path.join(c.a.old, "checkouts-x"))
+    made = [c.a.new <> " ", c.a.new <> "/" | Drain.lock_files(c.a.old)]
+    before = snapshot(c.a.root, made)
+    assert HomeMove.run(c.a.move) == {:refused, ambiguous.(c.a)}
+    after_run = snapshot(c.a.root, made)
+    assert {before -- after_run, after_run -- before} == {[], []}
+  end
+
+  test "F-912: two folders of one project folder name whose new places encode alike move", c do
+    # `a_b` and `a-b` encode alike, and so do their new places.
+    moved(c, fn side ->
+      File.mkdir_p!(Path.join(side.old, "checkouts/a_b"))
+      File.mkdir_p!(Path.join(side.old, "checkouts/a-b"))
+      File.mkdir_p!(folder(side.account, Path.join(side.old, "checkouts/a-b")))
+    end)
+  end
+
+  test "F-912: two folders of one name with no project folder of it move", c do
+    moved(c, fn side ->
+      File.mkdir_p!(Path.join(side.old, "checkouts/y"))
+      File.mkdir_p!(Path.join(side.old, "checkouts-y"))
+    end)
+  end
+
   test "F-912: a project folder's name gone after T0", c do
     moved(c, &File.rm_rf!(Path.join(&1.old, "checkouts/x")))
   end

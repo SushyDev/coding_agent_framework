@@ -56,7 +56,9 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
        the move's rewrite (`Files.rewrite/5`) on the early tree: no agent writes there. The
        project folders' names and pairs are read once for the whole move, from each tree where
        it is now, before any early tree is rewritten: the early tree stands nowhere the move
-       maps. The home's event logs are kept as they are. Each entry gets its path in the early
+       maps. Two folders that encode as one project folder of a moved account, and whose new
+       places encode apart, are refused by name, `{:ambiguous_folders, list}` (`words/2`): the
+       names read here would not be those the rewrite reads at the new places. The home's event logs are kept as they are. Each entry gets its path in the early
        tree (`at`), and a `:digested` one its digest as rewritten (`rewritten`), and is `:done`.
     7. The record, written to `record` and synced, with the names and pairs it used.
   """
@@ -176,7 +178,10 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
   back to themselves, so these are what the rewrite reads at the new places. They are read by
   `find`, which passes over a folder it cannot read or that vanishes, where `Files`' walk would
   raise. The folders go in the walk's order, a folder before its entries, names sorted.
-  Answers `{:ok, %{mapping: mapping, names: names, pairs: pairs}}` or `find`'s `{:unknown, …}`.
+  Answers `{:ok, %{mapping: mapping, names: names, pairs: pairs}}`, `find`'s `{:unknown, …}`,
+  or `{:refused, {:ambiguous_folders, list}}` (`Files.ambiguous_folders/3`) when two folders
+  encode as one project folder of a moved account and their new places encode apart: the
+  move could not tell which the project folder is. A person removes or renames one of them.
   """
   @spec words(HomeMove.t(), list) :: {:ok, map} | {:unknown, term}
   def words(move, ways) do
@@ -197,13 +202,20 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
         |> Enum.sort()
 
       names = Files.folder_names_of(dirs, mapping)
+      present = MapSet.new(Enum.flat_map(in_projects, &elem(&1, 1)))
 
-      {:ok,
-       %{
-         mapping: mapping,
-         names: names,
-         pairs: Files.folder_pairs_of(in_projects, mapping, names)
-       }}
+      case Files.ambiguous_folders(dirs, mapping, present) do
+        [] ->
+          {:ok,
+           %{
+             mapping: mapping,
+             names: names,
+             pairs: Files.folder_pairs_of(in_projects, mapping, names)
+           }}
+
+        ambiguous ->
+          {:refused, {:ambiguous_folders, ambiguous}}
+      end
     end
   end
 

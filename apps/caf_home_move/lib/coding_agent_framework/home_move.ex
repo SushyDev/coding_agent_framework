@@ -553,6 +553,7 @@ defmodule CodingAgentFramework.HomeMove do
       holding(move, journal, fn ->
         with :ok <- running(move),
              :ok <- readable(move),
+             :ok <- unambiguous(move, journal),
              :ok <- repositories(move, journal),
              :ok <- apart(move, journal),
              {:ok, more} <- begin(move, journal) do
@@ -1500,7 +1501,9 @@ defmodule CodingAgentFramework.HomeMove do
   `{:not_root, uid}`, `{:no_user, user}`, `{:not_primary_group, facts}`, `{:journal_differs,
   path}`, `{:missing, old}`, `{:target_exists, new}`, `{:no_parent, new}`, `{:not_drained,
   running}`, `{:opaque, list}`, `{:on_another_device, paths}`, `{:first_missing, path}`,
-  `{:sealed_exists, path}`, `{:mount_point, old}`, `{:not_a_host, host, hosts}`.
+  `{:sealed_exists, path}`, `{:mount_point, old}`, `{:not_a_host, host, hosts}`, and `{:ambiguous_folders, [{name, paths}]}`,
+  two folders that encode as one project folder of a moved account and map apart: a person
+  removes or renames one of them (`Files.ambiguous_folders/3`).
   """
   @spec check(t, nil | map) :: :ok | {:refused, term} | {:unknown, term}
   def check(%__MODULE__{} = move, journal) do
@@ -1511,6 +1514,7 @@ defmodule CodingAgentFramework.HomeMove do
          :ok <- not_mounted(move),
          :ok <- drained(move),
          :ok <- readable(move),
+         :ok <- unambiguous(move, journal),
          do: apart(move, journal)
   end
 
@@ -1520,6 +1524,18 @@ defmodule CodingAgentFramework.HomeMove do
   # have copied its trees, and the remove refuses such an entry by name.
   defp apart(move, journal) do
     if journal != nil and MapSet.size(journal.done) > 0, do: :ok, else: unnamed_apart(move)
+  end
+
+  # Before a first run, the project folders' names are read as the prepare reads them
+  # (`Prepare.words/2`), which refuses two folders that encode as one project folder and map
+  # apart, `{:ambiguous_folders, list}`. A held tree's hold reads them again, for a folder made
+  # after its prepare.
+  defp unambiguous(move, journal) do
+    if journal != nil and MapSet.size(journal.done) > 0 do
+      :ok
+    else
+      with {:ok, ways} <- ways(move), {:ok, _words} <- Prepare.words(move, ways), do: :ok
+    end
   end
 
   defp unnamed_apart(move) do
