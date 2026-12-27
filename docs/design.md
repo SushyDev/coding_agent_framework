@@ -1152,7 +1152,7 @@ as before. One whose report waits still counts for its parent's cap: it works.
 `run_delegate` at its own limit answers `last_reply` and `open`, not a bare timeout. A row
 reported before this rule keeps its report and gets no second one.
 
-An interactive report waits for work of the framework's too (F-960, `StandsWithNothingDue`): a
+A report waits for work of the framework's too (F-960, F-975, `StandsWithNothingDue`): a
 run, a job or a held wait of the delegate's that is open, and an end of one that no turn has
 taken in yet. The turn that takes the end closes the chain, and its reply is the report. When
 the work ends with nothing to tell, the last reply of the chain is the report. `Delegates` asks
@@ -1164,7 +1164,16 @@ of an end whose row rests `unknown` (`RestHolds`). Past the bound a held wait br
 which names `wait <id>`; a resting row brings the last reply as the report. A parent's `end`
 meanwhile is refused with `why: "work"` and the names in `work`. The parts are asked once in
 60 s, and at once when a turn has ended since. So work that ends with no notice is seen up to
-60 s later. A headless report does not wait for these yet.
+60 s later.
+
+A headless delegate's held result needs no store of its own (F-975). It is a line of the log, and
+`Stream` writes its fold, with each message's result, in one transaction with the log's offset.
+So a restart reads the result there and asks the parts and `Mailbox` again. An end is a message
+too, and its result in the fold is the reply of the turn that took it. One that a hook brings
+into a running turn is taken only at that turn's end (`StandsAfterTurns`,
+`Break_Delegate_JoinStands`). When another's message began that turn, the report holds the last
+reply to the brief and that turn's. A command such a turn leaves open holds the report as well.
+While `Mailbox` does not answer, no report is taken, since an end may be in it.
 
 The command's end
 (`task_notification`, and `background_tasks_changed` listing none) starts a turn of Claude

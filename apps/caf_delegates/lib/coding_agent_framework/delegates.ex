@@ -149,11 +149,12 @@ defmodule CodingAgentFramework.Delegates do
   the framework's notice in place of a report (`taken_by` `open_work`): it names the work still
   open and holds the last reply.
 
-  **An interactive report waits for the framework's work too** (F-960, StandsWithNothingDue): a
+  **A report waits for the framework's work too** (F-960, F-975, StandsWithNothingDue): a
   run, a job or a held wait of the delegate's, and an end of one that no turn has taken in. The
   reply of the turn that takes the end is the report, or the chain's last reply when the work
   ended with nothing to tell. It needs `runs:` and `run_ends:`. `open_bound:` counts a held
-  wait's time and not a run's.
+  wait's time and not a run's. A headless one's held result stays in `Stream`'s stored fold, so
+  a restart loses none (`Delegates.Turn.ends/4`).
 
   **An ended delegate**: once no process of it may live, a failed one at once (it is never
   resumed again), one whose start was refused after its call reached `Sessions` at once too
@@ -3647,7 +3648,8 @@ defmodule CodingAgentFramework.Delegates do
           headless_report(s, row, state)
       end
     else
-      _unread -> keep.(s, %{at: now + @rest})
+      # With no stamp the next cue asks again, and at the latest its time does.
+      _unread -> keep.(s, %{at: now + @rest, stamp: nil})
     end
   end
 
@@ -4628,7 +4630,8 @@ defmodule CodingAgentFramework.Delegates do
           ended_report(s, row, agent, turn)
       end
     else
-      _unread -> keep.(s, %{at: now + @rest})
+      # With no stamp the next cue asks again, and at the latest its time does.
+      _unread -> keep.(s, %{at: now + @rest, stamp: nil})
     end
   end
 

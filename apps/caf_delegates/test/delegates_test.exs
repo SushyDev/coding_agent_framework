@@ -327,6 +327,31 @@ defmodule CodingAgentFramework.DelegatesTest.HeldClaim do
   end
 end
 
+defmodule CodingAgentFramework.DelegatesTest.NoReportMailbox do
+  @moduledoc false
+  # Plays a `Mailbox` that fails as a report is handed to it: that call has no answer, and every
+  # other one goes to the real `Mailbox`.
+  use GenServer
+
+  def start_link(mailbox), do: GenServer.start_link(__MODULE__, mailbox)
+
+  @impl true
+  def init(mailbox), do: {:ok, mailbox}
+
+  @impl true
+  def handle_call({:report, _row, _drops}, _from, mailbox),
+    do: {:reply, {:unknown, :stand_in}, mailbox}
+
+  def handle_call(request, _from, mailbox),
+    do: {:reply, GenServer.call(mailbox, request, 30_000), mailbox}
+
+  @impl true
+  def handle_cast(request, mailbox) do
+    GenServer.cast(mailbox, request)
+    {:noreply, mailbox}
+  end
+end
+
 defmodule CodingAgentFramework.DelegatesTest.StoringMailbox do
   @moduledoc false
   # Plays `Mailbox` for a seat pass (F-654): once armed, the next `stored_after` read is
@@ -5353,12 +5378,10 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   # Delegate.tla's Report: handed once, under the brief's key, across restarts of Delegates.
   test "a report Mailbox did not take is handed again, once taken never twice", ctx do
+    mailbox = mailbox(ctx)
+    restart(ctx, mailbox: start_supervised!({__MODULE__.NoReportMailbox, mailbox}))
     assert {:ok, %{id: id, brief_uuid: u}} = start(ctx, "app", "unit/one")
-    GenServer.stop(ctx.mailbox)
     {:ok, %{report: "held", text: "done " <> _}} = cue_until(ctx, id, &(&1.status == "finished"))
-
-    mailbox = start_mailbox(ctx)
-    Process.put(:mailbox, mailbox)
     restart(ctx)
     {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
 
@@ -5368,6 +5391,20 @@ defmodule CodingAgentFramework.DelegatesTest do
     restart(ctx)
     cue(ctx, current(ctx))
     assert [_] = for(r <- Mailbox.Table.open_rows(ctx.mtable), r.reply_to == u, do: r)
+  end
+
+  # F-975: with no answer to whether an end is still to come, no report is taken. The result stays
+  # in `Stream`'s stored fold, and the first cue after `Mailbox` is back brings the report.
+  test "a report waits for a Mailbox that is down, and comes at the first cue after", ctx do
+    assert {:ok, %{id: id, brief_uuid: u}} = start(ctx, "app", "unit/one")
+    stream_row(ctx, id, &(&1.idle and &1.messages[u].result != nil))
+    GenServer.stop(ctx.mailbox)
+    cue(ctx, current(ctx))
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+
+    Process.put(:mailbox, start_mailbox(ctx))
+    restart(ctx)
+    {:ok, %{text: "done " <> _}} = cue_until(ctx, id, &(&1.report == "taken"))
   end
 
   # A caller as MCP's: one process waits on the report, sends what it took, then says how its

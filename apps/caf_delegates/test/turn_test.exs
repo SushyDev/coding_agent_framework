@@ -24,8 +24,7 @@ defmodule CodingAgentFramework.Delegates.TurnTest do
   # F-975: an end's own turn may leave a command open, brought in as a line or by a hook.
   test "a turn that took an end and left a command open holds the report" do
     for hook? <- [false, true] do
-      fold = Enum.reduce(["b1", "p1"], Fold.new(), &Fold.mark(&2, {:message, &1, "hi"}, "", 0))
-      fold = fold |> begun("b1") |> Fold.event(turn_result("It runs.", "r1", ["b1"]))
+      fold = begun(Fold.new(), "b1") |> Fold.event(turn_result("It runs.", "r1", ["b1"]))
       fold = begun(fold, "p1")
 
       {fold, end_uuid} =
@@ -48,7 +47,7 @@ defmodule CodingAgentFramework.Delegates.TurnTest do
 
   defp begun(fold, uuid) do
     line = %{"type" => "user", "isReplay" => true, "uuid" => uuid}
-    Fold.take(fold, JSON.encode!(line) <> "\n")
+    fold |> Fold.mark({:message, uuid, "hi"}, "", 0) |> Fold.take(JSON.encode!(line) <> "\n")
   end
 
   defp turn_result(text, uuid, uuids),
