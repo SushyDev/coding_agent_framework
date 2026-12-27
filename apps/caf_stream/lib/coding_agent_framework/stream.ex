@@ -187,7 +187,9 @@ defmodule CodingAgentFramework.Stream do
   call's hook takes their text there (`HostNow.tla`, Folds). The log is read to its end first, so the
   next result is that turn's, and `Fold` gives it to them. The caller holds the hook meanwhile.
 
-  The read and the wait for `Stream` end within `timeout:` (ms, required). `{:ok, :in}`, or
+  The read and the wait for `Stream` end within `timeout:` (ms, required). A read's shell run gets
+  what is left of it less `Shell.bound/1`'s 1.5 s, so with less than about 2 s it is `unknown`.
+  `{:ok, :in}`, or
   `{:refused, reason}` when nothing was put in: `:late`, `:no_turn`, `:gone`, `:not_followed`, or
   `:duplicate_uuid`. After `{:unknown, reason}` they may be in: the caller calls `unhook/3`.
 

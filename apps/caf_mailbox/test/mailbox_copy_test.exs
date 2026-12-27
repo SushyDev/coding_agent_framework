@@ -112,8 +112,10 @@ defmodule CodingAgentFramework.MailboxCopyTest do
     wait = Task.async(fn -> Mailbox.await(m, "main", ctx.brief, 10_000) end)
     {:ok, _} = CodingAgentFramework.TestHost.await(fn -> waiting(m, ctx.brief) end, 5_000)
     {:ok, {:queued, _}} = Mailbox.report(m, "d1", "main", ctx.brief, {:reply, "Built.", %{}})
-    assert Task.await(wait) == {:refused, {:status, "delivered"}}
-    assert Mailbox.await(m, "main", ctx.brief, 0) == {:refused, {:status, "delivered"}}
+    %{uuid: uuid} = Table.get(ctx.mtable, said)
+    carried = {:refused, {:carried, %{id: said, uuid: uuid, status: "delivered"}}}
+    assert Task.await(wait) == carried
+    assert Mailbox.await(m, "main", ctx.brief, 0) == carried
   end
 
   defp waiting(mailbox, key) do

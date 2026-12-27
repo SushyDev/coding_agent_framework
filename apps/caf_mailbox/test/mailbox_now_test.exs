@@ -60,7 +60,8 @@ defmodule CodingAgentFramework.MailboxNowTest do
     {:ok, secret} = Intake.secret(secret_file)
     agent = fn "work", sid -> if sid == "hs", do: "h1", else: "main" end
     iopts = [db: db, host: "test", notify: notify, tool_context: tool_context, agent: agent]
-    intake = start_supervised!({Intake, iopts ++ [tool_deadline: @tool_deadline]})
+    tool_deadline = ctx[:tool_deadline] || @tool_deadline
+    intake = start_supervised!({Intake, iopts ++ [tool_deadline: tool_deadline]})
     plug = {Intake.Plug, intake: intake, secret: secret}
 
     server =
@@ -84,7 +85,7 @@ defmodule CodingAgentFramework.MailboxNowTest do
       transcripts: transcripts,
       accounts: accounts,
       take_bound: 1_000,
-      tool_context_bound: @tool_context_bound
+      tool_context_bound: max(@tool_context_bound, tool_deadline + 1_000)
     ]
 
     spec = Supervisor.child_spec({Mailbox, mopts}, id: :mailbox, restart: :temporary)
@@ -404,7 +405,9 @@ defmodule CodingAgentFramework.MailboxNowTest do
   end
 
   # A headless session's tool call takes its `now` rows as an interactive one's does, once they are
-  # in the fold of the turn that runs, whose result answers them (F-950).
+  # in the fold of the turn that runs, whose result answers them (F-950). The deadline is `Intake`'s
+  # default: `Shell` may take 1.5 s past a run's timeout, so 2 s leave `Stream`'s read no time.
+  @tag tool_deadline: 5_000
   test "a headless target's `now` row goes with its session's tool call", ctx do
     {:ok, agents} = Agents.open(ctx.db)
 

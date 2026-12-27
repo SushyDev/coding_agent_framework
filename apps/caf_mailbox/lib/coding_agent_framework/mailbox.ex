@@ -871,8 +871,9 @@ defmodule CodingAgentFramework.Mailbox do
   from, kind, text}}`; `{:unknown, :timeout}` at the deadline, the row then due as any other;
   or `{:refused, reason}`: `:awaited` (another call waits on it), or `{:status, status}` for one
   already taken, delivered or ended. For an answer `carried` or `superseded` (F-642) the call
-  takes the row that holds its word, whose `id` it answers, with the answer's own `kind`; that
-  row's status is the one it is refused by (F-950).
+  takes the row that holds its word, whose `id` it answers, with the answer's own `kind`. When
+  that row goes another way, or went, it is refused `{:carried, %{id, uuid, status}}`, that row's
+  (F-950).
 
       Mailbox.await(mailbox, "app-main", brief_uuid, 60_000)
       #=> {:ok, %{id: 5, from: "app-unit-review", kind: "reply", text: "Done."}}
@@ -1804,14 +1805,15 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   defp handle_request({:await, to, key, deadline}, from, s) do
-    m = holder(s, Table.answer(s.db, key), 16)
+    answer = Table.answer(s.db, key)
+    m = holder(s, answer, 16)
 
     cond do
       Map.has_key?(s.waits, key) ->
         {:reply, {:refused, :awaited}, s}
 
       m != nil and m.status != "queued" ->
-        {:reply, {:refused, {:status, m.status}}, s}
+        {:reply, {:refused, not_taken(answer, m)}, s}
 
       true ->
         # A call with no time left takes only a row it can take now, and never waits.
@@ -4848,7 +4850,7 @@ defmodule CodingAgentFramework.Mailbox do
             if first?(s, m), do: take(s, key, w, m, answer.kind), else: s
 
           m.id != answer.id and m.status == "delivered" ->
-            GenServer.reply(w.from, {:refused, {:status, m.status}})
+            GenServer.reply(w.from, {:refused, not_taken(answer, m)})
             waits_ended(s, [key])
 
           true ->
@@ -4870,6 +4872,10 @@ defmodule CodingAgentFramework.Mailbox do
       end) and
       not Enum.any?(rows, &(&1.status == "queued" and quiet?(&1) and ahead?(&1, m)))
   end
+
+  # Why a call does not take `answer`, whose word row `m` holds.
+  defp not_taken(%{id: id}, %{id: id} = m), do: {:status, m.status}
+  defp not_taken(_answer, m), do: {:carried, Map.take(m, [:id, :uuid, :status])}
 
   defp take(s, key, w, m, kind) do
     taken? = System.monotonic_time(:millisecond) < w.deadline
