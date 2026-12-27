@@ -216,6 +216,10 @@ defmodule CodingAgentFramework.HomeMoveHoldTest do
     assert_received {:early, kept, written}
     assert ino(Path.join(c.a.new, "projects/x/file.txt")) == kept
     assert ino(Path.join(c.a.new, "notes.txt")) != written
+
+    # The rename probes left nothing.
+    for side <- [c.a.new, elem(hd(c.a.move.trees), 1)],
+        do: assert(Path.wildcard(Path.join(Path.dirname(side), "*.probe")) == [])
   end
 
   test "F-912: a project folder made after T0, named by a file of the other tree and by its only mention",
@@ -606,5 +610,70 @@ defmodule CodingAgentFramework.HomeMoveHoldTest do
       Exqlite.Sqlite3.close(db)
       File.mkdir_p!(Path.join(old, "checkouts/y"))
     end)
+  end
+
+  describe "F-912: the early tree's list against the old place's" do
+    defp entry(at, type, more \\ []) do
+      base = %{path: at, at: at, type: type, mode: 0o644, size: 3, link: "", stage: :fresh}
+      Map.merge(base, Map.new([digest: nil, rewritten: nil] ++ more))
+    end
+
+    defp listed(at, type, more \\ []),
+      do: Map.merge(%{path: at, type: type, mode: 0o644, size: 3, link: ""}, Map.new(more))
+
+    setup do
+      entries = [
+        entry("", :directory, mode: 0o755, stage: :made),
+        entry("f", :regular),
+        entry("r", :regular, stage: :done, digest: "a", rewritten: "b"),
+        entry("l", :symlink, link: "/r/old/x", stage: :made),
+        entry("m", :symlink, link: "/r/old/y"),
+        entry("s", :other, stage: :again)
+      ]
+
+      there = [
+        listed("", :directory, mode: 0o755),
+        listed("f", :regular),
+        listed("r", :regular, size: 9),
+        listed("l", :symlink, mode: 0o777, link: "/r/new/x"),
+        listed("m", :symlink, mode: 0o777, link: "/r/old/y")
+      ]
+
+      %{entries: entries, there: there, rewrite: Files.compile([{"/r/old", "/r/new"}])}
+    end
+
+    defp with_there(c, at, fun),
+      do: Enum.flat_map(c.there, &if(&1.path == at, do: List.wrap(fun.(&1)), else: [&1]))
+
+    test "a list as the old place's passes: a rewritten file's size and a socket aside", c do
+      assert Hold.compare(c.entries, c.there, c.rewrite) == :ok
+    end
+
+    test "an entry missing, or one more", c do
+      there = with_there(c, "f", fn _ -> [] end)
+
+      assert Hold.compare(c.entries, there, c.rewrite) ==
+               {:refused, {:early_differs, "f", :missing}}
+
+      there = [listed("g", :regular) | c.there]
+
+      assert Hold.compare(c.entries, there, c.rewrite) ==
+               {:refused, {:early_differs, "g", :extra}}
+    end
+
+    test "another type, mode, link target or size", c do
+      cases = [
+        {"f", &%{&1 | type: :directory}, {:type, :regular, :directory}},
+        {"f", &%{&1 | mode: 0o600}, {:mode, 0o644, 0o600}},
+        {"l", &%{&1 | link: "/r/old/x"}, {:link, "/r/new/x", "/r/old/x"}},
+        {"m", &%{&1 | link: "/r/new/y"}, {:link, "/r/old/y", "/r/new/y"}},
+        {"f", &%{&1 | size: 4}, {:size, 3, 4}}
+      ]
+
+      for {at, change, what} <- cases do
+        there = with_there(c, at, change)
+        assert Hold.compare(c.entries, there, c.rewrite) == {:refused, {:early_differs, at, what}}
+      end
+    end
   end
 end

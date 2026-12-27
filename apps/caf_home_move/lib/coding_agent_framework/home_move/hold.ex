@@ -70,7 +70,8 @@ defmodule CodingAgentFramework.HomeMove.Hold do
          :ok <- stamped(Prepare.stamp(old), record.t0, find),
          :ok <- now_after(old, record.t0, find),
          :ok <-
-           inside(record.pairs ++ words.pairs, Enum.map(HomeMove.mapping(move), &elem(&1, 0))) do
+           inside(record.pairs ++ words.pairs, Enum.map(HomeMove.mapping(move), &elem(&1, 0))),
+         :ok <- renames(early, new) do
       {:ok, %{move: move, old: old, new: new, early: early, record: record, words: words}}
     end
   end
@@ -123,6 +124,32 @@ defmodule CodingAgentFramework.HomeMove.Hold do
     end
   end
 
+  # The early tree goes in by rename, which a mount between it and the new place would refuse
+  # after the hold's work: a probe renamed there and back first. The home's new place is made
+  # before its hold; a tree's new place is beside its early tree.
+  defp renames(early, new) do
+    into = if File.dir?(new), do: new, else: Path.dirname(new)
+
+    {probe, there} =
+      {Path.join(early, "probe"), Path.join(into, Path.basename(early) <> ".probe")}
+
+    with :ok <- written(File.write(probe, ""), probe) do
+      case File.rename(probe, there) do
+        :ok ->
+          with :ok <- written(File.rename(there, probe), there),
+               do: written(File.rm(probe), probe)
+
+        {:error, :exdev} ->
+          _ = File.rm(probe)
+          {:refused, {:early_apart, early, into}}
+
+        {:error, reason} ->
+          _ = File.rm(probe)
+          {:unknown, {:probe, there, reason}}
+      end
+    end
+  end
+
   defp written(:ok, _path), do: :ok
   defp written({:error, reason}, path), do: {:unknown, {:probe, path, reason}}
 
@@ -166,8 +193,11 @@ defmodule CodingAgentFramework.HomeMove.Hold do
         entries = Enum.sort_by(kept ++ again, &Path.split(&1.path))
         timed(entries, tree)
         whole = Map.put(%{record | entries: entries}, :held, words(held.words))
+        rewrite = Files.compile(HomeMove.mapping(move) ++ record.pairs)
 
-        with :ok <- Files.sync_filesystems(p.sync, [early]),
+        with {:ok, listed} <- whole(Prepare.list(tree, p.find, [], nil), tree),
+             :ok <- compare(entries, listed, rewrite),
+             :ok <- Files.sync_filesystems(p.sync, [early]),
              :ok <- Prepare.write_record(early, whole, p.sync) do
           {:ok, %{kept: length(kept), again: length(again), gone: length(gone)}}
         end
@@ -181,6 +211,62 @@ defmodule CodingAgentFramework.HomeMove.Hold do
   defp whole({:ok, entries, :whole}, _path), do: {:ok, entries}
   defp whole({:ok, _entries, :incomplete}, path), do: {:unknown, {:find_incomplete, path}}
   defp whole(other, _path), do: other
+
+  @doc """
+  The early tree's list `there` (`Prepare.list/4`) against `entries`, the old place's entries
+  under the hold with their early paths and stages, before the tree goes in. Each entry the move
+  copies is there once, at its early path, of its type. A folder and a file have its mode. A
+  link that stayed points where its old target points rewritten with `rewrite`, the prepare's
+  mapping and pairs; a link made again points at its old target, which the rewrite step then
+  rewrites. A file cloned again, or one the prepare's rewrite did not change, has its size.
+  Nothing else is there. A socket, a pipe or a device is not copied, as `Files.copy/5` copies
+  none. Answers `:ok` or the first difference, `{:refused, {:early_differs, at, what}}`, `what`
+  being `:missing`, `:extra`, or `{:type | :mode | :link | :size, old, early}`.
+  """
+  @spec compare([map], [map], Files.compiled()) :: :ok | {:refused, term}
+  def compare(entries, there, rewrite) do
+    there = Map.new(there, &{&1.path, &1})
+    copied = Enum.reject(entries, &(&1.type == :other))
+    wanted = MapSet.new(copied, & &1.at)
+
+    missing_or_unlike =
+      Enum.find_value(copied, fn e ->
+        case there[e.at] do
+          nil -> {e.at, :missing}
+          t -> unlike(e, t, rewrite)
+        end
+      end)
+
+    extra = Enum.find(Map.keys(there), &(&1 not in wanted))
+
+    case {missing_or_unlike, extra} do
+      {{at, what}, _} -> {:refused, {:early_differs, at, what}}
+      {nil, nil} -> :ok
+      {nil, at} -> {:refused, {:early_differs, at, :extra}}
+    end
+  end
+
+  defp unlike(e, t, rewrite) do
+    target = if e.stage == :made, do: Files.replace(e.link, rewrite), else: e.link
+    same_size = e.stage == :fresh or (e.stage == :done and e.digest == e.rewritten)
+
+    cond do
+      e.type != t.type ->
+        {e.at, {:type, e.type, t.type}}
+
+      e.type != :symlink and (e.mode &&& 0o777) != (t.mode &&& 0o777) ->
+        {e.at, {:mode, e.mode, t.mode}}
+
+      e.type == :symlink and target != t.link ->
+        {e.at, {:link, target, t.link}}
+
+      e.type == :regular and same_size and e.size != t.size ->
+        {e.at, {:size, e.size, t.size}}
+
+      true ->
+        nil
+    end
+  end
 
   @doc """
   Whether `path`, the tree's old place `old` or one of its names, is as the hold of the tree
