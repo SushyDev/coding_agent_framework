@@ -132,7 +132,9 @@ the typed write does not (`IntoShell`). `Delivery_HookedReply`, `Delivery_Hooked
 and a row that is due again is out of the fold first (`ToolContextOut`, `MarkerOut`). The larger
 ones are `slow/Delivery_HookedReplyRestart`, `slow/Delivery_HookedEnds` and
 `slow/Delivery_HookedEndsLarge`. Liveness costs much more than the invariants, so the liveness
-configurations are the smaller ones.
+configurations are the smaller ones. That a hooked message and the brief are answered
+(`HookAnswered`, `BriefReported`) is checked in `slow/Delivery_HookedReplyRestart` alone: a change of
+`Delivery.tla` runs it too. The fast set has only their breaks, `HookNotFolded` and `HookTakesReport`.
 
 ## `Agent.tla`
 
