@@ -15,7 +15,7 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, Grants, Inlet, Intake, Mailbox, ScreenStandIn}
-  alias CodingAgentFramework.{Sessions, SessionsSetup, Transcripts, WaiterStandIn}
+  alias CodingAgentFramework.{Sessions, SessionsSetup, Store, Transcripts, WaiterStandIn}
   alias CodingAgentFramework.Sessions.Table
 
   setup {SessionsSetup, :sessions}
@@ -84,6 +84,55 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
 
     assert ScreenStandIn.submitted(ctx.dir) ==
              ["/effort high", "/model sonnet"]
+  end
+
+  # PassedHasWayIn: a release no screen reading is for does not change while the session runs, so
+  # the switch is refused at once, and the waiter kept.
+  test "a release that can't be typed into is refused, with the waiter kept", ctx do
+    main = main(ctx, ctx.waiting, status_line: :draw)
+    m = mailbox(ctx, ctx.waiting)
+    hook = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
+    assert {:ok, true} = await_waiter(ctx, main)
+    Store.query(ctx.table, "UPDATE agents SET release = '0.0.1', claude = NULL", [])
+
+    assert {:refused, {:unknown_release, "0.0.1"}} = Mailbox.set_effort(m, "main", "high")
+    assert {:ok, true} = Intake.waiter?(ctx.intake, "work", main.sid)
+    assert {:ok, :passed} = Intake.pass_waiter(ctx.intake, "work", main.sid)
+    assert {0, ""} = Task.await(hook, scaled(10_000))
+  end
+
+  # F-986: a start whose `--version` read failed leaves the row running with no release until it
+  # is read again. The switch waits for it, and passes no waiter while it does.
+  test "a release not read yet is waited for; past the bound the refusal names it", ctx do
+    main = main(ctx, ctx.waiting, status_line: :draw)
+    m = mailbox(ctx, ctx.waiting)
+    hook = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
+    assert {:ok, true} = await_waiter(ctx, main)
+    # With no `claude` path no look reads the release again.
+    Store.query(ctx.table, "UPDATE agents SET release = NULL, claude = NULL", [])
+
+    assert {:refused, :no_release} = Mailbox.set_effort(m, "main", "high", wait: 500)
+    assert {:ok, true} = Intake.waiter?(ctx.intake, "work", main.sid)
+
+    # The release is read once the switch waits, long after its checks read the row.
+    test = self()
+
+    waits = fn
+      nil, {:in, {:"$gen_call", _from, {:switch_pass, _, _}}}, _ ->
+        send(test, :waits)
+        :done
+
+      nil, _event, _ ->
+        nil
+    end
+
+    :ok = :sys.install(m, {waits, nil})
+    switch = Task.async(fn -> Mailbox.set_effort(m, "main", "high") end)
+    assert_receive :waits, scaled(5_000)
+    Store.query(ctx.table, "UPDATE agents SET release = '2.1.322'", [])
+
+    assert {:ok, %{effort: "high"}} = Task.await(switch, scaled(30_000))
+    assert {0, ""} = Task.await(hook, scaled(10_000))
   end
 
   # SwitchPass waits for a turn under way: nothing is typed until it ends, then the switch goes.

@@ -10,17 +10,34 @@
 (* exactly these sessions: every idle session the framework delivers to   *)
 (* by the waiter has one held.                                             *)
 (*                                                                         *)
-(* The design: in one step of Mailbox, the reload is refused while a turn  *)
-(* runs, and refused `message_due` while a row to the session is open      *)
-(* (queued or sending), so the row goes first by the waiter, which carries *)
-(* a text of any length. Else the waiter's hold ends with a pass (Hold's   *)
-(* Passed, by its decider: the program exits 0 and wakes nothing), and no  *)
-(* waiter holds until a turn of the session ends. The reload then waits,   *)
+(* The design: in one step of Mailbox, with a waiter that holds the ended  *)
+(* turn, the reload is refused `message_due` while a row to the session is *)
+(* open (queued or sending), so the row goes first by the waiter, which    *)
+(* carries a text of any length. Else the waiter's hold ends with a pass   *)
+(* (Hold's Passed, by its decider: the program exits 0 and wakes nothing), *)
+(* and no waiter holds until a turn of the session ends. The reload waits, *)
 (* bounded, for the turn idle with no waiter and an empty box, and is      *)
 (* typed in one step of the Inlet, keys then Enter, as a typed row is. A   *)
 (* row that comes meanwhile has no waiter to go to, so it is typed too, in *)
 (* a step of the Inlet of its own: before the reload or after it, never    *)
 (* into it. At the bound with nothing typed the reload is unknown.         *)
+(*                                                                         *)
+(* With no waiter to pass, the Inlet reads the turn again in its own step, *)
+(* and types or refuses at once (F-986). A turn may end between the two    *)
+(* reads, and its waiter hold then, which Mailbox did not pass: so the     *)
+(* reload goes back for that pass (SecondPass), once. A turn that begins   *)
+(* and ends once more is refused, not followed. Left abstract: it goes     *)
+(* back only within its bound, past which the Inlet's refusal stands.      *)
+(*                                                                         *)
+(* The release (F-986, with Unread): the Inlet types only into a session   *)
+(* whose release is known, and a start whose read of it failed runs with   *)
+(* none until a later read. A waiter passed then leaves the session with   *)
+(* no way in: a row has no waiter and is not typed. So no waiter is passed *)
+(* before the release is known (PassedHasWayIn): the reload is refused in  *)
+(* Mailbox's step, and the switch waits for the release within its bound.  *)
+(* A release that Screen has no reading for can't be typed into either:    *)
+(* it stays not `known` here, and both acts are refused with it by name.   *)
+(* A session may still rest with neither: a waiter's own deadline ends it. *)
 (*                                                                         *)
 (* Models Mailbox.reload_plugins/3 (its checks and the pass in Mailbox's   *)
 (* step, the wait and the write in its task), Intake.pass_waiter/4, and    *)
@@ -140,6 +157,7 @@ CONSTANTS
     Calls,       \* the session's calls on caf's connection, by id
     Reconnect,   \* TRUE: the operator's act is the reconnect of caf, not the reload
     Ask,         \* TRUE: a `/model` may draw the "Switch model?" dialog (2.1.354)
+    Unread,      \* TRUE: the session's release is not known at first
     Break        \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -147,6 +165,9 @@ Breaks == {
     "TypeWhileHeld",  \* the reload is typed while the waiter holds: no pass
     "PassWithDue",    \* the waiter is passed with a row to the session open
     "NoBound",        \* the reload waits for the hold's end with no bound
+    "NoSecondPass",   \* a waiter that the Inlet read, and Mailbox did not, refuses the reload
+    "PassAgain",      \* the reload goes back for a pass each time the Inlet reads a waiter
+    "PassNoRelease",  \* a waiter is passed with the release not known
     "NoInletStep",    \* a typed row's keys go while the reload's are in the box
     "TypeInTurn",     \* the switch is typed without waiting for the turn's end
     "RowBeforeReadBack", \* the row moves at the switch's Enter, with no read-back
@@ -159,11 +180,14 @@ Breaks == {
 ASSUME Break \in Breaks
 ASSUME MaxPrompts \in Nat /\ MaxReloads \in Nat
 ASSUME MaxSwitches \in Nat /\ MaxOwn \in Nat /\ Values # {}
-ASSUME InForce \in BOOLEAN /\ Reconnect \in BOOLEAN /\ Ask \in BOOLEAN
+ASSUME InForce \in BOOLEAN /\ Reconnect \in BOOLEAN /\ Ask \in BOOLEAN /\ Unread \in BOOLEAN
 ASSUME "none" \notin Values
 
 Rows == {"none", "queued", "sending", "delivered"}
-Reloads == {"none", "waiting", "typing", "ok", "refused", "unknown"}
+\* "asked": Mailbox found no waiter to pass, the Inlet reads next. "back": the Inlet read one,
+\* Mailbox reads next. "again": as "asked", after "back". "waiting": the waiter was passed.
+Pending == {"asked", "back", "again", "waiting", "typing"}
+Reloads == {"none", "ok", "refused", "unknown"} \cup Pending
 Answered == {"ok", "refused", "unknown"}
 Switches == {"none", "waiting", "typing", "confirming", "ok", "busy", "unknown"}
 SwitchAnswered == {"ok", "busy", "unknown"}
@@ -201,6 +225,7 @@ VARIABLES
     made,     \* the calls made so far
     atCheck,  \* ghost: the calls open when the reconnect's check read them
     cut,      \* ghost: the calls a reconnect's Enter cut
+    known,    \* Sessions: the session's release is on its row, so the Inlet types into it
     askFor,   \* the screen: the value the "Switch model?" dialog names, or "none"
     askBy,    \* ghost: who caused that dialog, "act" or "own" ("" with none)
     askSince, \* the dialog was drawn since the switch's Enter
@@ -211,7 +236,8 @@ forceVars == <<lineFresh, seenFresh, recent, badForce>>
 askVars == <<askFor, askBy, askSince, pressed, badPress>>
 switchVars == <<live, line, seen, drawn, fresh, afterRead, switch, target, switches, owns,
                 rowVal, ranAt, badRow, forceVars, askVars>>
-callVars == <<open, made, atCheck, cut>>
+\* What no step of Before changes: the calls, and the release.
+callVars == <<open, made, atCheck, cut, known>>
 
 NoAsk == askFor = "none"
 
@@ -272,7 +298,7 @@ Wakes(m) ==
 \* Inlet's one step, into an idle turn with an empty box, no other write in
 \* it. Under NoInletStep it goes while another write's keys are in the box.
 TypedKeys(m) ==
-    /\ First(m) /\ waiter = "none" /\ turn = "idle" /\ NoAsk
+    /\ First(m) /\ waiter = "none" /\ turn = "idle" /\ NoAsk /\ known
     /\ (inlet = {} /\ box = "") \/ (Break = "NoInletStep" /\ inlet # {})
     /\ Keys("row")
     /\ row' = [row EXCEPT ![m] = "sending"]
@@ -361,29 +387,64 @@ Age ==
 -----------------------------------------------------------------------------
 (* The reload *)
 
-\* The operator asks; Mailbox's one step: refused while a turn runs, or
-\* while a row is open with the waiter there for it (`message_due`); else
-\* the waiter that holds is passed and the reload waits for its write.
+\* A waiter passed before the release is known: no text can go in then.
+NoWayIn == IF known THEN wrong ELSE wrong \cup {"passed with no release known"}
+
+\* Mailbox's one step for the reload: refused while the release is not known,
+\* or while a row is open with the waiter there for it (`message_due`); else
+\* the waiter that holds an ended turn is passed and the reload waits for
+\* its write. With no waiter to pass, `next`: the Inlet reads the turn.
 \* Under PassWithDue the open rows are not looked at; under TypeWhileHeld
 \* the waiter is not passed.
+Pass(next) ==
+    IF ~known /\ Break # "PassNoRelease"
+          THEN reload' = "refused" /\ UNCHANGED <<waiter, passedDue, wrong>>
+    ELSE IF turn = "running" \/ waiter = "none"
+          THEN reload' = next /\ UNCHANGED <<waiter, passedDue, wrong>>
+    ELSE IF waiter = "deciding" \/ (Open # {} /\ Break # "PassWithDue")
+          THEN reload' = "refused" /\ UNCHANGED <<waiter, passedDue, wrong>>
+    ELSE IF Break # "TypeWhileHeld"
+          THEN /\ waiter' = "none"
+               /\ passedDue' = passedDue \cup Open
+               /\ wrong' = NoWayIn
+               /\ reload' = "waiting"
+    ELSE reload' = "waiting" /\ UNCHANGED <<waiter, passedDue, wrong>>
+
+\* The operator asks.
 Asks ==
     /\ reload \in {"none"} \cup Answered /\ reloads < MaxReloads
     /\ reloads' = reloads + 1
-    /\ IF turn = "running"
-          THEN reload' = "refused" /\ UNCHANGED <<waiter, passedDue>>
-       ELSE IF waiter = "deciding" \/ (waiter = "held" /\ Open # {} /\ Break # "PassWithDue")
-          THEN reload' = "refused" /\ UNCHANGED <<waiter, passedDue>>
-       ELSE IF waiter = "held" /\ Break # "TypeWhileHeld"
-          THEN /\ waiter' = "none"
-               /\ passedDue' = passedDue \cup Open
-               /\ reload' = "waiting"
-       ELSE reload' = "waiting" /\ UNCHANGED <<waiter, passedDue>>
-    /\ UNCHANGED <<turn, row, via, box, inlet, prompts, wrong, switchVars>>
+    /\ Pass("asked")
+    /\ UNCHANGED <<turn, row, via, box, inlet, prompts, switchVars>>
+
+\* The Inlet's step reads a turn or a screen it does not type into: refused.
+\* But a waiter read here first, which Mailbox did not pass, sends the
+\* reload back for it. Under NoSecondPass it does not; under PassAgain each
+\* waiter read does.
+InletRefuses ==
+    /\ reload \in {"asked", "again"} /\ inlet = {}
+    /\ turn = "running" \/ waiter # "none" \/ box # "" \/ ~NoAsk \/ ~known
+    /\ LET held == known /\ turn = "idle" /\ waiter # "none"
+           back == held /\ IF reload = "asked" THEN Break # "NoSecondPass" ELSE Break = "PassAgain"
+       IN /\ reload' = IF back THEN "back" ELSE "refused"
+          /\ wrong' = IF held /\ ~back /\ reload = "asked"
+                         THEN wrong \cup {"refused for a waiter not passed"}
+                      ELSE IF back /\ reload = "again"
+                         THEN wrong \cup {"back for a pass twice"}
+                      ELSE wrong
+    /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reloads, prompts, passedDue, switchVars>>
+
+\* The pass the reload went back for, in Mailbox's step.
+SecondPass ==
+    /\ reload = "back"
+    /\ Pass("again")
+    /\ UNCHANGED <<turn, row, via, box, inlet, reloads, prompts, switchVars>>
 
 \* The reload's keys: in the Inlet's one step, into an idle turn with no
 \* waiter and an empty box (Inlet.reload_plugins/3's turn and screen).
 ReloadKeys ==
-    /\ reload = "waiting" /\ turn = "idle" /\ inlet = {} /\ box = "" /\ NoAsk
+    /\ reload \in {"asked", "again", "waiting"} /\ known
+    /\ turn = "idle" /\ inlet = {} /\ box = "" /\ NoAsk
     /\ waiter = "none" \/ Break = "TypeWhileHeld"
     /\ Keys("reload")
     /\ reload' = "typing"
@@ -396,7 +457,7 @@ ReloadEnter ==
     /\ reload' = "ok"
     /\ UNCHANGED <<waiter, row, via, reloads, prompts, passedDue, switchVars>>
 
-\* The bound passed while it waited: unknown, nothing typed.
+\* The bound passed while it waited after its pass: unknown, nothing typed.
 ReloadBound ==
     /\ reload = "waiting" /\ Break # "NoBound"
     /\ reload' = "unknown"
@@ -411,7 +472,7 @@ CallOpens(c) ==
     /\ c \in Calls \ made
     /\ made' = made \cup {c} /\ open' = open \cup {c}
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
-                   switchVars, atCheck, cut>>
+                   switchVars, atCheck, cut, known>>
 
 \* A call's answer is written to the agent's connection (its write returned,
 \* refused or raised), or its request process is gone.
@@ -419,7 +480,7 @@ CallAnswered(c) ==
     /\ c \in open
     /\ open' = open \ {c}
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
-                   switchVars, made, atCheck, cut>>
+                   switchVars, made, atCheck, cut, known>>
 
 \* The keys, as the reload's; a reconnect of caf only with no call open,
 \* read in the same step of the Inlet. Under NoCallCheck it is not read.
@@ -427,18 +488,19 @@ ActKeys ==
     /\ ReloadKeys
     /\ ~Reconnect \/ open = {} \/ Break = "NoCallCheck"
     /\ atCheck' = IF Reconnect THEN open ELSE atCheck
-    /\ UNCHANGED <<open, made, cut>>
+    /\ UNCHANGED <<open, made, cut, known>>
 
 \* The Enter, as the reload's; a reconnect of caf cuts every call open.
 ActEnter ==
     /\ ReloadEnter
     /\ IF Reconnect THEN cut' = cut \cup open /\ open' = {} ELSE UNCHANGED <<cut, open>>
-    /\ UNCHANGED <<made, atCheck>>
+    /\ UNCHANGED <<made, atCheck, known>>
 
 \* Where the keys would go, a call is open: refused `open_calls`, nothing typed.
 ReconnectRefused ==
     /\ Reconnect /\ Break # "NoCallCheck"
-    /\ reload = "waiting" /\ turn = "idle" /\ inlet = {} /\ box = "" /\ waiter = "none"
+    /\ reload \in {"asked", "again", "waiting"} /\ known
+    /\ turn = "idle" /\ inlet = {} /\ box = "" /\ waiter = "none"
     /\ open # {}
     /\ reload' = "refused"
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reloads, prompts, passedDue, wrong,
@@ -479,16 +541,18 @@ SwitchInForce(v) ==
 \* While it waits, in Mailbox's step: with the turn idle and no row open,
 \* the waiter that holds is passed, as the reload's is. With a row open it
 \* waits on: the row goes first by the waiter, and the turn it starts ends.
+\* It waits on too while the release is not known.
 SwitchPass ==
     /\ switch = "waiting" /\ turn = "idle" /\ waiter = "held" /\ Open = {}
+    /\ known \/ Break = "PassNoRelease"
     /\ waiter' = "none"
-    /\ UNCHANGED <<turn, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
-                   switchVars>>
+    /\ wrong' = NoWayIn
+    /\ UNCHANGED <<turn, row, via, box, inlet, reload, reloads, prompts, passedDue, switchVars>>
 
 \* Its keys, in the Inlet's one step, into an idle turn with no waiter and
 \* an empty box. Under TypeInTurn neither the turn nor the waiter is waited for.
 SwitchKeys ==
-    /\ switch = "waiting" /\ inlet = {} /\ box = "" /\ NoAsk
+    /\ switch = "waiting" /\ inlet = {} /\ box = "" /\ NoAsk /\ known
     /\ (turn = "idle" /\ waiter = "none") \/ Break = "TypeInTurn"
     /\ Keys("switch")
     /\ switch' = "typing"
@@ -617,14 +681,22 @@ Init ==
     \* Without InForce the ghost stays empty, so it splits no state.
     /\ recent = IF InForce THEN {live} ELSE {}
     /\ open = {} /\ made = {} /\ atCheck = {} /\ cut = {}
+    /\ known = ~Unread
     /\ askFor = "none" /\ askBy = "" /\ askSince = FALSE /\ pressed = FALSE /\ badPress = FALSE
+
+\* A later read of the release that a start's read did not give. It may never come.
+ReleaseRead ==
+    /\ ~known
+    /\ known' = TRUE
+    /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
+                   switchVars, open, made, atCheck, cut>>
 
 \* The steps before the reconnect, which leave the calls as they are.
 Before ==
     \/ \E m \in Msgs : Due(m) \/ Hand(m) \/ Wakes(m) \/ TypedKeys(m) \/ TypedEnter(m)
     \/ TurnEnds \/ Prompt \/ WaiterExpires \/ Draw \/ Read
     \/ \E v \in Values : Own(v) \/ OwnAsks(v)
-    \/ Asks \/ ReloadBound
+    \/ Asks \/ InletRefuses \/ SecondPass \/ ReloadBound
     \/ \E v \in Values : SwitchAsks(v) \/ SwitchInForce(v)
     \/ Age
     \/ SwitchPass \/ SwitchKeys \/ SwitchEnter \/ Confirm \/ SwitchBusy \/ ReadBound
@@ -632,7 +704,7 @@ Before ==
 
 Next ==
     \/ Before /\ UNCHANGED callVars
-    \/ ActKeys \/ ActEnter \/ ReconnectRefused
+    \/ ActKeys \/ ActEnter \/ ReconnectRefused \/ ReleaseRead
     \/ \E c \in Calls : CallOpens(c) \/ CallAnswered(c)
 
 \* A step of Before's as Next takes it, the calls left as they are: a fairness condition names
@@ -645,6 +717,7 @@ Fairness ==
     /\ WF_vars(Kept(TurnEnds)) /\ WF_vars(Kept(Draw)) /\ WF_vars(Kept(Read))
     /\ WF_vars(ActKeys) /\ WF_vars(ActEnter) /\ WF_vars(Kept(ReloadBound))
     /\ WF_vars(ReconnectRefused)
+    /\ WF_vars(Kept(InletRefuses)) /\ WF_vars(Kept(SecondPass))
     /\ WF_vars(Kept(SwitchPass)) /\ WF_vars(Kept(SwitchKeys)) /\ WF_vars(Kept(SwitchEnter))
     /\ WF_vars(Kept(Confirm)) /\ WF_vars(Kept(SwitchBusy)) /\ WF_vars(Kept(ReadBound))
     \* A person who opened a dialog answers it; the act presses its own.
@@ -672,7 +745,7 @@ TypeOK ==
     /\ {lineFresh, seenFresh, badForce} \subseteq BOOLEAN /\ recent \subseteq Values
     /\ open \subseteq made /\ made \subseteq Calls /\ atCheck \subseteq Calls /\ cut \subseteq Calls
     /\ askFor \in Values \cup {"none"} /\ askBy \in {"", "act", "own"}
-    /\ {askSince, pressed, badPress} \subseteq BOOLEAN
+    /\ {askSince, pressed, badPress, known} \subseteq BOOLEAN
 
 \* Every write's Enter, a typed row's, the reload's and the switch's, goes
 \* into an idle turn only: no woken turn starts between its keys and its
@@ -684,6 +757,17 @@ OneWriteInBox == "keys into another write" \notin wrong
 
 \* The waiter is passed only with no row open: a row due goes first by it.
 DueFirst == passedDue = {}
+
+\* A waiter is passed only into a session whose release is known: with none, no text could be
+\* typed, and the session would have no way in until the release is read or a turn ends.
+PassedHasWayIn == "passed with no release known" \notin wrong
+
+\* A turn that ended between Mailbox's read and the Inlet's does not refuse the reload: its
+\* waiter is looked at for a pass first.
+EndedBetweenPassed == "refused for a waiter not passed" \notin wrong
+
+\* The reload goes back for a pass once, whatever turns begin and end.
+BackOnce == "back for a pass twice" \notin wrong
 
 \* The row takes the operator's word only once the session ran at it after
 \* the switch's Enter, as a draw since then shows.
@@ -704,7 +788,7 @@ BusyTypedNothing == switch = "busy" => "switch" \notin inlet /\ box # "switch"
 Arrives == \A m \in Msgs : row[m] = "queued" ~> row[m] = "delivered"
 
 \* Every reload is answered.
-ReloadAnswered == reload \in {"waiting", "typing"} ~> reload \in Answered
+ReloadAnswered == reload \in Pending ~> reload \in Answered
 
 \* Every switch is answered: ok, busy or unknown.
 SwitchAnsweredOnce == switch \in {"waiting", "typing", "confirming"} ~> switch \in SwitchAnswered

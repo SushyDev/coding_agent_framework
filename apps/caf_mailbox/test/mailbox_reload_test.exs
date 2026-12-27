@@ -38,7 +38,7 @@ defmodule CodingAgentFramework.MailboxReloadTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, Grants, Inlet, Intake, Mailbox, ScreenStandIn}
-  alias CodingAgentFramework.{Sessions, SessionsSetup, Transcripts, WaiterStandIn}
+  alias CodingAgentFramework.{Sessions, SessionsSetup, Store, Transcripts, WaiterStandIn}
   alias CodingAgentFramework.Mailbox.Table
   alias CodingAgentFramework.MailboxReloadTest.StuckIntake
 
@@ -118,6 +118,78 @@ defmodule CodingAgentFramework.MailboxReloadTest do
     assert {:ok, %{status: "delivered"}} = until(m, ctx, one, &(&1.status == "delivered"))
   end
 
+  # F-986: the turn is read by `Mailbox`, then by the `Inlet`. It ends between the two reads here,
+  # as the `Inlet` is held until its file says so.
+  test "a turn that ends between the reload's two reads has its waiter passed", ctx do
+    main = main(ctx, ctx.waiting)
+    m = mailbox(ctx, ctx.mopts)
+    hook = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
+    assert {:ok, true} = await_waiter(ctx, main, true)
+    inlet = ctx.mopts[:inlet]
+
+    status(ctx, main, "busy")
+    :ok = :sys.suspend(inlet)
+    reload = Task.async(fn -> Mailbox.reload_plugins(m, "main") end)
+    assert {:ok, _} = await(fn -> asked(inlet) end)
+    status(ctx, main, "idle")
+    :ok = :sys.resume(inlet)
+
+    assert {:ok, :reloaded} = Task.await(reload, scaled(30_000))
+    assert {0, ""} = Task.await(hook, scaled(10_000))
+    assert ScreenStandIn.submitted(ctx.dir) == ["/reload-plugins"]
+  end
+
+  # BackOnce: the reload goes back for a pass, finds a turn that runs, and the `Inlet` then reads
+  # that turn ended too. It is refused, and the waiter still holds for the next row.
+  test "a turn that begins and ends again after the second pass refuses the reload", ctx do
+    main = main(ctx, ctx.waiting)
+    m = mailbox(ctx, ctx.mopts)
+    hook = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
+    assert {:ok, true} = await_waiter(ctx, main, true)
+    inlet = ctx.mopts[:inlet]
+
+    status(ctx, main, "busy")
+    :ok = :sys.suspend(inlet)
+    reload = Task.async(fn -> Mailbox.reload_plugins(m, "main", hold: scaled(10_000)) end)
+    assert {:ok, _} = await(fn -> asked(inlet) end)
+    status(ctx, main, "idle")
+    :ok = :sys.suspend(m)
+    :ok = :sys.resume(inlet)
+    assert {:ok, _} = await(fn -> asked(m) end)
+    status(ctx, main, "busy")
+    :ok = :sys.suspend(inlet)
+    :ok = :sys.resume(m)
+    assert {:ok, _} = await(fn -> asked(inlet) end)
+    status(ctx, main, "idle")
+    :ok = :sys.resume(inlet)
+
+    assert {:refused, {:turn, :waiter}} = Task.await(reload, scaled(30_000))
+    assert ScreenStandIn.submitted(ctx.dir) == []
+    {:ok, {:queued, one}} = Mailbox.message(m, "d1", "main", "after")
+    assert {:ok, %{via: "waiter"}} = until(m, ctx, one, &(&1.via != nil))
+    assert {2, _text} = Task.await(hook, scaled(10_000))
+  end
+
+  # PassedHasWayIn: the `Inlet` types nothing into a session whose row has no release, as a start
+  # whose `--version` read failed leaves it, or one no screen reading is for. The waiter kept, a
+  # message still arrives.
+  for {release, why} <- [{nil, :no_release}, {"0.0.1", {:unknown_release, "0.0.1"}}] do
+    test "a reload refused #{inspect(why)} keeps the waiter", ctx do
+      main = main(ctx, ctx.waiting)
+      m = mailbox(ctx, ctx.mopts)
+      hook = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
+      assert {:ok, true} = await_waiter(ctx, main, true)
+      # With no `claude` path no look reads the release again.
+      set = "UPDATE agents SET release = ?1, claude = NULL"
+      Store.query(ctx.mtable, set, [unquote(release)])
+
+      assert {:refused, unquote(Macro.escape(why))} = Mailbox.reload_plugins(m, "main")
+      {:ok, {:queued, one}} = Mailbox.message(m, "d1", "main", "after")
+      assert {:ok, %{via: "waiter"}} = until(m, ctx, one, &(&1.via != nil))
+      assert {2, _text} = Task.await(hook, scaled(10_000))
+    end
+  end
+
   # DueFirst: a row in flight to the waiter goes first; the reload is refused, nothing typed.
   test "a row due to the waiter refuses the reload", ctx do
     main(ctx, ctx.sessions)
@@ -162,6 +234,19 @@ defmodule CodingAgentFramework.MailboxReloadTest do
     pid = start_supervised!({Mailbox, mopts})
     Agent.update(ctx.route, fn _ -> pid end)
     pid
+  end
+
+  # The session file's `status`, as Claude Code writes it when a turn starts or ends.
+  defp status(ctx, main, status) do
+    path = Path.join(ctx.account.config_dir, "sessions/#{main.pid}.json")
+    file = path |> File.read!() |> JSON.decode!()
+    File.write!(path, JSON.encode!(%{file | "status" => status}))
+  end
+
+  # A call waits in the queue of `pid`, which is suspended.
+  defp asked(pid) do
+    {:messages, queue} = Process.info(pid, :messages)
+    if Enum.any?(queue, &match?({:"$gen_call", _, _}, &1)), do: {:ok, :asked}, else: :not_yet
   end
 
   defp await_waiter(ctx, main, want) do

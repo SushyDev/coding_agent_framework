@@ -535,6 +535,28 @@ defmodule CodingAgentFramework.Inlet do
   end
 
   @doc """
+  Whether this process can type into a session of `release`: `:ok`, or the refusal that each
+  typing call gives, for a caller that changes something before it types (F-986).
+
+      iex> CodingAgentFramework.Inlet.typable("2.1.322")
+      :ok
+      iex> CodingAgentFramework.Inlet.typable(nil)
+      {:refused, :no_release}
+      iex> CodingAgentFramework.Inlet.typable("0.0.1")
+      {:refused, {:unknown_release, "0.0.1"}}
+  """
+  @spec typable(String.t() | nil) ::
+          :ok | {:refused, :no_release | {:unknown_release, String.t()}}
+  def typable(nil), do: {:refused, :no_release}
+
+  def typable(release) do
+    case Screen.reading(release) do
+      {:ok, _reading} -> :ok
+      :no_reading -> {:refused, {:unknown_release, release}}
+    end
+  end
+
+  @doc """
   Reads `session`'s screen as `release` draws it (`Screen.read/2`), for a caller that writes
   nothing: `Sessions` reads a starting session's pane for a dialog. Answers `{:ok, screen}`,
   `{:unknown, {:unrecognized, release}}`, or a refusal (`:no_release`, `{:unknown_release,
