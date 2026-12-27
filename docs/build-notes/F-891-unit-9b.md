@@ -48,6 +48,28 @@ The instance, with 9a, before a node with this unit. An older instance does not 
 fact, and that host's link is stuck. The two tables are new, so a node that goes back to the build before leaves them
 unread. That build refuses a `decide` as an unknown kind, and the prompt reads `stale`.
 
+## What was run
+
+- `prompts_node_test`, `node_test` and `surface_test` together: 141 tests, one failed. That test expected a cut at the wrong
+  byte. With the test mended it passed, in a run with four of the breaks below, none of which touches it.
+- `node_test` has the real pair: an instance, a node, the link's lines and a stand-in agent. The agent asks, a person
+  allows at the instance, the agent goes on, and the prompt is answered.
+- **Breaks.** Each of these was made in the code, and its test was seen to fail:
+  1. an answer is taken though the agent has an end `now`;
+  2. an end `now` that is ahead of the answer is not seen;
+  3. an end `after_messages` refuses the answer;
+  4. an answer for another run of the agent is taken;
+  5. an answer that was marked before a restart is not given;
+  6. an answer is given again though the request has it;
+  7. a request whose process ended and said nothing makes the answer `refused`;
+  8. a session that is followed no more leaves its requests open;
+  9. a settled answer's row is never dropped;
+  10. the cut falls inside a character;
+  11. a step that failed is not tried again;
+  12. `Sessions.Node` takes `decide` too.
+
+Not run: `mix test.real`. No agent of the real Claude Code asked on a node.
+
 ## Findings
 
 ### new-1. Each cue of `Stream` decodes the folds that changed
