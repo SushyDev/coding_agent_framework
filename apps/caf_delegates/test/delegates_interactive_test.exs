@@ -947,6 +947,28 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert %{taken_by: "turn_end", text: "It runs; I'll report."} = reported(ctx, w)
   end
 
+  # At a start the parts come up after `Delegates`, and an idle delegate brings no cue. So its
+  # first ask has no answer, and the report must not wait a whole rest for the next one (F-975).
+  test "a report comes soon after the parts answer, with no cue", ctx do
+    {ctx, w} = framework_turn(ctx, %{down: true}, again_after: 50)
+
+    {:ok, _} =
+      await(fn ->
+        cue_read(ctx)
+        entry = state_of(ctx.delegates).open_work[w.id]
+        if entry && entry.asked, do: {:ok, entry}, else: {:not_yet, entry}
+      end)
+
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, w.id)
+    work(w, %{down: false})
+
+    {:ok, %{taken_by: "turn_end", text: "It runs; I'll report."}} =
+      await(fn ->
+        row = Table.get(ctx.dtable, w.id)
+        if row.report == "taken", do: {:ok, row}, else: row
+      end)
+  end
+
   # Its turn ended with a command open, and a run of its is open too: its parent's end had no
   # answer for that state, and the whole part went down with the call.
   for how <- [:end, {:end, :unreported}] do
@@ -984,10 +1006,19 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   end
 
   # An interactive delegate whose brief's turn has ended with no work of its own open, while the
-  # framework has `work` of it: `open` runs, and `ends` still to be told.
+  # framework has `work` of it: `open` runs, and `ends` still to be told. While `down`, the part
+  # that knows its runs does not answer.
   defp framework_turn(ctx, work, opts \\ []) do
-    work = start_supervised!({Agent, fn -> Map.merge(%{open: [], ends: []}, work) end}, id: :work)
-    runs = fn _name, _ms -> {:ok, %{open: Agent.get(work, & &1.open), ended: nil}} end
+    work = Map.merge(%{open: [], ends: [], down: false}, work)
+    work = start_supervised!({Agent, fn -> work end}, id: :work)
+
+    runs = fn _name, _ms ->
+      case Agent.get(work, & &1) do
+        %{down: true} -> {:unknown, :down}
+        %{open: open} -> {:ok, %{open: open, ended: nil}}
+      end
+    end
+
     ends = fn _name, _ms -> {:ok, Agent.get(work, & &1.ends)} end
     held = start_supervised!({CodingAgentFramework.DelegatesInteractiveTest.Held, self()})
     mopts = Keyword.put(ctx.mopts, :intake, held)
