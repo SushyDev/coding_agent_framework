@@ -49,6 +49,20 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
     %{root: root, old: old, new: new, move: move, w: Path.join(old, "worktrees/w")}
   end
 
+  # Both calls of a move (F-911): the first through the seal under the hold, then the second
+  # with `after: true`. A run that stops at a step of the first makes the first alone.
+  defp both(move, opts \\ []) do
+    held = Enum.take_while(HomeMove.steps(move, true), &(&1 != "verify"))
+
+    if opts[:until] in held do
+      HomeMove.run(move, opts)
+    else
+      with {:ok, first} <- HomeMove.run(move, Keyword.drop(opts, [:remove_old, :until])),
+           {:ok, second} <- HomeMove.run(move, [after: true] ++ opts),
+           do: {:ok, first ++ second}
+    end
+  end
+
   defp programs do
     Map.new(~w(git id ps chown sync cp find stat)a, &{&1, program!(&1)})
   end
@@ -214,7 +228,7 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
     covered = write_all(c.old, c.w)
     assert Enum.sort(covered) == Enum.sort(Enum.map(Encoded.columns(), &{&1.table, &1.column}))
 
-    assert {:ok, steps} = HomeMove.run(c.move)
+    assert {:ok, steps} = both(c.move)
     assert {"verify", :passed} in steps
     w = Path.join(c.new, "worktrees/w")
     caf = Path.join(c.new, Places.caf_db())
@@ -266,14 +280,14 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
   # before its fold's row leaves a row with no old path, and the next run still resets it.
   test "a cut between a transcript's rewrite and its fold's row: the next read refolds", c do
     write_all(c.old, c.w)
-    assert {:ok, _} = HomeMove.run(c.move, until: "move 0")
+    assert {:ok, _} = both(c.move, until: "move 0")
 
     # The cut run's rewrite: the text files and text columns, no declared value.
     assert {:ok, _} = Files.rewrite([c.new], HomeMove.mapping(c.move), [Journal.path(c.new)])
     assert %{{"a", "s1"} => %{fold: %{seam: "{}\n"}}} = folds(c.new)
     assert from_bytes(c.new) == [["u1", 812], ["u2", 500]]
 
-    assert {:ok, steps} = HomeMove.run(c.move)
+    assert {:ok, steps} = both(c.move)
     assert {"verify", :passed} in steps
     assert %{{"a", "s1"} => %{fold: %{offset: 100, seam: <<0>>}}} = folds(c.new)
     assert from_bytes(c.new) == [["u1", 0], ["u2", 500]]
@@ -291,7 +305,7 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
     before = digest(c.root)
 
     assert {:refused, {:opaque, [{:undecodable, ^caf, "main_starts", "start", 1}]}} =
-             HomeMove.run(c.move)
+             both(c.move)
 
     assert digest(c.root) == before
     assert {:ok, %{check: {:refused, {:opaque, [_]}}}} = HomeMove.plan(c.move)
@@ -307,7 +321,7 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
     end)
 
     assert {:refused, {:opaque, [{:key_clash, ^caf, "delegates", "start", 1, ^new_w}]}} =
-             HomeMove.run(c.move)
+             both(c.move)
   end
 
   test "an undeclared column holding an old path encoded, or a compressed term, refuses", c do
@@ -328,7 +342,7 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
     exec(caf, "INSERT INTO zipped VALUES (?1)", [{:blob, zipped}])
     before = digest(c.root)
 
-    assert {:refused, {:opaque, opaque}} = HomeMove.run(c.move)
+    assert {:refused, {:opaque, opaque}} = both(c.move)
 
     assert Enum.sort(opaque) == [
              {:compressed, caf, "zipped", "v", 1},
@@ -352,7 +366,7 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
     exec(mcp, "INSERT INTO mcp_tokens VALUES (?1)", [{:blob, zipped}])
 
     assert {:ok, %{check: :ok}} = HomeMove.plan(c.move)
-    assert {:ok, steps} = HomeMove.run(c.move)
+    assert {:ok, steps} = both(c.move)
     assert {"verify", :passed} in steps
     assert read(c.new, "parts/mcp/mcp.db", "SELECT hash FROM mcp_tokens") == [[hash], [zipped]]
   end
@@ -377,7 +391,7 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
     exec(caf, "UPDATE transcripts_sessions SET fold = ?1", [{:blob, "not a term"}])
 
     assert {:ok, %{check: :ok}} = HomeMove.plan(c.move)
-    assert {:ok, steps} = HomeMove.run(c.move)
+    assert {:ok, steps} = both(c.move)
     assert {"verify", :passed} in steps
 
     assert read(c.new, Places.caf_db(), "SELECT fold FROM transcripts_sessions") == [
@@ -394,12 +408,15 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
     assert {:ok, %{check: :ok, actions: actions}} = HomeMove.plan(c.move)
     assert {:foreign, other, "t", "v", 1} in actions
 
-    assert {:ok, steps} = HomeMove.run(c.move)
+    assert {:ok, steps} = both(c.move)
     assert {"verify", :passed} in steps
     moved = Path.join(c.new, "tools/other.db")
     {"rewrite", %{foreign: [{:foreign, ^moved, "t", "v", 1}]}} = List.keyfind(steps, "rewrite", 0)
     {:ok, %{entries: entries}} = Journal.read(Journal.path(c.new))
-    assert %{"kind" => "foreign", "path" => ^moved, "table" => "t", "n" => 1} = List.last(entries)
+
+    assert %{"kind" => "foreign", "path" => ^moved, "table" => "t", "n" => 1} =
+             List.last(for %{"kind" => "foreign"} = e <- entries, do: e)
+
     assert Mix.Tasks.Caf.Move.line({:foreign, moved, "t", "v", 1}) =~ "not the framework's"
   end
 
@@ -413,7 +430,7 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
     assert {:kept, log} in actions
     refute Enum.any?(actions, &match?({:text, ^log, _}, &1))
 
-    assert {:ok, steps} = HomeMove.run(c.move)
+    assert {:ok, steps} = both(c.move)
     assert {"verify", :passed} in steps
     moved = Stream.log(c.new, "s1")
     assert File.read!(moved) == content

@@ -106,6 +106,24 @@ defmodule CodingAgentFramework.HomeMoveTest do
     }
   end
 
+  # Both calls of a move (F-911): the first through the seal under the hold, then the second
+  # with `after: true`. A run that stops at a step of the first makes the first alone.
+  # A step that is no step goes to the first call, which refuses it.
+  defp both(move, opts \\ []) do
+    {held, live} = Enum.split_while(HomeMove.steps(move, true), &(&1 != "verify"))
+
+    if opts[:until] == nil or opts[:until] in live do
+      with {:ok, first} <- HomeMove.run(move, Keyword.drop(opts, [:remove_old, :until])),
+           {:ok, second} <- HomeMove.run(move, [after: true] ++ opts),
+           do: {:ok, first ++ second}
+    else
+      HomeMove.run(
+        move,
+        Keyword.drop(opts, if(opts[:until] in held, do: [], else: [:remove_old]))
+      )
+    end
+  end
+
   defp programs do
     %{
       git: program!(:git),
@@ -184,10 +202,9 @@ defmodule CodingAgentFramework.HomeMoveTest do
   end
 
   test "an apply moves and rewrites everything, and its verify passes", c do
-    assert {:ok, steps} = HomeMove.run(c.move)
+    assert {:ok, steps} = both(c.move)
     assert {"verify", :passed} in steps
     assert {"chown", :skipped} in steps
-    assert HomeMove.problems(c.move) == {:ok, []}
 
     new_w1 = Path.join(c.new, "worktrees/w1")
     db = Path.join(c.new, Places.caf_db())
@@ -228,16 +245,16 @@ defmodule CodingAgentFramework.HomeMoveTest do
   end
 
   test "a second apply is a no-op", c do
-    {:ok, _} = HomeMove.run(c.move, remove_old: true)
+    {:ok, _} = both(c.move, remove_old: true)
     before = {Files.digest(c.new), Files.digest(c.new_account)}
-    {:ok, steps} = HomeMove.run(c.move, remove_old: true)
+    {:ok, steps} = both(c.move, remove_old: true)
     assert Enum.all?(steps, &match?({_, :journaled}, &1))
     assert {Files.digest(c.new), Files.digest(c.new_account)} == before
     refute File.exists?(c.old)
   end
 
   test "a run that died between steps goes on from the journal", c do
-    {:ok, steps} = HomeMove.run(c.move, until: "rename checkouts")
+    {:ok, steps} = both(c.move, until: "rename checkouts")
     assert List.last(steps) == {"rename checkouts", :renamed}
 
     # It died after the rename's work and before its end was journaled, with a file half written
@@ -249,7 +266,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     stray = Path.join(c.new, "notes.txt" <> Files.tmp_suffix())
     File.write!(stray, "half")
 
-    {:ok, steps} = HomeMove.run(c.move, remove_old: true)
+    {:ok, steps} = both(c.move, remove_old: true)
     assert {"move 0", :journaled} in steps
     assert {"rename checkouts", :nothing} in steps
     assert {"verify", :passed} in steps
@@ -262,12 +279,12 @@ defmodule CodingAgentFramework.HomeMoveTest do
   end
 
   test "the old prefix anywhere fails the verify, which is not journaled", c do
-    {:ok, _} = HomeMove.run(c.move, until: "chown")
+    {:ok, _} = both(c.move, until: "chown")
     left = Path.join(c.new, "projects/repo/later.txt")
     File.write!(left, "made in #{c.old}/worktrees/w1\n")
 
     assert {:refused, {"verify", {:verify_failed, [{:old_prefix, [{:text, ^left, 1}]}]}}} =
-             HomeMove.run(c.move, remove_old: true)
+             both(c.move, remove_old: true)
 
     {:ok, %{done: done}} = Journal.read(Journal.path(c.new))
     refute "verify" in done
@@ -278,25 +295,25 @@ defmodule CodingAgentFramework.HomeMoveTest do
     File.write!(Path.join(c.account, "settings.json"), ~s({"hook":"#{c.w1}/hook"}\n))
     settings = Path.join(c.new_account, "settings.json")
     move = %{c.move | first: [settings]}
-    {:ok, _} = HomeMove.run(move, until: "chown")
+    {:ok, _} = both(move, until: "chown")
     assert File.read!(settings) =~ Path.join(c.new, "worktrees/w1")
 
     # A hook written back with the old path after the rewrite: an agent would start and fail.
     File.write!(settings, ~s({"hook":"#{c.w1}/hook"}\n))
 
-    assert HomeMove.run(move) ==
+    assert both(move) ==
              {:refused, {"prove", {:prove_failed, [{:old_prefix, [{:text, settings, 1}]}]}}}
 
     assert File.dir?(c.old)
     File.write!(settings, ~s({"hook":"#{Path.join(c.new, "worktrees/w1")}/hook"}\n))
-    assert {:ok, steps} = HomeMove.run(move)
+    assert {:ok, steps} = both(move)
     assert {"prove", :passed} in steps
   end
 
   test "F-911: a file named first must be there and inside a new tree", c do
     missing = Path.join(c.new_account, "settings.json")
 
-    assert HomeMove.run(%{c.move | first: [missing]}) ==
+    assert both(%{c.move | first: [missing]}) ==
              {:refused, {:first_missing, missing}}
 
     fields = c.move |> Map.take([:home, :trees, :renames, :user, :group, :programs])
@@ -311,20 +328,20 @@ defmodule CodingAgentFramework.HomeMoveTest do
     # Named at the renamed folder: after `move 0` it is at neither its old nor its new path.
     readme = Path.join(c.new, "projects/repo/README")
     move = %{c.move | first: [readme]}
-    {:ok, _} = HomeMove.run(move, until: "move 0")
+    {:ok, _} = both(move, until: "move 0")
     refute File.exists?(readme)
-    assert {:ok, _} = HomeMove.run(move, until: "chown")
+    assert {:ok, _} = both(move, until: "chown")
 
     File.rm!(readme)
 
-    assert HomeMove.run(move) ==
+    assert both(move) ==
              {:refused, {"prove", {:prove_failed, [{:first_missing, readme}]}}}
   end
 
   test "F-911: a sealed name there before the move refuses its first run, by its path", c do
     for old <- [c.old, c.account] do
       File.mkdir!(HomeMove.sealed(old))
-      assert HomeMove.run(c.move) == {:refused, {:sealed_exists, HomeMove.sealed(old)}}
+      assert both(c.move) == {:refused, {:sealed_exists, HomeMove.sealed(old)}}
       assert File.dir?(old)
       File.rmdir!(HomeMove.sealed(old))
     end
@@ -333,57 +350,146 @@ defmodule CodingAgentFramework.HomeMoveTest do
   end
 
   test "F-911: a seal cut between its rename and the sync syncs the parent when it goes on", c do
-    {:ok, _} = HomeMove.run(c.move, until: "prove")
+    {:ok, _} = both(c.move, until: "prove")
     File.rename!(c.old, HomeMove.sealed(c.old))
 
     {sync, log} = fake_sync(c, "noting-sync", c.old, false)
     move = %{c.move | programs: %{c.move.programs | sync: sync}}
-    assert {:ok, steps} = HomeMove.run(move, until: "seal")
+    assert {:ok, steps} = both(move, until: "seal")
     assert {"seal", []} in steps
-    assert "-- #{Path.dirname(c.old)} absent" in lines(log)
+    assert [synced] = lines(log)
+    assert synced =~ " #{Path.dirname(c.old)} absent"
+  end
+
+  test "F-911: the first call ends at the seal and lets go; the second needs the seal", c do
+    journal = Journal.path(c.new)
+    assert HomeMove.run(c.move, remove_old: true) == {:refused, :remove_old_needs_after}
+    assert HomeMove.run(c.move, after: true) == {:refused, {:not_sealed, journal}}
+
+    assert {:ok, steps} = HomeMove.run(c.move)
+    assert List.last(steps) == {"seal", [c.old]}
+    refute List.keymember?(steps, "verify", 0)
+
+    # The app starts: it holds the new home, and an agent's row runs. The first call, again, is
+    # all journaled and takes no hold; the second takes none and drains nothing.
+    {:ok, held} = Store.hold(Path.join(c.new, "home.lock"))
+
+    db(Path.join(c.new, Places.caf_db()), [
+      "UPDATE agents SET status = 'running' WHERE name = 'other'"
+    ])
+
+    assert {:ok, again} = HomeMove.run(c.move)
+    assert Enum.all?(again, &match?({_, :journaled}, &1))
+
+    assert {:ok, [{"verify", :passed}, {"remove", _}]} =
+             HomeMove.run(c.move, after: true, remove_old: true)
+
+    refute File.exists?(HomeMove.sealed(c.old))
+    Store.let_go(held)
+  end
+
+  test "F-911: an old path written after the start is listed and passes; one before blocks", c do
+    {:ok, _} = HomeMove.run(c.move)
+    early = Path.join(c.new, "projects/repo/early.txt")
+    File.write!(early, "cd #{c.w1}\n")
+
+    # A stamp made again after the write: the file counts as the move's, and blocks.
+    stamp = HomeMove.seal_stamp(c.move)
+    File.rm!(stamp)
+    File.write!(stamp, "")
+
+    assert HomeMove.run(c.move, after: true) ==
+             {:refused, {"verify", {:verify_failed, [{:old_prefix, [{:text, early, 1}]}]}}}
+
+    File.rm!(early)
+    later = Path.join(c.new, "projects/repo/agent.txt")
+    File.write!(later, "cd #{c.w1}\n")
+
+    assert {:ok, [{"verify", {:passed, [written]}}]} = HomeMove.run(c.move, after: true)
+    assert written == {:written_after_start, {:text, later, 1}}
+
+    assert Mix.Tasks.Caf.Move.line(written) ==
+             "#{later} holds an old path, and was written after the start"
+  end
+
+  test "F-911: the list of a passed verify stays readable when the remove refuses", c do
+    {:ok, _} = HomeMove.run(c.move)
+    assert HomeMove.written_after_start(c.move) == {:ok, []}
+
+    # A list a call cut before its mark wrote: the verify run again writes the list that counts.
+    cut = [{:written_after_start, {:text, Path.join(c.new, "gone.txt"), 1}}]
+    items = Base.encode64(:erlang.term_to_binary(cut))
+
+    Journal.record(Journal.path(c.new), %{
+      step: "verify",
+      kind: "written_after_start",
+      items: items
+    })
+
+    assert HomeMove.written_after_start(c.move) == {:ok, cut}
+
+    later = Path.join(c.new, "projects/repo/agent.txt")
+    File.write!(later, "cd #{c.w1}\n")
+    File.write!(Path.join(HomeMove.sealed(c.old), "left.txt"), "")
+    listed = [{:written_after_start, {:text, later, 1}}]
+
+    assert {:refused, {"remove", _}} = HomeMove.run(c.move, after: true, remove_old: true)
+    assert HomeMove.written_after_start(c.move) == {:ok, listed}
+
+    # The next call trusts the journaled verify and still reads the same list.
+    assert {:refused, {"remove", _}} = HomeMove.run(c.move, after: true, remove_old: true)
+    assert HomeMove.written_after_start(c.move) == {:ok, listed}
+  end
+
+  test "F-911: the second call with no seal stamp is unknown, never a pass", c do
+    {:ok, _} = HomeMove.run(c.move)
+    File.rm!(HomeMove.seal_stamp(c.move))
+
+    assert HomeMove.run(c.move, after: true) ==
+             {:unknown, {"verify", {:no_seal_stamp, HomeMove.seal_stamp(c.move)}}}
   end
 
   test "F-911: an old place that is a mount point is refused at the check, by name", c do
     # A line as the kernel writes it; a space in a mount point is written `\040`.
     mountinfo = Path.join(c.root, "mountinfo")
     File.write!(mountinfo, "36 35 98:0 / #{c.account} rw - ext4 /dev/sda1 rw\n")
-    assert HomeMove.run(%{c.move | mountinfo: mountinfo}) == {:refused, {:mount_point, c.account}}
+    assert both(%{c.move | mountinfo: mountinfo}) == {:refused, {:mount_point, c.account}}
     assert File.dir?(c.account)
 
     File.write!(mountinfo, "36 35 98:0 / /a\\040b rw - ext4 /dev/sda1 rw\n")
-    assert {:ok, _} = HomeMove.run(%{c.move | mountinfo: mountinfo}, until: "move 0")
+    assert {:ok, _} = both(%{c.move | mountinfo: mountinfo}, until: "move 0")
 
     gone = Path.join(c.root, "no-mountinfo")
 
-    assert HomeMove.run(%{c.move | mountinfo: gone}) ==
+    assert both(%{c.move | mountinfo: gone}) ==
              {:unknown, {:mountinfo, gone, :enoent}}
   end
 
   test "F-911: an old place made again after the seal refuses the seal and the remove", c do
-    {:ok, _} = HomeMove.run(c.move, until: "prove")
+    {:ok, _} = both(c.move, until: "prove")
 
     # A seal that died after its rename, and an app started with the old home since.
     File.rename!(c.old, HomeMove.sealed(c.old))
     File.mkdir!(c.old)
 
-    assert {:refused, {"seal", {:remade_at_old, old}}} = refused = HomeMove.run(c.move)
+    assert {:refused, {"seal", {:remade_at_old, old}}} = refused = both(c.move)
     assert old == c.old
     assert [text] = Mix.Tasks.Caf.Move.not_drained(refused)
     assert text == Mix.Tasks.Caf.Move.remade_at_old(c.old)
     assert text =~ "was made again after the move renamed it to #{HomeMove.sealed(c.old)}"
 
     File.rm_rf!(c.old)
-    assert {:ok, steps} = HomeMove.run(c.move, until: "verify")
+    assert {:ok, steps} = both(c.move, until: "verify")
     assert {"seal", []} in steps
 
     File.mkdir!(c.old)
 
-    assert HomeMove.run(c.move, remove_old: true) ==
+    assert both(c.move, remove_old: true) ==
              {:refused, {"remove", {:remade_at_old, c.old}}}
 
     assert File.dir?(HomeMove.sealed(c.old))
     File.rm_rf!(c.old)
-    assert {:ok, _} = HomeMove.run(c.move, remove_old: true)
+    assert {:ok, _} = both(c.move, remove_old: true)
     refute File.exists?(HomeMove.sealed(c.old))
   end
 
@@ -405,7 +511,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     before = Files.digest(c.root)
     pid = String.to_integer(System.pid())
 
-    assert HomeMove.run(c.move) ==
+    assert both(c.move) ==
              {:refused,
               {:not_drained,
                [
@@ -424,7 +530,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     lock = Path.join(c.old, "home.lock")
     File.write!(lock, "")
     {:ok, held} = CodingAgentFramework.TestHost.await(fn -> Store.hold(lock) end)
-    assert HomeMove.run(c.move) == {:refused, {:not_drained, [{:home_held, lock}]}}
+    assert both(c.move) == {:refused, {:not_drained, [{:home_held, lock}]}}
     Sqlite3.close(held)
   end
 
@@ -434,7 +540,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     File.mkdir_p!(Path.join(bare, ".git/objects"))
     before = Files.digest(c.root)
 
-    assert {:refused, {:git, ^bare, 128, out}} = HomeMove.run(c.move)
+    assert {:refused, {:git, ^bare, 128, out}} = both(c.move)
     assert out =~ "not a git repository"
 
     assert Map.drop(Files.digest(c.root), ["old/agents/home.lock", "old/agents/home.lock-journal"]) ==
@@ -442,12 +548,12 @@ defmodule CodingAgentFramework.HomeMoveTest do
   end
 
   test "a run that goes on from the journal leaves its checkouts to the repair", c do
-    {:ok, _} = HomeMove.run(c.move, until: "move 0")
+    {:ok, _} = both(c.move, until: "move 0")
     bare = Path.join(c.new, "other/bare")
     File.mkdir_p!(Path.join(bare, ".git/objects"))
 
-    assert {:ok, _} = HomeMove.run(c.move, until: "rewrite")
-    assert {:refused, {"repair", {:git, ^bare, 128, _}}} = HomeMove.run(c.move)
+    assert {:ok, _} = both(c.move, until: "rewrite")
+    assert {:refused, {"repair", {:git, ^bare, 128, _}}} = both(c.move)
   end
 
   # F-907: a move of hours says how far each step is. `progress_every: 0` reports at each entry,
@@ -457,7 +563,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     progress = fn p -> send(me, {:progress, p}) end
     opts = [remove_old: true, progress: progress, progress_every: 0]
 
-    assert {:ok, steps} = HomeMove.run(c.move, opts)
+    assert {:ok, steps} = both(c.move, opts)
     heard = heard([])
 
     assert for(%{phase: phase} = p <- heard, phase != :during, do: {p.step, phase}) ==
@@ -480,12 +586,13 @@ defmodule CodingAgentFramework.HomeMoveTest do
     opts = [remove_old: true, progress: raising, progress_every: 0]
 
     log =
-      ExUnit.CaptureLog.capture_log(fn -> send(self(), {:result, HomeMove.run(c.move, opts)}) end)
+      ExUnit.CaptureLog.capture_log(fn -> send(self(), {:result, both(c.move, opts)}) end)
 
     assert_received {:result, {:ok, steps}}
     assert Enum.map(steps, &elem(&1, 0)) == HomeMove.steps(c.move, true)
     assert {"verify", :passed} in steps
-    assert [_] = Regex.scan(~r/called no more/, log)
+    # Once in each of the two calls.
+    assert [_, _] = Regex.scan(~r/called no more/, log)
     assert log =~ "a broken progress function"
   end
 
@@ -590,7 +697,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
   end
 
   test "the rewrite syncs its temporaries before their renames, and a failed sync stops it", c do
-    {:ok, _} = HomeMove.run(c.move, until: "rename checkouts")
+    {:ok, _} = both(c.move, until: "rename checkouts")
     note = Path.join(c.new, "notes.txt")
     tmp = note <> ".caf-move-tmp"
     # No run began the rewrite, so this one looks for no strays.
@@ -600,7 +707,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     {fails, _} = fake_sync(c, "failing-sync", tmp, true)
     failing = %{c.move | programs: %{c.move.programs | sync: fails}}
 
-    assert HomeMove.run(failing) == {:unknown, {"rewrite", {:sync, 1, "sync: failed\n"}}}
+    assert both(failing) == {:unknown, {"rewrite", {:sync, 1, "sync: failed\n"}}}
     {:ok, %{done: done}} = Journal.read(Journal.path(c.new))
     refute "rewrite" in done
     assert File.exists?(early)
@@ -611,7 +718,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     end
 
     {sync, log} = fake_sync(c, "noting-sync", tmp, false)
-    assert {:ok, _} = HomeMove.run(%{c.move | programs: %{c.move.programs | sync: sync}})
+    assert {:ok, _} = both(%{c.move | programs: %{c.move.programs | sync: sync}})
     refute File.exists?(early) or File.exists?(tmp)
     refute File.read!(note) =~ "the checkout is #{c.repo};"
 
@@ -814,7 +921,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     File.touch!(open, 1_050_000_000)
     File.touch!(dir, 1_100_000_000)
 
-    {:ok, _} = HomeMove.run(c.move)
+    {:ok, _} = both(c.move)
     # The run's chown step, which this user may run on its own files: `chown: false` skips it.
     {uid, gid} = ids()
     {:ok, _} = Files.own(c.new, uid, gid, chown: program!(:chown))
@@ -902,6 +1009,15 @@ defmodule CodingAgentFramework.HomeMoveTest do
     assert Files.digest(c.root) == before
 
     assert_raise Mix.Error, ~r/not_root/, fn -> Mix.Tasks.Caf.Move.run(args ++ ["--apply"]) end
+
+    assert_raise Mix.Error, ~r/--after needs --apply/, fn ->
+      Mix.Tasks.Caf.Move.run(args ++ ["--after"])
+    end
+
+    assert_raise Mix.Error, ~r/--remove-old needs --after/, fn ->
+      Mix.Tasks.Caf.Move.run(args ++ ["--apply", "--remove-old"])
+    end
+
     assert Files.digest(c.root) == before
   end
 
@@ -920,11 +1036,11 @@ defmodule CodingAgentFramework.HomeMoveTest do
   end
 
   test "the remove refuses, by name, anything at the old place the journal does not record", c do
-    {:ok, _} = HomeMove.run(c.move, until: "chown")
+    {:ok, _} = both(c.move, until: "chown")
     File.write!(Path.join(c.old, "later.txt"), "written at the old place after the move\n")
     sealed = HomeMove.sealed(c.old)
 
-    assert HomeMove.run(c.move, remove_old: true) ==
+    assert both(c.move, remove_old: true) ==
              {:refused, {"remove", {:left_at_old, [{sealed, ["later.txt"]}]}}}
 
     assert File.read!(Path.join(sealed, "later.txt")) =~ "after the move"
@@ -933,7 +1049,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
   end
 
   test "the remove deletes a copy's old place only while it is as it was copied", c do
-    {:ok, _} = HomeMove.run(c.move, until: "move 1")
+    {:ok, _} = both(c.move, until: "move 1")
 
     # As a copy across filesystems leaves it: the old place whole beside the new, journaled.
     {:ok, {:copied, _}, print} =
@@ -941,18 +1057,18 @@ defmodule CodingAgentFramework.HomeMoveTest do
 
     entry = %{step: "move 1", kind: "copied", old: c.account, new: c.new_account, print: print}
     Journal.record(Journal.path(c.new), entry)
-    {:ok, _} = HomeMove.run(c.move, until: "chown")
+    {:ok, _} = both(c.move, until: "chown")
     File.write!(Path.join(c.account, "later.txt"), "written after the copy\n")
     sealed = HomeMove.sealed(c.account)
 
-    assert HomeMove.run(c.move, remove_old: true) ==
+    assert both(c.move, remove_old: true) ==
              {:refused, {"remove", {:changed_since_copy, sealed}}}
 
     later = Path.join(sealed, "later.txt")
     assert File.exists?(later)
 
     File.rm!(later)
-    assert {:ok, steps} = HomeMove.run(c.move, remove_old: true)
+    assert {:ok, steps} = both(c.move, remove_old: true)
     {"remove", removed} = List.keyfind(steps, "remove", 0)
     assert sealed in removed
     refute File.exists?(sealed)
@@ -961,7 +1077,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
 
   # As a copy across filesystems leaves it, with the list `moved/4` takes before the clone.
   defp copied_with_list(c, unreadable) do
-    {:ok, _} = HomeMove.run(c.move, until: "move 1")
+    {:ok, _} = both(c.move, until: "move 1")
 
     {:ok, {:copied, _}, print} =
       Files.copy(c.new_account, c.account, c.move.programs.cp, c.move.programs.sync)
@@ -975,12 +1091,12 @@ defmodule CodingAgentFramework.HomeMoveTest do
     {:ok, list, []} = Listing.take(c.account, c.move.programs.find)
     entry = %{step: "move 1", kind: "copied", old: c.account, new: c.new_account, print: print}
     Journal.record(Journal.path(c.new), Map.put(entry, :list, list))
-    {:ok, _} = HomeMove.run(c.move, until: "chown")
+    {:ok, _} = both(c.move, until: "chown")
   end
 
   test "F-910: an old place whose list is as it was taken is removed with no file read", c do
     copied_with_list(c, true)
-    assert {:ok, steps} = HomeMove.run(c.move, remove_old: true)
+    assert {:ok, steps} = both(c.move, remove_old: true)
     {"remove", removed} = List.keyfind(steps, "remove", 0)
     assert HomeMove.sealed(c.account) in removed
     refute File.exists?(HomeMove.sealed(c.account))
@@ -992,11 +1108,11 @@ defmodule CodingAgentFramework.HomeMoveTest do
     File.write!(Path.join(c.account, "later.txt"), "written after the copy\n")
     sealed = HomeMove.sealed(c.account)
 
-    assert HomeMove.run(c.move, remove_old: true) ==
+    assert both(c.move, remove_old: true) ==
              {:refused, {"remove", {:changed_since_copy, sealed}}}
 
     File.rm!(Path.join(sealed, "later.txt"))
-    assert {:ok, steps} = HomeMove.run(c.move, remove_old: true)
+    assert {:ok, steps} = both(c.move, remove_old: true)
     assert sealed in elem(List.keyfind(steps, "remove", 0), 1)
   end
 
@@ -1015,6 +1131,8 @@ defmodule CodingAgentFramework.HomeMoveTest do
     #!#{program!(:sh)}
     root=$1
     case "$*" in
+      *-maxdepth*)
+        exec #{program!(:find)} "$@";;
       *-delete*)
         : > #{mounted}
         exec #{program!(:find)} "$root" -xdev ! -path '#{apart}' ! -path '#{apart}/*' -delete;;
@@ -1040,14 +1158,14 @@ defmodule CodingAgentFramework.HomeMoveTest do
   end
 
   defp copied(c) do
-    {:ok, _} = HomeMove.run(c.move, until: "move 1")
+    {:ok, _} = both(c.move, until: "move 1")
 
     {:ok, {:copied, _}, print} =
       Files.copy(c.new_account, c.account, c.move.programs.cp, c.move.programs.sync)
 
     entry = %{step: "move 1", kind: "copied", old: c.account, new: c.new_account, print: print}
     Journal.record(Journal.path(c.new), entry)
-    {:ok, _} = HomeMove.run(c.move, until: "chown")
+    {:ok, _} = both(c.move, until: "chown")
   end
 
   for list? <- [true, false] do
@@ -1055,7 +1173,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
       mnt = copied_with_mount(c, unquote(list?))
       move = %{c.move | programs: %{c.move.programs | find: find_apart(mnt)}}
 
-      assert HomeMove.run(move, remove_old: true) ==
+      assert both(move, remove_old: true) ==
                {:refused, {"remove", {:not_copied, [mnt]}}}
 
       # Nothing was deleted, and the remove is not marked done.
@@ -1072,7 +1190,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     mnt = copied_with_mount(c, false)
     move = %{c.move | programs: %{c.move.programs | find: find_apart(mnt, true)}}
 
-    assert HomeMove.run(move, remove_old: true) ==
+    assert both(move, remove_old: true) ==
              {:refused, {"remove", {:not_copied, [mnt]}}}
 
     # The rest of the old place is deleted; the mount's entry and the folders above it are not.
@@ -1112,7 +1230,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     {move, mnt} = apart_move(c)
 
     assert {:ok, %{check: {:refused, {:on_another_device, [^mnt]}}}} = HomeMove.plan(move)
-    assert HomeMove.run(move) == {:refused, {:on_another_device, [mnt]}}
+    assert both(move) == {:refused, {:on_another_device, [mnt]}}
 
     # Refused before the first step: no new home, no journal, the old tree as it was.
     refute File.exists?(c.new)
@@ -1153,7 +1271,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
 
     File.chmod!(git, 0o755)
     move = %{c.move | programs: %{c.move.programs | git: git}}
-    task = Task.async(fn -> HomeMove.run(move) end)
+    task = Task.async(fn -> both(move) end)
 
     # The read waits on the git above; a run that fails before its repair fails the test here.
     # The fifos are opened raw: Erlang's file server would wait on them for every caller.
@@ -1187,7 +1305,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     assert {:hardlinked, Path.join(c.old, "out-hard")} in actions
     assert {:hardlinked, Path.join(c.old, "out-text")} in actions
 
-    {:ok, _} = HomeMove.run(c.move)
+    {:ok, _} = both(c.move)
     assert File.read!(named) == "in #{c.old}/x\n"
     assert File.read!(Path.join(c.new, "out-text")) == "in #{c.new}/x\n"
 
@@ -1215,7 +1333,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
   end
 
   test "an unknown --until step is refused, having changed nothing", c do
-    assert HomeMove.run(c.move, until: "nope") == {:refused, {:unknown_step, "nope"}}
+    assert both(c.move, until: "nope") == {:refused, {:unknown_step, "nope"}}
     refute File.exists?(c.new)
   end
 
@@ -1223,18 +1341,18 @@ defmodule CodingAgentFramework.HomeMoveTest do
     assert Enum.any?(Map.keys(Files.digest(c.repo)), &String.starts_with?(&1, ".git/objects/"))
   end
 
-  test "a verify that cannot read caf.db or run git answers unknown, never a pass", c do
-    {:ok, _} = HomeMove.run(c.move, until: "chown")
+  test "a prove that cannot read caf.db or run git answers unknown, never a pass", c do
+    {:ok, _} = both(c.move, until: "chown")
     db = Path.join(c.new, Places.caf_db())
     File.rename!(db, db <> ".aside")
-    assert HomeMove.problems(c.move) == {:unknown, {:no_db, db}}
+    assert HomeMove.first_problems(c.move) == {:unknown, {:no_db, db}}
 
     File.write!(db, "not a database")
-    assert {:unknown, {:sqlite, ^db, _}} = HomeMove.problems(c.move)
+    assert {:unknown, {:sqlite, ^db, _}} = HomeMove.first_problems(c.move)
 
     File.rename!(db <> ".aside", db)
     File.write!(Path.join(c.new, "projects/repo/.git/HEAD"), "garbage\n")
-    assert {:unknown, {:git, _, _, _}} = HomeMove.problems(c.move)
+    assert {:unknown, {:git, _, _, _}} = HomeMove.first_problems(c.move)
   end
 
   test "a large text file is read and rewritten in pieces", c do
@@ -1245,7 +1363,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     {:ok, %{actions: actions}} = HomeMove.plan(c.move)
     assert {:text, Path.join(c.old, "big.log"), n} in actions
 
-    {:ok, _} = HomeMove.run(c.move)
+    {:ok, _} = both(c.move)
     new_line = "cd #{Path.join(c.new, "worktrees/w1")}\n"
     assert File.read!(Path.join(c.new, "big.log")) == String.duplicate(new_line, n)
   end
@@ -1273,7 +1391,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
 
     new_gone = Path.join(c.new, "worktrees/gone-5")
 
-    assert HomeMove.run(c.move) ==
+    assert both(c.move) ==
              {:refused, {"prove", {:prove_failed, [{:cwd_missing, "keep", new_gone}]}}}
 
     # The operator ends that agent, as the app's end does; the prove then passes.
@@ -1281,7 +1399,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
       "UPDATE agents SET status = 'ended' WHERE name = 'keep'"
     ])
 
-    assert {:ok, steps} = HomeMove.run(c.move)
+    assert {:ok, steps} = both(c.move)
     assert {"verify", :passed} in steps
   end
 
@@ -1291,7 +1409,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
       "INSERT INTO jobs VALUES ('j4', 'starting', NULL, 'pool-2', 'run-8', 1700000000000)"
     ])
 
-    assert {:refused, {:not_drained, running}} = refused = HomeMove.run(c.move)
+    assert {:refused, {:not_drained, running}} = refused = both(c.move)
 
     assert running == [
              {:job, "j3", "asked", %{host: "", run: "run-9", deadline: nil, ends: :app_start}},
@@ -1322,7 +1440,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     ])
 
     pid = String.to_integer(System.pid())
-    assert HomeMove.run(c.move) == {:refused, {:not_drained, [{:service, "web", pid}]}}
+    assert both(c.move) == {:refused, {:not_drained, [{:service, "web", pid}]}}
     refute File.exists?(c.new)
   end
 
@@ -1334,7 +1452,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     other = Path.join(dir, "other.db")
     db(other, ["CREATE TABLE services (name TEXT PRIMARY KEY, pid INTEGER, started TEXT)"])
 
-    assert HomeMove.run(c.move) ==
+    assert both(c.move) ==
              {:unknown, {:no_database, part_db(c.old, :services), [other]}}
 
     refute File.exists?(c.new)
@@ -1355,7 +1473,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
       "INSERT INTO delegates VALUES (3, 'app-fix', 'starting'), (4, 'app-old', 'finished')"
     ])
 
-    assert {:refused, {:not_drained, running}} = refused = HomeMove.run(c.move)
+    assert {:refused, {:not_drained, running}} = refused = both(c.move)
 
     assert running == [
              {:move, "builder", "draining"},
@@ -1383,11 +1501,11 @@ defmodule CodingAgentFramework.HomeMoveTest do
     new_w1 = Path.join(c.new, "worktrees/w1")
     moved = Path.join([c.new_account, "projects", Files.encode(new_w1), "s.jsonl"])
 
-    assert {:ok, _} = HomeMove.run(c.move, until: "rename checkouts")
+    assert {:ok, _} = both(c.move, until: "rename checkouts")
     news = [c.new, c.new_account]
     assert {:ok, [_ | _]} = Files.rename_folders(news, HomeMove.mapping(c.move))
 
-    assert {:ok, _} = HomeMove.run(c.move)
+    assert {:ok, _} = both(c.move)
     db = Path.join(c.new, Places.caf_db())
     assert rows(db, "SELECT path FROM transcripts_sessions") == [[moved]]
     assert File.exists?(moved)
@@ -1407,7 +1525,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
              {:binary, Path.join(c.w1, "_build"), 1}
            ]
 
-    assert {:ok, steps} = HomeMove.run(c.move)
+    assert {:ok, steps} = both(c.move)
     new_build = Path.join(c.new, "worktrees/w1/_build")
     {"rewrite", rewrite} = List.keyfind(steps, "rewrite", 0)
     assert rewrite.binary_left == [{:binary, new_build, 1}]
@@ -1415,7 +1533,9 @@ defmodule CodingAgentFramework.HomeMoveTest do
     assert File.read!(Path.join(new_build, "dev/lib/app/ebin/app.beam")) == content
 
     {:ok, %{entries: entries}} = Journal.read(Journal.path(c.new))
-    assert %{"kind" => "binary", "path" => ^new_build, "n" => 1} = List.last(entries)
+
+    assert %{"kind" => "binary", "path" => ^new_build, "n" => 1} =
+             List.last(for %{"kind" => "binary"} = e <- entries, do: e)
 
     assert Mix.Tasks.Caf.Move.line({:binary, new_build, 1}) =~ "mix compile --force"
   end
@@ -1447,7 +1567,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
              &(match?({:hardlinked, _}, &1) and String.starts_with?(elem(&1, 1), objects))
            )
 
-    assert {:ok, steps} = HomeMove.run(c.move)
+    assert {:ok, steps} = both(c.move)
     new_clone = Path.join(c.new, "projects/clone")
     {"repair", repaired} = List.keyfind(steps, "repair", 0)
     assert {new_clone, 0, linked} in repaired
@@ -1456,11 +1576,10 @@ defmodule CodingAgentFramework.HomeMoveTest do
     git.(new_clone, ["fsck", "--no-progress"])
     git.(source, ["fsck", "--no-progress"])
 
-    # The verify reads each entry's owner: this VM's user and group own them all, and another
-    # owner would be named.
-    move = %{c.move | chown: true}
-    assert HomeMove.problems(move) == {:ok, []}
+    # The verify reads each entry's owner (`Files.scan/5` with the ids): this VM's user and group
+    # own them all, and another owner would be named.
     {uid, gid} = ids()
+    assert Files.not_owned([c.new], uid, gid) == []
     readme = Path.join(new_clone, "README")
     assert {:not_owned, readme, uid, gid} in Files.not_owned([new_clone], uid + 1, gid)
   end

@@ -3861,8 +3861,10 @@ directory), the folders renamed inside the home (`checkouts` to `projects`), and
 group. Without `--apply` it is a dry run: it prints every move, rename, rewrite, repair, chown
 and removal with counts, and changes nothing. Its steps are idempotent, and each one's end is
 written to `caf-move.journal` in the new home after its work, so a run that dies is started
-again and goes on. A run holds both homes' `home.lock` from its check to its end, so no app
-starts under it; the old home's lock stays at the old place. At every start it checks that it
+again and goes on. The move is two calls (F-911). The first holds both homes' `home.lock` from
+its check to its end, the seal, so no app starts under it; the old home's lock stays in the old
+home. The second, `--after`, runs while agents run, as below. At every first call's start it
+checks that it
 runs as root, that the user exists with the group as its primary group, and that each home is
 drained: no tree holds `home.lock`, no agent or service runs by pid and start time, no job is
 open, no agent's move is under way, and no main or delegate start waits or is being made. It
@@ -3942,21 +3944,29 @@ the move again; an app's configuration names the new home before it is started. 
 refuses an old place that is a mount point, which no rename moves: on Linux by the kernel's mount
 table, since a btrfs subvolume has its own device and a bind mount does not, and elsewhere by a
 device other than its parent's. A first run's check refuses a `--first` file missing at its old
-path, and a `<old>.caf-moved` already there, by its path. Then it verifies: no old prefix left, no
-prunable worktree, every entry
-the user's and the group's, and the `cwd` of every agent row that may run or resume there when it
-lies inside the trees. A row `ended`, `refused` or `declared`, or `stopped` with no session, is
-never resumed, and its worktree may have been removed on purpose; the dry run names a row that holds
-to a folder already gone, so the operator ends that agent first. A file the chown left alone, as a
-name outside the trees links to it, refuses the verify by name until the operator gives it to the
-user by hand. A verify that cannot read `caf.db` or run git is unknown, never a pass. Only with
-`--remove-old` does it remove the old places: it trusts the passed verify its journal holds,
+path, and a `<old>.caf-moved` already there, by its path. The prove's rows are those that may run
+or resume with a `cwd` inside the trees. A row `ended`, `refused` or `declared`, or `stopped`
+with no session, is never resumed, and its worktree may have been removed on purpose; the dry run
+names a row that holds to a folder already gone, so the operator ends that agent first. The seal
+writes a stamp last, `caf-move.sealed` in the new home, and the first call lets go: the app may
+start.
+
+The second call, `mix caf.move --apply --after`, is refused until the journal holds the seal. It
+takes no hold and drains nothing, as agents run. It verifies: no old prefix left, no value it
+cannot read, and every entry the user's and the group's. Its walk passes over an entry removed
+while it runs. Each finding is dated by its file's ctime, to the nanosecond, against the stamp's:
+a file changed after the stamp was written after the start, by an agent, and is listed, "holds an
+old path, and was written after the start", with no cause claimed, and passes; a file of the
+same time or earlier counts as the move's and refuses the verify. The list stays in the journal,
+and every second call prints it again, a refused one too. A file the chown left alone,
+as a name outside the trees links to it, refuses the verify by name until the operator gives it
+to the user by hand. A verify that cannot read a file or the stamp is unknown, never a pass.
+Only with `--remove-old` does it remove the old places: it trusts the passed verify its journal
+holds,
 deletes only what its journal records at the sealed places (a copy's old place while it is as it
 was copied, and the old home's lock files), then
 removes each sealed place with `rmdir`; anything else there refuses the remove by name and stays.
-Today the verify and the remove run under the hold, so no app starts before the run ends, after
-the seal included. Before the seal, the old places stand. After the rewrite, a tree moved by a
-rename
+Before the seal, the old places stand. After the rewrite, a tree moved by a rename
 goes back only by a move with the pairs swapped, while a copied tree goes back by renaming its
 sealed place back. Once an app started at the new home, there is no way back: agents wrote. It
 refuses a move whose paths nest, and touches nothing outside its trees: a walk never follows a link

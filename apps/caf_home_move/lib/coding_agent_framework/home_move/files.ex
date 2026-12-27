@@ -138,7 +138,8 @@ defmodule CodingAgentFramework.HomeMove.Files do
   last `acc`, or `acc` for a `root` that is not there. Options: `skip`, paths not visited;
   `objects: true` walks `.git/objects` too; `on_mount`, `fun.(path, acc)` for an entry on
   another device than `root`, which is not visited. `progress`, a `Progress` meter, counts each
-  entry visited as `:entries`.
+  entry visited as `:entries`. `live: true` passes over an entry that is gone by the time the
+  walk reaches it, as one that agents remove while the walk runs (F-911).
   """
   @spec walk(String.t(), acc, (String.t(), File.Stat.t(), acc -> acc), keyword) :: acc
         when acc: term
@@ -151,6 +152,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
           objects: Keyword.get(opts, :objects, false),
           on_mount: Keyword.get(opts, :on_mount, fn _path, acc -> acc end),
           progress: Keyword.get(opts, :progress),
+          live: Keyword.get(opts, :live, false),
           device: device(stat)
         }
 
@@ -182,7 +184,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
       acc
     else
       path
-      |> File.ls!()
+      |> names(walker)
       |> Enum.sort()
       |> Enum.reduce(acc, fn name, acc ->
         child = Path.join(path, name)
@@ -191,17 +193,28 @@ defmodule CodingAgentFramework.HomeMove.Files do
     end
   end
 
+  defp names(path, %{live: true}) do
+    case File.ls(path) do
+      {:ok, names} -> names
+      {:error, :enoent} -> []
+      {:error, reason} -> raise File.Error, reason: reason, action: "list directory", path: path
+    end
+  end
+
+  defp names(path, _walker), do: File.ls!(path)
+
   # SQLite removes a database's `-wal` and `-shm` files when the last connection to it closes,
   # and the walk's own connection to the database beside them is one: a side file listed before
   # the database was read may be gone when its turn comes, with nothing in it to read. Any other
-  # entry that is gone is an error, as a drained tree changes under no one else.
+  # entry that is gone is an error, as a drained tree changes under no one else, unless the walk
+  # is `live`: agents run, and what is gone holds nothing to find.
   defp listed(child, acc, walker) do
     case File.lstat(child) do
       {:ok, stat} ->
         entry(child, stat, acc, walker)
 
       {:error, :enoent} ->
-        if String.ends_with?(child, ["-wal", "-shm"]),
+        if walker.live or String.ends_with?(child, ["-wal", "-shm"]),
           do: acc,
           else: raise(File.Error, reason: :enoent, action: "read file stats", path: child)
 
@@ -313,7 +326,9 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
     * `kept:`, paths not scanned, though their owners are still read;
     * `owners: {uid, gid}`, every entry `not_owned/4` would answer, `.git/objects` included, as
-      `{:not_owned, path, uid, gid}` after the rest, in the walk's order.
+      `{:not_owned, path, uid, gid}` after the rest, in the walk's order;
+    * `live: true`, an entry removed while the walk runs is passed over, with whatever its read
+      gave (F-911): agents run during the scan of the move's second call.
   """
   @spec scan([String.t()], mapping, [String.t()], place, keyword) ::
           {:ok, [found]} | {:unknown, {:sqlite, String.t(), term}}
@@ -395,6 +410,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
     binaries = if Keyword.get(opts, :binaries, false), do: binary_pattern(mapping)
     syncs = if mode == :rewrite, do: Keyword.get(opts, :syncs, :file), else: :file
     cx = %{full: full, place: place, mode: mode, kept: kept, owners: owners, binaries: binaries}
+    cx = Map.put(cx, :live, mode == :scan and Keyword.get(opts, :live, false))
     # At most this many temporaries, or bytes of them, stand at once under `:filesystem`.
     batch = Keyword.get(opts, :batch, {1_000, 256 * 1_048_576})
 
@@ -411,7 +427,8 @@ defmodule CodingAgentFramework.HomeMove.Files do
         walk(root, acc, &entry_in(&1, &2, &3, cx),
           skip: skip,
           objects: cx.owners != nil,
-          progress: cx.progress
+          progress: cx.progress,
+          live: cx.live
         )
     end
   end
@@ -498,6 +515,17 @@ defmodule CodingAgentFramework.HomeMove.Files do
   rescue
     error in File.Error ->
       reraise %{error | action: "#{error.action} (#{name})"}, __STACKTRACE__
+  end
+
+  # A live scan passes over a file removed while it was read: whatever the read gave, an error
+  # among it, the file holds nothing now.
+  defp entry_in(path, stat, {found, batch}, %{live: true} = cx) do
+    {entry_of(path, stat, found, cx), batch}
+  rescue
+    error in File.Error ->
+      if exists?(path), do: reraise(error, __STACKTRACE__), else: {found, batch}
+  else
+    {now, batch} -> if exists?(path), do: {now, batch}, else: {found, batch}
   end
 
   # A text file whose temporary waits for its batch comes back as `{:temp, path, bytes}` first.
