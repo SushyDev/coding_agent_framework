@@ -11,8 +11,10 @@ defmodule CodingAgentFramework.Link do
   transaction, on its connection:
 
   - `apply:`, `fun.(db, fact)`, writes what a fact changes. The cursor over the facts moves in the
-    same commit (rule 4). `fact` is `%{n, agent, kind, fence, body, order}`, `order` the row of the
-    order it settles as it was before, or nil.
+    same commit (rule 4). `fact` is `%{n, agent, kind, fence, body, age, order}`, `order` the row of the
+    order it settles as it was before, or nil. `age` is how many ms the fact was stored when the node
+    sent it, by the node's clock alone. It is negative when that clock was set back, and nil from a node
+    that does not say it.
   - `lost:`, `fun.(db, orders)`, is called when the node comes back with another store (rule 8).
     `orders` are those with no outcome. Each is `unknown` now: the lost store may have carried it
     out.
@@ -322,16 +324,26 @@ defmodule CodingAgentFramework.Link do
     end
   end
 
-  defp shaped(n, %{
-         "agent" => a,
-         "kind" => k,
-         "fence" => f,
-         "about" => about,
-         "body" => %{} = body
-       })
+  defp shaped(
+         n,
+         %{
+           "agent" => a,
+           "kind" => k,
+           "fence" => f,
+           "about" => about,
+           "body" => %{} = body
+         } = row
+       )
        when is_binary(a) and is_binary(k) and is_integer(f) and
-              (is_nil(about) or is_integer(about)),
-       do: {:ok, %{n: n, agent: a, kind: k, fence: f, body: body}, about}
+              (is_nil(about) or is_integer(about)) do
+    case row["age"] do
+      age when is_nil(age) or is_integer(age) ->
+        {:ok, %{n: n, agent: a, kind: k, fence: f, body: body, age: age}, about}
+
+      _ ->
+        {:refused, :bad_row}
+    end
+  end
 
   defp shaped(_, _), do: {:refused, :bad_row}
 

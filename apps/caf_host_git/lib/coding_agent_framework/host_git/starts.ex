@@ -84,7 +84,8 @@ defmodule CodingAgentFramework.HostGit.Starts do
   newest use. `again` is `asked` while the host has not marked that use, then `marked`, then
   `ordered` until the host said what became of the order, else nil. `removal` is `asked`, `refused`
   or `gone`, or nil. `awaits` says that the next fetch gives the end, by a person's word, and
-  `words` counts those words, so that a fetch is known to have begun after the last one.
+  `words` counts those words, and the calls that wanted a fetch (`wanted/2`), so that a fetch is known to
+  have begun after the last one.
   """
   @type row :: %{
           id: pos_integer,
@@ -275,6 +276,13 @@ defmodule CodingAgentFramework.HostGit.Starts do
       row -> {:ok, again: nil, ended: nil, awaits: 1, words: row.words + 1}
     end)
   end
+
+  @doc """
+  A call from the start's host is about a commit that is not here (`HostCall.tla`), so one more fetch is
+  due. It changes no end. One that runs now began before the call, and does not count for it.
+  """
+  @spec wanted(db, pos_integer) :: {:ok, row} | {:refused, term}
+  def wanted(db, id), do: change(db, id, fn row -> {:ok, words: row.words + 1} end)
 
   @doc """
   `GiveUp`: a person's word that the start is given up, though its host does not answer. The

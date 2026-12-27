@@ -3554,9 +3554,9 @@ defmodule CodingAgentFramework do
   end
 
   # F-891: the links to the hosts with a node, and no part when none has one. Last of all but its
-  # detector (F-925) and what makes the calls that came, so its own end restarts no other part. Any other part's restart starts it
-  # again, and its rows are in the store. Each host has the config's `restarts` for itself, and
-  # its end is counted nowhere.
+  # detector (F-925) and what makes the calls that came, so its own end restarts no other part. Any
+  # other part's restart starts it again, and its rows are in the store. Each host has the config's
+  # `restarts` for itself, and its end is counted nowhere.
   defp links(c, w, notify) do
     told = fn event -> if cue = HostLinks.cue(event), do: notify.(cue), else: :ok end
 
@@ -3570,17 +3570,23 @@ defmodule CodingAgentFramework do
       {StuckLinks, read: fn -> HostLinks.read(links) end, watch: pid.(:watch)}
     end
 
+    # No start on a host has a seat here yet, so nothing is fetched of one.
+    no_seat = fn _host, _agent, _commit, asked? -> {:waits, :no_start, asked?} end
+
     # F-891, unit 8: the calls of agents on those hosts.
     caller = fn pid ->
       links = pid.(:links)
 
-      {MCP.HostCaller,
-       path: w.db,
-       hosts: HostLinks.hosts(c.hosts),
-       mcp: pid.(:mcp),
-       mailbox: {Mailbox, pid.(:mailbox)},
-       write: fn host, fun -> HostLinks.ask(links, host, &Link.write(&1, fun)) end,
-       fence: &HostLinks.fence/3}
+      {
+        MCP.HostCaller,
+        path: w.db,
+        hosts: HostLinks.hosts(c.hosts),
+        mcp: pid.(:mcp),
+        mailbox: {Mailbox, pid.(:mailbox)},
+        write: fn host, fun -> HostLinks.ask(links, host, &Link.write(&1, fun)) end,
+        fence: &HostLinks.fence/3,
+        commit: no_seat
+      }
     end
 
     if HostLinks.hosts(c.hosts) == [],

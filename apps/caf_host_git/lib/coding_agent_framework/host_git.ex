@@ -489,6 +489,27 @@ defmodule CodingAgentFramework.HostGit do
   end
 
   @doc """
+  Whether what was fetched of the start is `commit` or contains it. It reads this host's repository
+  alone. A start of which nothing was fetched has none.
+  """
+  @spec has(at, Starts.row(), String.t(), keyword) :: {:ok, boolean} | unknown
+  def has(_at, %{got: nil}, _commit, _opts), do: {:ok, false}
+
+  def has(at, %{got: got}, commit, opts) do
+    clock = clock(opts)
+
+    # A commit that is not here at all is no error, and `merge-base` would answer it as one.
+    with {:ok, 0, _} <- local(at, ["cat-file", "-e", commit], clock),
+         {:ok, 0, _} <- local(at, ["merge-base", "--is-ancestor", commit, got], clock) do
+      {:ok, true}
+    else
+      {:ok, 1, _} -> {:ok, false}
+      {:ok, status, out} -> {:unknown, {:git, :has, status, out}}
+      other -> other
+    end
+  end
+
+  @doc """
   Before a person chooses between the end that was told and the commit that was fetched
   (`Starts.choose/3`): both get a ref here, `refs/caf/kept/<host>/<start>/told/<commit>` and
   `…/fetched/<commit>`. Nothing in this library ever removes those. A told commit that is not here

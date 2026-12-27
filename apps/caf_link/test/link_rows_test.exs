@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.LinkRowsTest do
 
   import CodingAgentFramework.LinkPair
 
-  alias CodingAgentFramework.{Link, Link.Wire}
+  alias CodingAgentFramework.{Link, Link.Wire, Store}
 
   test "an order goes down, its outcome comes up, and what both stores no longer need goes" do
     pair = start() |> connect() |> carry_all()
@@ -146,6 +146,46 @@ defmodule CodingAgentFramework.LinkRowsTest do
       fixed = fixed |> restart(:link) |> connect() |> carry_all()
       assert %{state: :up, taken: 3} = status(fixed, :link)
     end
+  end
+
+  test "a fact says its age as it is sent, by the node's clock, also when it is sent again" do
+    me = self()
+    pair = start()
+
+    took = fn _db, fact ->
+      send(me, {:age, fact.age})
+      {:ok, [], []}
+    end
+
+    pair = put_in(pair.opts.link[:apply], took) |> restart(:link)
+    {:ok, [1]} = Link.Node.write(pair.node, [row("call")])
+    held = &Store.query(&1, "UPDATE node_facts SET at = at - ?1", [&2])
+    {:ok, db} = Store.open(pair.opts.node[:path], "")
+
+    held.(db, 3_600_000)
+    connect(pair)
+    carry(pair)
+    carry(pair)
+    assert %{state: :up} = status(pair, :node)
+    [line] = rows_out()
+    assert {:ok, {:row, 1, %{"age" => age}}} = Wire.decode(line)
+    assert age in 3_600_000..3_700_000
+
+    # That line was lost with its connection. Meanwhile the clock was set back by more than all of it.
+    held.(db, -7_200_000)
+    pair |> connect() |> carry_all()
+    assert_received {:age, back}
+    assert back < 0
+
+    # An age that is no number is a row out of shape. A node of an earlier release says none.
+    {:ok, [2]} = Link.Node.write(pair.node, [row("call")])
+    connect(pair)
+    carry(pair)
+    carry(pair)
+    bad = Map.put(row("call", about: nil), :age, "1")
+    send(pair.link, {:link_in, self(), Wire.encode({:row, 2, bad})})
+    assert {:ok, %{n: 2, reason: :bad_row}} = Link.held(pair.link)
+    refute_received {:age, _}
   end
 
   test "a backlog goes out 32 rows at a time, and each is a commit of its own" do

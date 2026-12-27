@@ -5,8 +5,17 @@ defmodule CodingAgentFramework.MCP.HostCalls do
   writes it, through these functions, so a row is one commit with the cursor or with its order.
   `CodingAgentFramework.MCP.HostCaller` makes the calls.
 
-  A call crosses as a fact `call`, its body `%{"call" => id, "tool" => name, "args" => object}`. The id
-  is a uuid that the node made. The answer crosses as an order `answer`, its body `%{"call" => id,
+  A call crosses as a fact `call`, its body `%{"call" => id, "tool" => name, "args" => object, "after" =>
+  ids}`. The id is a uuid that the node made. `after` names the earlier calls of the agent that were
+  answered `later`, and whose outcome the node did not have as it stored this one
+  (`model/tla/CallOrder.tla`). The call begins once each of them has an outcome. One with no row here
+  holds up nothing. While it is held, its row's `waits` has their ids. A call about the caller's branch
+  has `"commit"` too, the commit that the branch was at.
+
+  `age/1` adds the time that the node held the call, by its own clock, to the time that it is here, by
+  this one. No clock is compared with another host's.
+
+  The answer crosses as an order `answer`, its body `%{"call" => id,
   "outcome" => outcome}`, with the outcome as `CodingAgentFramework.MCP.json/1` says it.
 
   The states of a row:
@@ -24,8 +33,8 @@ defmodule CodingAgentFramework.MCP.HostCalls do
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "host_calls.db")
       iex> {:ok, db} = HostCalls.open(path)
       iex> id = "0c5ed4b1-7d0f-4b0e-9a53-3a1f0c0a7a11"
-      iex> body = %{"call" => id, "tool" => "agents", "args" => %{}}
-      iex> fact = %{agent: "app-fix", kind: "call", fence: 2, body: body}
+      iex> body = %{"call" => id, "tool" => "agents", "args" => %{}, "after" => []}
+      iex> fact = %{agent: "app-fix", kind: "call", fence: 2, age: 40, body: body}
       iex> HostCalls.apply_fact(db, "mac", 2, fact)
       {:ok, [], [%{topic: "host_calls:mac"}]}
       iex> [%{call: ^id, state: "owed"} = row] = HostCalls.due(db, ["mac"])
@@ -36,11 +45,18 @@ defmodule CodingAgentFramework.MCP.HostCalls do
 
   alias CodingAgentFramework.Store
 
-  @columns ~w(host agent call fence tool args state outcome early)a
+  @columns ~w(host agent call fence tool args state outcome early at age head)a
+  # The earlier calls that hold this one up. Only a row that came before it can, so none waits for itself.
+  @waits """
+  (SELECT json_group_array(e.call) FROM json_each(host_calls.behind) b JOIN host_calls e
+    ON e.host = host_calls.host AND e.agent = host_calls.agent AND e.call = b.value
+    WHERE e.state = 'owed' AND e.id < host_calls.id AND host_calls.state = 'owed')
+  """
   @here "host = ?1 AND agent = ?2 AND call = ?3"
   # A uuid alone: the outcome's message has the key `mcp-call:<id>`, as that of a call made here, whose
   # id is a number.
   @id ~r/\A[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/
+  @commit ~r/\A([0-9a-f]{40}|[0-9a-f]{64})\z/
   # What an outcome may take of a line of the link, which holds 1,048,576 bytes.
   @longest 1_000_000
 
@@ -48,35 +64,43 @@ defmodule CodingAgentFramework.MCP.HostCalls do
   CREATE TABLE IF NOT EXISTS host_calls (id INTEGER PRIMARY KEY, host TEXT NOT NULL,
     agent TEXT NOT NULL, call TEXT NOT NULL, fence INTEGER NOT NULL, tool TEXT NOT NULL,
     args TEXT NOT NULL, state TEXT NOT NULL, outcome TEXT, early INTEGER NOT NULL DEFAULT 0,
-    at INTEGER NOT NULL, UNIQUE (host, agent, call));
+    at INTEGER NOT NULL, age INTEGER, behind TEXT, head TEXT, UNIQUE (host, agent, call));
   CREATE INDEX IF NOT EXISTS host_calls_due ON host_calls (id) WHERE state IN ('owed', 'mail');
   """
+  @added [host_calls: ["age INTEGER", "behind TEXT", "head TEXT"]]
 
   @type row :: map
   @type outcome :: %{String.t() => term}
 
   @doc "Opens the instance's store with the table, before a `Link` writes it."
   @spec open(String.t()) :: {:ok, Store.db()} | {:refused, term}
-  def open(path), do: Store.open(path, @schema)
+  def open(path), do: Store.open(path, @schema, added: @added)
 
   @doc """
   Applies a fact `call`. `now` is the fence that the instance knows of the agent.
 
   An id that is known makes no second call: its answer's order is written again when it has an outcome,
   since the node may have lost the first one with its store. A call under an older fence is refused
-  `{:old_fence, now}` and never made. A body out of shape is `{:refused, {:bad_fact, "call"}}`.
+  `{:old_fence, now}` and never made. A body out of shape, or one with no `after`, is
+  `{:refused, {:bad_fact, "call"}}`.
   """
   @spec apply_fact(Store.db(), String.t(), integer, map) ::
           {:ok, [map], [map]} | {:refused, term}
   def apply_fact(db, host, now, %{
         agent: agent,
         fence: fence,
-        body: %{"call" => id, "tool" => tool, "args" => args}
+        age: age,
+        body: %{"call" => id, "tool" => tool, "args" => args, "after" => behind} = body
       })
-      when is_binary(id) and is_binary(tool) and is_map(args) do
+      when is_binary(tool) and is_map(args) and is_list(behind) and is_integer(age) do
     call = %{host: host, agent: agent, call: id, fence: fence, tool: tool, args: args}
+    call = Map.merge(call, %{age: age, behind: JSON.encode!(behind), head: body["commit"]})
 
-    case id =~ @id and get(db, call) do
+    good? =
+      Enum.all?([id | behind], &text?(&1, @id)) and
+        (call.head == nil or text?(call.head, @commit))
+
+    case good? and get(db, call) do
       false -> {:refused, {:bad_fact, "call"}}
       nil when fence < now -> {:ok, [settled(db, call, refused({:old_fence, now}))], []}
       nil -> {:ok, [], owed(db, call)}
@@ -86,6 +110,8 @@ defmodule CodingAgentFramework.MCP.HostCalls do
   end
 
   def apply_fact(_db, _host, _now, _fact), do: {:refused, {:bad_fact, "call"}}
+
+  defp text?(text, shape), do: is_binary(text) and text =~ shape
 
   @doc "The outcome that says why a call was not made, as the agent reads it."
   @spec refused(tuple) :: outcome
@@ -180,11 +206,23 @@ defmodule CodingAgentFramework.MCP.HostCalls do
     Store.query(db, sql, key(row))
   end
 
-  @doc "The rows of `hosts` that are `owed` or `mail`, oldest first."
+  @doc """
+  How many ms ago the agent made the call of `row`. Negative when a clock was set back since, the
+  node's or this one: then it is not known.
+  """
+  @spec age(row) :: integer
+  def age(%{age: there}) when there < 0, do: there
+  def age(row), do: if((here = here(row)) < 0, do: here, else: row.age + here)
+
+  @doc "How many ms `row` is here, by this host's clock."
+  @spec here(row) :: integer
+  def here(row), do: System.system_time(:millisecond) - row.at
+
+  @doc "The rows of `hosts` that are `owed` and held up by no other, or `mail`, oldest first."
   @spec due(Store.db(), [String.t()]) :: [row]
   def due(db, hosts) do
     where = "state IN ('owed', 'mail') AND host IN (SELECT value FROM json_each(?1)) ORDER BY id"
-    rows(db, where, [JSON.encode!(hosts)])
+    db |> rows(where, [JSON.encode!(hosts)]) |> Enum.filter(&(&1.waits == []))
   end
 
   @doc "The row of a call, named by its `host`, `agent` and `call`, or nil."
@@ -192,12 +230,13 @@ defmodule CodingAgentFramework.MCP.HostCalls do
   def get(db, call), do: db |> rows(@here, key(call)) |> List.first()
 
   defp rows(db, where, args) do
-    sql = "SELECT #{Enum.join(@columns, ", ")} FROM host_calls WHERE #{where}"
+    sql = "SELECT #{Enum.join(@columns, ", ")}, #{@waits} FROM host_calls WHERE #{where}"
 
     for values <- Store.query(db, sql, args) do
-      row = Store.row(@columns, values)
+      row = Store.row(@columns ++ [:waits], values)
       outcome = row.outcome && JSON.decode!(row.outcome)
-      %{row | args: JSON.decode!(row.args), outcome: outcome, early: row.early == 1}
+      row = %{row | args: JSON.decode!(row.args), waits: JSON.decode!(row.waits)}
+      %{row | outcome: outcome, early: row.early == 1}
     end
   end
 

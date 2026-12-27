@@ -443,6 +443,14 @@ defmodule CodingAgentFramework.MCP do
   @row ~w(name host owner state restarts port local follow served failed)a
   @str %{type: "string"}
   @fixes ~w(interrupt answer resume end)
+  # The calls that must not act late (F-891): each means what is on as it is made. `unit_git` is one
+  # with `remove_worktree`, and an app says which of its own are.
+  @moment ~w(interrupt answer stop_background resume end release move merge hold_wait service_stop) ++
+            ~w(service_restart service_send service_hand service_wait)
+  # How old such a call may be as it acts, in ms.
+  @moment_ms 60_000
+  # What is known of a call that was made on this host.
+  @here %{key: nil, age: nil, commit: nil}
   @force %{
     type: "boolean",
     description:
@@ -1490,30 +1498,36 @@ defmodule CodingAgentFramework.MCP do
         when written: term,
              client: :waiting | {:gone, :closed | :reset} | {:unknown, term}
   def answer(mcp, agent, tool, args, write, client),
-    do: answer(mcp, agent, tool, args, write, client, nil)
+    do: answer(mcp, agent, tool, args, write, client, @here)
 
   @doc """
   Makes the call `key` of `agent`, an agent on another host, at most once (F-891, `HostCall.tla`, rule
   3). Its row in the call log has the key and is written before the act. A call whose row is there is
   answered from it: with its outcome, or `unknown`, `cut`, when a restart came before the outcome.
 
-  `refusal`, when it is not nil, is the outcome of a call that did not begin yet, and nothing acts.
+  Options: `age:`, a function that answers how many ms ago the agent made the call. It is read just
+  before the act. A call of the moment that is older than 60 s, or whose age is negative, is refused
+  `{:too_old, ms}`. `commit:`, the commit that the caller's branch was at, for a tool that says
+  `commit: true`. `refusal:`, when it is not nil, is the outcome of a call that did not begin yet, and
+  nothing acts.
 
   Answers `{:ok, outcome, early?}`, the outcome as `json/1` says it. `early?` says that the call answered
   at once and that its outcome comes as a message (`MCP.Later`), under `key`. Any other answer says that
   the call log could not be written. Then ask again: no act began.
 
-      MCP.call_once(mcp, "app-fix", id, "message", args)
+      MCP.call_once(mcp, "app-fix", id, "message", args, age: fn -> 40 end)
       #=> {:ok, %{"ok" => %{"queued" => 12}}, false}
   """
-  @spec call_once(GenServer.server(), String.t(), String.t(), String.t(), map, term | nil) ::
+  @spec call_once(GenServer.server(), String.t(), String.t(), String.t(), map, keyword) ::
           {:ok, %{String.t() => term}, boolean} | {:refused, term} | {:unknown, term}
-  def call_once(mcp, agent, key, tool, args, refusal \\ nil) when is_binary(key) do
+  def call_once(mcp, agent, key, tool, args, opts) when is_binary(key) do
+    refusal = opts[:refusal]
+    call = %{key: key, age: Keyword.fetch!(opts, :age), commit: opts[:commit]}
     # A report that `run_delegate` took counts as written: the call log has it.
     write = &{:ok, &1}
     client = refusal && fn -> refusal end
 
-    case answer(mcp, agent, tool, args, write, client, key) do
+    case answer(mcp, agent, tool, args, write, client, call) do
       {:ok, {:not_called, why}} -> why
       {:ok, {:had, "answered", outcome}} -> {:ok, JSON.decode!(outcome), false}
       {:ok, {:had, "later", outcome}} -> {:ok, JSON.decode!(outcome), true}
@@ -1526,7 +1540,7 @@ defmodule CodingAgentFramework.MCP do
   defp said(nil, _how, outcome), do: outcome
   defp said(_key, how, outcome), do: {how, outcome}
 
-  defp answer(mcp, agent, tool, args, write, client, key) do
+  defp answer(mcp, agent, tool, args, write, client, %{key: key} = call) do
     tool = Renamed.tool(tool)
     # The call is open, for a reconnect of `caf` (F-781d), from its row's write until its
     # answer's write has returned, been refused or raised: then it closes, by this ref. The
@@ -1540,7 +1554,7 @@ defmodule CodingAgentFramework.MCP do
           write.(had)
 
         {:ok, id, ctx, agent} ->
-          ctx = Map.put(ctx, :key, key)
+          ctx = Map.merge(ctx, call)
 
           case client && client.() do
             {:refused, _} = refusal ->
@@ -1631,8 +1645,24 @@ defmodule CodingAgentFramework.MCP do
 
   # An argument a rename removed is refused by its name before the tool reads any other.
   defp acted(ctx, agent, id, tool, args) do
-    with :ok <- Renamed.arguments(tool, args), do: act(ctx, agent, id, tool, args)
+    with :ok <- Renamed.arguments(tool, args),
+         :ok <- in_time(ctx, tool, args),
+         do: act(ctx, agent, id, tool, args)
   end
+
+  defp in_time(%{age: nil}, _tool, _args), do: :ok
+
+  defp in_time(ctx, tool, args) do
+    age = ctx.age.()
+
+    if age in 0..@moment_ms or not moment?(ctx, tool, args),
+      do: :ok,
+      else: {:refused, {:too_old, age}}
+  end
+
+  defp moment?(_ctx, "unit_git", args), do: args["op"] == "remove_worktree"
+  defp moment?(%{app: app}, tool, _args) when is_map_key(app, tool), do: app[tool].moment
+  defp moment?(_ctx, tool, _args), do: tool in @moment
 
   # A login's code is a secret for its few minutes: the call log keeps that one was sent.
   defp logged("login_send", %{"text" => _} = args), do: %{args | "text" => "(not kept)"}
@@ -2405,7 +2435,7 @@ defmodule CodingAgentFramework.MCP do
     deadline = t.timeout || ctx.tool_timeout - ctx.margin
 
     with :ok <- Grants.may_call?(ctx.grants, caller, t.scope),
-         :ok <- placed(ctx.key, t) do
+         :ok <- placed(ctx, t) do
       {t, args} = if t.commit, do: about_commit(ctx, t, args), else: {t, args}
 
       # A call the tool's `later` picks answers at once (F-709); not the operator's, which no
@@ -2430,11 +2460,14 @@ defmodule CodingAgentFramework.MCP do
 
   # Whether the instance makes this call of an agent on another host. The commit such a call is about
   # comes with it, and is never read from git here.
-  defp placed(nil, _t), do: :ok
-  defp placed(_key, %{place: nil, name: name}), do: {:refused, {:no_place, name}}
-  defp placed(_key, %{place: :node, name: name}), do: {:refused, {:on_node, name}}
-  defp placed(_key, %{commit: true, name: name}), do: {:refused, {:no_caller_commit, name}}
-  defp placed(_key, _t), do: :ok
+  defp placed(%{key: nil}, _t), do: :ok
+  defp placed(_ctx, %{place: nil, name: name}), do: {:refused, {:no_place, name}}
+  defp placed(_ctx, %{place: :node, name: name}), do: {:refused, {:on_node, name}}
+
+  defp placed(%{commit: nil}, %{commit: true, name: name}),
+    do: {:refused, {:no_caller_commit, name}}
+
+  defp placed(_ctx, _t), do: :ok
 
   # The commit is read in the call's own process, so it is under the call's deadline.
   defp about_commit(ctx, t, args) do
@@ -2448,6 +2481,7 @@ defmodule CodingAgentFramework.MCP do
     {%{t | call: call}, Map.delete(args, "caller_commit")}
   end
 
+  defp commit(%{key: key, commit: commit}, _caller) when key != nil, do: {:ok, commit}
   defp commit(%{unit_git: nil}, _caller), do: {:refused, :no_unit_git}
   defp commit(%{unit_git: {mod, git}}, caller), do: mod.commit(git, caller)
 

@@ -2528,7 +2528,7 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 | `stream:<host>` | `Stream` | `Sessions`, `Delegates`, `Mailbox`, `Mover`, `Usage` (a headless session's windows and limit), `Limits` (a headless agent's limit), a node's `Sessions.Node` (F-891) |
 | `logins:<host>` | `Logins`; for another host, the link's transaction (F-891) | `Prompts` (a `login` prompt opened or closed), `Mailbox` (a mark cleared: rows held at a logged-out screen go in, F-582), a node's `Logins.Facts` (a login that changed is told to the instance, F-891) |
 | `links` | the instance's links to other hosts (`HostLinks`, F-891) | `StuckLinks` (F-925, F-958); an app reads `host_links/1` again |
-| `host_agents:<host>` | the link's transaction, for an agent on another host (F-891) | none yet |
+| `host_agents:<host>` | the link's transaction, for an agent on another host (F-891) | `Mailbox`, `MCP.HostCaller` |
 | `host_calls:<host>` | the link's transaction, when a call of an agent there came or its answer is over (F-891) | `MCP.HostCaller` |
 | `tmux:<host>:<server>` | `TmuxSampler` | `Sessions`, `Recoveries` |
 | `owed:<host>` | `Sessions`, while a row owes an end (F-953) | `Recoveries` |
@@ -6197,6 +6197,13 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   agent as a message under the key `mcp-call:<id>`. So an outcome may be heard twice, and never not at
   all. An outcome too long for the link keeps its `ok`, `refused` or `unknown` and says its size. No node
   sends a call yet.
+- **How old such a call is, and what it waits for.** A node says each fact's age as it sends it, by its own
+  clock, and this host adds the time that the call is here. A call of the moment (`interrupt`, `merge`, an
+  app's tool with `moment: true`) that is older than 60 s is refused `{:too_old, ms}` just before the act. A
+  call names in `after` the earlier ones of its agent that were told `later` and had no outcome at the node.
+  It begins once each has one here (`CallOrder.tla`). One with no row here holds up nothing. A call about the
+  caller's branch brings the branch's commit. It waits up to 60 s for a fetch that brings that commit
+  (`HostSeats.Commits`), and is then refused `{:commit_not_here, commit, why}`.
 - **A person passes over a fact that can't be taken** (F-925, `Link.tla`, rule 11). A stuck link
   holds up its whole host. `refused_fact/2` answers the fact, whole, and why it was refused.
   `pass_fact/4` moves past it, and only a person asks for that. It names the fact by its number and
