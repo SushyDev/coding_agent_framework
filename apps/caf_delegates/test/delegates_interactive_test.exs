@@ -259,7 +259,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, Acts, Delegates, Grants, Holder, Inlet, Intake, Mailbox}
-  alias CodingAgentFramework.{Scheduler, ScreenStandIn}
+  alias CodingAgentFramework.{Scheduler, ScreenStandIn, WaiterStandIn}
   alias CodingAgentFramework.{Registry, Sessions, SessionsSetup, Tmux, Transcripts, Usage}
   alias CodingAgentFramework.Transcripts.Fold
   alias CodingAgentFramework.Delegates.{Table, Turn}
@@ -865,7 +865,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     work(w, %{open: []})
     Agent.update(ctx.clock, &(&1 + 60_000))
     held(ctx, w, ["run run-1"])
-    taken_in(ctx, w, m, [user(m.text), reply("m2", "Green: it landed."), turn_end()])
+    taken_in(ctx, w, m, :idle, [reply("m2", "Green: it landed."), turn_end()])
 
     assert %{taken_by: "turn_end", text: "Green: it landed."} = reported(ctx, w)
     assert idle_notices(ctx) == []
@@ -886,13 +886,13 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {ctx, w} = framework_turn(ctx, %{open: ["run-1"]})
     held(ctx, w, ["run run-1"])
     m = told(ctx, w, "run:run-1:rerun", "caf-run run-1: rerun, rerun j-2")
-    taken_in(ctx, w, m, [user(m.text), reply("m2", "It runs again."), turn_end()])
+    taken_in(ctx, w, m, :idle, [reply("m2", "It runs again."), turn_end()])
     Agent.update(ctx.clock, &(&1 + 60_000))
     held(ctx, w, ["run run-1"])
 
     m = told(ctx, w, "run:run-1:ended", "caf-run run-1: ended, exit 0")
     work(w, %{open: []})
-    taken_in(ctx, w, m, [user(m.text), reply("m3", "Green."), turn_end()])
+    taken_in(ctx, w, m, :idle, [reply("m3", "Green."), turn_end()])
     assert %{text: "Green."} = reported(ctx, w)
   end
 
@@ -902,14 +902,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     held(ctx, w, ["run run-1"])
     m = told(ctx, w, "run:run-1:ended", "caf-run run-1: ended, exit 0")
     work(w, %{open: []})
-    queued = %{"type" => "queued_command", "prompt" => m.text}
-
-    taken_in(ctx, w, m, [
-      user("Is it green?"),
-      %{"type" => "attachment", "attachment" => queued},
-      reply("m2", "Green: it landed."),
-      turn_end()
-    ])
+    lines(w.path, [user("Is it green?")])
+    taken_in(ctx, w, m, :busy, [reply("m2", "Green: it landed."), turn_end()])
 
     assert %{text: text} = reported(ctx, w)
     assert text =~ "It runs; I'll report."
@@ -983,7 +977,11 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     work = start_supervised!({Agent, fn -> Map.merge(%{open: [], ends: []}, work) end}, id: :work)
     runs = fn _name, _ms -> {:ok, %{open: Agent.get(work, & &1.open), ended: nil}} end
     ends = fn _name, _ms -> {:ok, Agent.get(work, & &1.ends)} end
-    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, [runs: runs, run_ends: ends] ++ opts))
+    held = start_supervised!({CodingAgentFramework.DelegatesInteractiveTest.Held, self()})
+    mopts = Keyword.put(ctx.mopts, :intake, held)
+    mailbox = quiet_stream(ctx, fn -> start_supervised!(mailbox_spec(mopts)) end)
+    opts = [runs: runs, run_ends: ends, mailbox: mailbox] ++ opts
+    ctx = %{restart_with(ctx, Keyword.merge(ctx.dopts, opts)) | mailbox: mailbox}
 
     assert {:ok, %{id: id, name: name, brief_uuid: u, session_id: sid}} =
              Delegates.start_delegate(ctx.delegates, "main", "app", "unit/one", "opus", "Go.",
@@ -996,7 +994,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
     lines(path, [user(text), reply("m1", "It runs; I'll report."), turn_end()])
     {:ok, _} = await(fn -> delivered(ctx, u) end)
-    {ctx, %{id: id, name: name, brief: u, path: path, work: work}}
+    {ctx, %{id: id, name: name, sid: sid, brief: u, path: path, work: work}}
   end
 
   defp work(w, work), do: Agent.update(w.work, &Map.merge(&1, work))
@@ -1016,26 +1014,28 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, w.id)
   end
 
-  # The framework's notice, typed into the delegate's screen.
+  # The framework's notice, handed to the delegate's waiter.
   defp told(ctx, w, key, text) do
     {:ok, {:queued, id}} = Mailbox.notify(ctx.mailbox, w.name, text, key: key, kind: :notice)
-    {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.dir, "caf.db"))
-    %{uuid: uuid} = Mailbox.Table.get(mtable, id)
-
-    find = fn -> Enum.find(ScreenStandIn.prompts(ctx.dir), &String.contains?(&1, uuid)) end
-
-    {:ok, text} =
-      await(fn ->
-        cue_read(ctx)
-        if text = find.(), do: {:ok, text}
-      end)
-
-    %{id: id, uuid: uuid, text: text}
+    Mailbox.cue(ctx.mailbox, %{topic: "transcripts:test:work", ids: []})
+    assert_receive {:waiter, handed}, scaled(10_000)
+    %{id: id, text: handed}
   end
 
-  defp taken_in(ctx, w, m, lines) do
-    lines(w.path, lines)
-    {:ok, _} = await(fn -> delivered(ctx, m.uuid) end)
+  # Claude Code takes it in `shape`, in the turn that `rest` goes on with.
+  defp taken_in(ctx, w, m, shape, rest) do
+    WaiterStandIn.take(w.path, w.sid, m.text, shape)
+    lines(w.path, rest)
+
+    {:ok, _} =
+      await(fn ->
+        Mailbox.cue(ctx.mailbox, %{topic: "transcripts:test:work", ids: []})
+
+        case Mailbox.status(ctx.mailbox, m.id) do
+          {:ok, %{status: "delivered"}} = ok -> ok
+          other -> {:not_yet, other}
+        end
+      end)
   end
 
   defp reported(ctx, w) do
@@ -4368,7 +4368,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     Mailbox.cue(w.mailbox, %{topic: "transcripts:test:work", ids: []})
     # The hand-on comes after a pass, which reads in a task (F-289); a loaded host takes seconds.
     assert_receive {:waiter, handed}, scaled(10_000)
-    CodingAgentFramework.WaiterStandIn.take(w.path, w.sid, handed, shape)
+    WaiterStandIn.take(w.path, w.sid, handed, shape)
 
     {:ok, _} =
       await(
