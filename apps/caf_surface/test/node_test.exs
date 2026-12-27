@@ -1013,8 +1013,9 @@ defmodule CodingAgentFramework.NodeTest do
 
   test "a tool call of an agent on a node is made by the instance, and its answer comes back",
        ctx do
-    %{node: node, c: c, parts: parts} = world = linked(ctx)
+    %{node: node, tree: tree, c: c, parts: parts} = world = linked(ctx)
     {path, _session} = ordered(ctx, world)
+    there = CodingAgentFramework.parts(tree)
 
     # Until 7f no agent of a host is in the instance's tree, so that is its answer.
     assert tool_call(path, "agents", %{}) == %{"refused" => ["unknown_agent", "d1"]}
@@ -1027,6 +1028,12 @@ defmodule CodingAgentFramework.NodeTest do
     assert "message" in tools
     assert [_] = MCP.calls(parts.mcp)
     assert CodingAgentFramework.refused_fact(c.instance, "mac") == {:ok, nil}
+
+    # F-988: by the node's own row, its token is refused by name once it is stopped.
+    assert {:ok, _} = Sessions.stop(there.sessions, "d1", press: 60_000)
+    assert %{"refused" => refused} = tool_call(path, "agents", %{})
+    assert %{"reason" => "agent_stopped", "agent" => "d1", "text" => _} = refused
+    assert [_] = MCP.calls(parts.mcp)
   end
 
   # An agent `d1` on the node, that the instance knows with its fence. The instance orders its start. The node
@@ -1082,12 +1089,6 @@ defmodule CodingAgentFramework.NodeTest do
     over = &match?([%{id: ^id, released_at: at}] when is_integer(at), &1)
     assert {:ok, [_only]} = await(leases, over)
     assert CodingAgentFramework.refused_fact(c.instance, "mac") == {:ok, nil}
-
-    # F-988: by the node's own row, its token is refused by name once it is stopped.
-    assert {:ok, _} = Sessions.stop(there.sessions, "d1", press: 60_000)
-    assert %{"refused" => refused} = tool_call(path, "agents", %{})
-    assert %{"reason" => "agent_stopped", "agent" => "d1", "text" => _} = refused
-    assert [_] = MCP.calls(parts.mcp)
   end
 
   # Posts a call as the agent's Claude Code does, by the config that its start was given.
