@@ -634,8 +634,8 @@ defmodule CodingAgentFramework.Config do
     `env`, `user`, `accounts`, `claude`, `ports`, and `commit`; its
     `workstation` is its own host's name. A key that only an instance reads is refused by name.
     Its `tool_hooks` decide its agents' tool calls there, and a call with no word is refused. A
-    command of its `heavy` list is denied (`CodingAgentFramework.NodeRules`), so the hosts its
-    entries name are not checked, and the app may give the instance's own list. Of its `projects` it reads
+    command of its `heavy` list runs on its own host, under a lease of the instance
+    (`CodingAgentFramework.NodeRules`), so the hosts its entries name are not checked, and the app may give the instance's own list. Of its `projects` it reads
     `setup`, `setup_timeout` and `env`, and each must have all three: the commands that run in a new worktree
     there before its first agent. A command sees the project's `env` alone. It must bear being run twice, and
     print no secret, as the end of its output is in the refusal of a start. One out of shape is `{:bad,

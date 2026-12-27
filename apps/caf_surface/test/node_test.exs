@@ -24,7 +24,7 @@ defmodule CodingAgentFramework.NodeTest do
 
   alias CodingAgentFramework.{Accounts, Accounts.Declared, Acts, Accounts.LiveKeys, Prompts}
   alias CodingAgentFramework.{Intake, LoginEvents, Sessions, Store, Stream, Tmux, Transcripts}
-  alias CodingAgentFramework.{MCP, Runs, Watch}
+  alias CodingAgentFramework.{MCP, Runs, Scheduler, Watch}
 
   # The project of `start_order/2`, as a node's config names it.
   @app %{"app" => %{setup: [], setup_timeout: 10_000, env: %{}}}
@@ -881,15 +881,16 @@ defmodule CodingAgentFramework.NodeTest do
 
   # Both homes are here, and only the ssh between them is a stand-in: it runs the real netcat on
   # the socket that the node opened.
-  defp linked(ctx, node \\ nil) do
-    node = node || node_config(ctx.dir, "mac")
+  defp linked(ctx, of_node \\ [], of_instance \\ []) do
+    node = node_config(ctx.dir, "mac", nil, of_node)
     tree = start(node)
     socket = Link.Listener.path(node.home)
     # The command that ssh was given names the same socket.
     line = "case $last in *#{socket}*) exec #{program!(:nc)} -N -U #{socket} ;; esac"
     entry = %{host: ssh(ctx.dir, "mac", line), dir: "/var/lib/caf/fw", pool: true}
     hosts = %{"mac" => Map.put(entry, :node, %{home: node.home})}
-    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), noded(hosts))
+    more = Keyword.merge(noded(hosts), of_instance)
+    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), more)
     parts = CodingAgentFramework.parts(start(c))
     {:ok, %{ref: ref}} = CodingAgentFramework.subscribe(c.instance, ["links", "host_agents"])
     row_when(c, "mac", &up?/1)
@@ -1012,10 +1013,25 @@ defmodule CodingAgentFramework.NodeTest do
 
   test "a tool call of an agent on a node is made by the instance, and its answer comes back",
        ctx do
-    %{node: node, tree: tree, c: c, parts: parts} = linked(ctx)
+    %{node: node, c: c, parts: parts} = world = linked(ctx)
+    {path, _session} = ordered(ctx, world)
 
-    # The instance orders a start, so it knows the agent and its fence. The node refuses that one, since it
-    # has no such project, and the test starts the agent under the order's key itself.
+    # Until 7f no agent of a host is in the instance's tree, so that is its answer.
+    assert tool_call(path, "agents", %{}) == %{"refused" => ["unknown_agent", "d1"]}
+    assert [%{agent: "d1", tool: "agents", state: "answered"}] = MCP.calls(parts.mcp)
+
+    refute_file(node, "mcp/mcp.db")
+
+    # What the node does itself makes no call there.
+    assert %{"ok" => %{"tools" => tools}} = tool_call(path, "reload_tools", %{})
+    assert "message" in tools
+    assert [_] = MCP.calls(parts.mcp)
+    assert CodingAgentFramework.refused_fact(c.instance, "mac") == {:ok, nil}
+  end
+
+  # An agent `d1` on the node, that the instance knows with its fence. The instance orders its start. The node
+  # refuses that one, since it has no such project, and the test starts the agent under the order's key itself.
+  defp ordered(ctx, %{node: node, tree: tree, parts: parts}) do
     {:ok, link} = Link.Hosts.part(parts.links, "mac", :link)
     assert {:ok, [1]} = Link.write(link, &Sessions.Hosts.orders(&1, "mac", [start_order("d1")]))
     assert_receive {:caf_cue, %{topic: "host_agents:mac", ids: ["d1"]}}, scaled(10_000)
@@ -1032,18 +1048,39 @@ defmodule CodingAgentFramework.NodeTest do
     launch = [role: :delegate, parent: "main", project: "app", cwd: own, claude: claude]
     launch = launch ++ [model: "opus", order: key, mcp: path, env: node.env]
     launch = launch ++ [tool_timeout: 3_600_000, first: %{uuid: Stream.uuid(), text: "begin"}]
-    assert {:ok, _} = Sessions.start(there.sessions, "d1", account, launch)
+    assert {:ok, %{session_id: session}} = Sessions.start(there.sessions, "d1", account, launch)
+    {path, session}
+  end
 
-    # Until 7f no agent of a host is in the instance's tree, so that is its answer.
-    assert tool_call(path, "agents", %{}) == %{"refused" => ["unknown_agent", "d1"]}
-    assert [%{agent: "d1", tool: "agents", state: "answered"}] = MCP.calls(parts.mcp)
+  # F-891, unit 10: no half is played. Only the host's beat is the test's, since its ssh reaches the link alone.
+  test "an instance's Scheduler grants a node's run, and its lease goes with the command", ctx do
+    heavy = [heavy: [%{match: "^echo", class: :heavy, pool: true}]]
+    # One beat has to last for the whole test.
+    pool = %{revision: "abc", interval: 600_000, expiry: 1_200_000}
+    world = linked(ctx, heavy, [pool: pool] ++ heavy)
+    %{node: node, c: c, parts: parts} = world
+    {_path, session} = ordered(ctx, world)
 
-    refute_file(node, "mcp/mcp.db")
+    beat = %{os: :linux, cores: 8, memory: 64_000_000_000, load: 0.0, free_cores: 8}
+    calm = %{pressure: %{cpu: 0.0, memory: 0.0}, revision: "abc", free_memory: 64_000_000_000}
+    assert {:ok, %{veto: []}} = Hosts.beat(parts.hosts, "mac", Map.merge(beat, calm))
 
-    # What the node does itself makes no call there.
-    assert %{"ok" => %{"tools" => tools}} = tool_call(path, "reload_tools", %{})
-    assert "message" in tools
-    assert [_] = MCP.calls(parts.mcp)
+    gate = Path.join(ctx.dir, "gate")
+    {_, 0} = System.cmd(program!(:mkfifo), [gate])
+    line = "echo on; read -r word < '#{gate}'; echo $word; exit 3"
+    {"allow", %{"command" => command}} = ask(node, session, line)
+    run = Task.async(fn -> System.cmd(program!(:sh), ["-c", "exec " <> command]) end)
+
+    # The lease is the host's, and is held for as long as the command runs.
+    open = &match?([%{outcome: "granted", released_at: nil}], &1)
+    leases = fn -> Scheduler.leases(parts.scheduler) end
+    {:ok, [%{id: id, module: "d1", class: "heavy", host: "mac"}]} = await(leases, open)
+    # A write to a pipe waits for its reader, so the command runs now.
+    File.write!(gate, "go\n")
+    assert Task.await(run, scaled(20_000)) == {"on\ngo\n", 3}
+
+    over = &match?([%{id: ^id, released_at: at}] when is_integer(at), &1)
+    assert {:ok, [_only]} = await(leases, over)
     assert CodingAgentFramework.refused_fact(c.instance, "mac") == {:ok, nil}
 
     # F-988: by the node's own row, its token is refused by name once it is stopped.
@@ -1338,8 +1375,8 @@ defmodule CodingAgentFramework.NodeTest do
   test "an agent on a node asks a person at the instance, and goes on with the answer", ctx do
     own = Path.join(ctx.dir, "agent")
     on_exit(fn -> HeadlessStandIn.kill_all(own) end)
-    node = node_config(ctx.dir, "mac", nil, claude: HeadlessStandIn.write!(own), projects: @app)
-    %{c: c, parts: parts} = linked(ctx, node)
+    of_node = [claude: HeadlessStandIn.write!(own), projects: @app]
+    %{node: node, c: c, parts: parts} = linked(ctx, of_node)
     made(ctx.dir, node, 7)
     {:ok, link} = Link.Hosts.part(parts.links, "mac", :link)
     order = put_in(start_order("d1").body["first"]["text"], "ask me")

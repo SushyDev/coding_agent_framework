@@ -232,9 +232,15 @@ defmodule CodingAgentFramework.MCP.OnNode do
   defp said(other, _how), do: other
 
   defp not_here(what) do
-    text = "caf can't do `#{what}` for an agent on this host yet. Nothing was done."
+    text =
+      "caf can't do `#{what}` for an agent on this host yet. Nothing was done." <> instead(what)
+
     {:refused, %{reason: :not_on_this_host, what: what, text: text}}
   end
+
+  # A heavy command on a node is a process of the agent's own.
+  defp instead("kill_own by run"), do: " Call `kill_own` with the `pid` of the command instead."
+  defp instead(_what), do: ""
 
   defp not_by_command(tool) do
     text =
