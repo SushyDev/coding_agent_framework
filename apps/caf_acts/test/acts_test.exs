@@ -284,8 +284,9 @@ defmodule CodingAgentFramework.ActsTest do
 
   # F-631 (`StopClaim.tla`'s Over): `over: :unverified` takes over a settled row of the same act
   # whose stop was not confirmed, `over: :settled` any settled row. An open row still refuses
-  # `claimed`, and a row a restart cut still refuses `already_claimed`.
-  test "an end takes a settled claim of its state over, never an open or cut one", ctx do
+  # `claimed`. Both take a row a restart cut (F-952): its act may still run, but an end names one
+  # process, and that process ended twice is ended once. A claim with no `over:` is refused it.
+  test "an end takes a settled or cut claim of its state over, never an open one", ctx do
     acts = ctx.acts
     {:ok, lost} = Acts.claim(acts, "app-main", "app-unit", 1, :end)
 
@@ -308,12 +309,20 @@ defmodule CodingAgentFramework.ActsTest do
       assert {:ok, _} = Acts.claim(acts, "operator", "app-unit", state, :end, over: :settled)
     end
 
-    {:ok, _cut} = Acts.claim(acts, "app-main", "app-unit", 3, :end)
+    {:ok, cut} = Acts.claim(acts, "app-main", "app-unit", 3, :end)
+    {:ok, _cut} = Acts.claim(acts, "app-main", "app-unit", 5, :answer)
     GenServer.stop(acts)
     acts = start!(ctx.opts, "s2")
 
-    assert Acts.claim(acts, "operator", "app-unit", 3, :end, over: :settled) ==
-             {:refused, {:already_claimed, "app-main"}}
+    # Another act's cut row waits for the operator: its act may have run, and may not twice.
+    for {state, opts} <- [{3, []}, {5, []}, {5, [over: :unverified]}] do
+      assert Acts.claim(acts, "app-main", "app-unit", state, :end, opts) ==
+               {:refused, {:already_claimed, "app-main"}}
+    end
+
+    assert {:ok, _} = Acts.claim(acts, "app-main", "app-unit", 3, :end, over: :unverified)
+    assert {:ok, %{status: "interrupted", state: nil}} = Acts.get(acts, cut)
+    assert {:ok, _} = Acts.claim(acts, "operator", "app-unit", 5, :end, over: :settled)
 
     assert Acts.claim(acts, "operator", "app-unit", 4, :end, over: :all) ==
              {:refused, {:bad, :over}}

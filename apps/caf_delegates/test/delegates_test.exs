@@ -373,7 +373,7 @@ defmodule CodingAgentFramework.DelegatesTest.HeldStop do
     {:reply, :ok, %{s | held: nil}}
   end
 
-  def handle_call({{:stop, name, _, _, _, _}, _steps}, from, %{armed: true} = s) do
+  def handle_call({{:stop, name, _, _, _, _, _}, _steps}, from, %{armed: true} = s) do
     send(s.test, {:stop_held, name})
     {:noreply, %{s | held: from, armed: false}}
   end
@@ -384,6 +384,62 @@ defmodule CodingAgentFramework.DelegatesTest.HeldStop do
   def handle_cast(request, s) do
     GenServer.cast(s.sessions, request)
     {:noreply, s}
+  end
+end
+
+defmodule CodingAgentFramework.DelegatesTest.PassedStop do
+  @moduledoc false
+  # Plays `Sessions` for an own end's stop (F-952): the first stop is held and announced to the
+  # test, which passes it on to the real `Sessions` when it says so. The answer is the real one's,
+  # or, when that process dies under the call, what `Sessions.stop/3` answers then. Every other
+  # call goes to the real `Sessions`, which `to/2` replaces after a restart.
+  use GenServer
+
+  def start_link({sessions, test}), do: GenServer.start_link(__MODULE__, {sessions, test})
+
+  def pass(standin), do: GenServer.call(standin, :pass)
+  def to(standin, sessions), do: GenServer.call(standin, {:to, sessions})
+
+  @impl true
+  def init({sessions, test}), do: {:ok, %{sessions: sessions, test: test, held: nil, armed: true}}
+
+  @impl true
+  def handle_call({:to, sessions}, _from, s), do: {:reply, :ok, %{s | sessions: sessions}}
+
+  def handle_call(:pass, _from, %{held: {from, request}, sessions: sessions} = s) do
+    test = s.test
+
+    Task.start(fn ->
+      answer = call(sessions, request)
+      send(test, {:passed, answer})
+      GenServer.reply(from, answer)
+    end)
+
+    {:reply, :ok, %{s | held: nil}}
+  end
+
+  def handle_call({{:stop, name, _, _, _, _, _}, _steps} = request, from, %{armed: true} = s) do
+    send(s.test, {:stop_held, name})
+    {:noreply, %{s | held: {from, request}, armed: false}}
+  end
+
+  # A later stop may wait long on its process, so no call waits behind another here.
+  def handle_call(request, from, %{sessions: sessions} = s) do
+    Task.start(fn -> GenServer.reply(from, call(sessions, request)) end)
+    {:noreply, s}
+  end
+
+  @impl true
+  def handle_cast(request, s) do
+    GenServer.cast(s.sessions, request)
+    {:noreply, s}
+  end
+
+  defp call(sessions, request) do
+    GenServer.call(sessions, request, 120_000)
+  catch
+    :exit, {:noproc, _} -> {:refused, :no_sessions}
+    :exit, {reason, _} -> {:unknown, {:exit, reason}}
   end
 end
 
@@ -552,6 +608,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   # start ends another way (`until_running/3`), so it hides no refused start.
   @started 30_000
   alias CodingAgentFramework.Sessions.Agents
+  alias CodingAgentFramework.Store
   alias CodingAgentFramework.Sessions.Turn, as: SessionsTurn
 
   setup {SessionsSetup, :sessions}
@@ -1908,7 +1965,6 @@ defmodule CodingAgentFramework.DelegatesTest do
     end
 
     test "a lease answer that meets a busy store is served again, and nothing dies", ctx do
-      alias CodingAgentFramework.Store
       ctx = with_seats(ctx, 1)
       hold(ctx)
       {:ok, %{id: one, brief_uuid: u}} = begin(ctx, "unit/one")
@@ -3172,7 +3228,6 @@ defmodule CodingAgentFramework.DelegatesTest do
     # Another connection holds the file's write lock past `Store.busy_bound/0`: a cue's settle is
     # skipped and counted, the part lives on, and the next cue settles the row.
     test "a cue is skipped, a start answers store_busy, and the next cue settles", ctx do
-      alias CodingAgentFramework.Store
       delegates = ctx.delegates
       # Its start's settle and the seat pass the start casts run after init answers. A hold
       # then would count a skip of the start's settle, and the pass, which meets no write,
@@ -3219,7 +3274,6 @@ defmodule CodingAgentFramework.DelegatesTest do
     # rebuild, and the claims of its last life to cut.
     for owed <- [:table, :claim] do
       test "a start that owes its #{owed} to a held store stays up, and does it after", ctx do
-        alias CodingAgentFramework.Store
         %{pid: pid} = acts = acts(ctx)
         assert {:ok, %{id: id}} = start(ctx, "app", "unit/one")
         GenServer.stop(current(ctx))
@@ -3976,6 +4030,8 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   # F-437: an own end's stop that does not answer ok is tried again while the delegate stays
   # quiet; a parent's stop meanwhile answers that the end is under way, and stops nothing twice.
+  # F-952: the next try comes at its retry time. Its own cue brought it at once before, and a
+  # stop that is refused at once was then asked again without end.
   test "an own end whose stop answers unknown is tried again, and a parent's stop waits on it",
        ctx do
     standin = start_supervised!({__MODULE__.HeldStop, {ctx.sessions, self()}})
@@ -3984,21 +4040,25 @@ defmodule CodingAgentFramework.DelegatesTest do
     quiet_seen(ctx, id)
     tick(ctx, 600_000)
     cue(ctx, current(ctx))
-    assert_receive {:stop_held, ^name}, 10_000
+    assert_receive {:stop_held, ^name}, scaled(10_000)
 
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
     assert {:ok, :ending} = Delegates.fix(current(ctx), "main", name, :end, state)
 
-    # The stop answers unknown: the end's task tells it back, and its cue tries the end again.
     :ok = __MODULE__.HeldStop.unknown(standin)
+    retry = noted(ctx, id)
+    tick(ctx, 60_000 - 1)
+    cue(ctx, current(ctx))
+    assert %{tries: 1, retry: ^retry} = retried(ctx, id)
+    tick(ctx, 1)
+    cue(ctx, current(ctx))
     ended(ctx, name)
     assert %{tries: 2} = retried(ctx, id)
   end
 
   # F-569 (`DelegateClaim.tla`'s OneInFlight): the own end claims the state a parent's fix
   # claims (`fix_state/3`'s). While its stop is held, the parent's `end` through `Acts.fix/6`,
-  # as MCP's tool takes it, is refused as claimed and reaches no stop. A stop that answered
-  # unknown keeps the state, as any fix's does.
+  # as MCP's tool takes it, is refused as claimed and reaches no stop.
   test "an own end and a parent's end claim one state: the second is refused while one runs",
        ctx do
     standin = start_supervised!({__MODULE__.HeldStop, {ctx.sessions, self()}})
@@ -4008,7 +4068,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     quiet_seen(ctx, id)
     tick(ctx, 600_000)
     cue(ctx, current(ctx))
-    assert_receive {:stop_held, ^name}, 10_000
+    assert_receive {:stop_held, ^name}, scaled(10_000)
 
     delegates = current(ctx)
     {:ok, state} = Delegates.fix_state(delegates, "main", name)
@@ -4023,9 +4083,227 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert [%{status: "claimed", state: claimed}] = ends(acts)
     assert claimed == CodingAgentFramework.Store.text(state)
 
+    # F-952: the next try comes at its retry time, and its claim takes the first's over.
     :ok = __MODULE__.HeldStop.unknown(standin)
-    {:ok, _} = await(fn -> match?([%{status: "settled"}], ends(acts)) and {:ok, 1} end)
-    assert {:refused, {:already_claimed, _}} = Acts.fix(acts.pid, "main", name, "end", by)
+    noted(ctx, id)
+    tick(ctx, 60_000)
+    cue(ctx, current(ctx))
+    ended(ctx, name)
+    {:ok, _} = await(fn -> settled_ends(acts, 2) end)
+    assert [%{outcome: "unknown", state: nil}, %{outcome: "verified"}] = ends(acts)
+    assert ends_taken(ctx) == 1
+  end
+
+  # F-952: an own end whose stop answered unknown, with `Acts`, for each way it can. A delegate
+  # whose process runs on is ended by a later try, which claims the same state again.
+  describe "an own end whose stop answers unknown, with Acts" do
+    test "is claimed again after Sessions met a busy store", ctx do
+      {standin, acts, name} = own_end_held(ctx)
+      {:ok, held} = await(fn -> Store.hold(Path.join(ctx.dir, "caf.db")) end, scaled(10_000))
+
+      try do
+        :ok = __MODULE__.PassedStop.pass(standin)
+        first_unknown(acts, "store_busy")
+        assert %{status: "running"} = session_row(ctx, name)
+      after
+        Store.let_go(held)
+      end
+
+      ended_again(ctx, acts, name)
+    end
+
+    test "is claimed again after Sessions went before it took the stop", ctx do
+      {standin, acts, name} = own_end_held(ctx)
+      :ok = :sys.suspend(ctx.sessions)
+      :ok = __MODULE__.PassedStop.pass(standin)
+      {:ok, _} = await(fn -> queued(ctx.sessions) end, scaled(10_000))
+      sessions_again(ctx, standin, acts)
+      ended_again(ctx, acts, name)
+    end
+
+    # Each try refused at once would bring the next by its own cue, a row each time.
+    test "is asked once until its retry time while Sessions is down", ctx do
+      acts = acts(ctx)
+      restart(ctx, acts: acts.pid)
+      {id, name} = delivered(ctx)
+      quiet_seen(ctx, id)
+      Process.exit(ctx.sessions, :kill)
+      tick(ctx, 600_000)
+      cue(ctx, current(ctx))
+      retry = noted(ctx, id)
+
+      for _ <- 1..10 do
+        cue(ctx, current(ctx))
+        assert noted(ctx, id) == retry
+      end
+
+      assert [%{outcome: "failed", reason: reason}] = ends(acts)
+      assert reason =~ "no_sessions"
+      tick(ctx, 60_000)
+      cue(ctx, current(ctx))
+      noted(ctx, id)
+      assert [_first, _second] = ends(acts)
+      assert %{status: "running"} = session_row(ctx, name)
+    end
+
+    # The clock stands 1 s short of the retry time once `Delegates` kept it, so its timer has 1 s
+    # to wait. Nothing sends a cue after the answer, but the end's own task.
+    test "is tried again at its retry time by the timer alone", ctx do
+      standin = start_supervised!({__MODULE__.HeldStop, {ctx.sessions, self()}})
+      acts = acts(ctx)
+      jump = start_supervised!(Supervisor.child_spec({Agent, fn -> 0 end}, id: :jump))
+
+      clock = fn ->
+        now = Agent.get(ctx.clock, & &1)
+        ms = Agent.get_and_update(jump, &{&1, 0})
+        if ms > 0, do: tick(ctx, ms)
+        now
+      end
+
+      restart(ctx, sessions: standin, acts: acts.pid, clock: clock)
+      {id, name} = delivered(ctx)
+      quiet_seen(ctx, id)
+      tick(ctx, 600_000)
+      cue(ctx, current(ctx))
+      assert_receive {:stop_held, ^name}, scaled(10_000)
+
+      answered = Agent.get(ctx.clock, & &1)
+      Agent.update(jump, fn _ -> 59_000 end)
+      :ok = __MODULE__.HeldStop.unknown(standin)
+      assert noted(ctx, id) == answered + 60_000
+      assert %{tries: 1} = retried(ctx, id)
+      assert Agent.get(ctx.clock, & &1) == answered + 59_000
+
+      tick(ctx, 1_000)
+      ended(ctx, name)
+      {:ok, _} = await(fn -> settled_ends(acts, 2) end)
+      assert [%{outcome: "unknown"}, %{outcome: "verified"}] = ends(acts)
+    end
+
+    for fix <- [:end, {:end, :force}] do
+      test "does not hold #{inspect(fix)} until its retry time", ctx do
+        standin = start_supervised!({__MODULE__.HeldStop, {ctx.sessions, self()}})
+        restart(ctx, sessions: standin)
+        {id, name} = delivered(ctx)
+        quiet_seen(ctx, id)
+        tick(ctx, 600_000)
+        cue(ctx, current(ctx))
+        assert_receive {:stop_held, ^name}, scaled(10_000)
+        :ok = __MODULE__.HeldStop.unknown(standin)
+        noted(ctx, id)
+
+        {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+
+        assert {:ok, _} =
+                 Delegates.fix(current(ctx), "main", name, unquote(Macro.escape(fix)), state)
+
+        ended(ctx, name)
+        assert %{tries: 1} = retried(ctx, id)
+      end
+    end
+
+    # `end_session` was written, so `Stream` reads the delegate ending: no try is due, and the
+    # process ends once it reads the line.
+    test "ends its delegate though Sessions went after end_session was written", ctx do
+      {standin, acts, name} = own_end_held(ctx)
+      thaw = frozen(ctx, name)
+      :ok = __MODULE__.PassedStop.pass(standin)
+      {:ok, _} = await(fn -> ending(ctx, name) end, scaled(10_000))
+      sessions = sessions_again(ctx, standin, acts)
+      tick(ctx, 60_000)
+
+      # The restarted `Sessions` keeps such a row `stopping`, late at its deadline (F-951).
+      late = fn ->
+        Sessions.cue(sessions, %{topic: "stream:test", ids: []})
+        row = session_row(ctx, name)
+        if row.reason == "no_exit", do: {:ok, row}, else: Map.take(row, [:status, :reason])
+      end
+
+      assert {:ok, %{status: "stopping"}} = await(late, scaled(10_000))
+      cue(ctx, current(ctx))
+      thaw.()
+
+      cued = fn ->
+        cue(ctx, current(ctx))
+        Sessions.cue(sessions, %{topic: "stream:test", ids: []})
+        session_status(ctx, name, "ended")
+      end
+
+      {:ok, _} = await(cued, scaled(20_000))
+      assert [%{outcome: "unknown"}] = ends(acts)
+      assert ends_taken(ctx) == 1
+    end
+
+    # The late stop's row says so itself: `Sessions` names the end it owes (`ends_owed/2`), and
+    # `Delegates` claims none beside it.
+    test "is left to Sessions after its deadline, once end_session was written", ctx do
+      {standin, acts, name} = own_end_held(ctx)
+      frozen(ctx, name)
+      :ok = __MODULE__.PassedStop.pass(standin)
+      {:ok, _} = await(fn -> ending(ctx, name) end, scaled(10_000))
+      tick(ctx, 60_000)
+      send(ctx.sessions, {:check, name})
+      first_unknown(acts, "no_exit")
+
+      tick(ctx, 60_000)
+      cue(ctx, current(ctx))
+      cue(ctx, current(ctx))
+      assert [%{outcome: "unknown"}] = ends(acts)
+      assert {:ok, [%{name: ^name}]} = Sessions.ends_owed(ctx.sessions)
+    end
+
+    # A restart of `Delegates` cuts the claim, and its stop, which `Sessions` may take at any
+    # later time, stays under way beside the next (`StopClaim.tla`'s Cut and OldAct).
+    test "is claimed again after a restart cut it, beside the old stop", ctx do
+      {standin, acts, name} = own_end_held(ctx)
+      restarted(ctx, standin, acts, name)
+      thaw = frozen(ctx, name)
+      tick(ctx, 600_000)
+      cue(ctx, current(ctx))
+      {:ok, _} = await(fn -> session_status(ctx, name, "stopping") end, scaled(10_000))
+      :ok = __MODULE__.PassedStop.pass(standin)
+      assert_receive {:passed, {:refused, {:not_running, "stopping"}}}, scaled(10_000)
+      thaw.()
+      ended(ctx, name)
+      {:ok, _} = await(fn -> settled_ends(acts, 1) end)
+      assert [%{status: "interrupted", state: nil}, %{outcome: "verified"}] = ends(acts)
+      assert ends_taken(ctx) == 1
+    end
+
+    # EndsItsOwn: the cut stop reaches `Sessions` once the agent runs again as a new process.
+    test "cut by a restart, never ends the process its agent was started as since", ctx do
+      {standin, acts, name} = own_end_held(ctx)
+      restarted(ctx, standin, acts, name)
+      %{started_at: old} = session_row(ctx, name)
+      tick(ctx, 600_000)
+      cue(ctx, current(ctx))
+      ended(ctx, name)
+
+      assert {_id, ^name} = delivered(ctx)
+      assert %{status: "running", started_at: new, pid: pid} = session_row(ctx, name)
+      assert new != old
+      :ok = __MODULE__.PassedStop.pass(standin)
+      assert_receive {:passed, {:refused, {:other_run, ^new}}}, scaled(10_000)
+      assert %{status: "running", pid: ^pid} = session_row(ctx, name)
+      assert ends_taken(ctx) == 1
+    end
+
+    # The ways out F-631 gave a person: a parent's end, and the operator's forced one.
+    for {over, fix} <- [unverified: :end, settled: {:end, :force}] do
+      test "cut by a restart, leaves #{inspect(fix)} its way", ctx do
+        {standin, acts, name} = own_end_held(ctx)
+        restarted(ctx, standin, acts, name)
+        {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+
+        assert {:ok, _} =
+                 Acts.claim(acts.pid, "main", name, state, :end, over: unquote(over))
+
+        assert {:ok, _} = Delegates.fix(current(ctx), "main", name, unquote(fix), state)
+        :ok = __MODULE__.PassedStop.pass(standin)
+        assert_receive {:passed, {:refused, {:not_running, _}}}, scaled(10_000)
+        assert ends_taken(ctx) == 1
+      end
+    end
   end
 
   # F-556, `Delegate.tla`'s MessageRefused: once its own end has ended a delegate, a parent's
@@ -4059,7 +4337,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     :ok = __MODULE__.OpenOnce.arm(standin, current(ctx))
     tick(ctx, 600_000)
     cue(ctx, current(ctx))
-    assert_receive {:open_told, ^name}, 10_000
+    assert_receive {:open_told, ^name}, scaled(10_000)
     ended(ctx, name)
 
     # The first try's stop was not made: its claim failed with the row it found open, and the
@@ -4940,6 +5218,104 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   defp ends(acts), do: Enum.filter(own_acts(acts), &(&1.act == "end"))
 
+  # A delegate past its quiet bound, its own end claimed in `Acts` and its stop held (F-952).
+  defp own_end_held(ctx) do
+    standin = start_supervised!({__MODULE__.PassedStop, {ctx.sessions, self()}})
+    acts = acts(ctx)
+    restart(ctx, sessions: standin, acts: acts.pid)
+    {id, name} = delivered(ctx)
+    quiet_seen(ctx, id)
+    tick(ctx, 600_000)
+    cue(ctx, current(ctx))
+    assert_receive {:stop_held, ^name}, scaled(10_000)
+    assert [%{status: "claimed"}] = ends(acts)
+    {standin, acts, name}
+  end
+
+  # `Delegates` starts again under its own end's stop, whose claim it closes as cut.
+  defp restarted(ctx, standin, acts, name) do
+    restart(ctx, sessions: standin, acts: acts.pid)
+    quiet_seen(ctx, Table.latest_of(ctx.dtable, "test", name).id)
+    assert [%{status: "interrupted"}] = ends(acts)
+  end
+
+  # The failed end is told back to `Delegates`, which keeps when it tries again, and its own cue
+  # was served: the settle after it left the entry as it is. Answers that time.
+  defp noted(ctx, id) do
+    {:ok, retry} =
+      await(
+        fn ->
+          case retried(ctx, id) do
+            %{stopped: false, retry: at} when is_integer(at) -> {:ok, at}
+            entry -> {:not_yet, entry}
+          end
+        end,
+        scaled(10_000)
+      )
+
+    # The own cue follows in the same task: `cue/2` waits for the settle that serves both.
+    :sys.get_state(current(ctx))
+    retry
+  end
+
+  # The first end is settled unknown.
+  defp first_unknown(acts, why) do
+    {:ok, _} = await(fn -> settled_ends(acts, 1) end, scaled(30_000))
+    assert [%{outcome: "unknown", reason: reason} | _] = ends(acts)
+    assert reason =~ why
+  end
+
+  defp settled_ends(acts, n) do
+    rows = ends(acts)
+    if Enum.count(rows, &(&1.status == "settled")) >= n, do: {:ok, rows}, else: rows
+  end
+
+  # A later try ends the delegate: no try before it did, and its process took one end.
+  defp ended_again(ctx, acts, name) do
+    noted(ctx, Table.latest_of(ctx.dtable, "test", name).id)
+    tick(ctx, 60_000)
+    cue(ctx, current(ctx))
+    ended(ctx, name)
+    verified = fn -> if match?(%{outcome: "verified"}, List.last(ends(acts))), do: {:ok, 1} end
+    {:ok, _} = await(verified)
+    assert [%{outcome: "unknown", state: nil} | _] = rows = ends(acts)
+    assert Enum.count(rows, &(&1.outcome == "verified")) == 1
+    assert ends_taken(ctx) == 1
+  end
+
+  defp ends_taken(ctx), do: Enum.count(HeadlessStandIn.taken(ctx.dir), &(&1 == "end"))
+
+  # The delegate's process, which this test started, does not run until the function answered
+  # is called or the test ends: it reads no `end_session`, and lives.
+  defp frozen(ctx, name) do
+    %{pid: pid, proc_start: start} = session_row(ctx, name)
+    procs = :sys.get_state(ctx.sessions).procs
+    thaw = fn -> Holder.Process.signal(procs, %{pid: pid, start: start}, "CONT") end
+    on_exit(thaw)
+    {:ok, :sent} = Holder.Process.signal(procs, %{pid: pid, start: start}, "STOP")
+    thaw
+  end
+
+  defp ending(ctx, name) do
+    if match?({:ok, %{ending: true}}, Delegates.fix_state(current(ctx), "main", name)),
+      do: {:ok, 1}
+  end
+
+  # `Sessions` dies under the stop, whose answer is then unknown, and starts again.
+  defp sessions_again(ctx, standin, acts) do
+    Process.exit(ctx.sessions, :kill)
+    first_unknown(acts, "killed")
+    child = Supervisor.child_spec({Sessions, ctx.opts}, id: make_ref(), restart: :temporary)
+    sessions = start_supervised!(child)
+    :ok = __MODULE__.PassedStop.to(standin, sessions)
+    sessions
+  end
+
+  defp session_status(ctx, name, status) do
+    row = session_row(ctx, name)
+    if row.status == status, do: {:ok, row}, else: Map.take(row, [:status, :reason])
+  end
+
   # An `Acts` in this test's directory, given to a Delegates started again with it.
   defp with_acts(ctx) do
     acts = acts(ctx)
@@ -5021,7 +5397,6 @@ defmodule CodingAgentFramework.DelegatesTest do
   # the let-go. So `Sessions` is suspended from before the let-go until `Stream` read the init,
   # and `order` decides whether Delegates' settle reads the agent row still starting.
   defp late_start(ctx, order) do
-    alias CodingAgentFramework.Store
     Process.exit(ctx.sessions, :kill)
     opts = Keyword.put(ctx.opts, :look, 600_000)
     child = Supervisor.child_spec({Sessions, opts}, id: make_ref(), restart: :temporary)
@@ -5286,7 +5661,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     :sys.get_state(delegates)
     :sys.get_state(delegates)
     {:ok, {:queued, mid}} = Mailbox.message(mailbox(ctx), "main", name, "Again.")
-    {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(ctx.dopts[:db]) end, scaled(10_000))
+    {:ok, held} = await(fn -> Store.hold(ctx.dopts[:db]) end, scaled(10_000))
 
     ExUnit.CaptureLog.capture_log(fn ->
       GenServer.cast(delegates, :seats)

@@ -2898,9 +2898,10 @@ defmodule CodingAgentFramework.MCP do
   defp forced_by(_ctx, _caller, _fix), do: :ok
 
   # A forced act says so on its claim, before it acts: `Mailbox` reads it as the evidence that
-  # settles the rows left sending unknown, at its own settle (F-172). An end takes a settled
-  # claim of its state over (F-631, `StopClaim.tla`'s Over): a parent's end, one that acted but
-  # was not confirmed, and the operator's forced end, the last way out, any settled claim.
+  # settles the rows left sending unknown, at its own settle (F-172). An end takes a claim
+  # of its state over (F-631, F-952, `StopClaim.tla`'s Over): a parent's end, an end that acted
+  # but was not confirmed or that a restart cut, and the operator's forced end, the last way out,
+  # any settled or cut claim.
   defp claim_opts({:end, :force}), do: [detail: %{force: true}, over: :settled]
   defp claim_opts(:end), do: [over: :unverified]
   # F-688: the parent's word is kept on its claim, the record that it said no report came.

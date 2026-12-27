@@ -5535,8 +5535,10 @@ and a move may begin from that row in the meantime (F-461's new-3).
   answers it to its sender as not delivered, below) and
   `Sessions.stop/3` only when none is, and its agent row `ended` at the next cue. A stop not
   made, or one that did not answer ok, is tried again while the state lasts (the model takes
-  the end as one step); meanwhile a parent's stop answers `{:ok, :ending}`. The bound is in
-  memory, so a
+  the end as one step). One that was asked is tried again 60 s later, whatever cue comes before,
+  since each try is a row in `Acts` (F-952). One that was not asked, as when a message came to
+  the delegate, is tried at the next settle. A parent's end does not wait for that time;
+  while a stop is under way it answers `{:ok, :ending}`. The bound is in memory, so a
   restart starts it again; any event of the delegate, or a row stored to it, starts it again
   too, so a message sent before the end goes in and its turn runs as before
   (`EndsWithNothingDue`: the stop's own guard, no turn running and no row written in, holds for
@@ -6672,16 +6674,22 @@ framework's tools, which are strict in how they act and narrow in whom they reac
   to a person. Each claim row carries the id of the framework start that wrote it, a value the
   embedding app makes once per start; a row of an earlier start still claimed is one a restart
   cut off. A claim a restart of the framework cut off is closed as interrupted, never
-  retried. A state once claimed stays claimed, whatever the claim's end: a second claim of it
-  is refused (`{:already_claimed, by}`), so a fix acts once per state; a unique index on the
+  retried: its act may have run, or may still run, and would then happen twice. Of the
+  fixes, an end is the one exception, below. A state once claimed stays claimed, whatever the claim's end: a second claim
+  of it is refused (`{:already_claimed, by}`), so a fix acts once per state; a unique index on the
   target's state keeps it so, with no scan. One end frees it (F-231, `Claim.tla`'s Free): a fix
   refused when it acts acted on nothing, so the MCP settles its claim with `free: true` and the
   state takes the next fix. A refusal that waits on a person keeps its state. An end always has
   a way out (F-631, `StopClaim.tla`'s Over and WayOut): a parent's end takes over a settled end
   of its state whose stop was not confirmed (`not_verified` or `unknown`), and the operator's
-  forced end takes over any settled claim of its state (`Acts.claim/6`'s `over:`). The old row
-  stays as a record. An open claim still refuses both `{:claimed, by}`, so two ends never act
-  at once, and a stop of a delegate already stopped acts on nothing. A caller whose
+  forced end takes over any settled claim of its state (`Acts.claim/6`'s `over:`). Both also
+  take over an end a restart cut off (F-952, `StopClaim.tla`'s Cut): one process ended twice is
+  ended once, while a cut end that kept its state would leave an idle delegate with no end. This
+  holds since each end names the process it was claimed for (`Sessions.stop/3`'s `run:`): a cut
+  or late one that comes once the agent runs as a new process is refused `{:other_run,
+  started_at}`. `Delegates`' own end of a quiet delegate claims as a parent's end does. The old
+  row stays as a record. An open claim still refuses all of them `{:claimed, by}`, and a stop of a
+  delegate already stopped acts on nothing. A caller whose
   claim was answered unknown reads the
   act's row before it decides anything (F-75). What a fix's arguments name is checked against
   the state read before the claim, never after it, since a claim refused later keeps its state

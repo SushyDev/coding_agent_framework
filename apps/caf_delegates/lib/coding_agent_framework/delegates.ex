@@ -1152,13 +1152,14 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   # F-437: an own end whose stop was not made, or did not answer ok: while the delegate is still
-  # in the state it was read in, the end is tried again, at once at the next settle and at the
-  # latest at a wake `@end_retry` from now.
-  def handle_cast({:own_end_failed, id, key}, s) do
+  # in the state it was read in, the end is tried again. One whose stop was not asked is tried at
+  # the next settle, and at the latest at a wake `@end_retry` from now. One whose stop was asked
+  # waits for that wake (F-952): each try is a row in `Acts`, and its own cue would bring the next.
+  def handle_cast({:own_end_failed, id, key, asked}, s) do
     case s.quiet[id] do
       %{key: ^key, stopped: true} = entry ->
         retry = retry_at(s, entry)
-        s = put_in(s.quiet[id], %{entry | stopped: false, retry: retry})
+        s = put_in(s.quiet[id], %{entry | stopped: false, retry: retry, waits: asked})
         {:noreply, sooner(%{s | owed: MapSet.put(s.owed, {:row, id})}, retry)}
 
       _ ->
@@ -4981,13 +4982,17 @@ defmodule CodingAgentFramework.Delegates do
         entry =
           case s.quiet[row.id] do
             %{key: ^key} = entry -> entry
-            _ -> %{key: key, since: now, stopped: false, tries: 0, retry: nil}
+            _ -> %{key: key, since: now, stopped: false, tries: 0, retry: nil, waits: false}
           end
 
         left = s.end_bound - (now - entry.since)
 
         cond do
           entry.stopped ->
+            s
+
+          # F-952: `retry` alone is a wake; it holds a try only after a stop that was asked.
+          entry.waits and now < entry.retry ->
             s
 
           # F-927: due by what the settle's rows share, which is older than this step: read again
@@ -4999,7 +5004,15 @@ defmodule CodingAgentFramework.Delegates do
             stopped = end_quiet(s, row, agent, entry, fold)
             # Not handed on (its log moved, or its claim was not taken): a wake to try again.
             retry = if stopped, do: entry.retry, else: retry_at(s, entry)
-            entry = %{entry | stopped: stopped, tries: entry.tries + 1, retry: retry}
+
+            entry = %{
+              entry
+              | stopped: stopped,
+                tries: entry.tries + 1,
+                retry: retry,
+                waits: false
+            }
+
             put_in(s.quiet[row.id], entry)
 
           true ->
@@ -5021,9 +5034,10 @@ defmodule CodingAgentFramework.Delegates do
   # sending (`Sessions.stop/3` refuses only a sending one, and an interactive delegate has no
   # log to read), and `Sessions.stop/3` only when none is; the agent row `ended` at the cue
   # after, as for a stop. True once the stop is handed on. A stop not made, or one that did not
-  # answer ok, is told back (`{:own_end_failed, id, key}`), and the end is tried again while
-  # the state lasts: a stop not asked frees its claim for that try, and one that answered
-  # unknown keeps it, as any fix's does.
+  # answer ok, is told back (`{:own_end_failed, id, key, asked}`), and the end is tried again while
+  # the state lasts: a stop not asked frees its claim for that try, and the claim of one that
+  # answered unknown, or was cut by a restart, is taken over by the next, as a parent's end takes
+  # it (F-952, `StopClaim.tla`'s Over).
   defp end_quiet(s, row, agent, entry, fold) do
     with :ok <- still(s, agent, fold),
          {:ok, act} <- claim_end(s, row, agent) do
@@ -5034,13 +5048,16 @@ defmodule CodingAgentFramework.Delegates do
       Task.start(fn ->
         {answer, asked} =
           case Mailbox.open_to(s.mailbox, row.name, timeout: @step) do
-            {:ok, []} -> {Sessions.stop(s.sessions, row.name, stop_opts(s)), true}
+            {:ok, []} -> {Sessions.stop(s.sessions, row.name, stop_opts(s, agent)), true}
             {:ok, ids} -> {{:refused, {:open, ids}}, false}
             other -> {other, false}
           end
 
         if act, do: settle_end(s.acts, act, answer, asked)
-        unless match?({:ok, _}, answer), do: GenServer.cast(me, {:own_end_failed, row.id, key})
+
+        unless match?({:ok, _}, answer),
+          do: GenServer.cast(me, {:own_end_failed, row.id, key, asked})
+
         GenServer.cast(me, :cue)
       end)
 
@@ -5097,7 +5114,8 @@ defmodule CodingAgentFramework.Delegates do
       :not_made
     else
       bounded(s, :acts_claim, fn ms ->
-        opts = [timeout: ms, caller_deadline: s.clock.() + ms - @claim_slack]
+        deadline = s.clock.() + ms - @claim_slack
+        opts = [timeout: ms, caller_deadline: deadline, over: :unverified]
         Acts.claim(s.acts, actor(s), row.name, state, :end, opts)
       end)
     end
@@ -5731,7 +5749,7 @@ defmodule CodingAgentFramework.Delegates do
       s = if force, do: s, else: put_in(s.parent_ends[row.id], :asked)
 
       Task.start(fn ->
-        reply = Sessions.stop(s.sessions, row.name, [force: force] ++ stop_opts(s))
+        reply = Sessions.stop(s.sessions, row.name, [force: force] ++ stop_opts(s, agent))
         unless match?({:ok, _}, reply), do: GenServer.cast(me, {:parent_end, row.id, reply})
         GenServer.reply(from, stopped(reply, said))
         # The process is gone once Sessions answers: the row is read again for its end.
@@ -5835,15 +5853,17 @@ defmodule CodingAgentFramework.Delegates do
   # held program ends by SIGTERM to its record, through `Sessions.stop/3`, and the start's own
   # answer, or the settle of its agent row, makes the row refused. This process does not wait.
   defp stop_starting(s, row, from) do
-    Task.start(fn ->
-      GenServer.reply(from, Sessions.stop(s.sessions, row.name, stop_opts(s)))
-    end)
+    # A free agent row is an earlier run's: this start's own is not written yet.
+    agent = Agents.get(s.agents, row.name)
+    opts = stop_opts(s, if(not Agents.free?(agent), do: agent))
+    Task.start(fn -> GenServer.reply(from, Sessions.stop(s.sessions, row.name, opts)) end)
 
     {:noreply, s}
   end
 
   # F-828b: a stop's bound is its steps and the exit press's, the tree's `press:`.
-  defp stop_opts(s), do: [timeout: @call, press: s.press]
+  # F-952: it names the process whose state was claimed (`run:`), never the agent alone.
+  defp stop_opts(s, agent), do: [timeout: @call, press: s.press, run: agent && agent.started_at]
 
   defp row_session(s, row), do: agent(s, row).session_id
 
