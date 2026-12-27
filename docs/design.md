@@ -6098,8 +6098,12 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   into `refs/caf/hosts/<host>/<start>/<branch>`. A branch has one holder over all hosts, a row of
   `host_starts` (`HostGit.Starts`). It is released once the start's end was told and the commit it
   named is here. A landing marks its row for the time of the merge, so a cut one is found again.
-  A worktree goes from its host with its branch, by the commit fetched and the start's own mark
+  A worktree goes from its host with its branch, by the commit fetched last and the start's own mark
   there, and never with uncommitted work in it.
+  Something may move the branch after the end was told. Then a person names the commit that is the
+  end, the told one or the fetched one (`HostSeats.Acts.choose/5`). Both get a ref under
+  `refs/caf/kept/<host>/<start>/`, which nothing here removes. A person can also have a host asked
+  again (`ask_again/3`): it is fetched first, so no commit goes unseen.
 
 A part that waits on a reader within a call (a start waiting for its session file) reads it
 again at a fixed interval until the call's deadline. That wait is part of the call's answer and

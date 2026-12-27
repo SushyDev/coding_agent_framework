@@ -1,0 +1,154 @@
+defmodule CodingAgentFramework.HostSeats.Acts do
+  @moduledoc """
+  What a person does about a start on another host that `HostSeats.Symptoms` shows (F-891, unit 7h;
+  `model/tla/HostGit.tla`, rules 6 and 8). No process: each runs in the caller's, on the caller's `db`.
+
+  - `ask_again/3`: the host is asked once more about a `host_work`;
+  - `choose/5`: which commit is the end, where the branch moved after its end was told;
+  - `seen/3`: a `host_tree_gone` was read;
+  - `give_up/4`: `HostSeats.give_up/2` on the host's link.
+
+  The word on a `host_unsure` or `host_no_head` is `HostSeats.word/2`.
+
+  `notify` is a function that takes the cue `host_agents:<host>`, as that of `HostSeats.Moves` does. Its
+  subscriber calls `Moves.look/2`, so the step that is due now begins at once. Without that it begins at the
+  next pass.
+  """
+
+  alias CodingAgentFramework.{HostGit, HostSeats, Link, Store}
+  alias CodingAgentFramework.HostGit.Starts
+
+  @type notify :: (map -> term)
+  @typedoc "The commits that a person was shown, and the one of them that they take."
+  @type choice :: %{told: String.t(), fetched: String.t(), take: String.t()}
+
+  @doc """
+  The host is asked again: its branch is fetched once more, and then the worktree is removed, if the end is
+  here. For a start that is over with an end, and whose `stuck` is `lost`, `moved` or `kept`. Another is refused
+  `:not_stuck`; one with no end needs `HostSeats.word/2`.
+  """
+  @spec ask_again(Store.db(), pos_integer, notify) :: {:ok, HostSeats.row()} | {:refused, term}
+  def ask_again(db, id, notify) do
+    act(db, id, notify, fn row ->
+      if waits?(db, row, ~w(lost moved kept)) do
+        {:ok, _} = Starts.ask_again(db, id)
+        {:ok, asked: HostSeats.asked_again(), stuck: nil, stuck_since: nil}
+      else
+        {:refused, :not_stuck}
+      end
+    end)
+  end
+
+  @doc """
+  A person says which commit is the end of a start whose `stuck` is `moved`: `take` is `told` or `fetched`, by
+  its name. There is no default. Both get a ref here first (`HostGit.keep/3`), so the other one is never lost.
+
+  `at` is the place of the start's project on its host, as `HostGit` takes it, and `opts` are those of
+  `HostGit.fetch/3`: a told commit that is not here yet is brought from the host. The answer has the `end`, the
+  `other` commit, and `without`, how many commits the other one has and the end does not.
+
+  Refused:
+
+    * `{:not_offered, take}`: it is neither of the two;
+    * `:not_stuck`: the start does not wait for a choice;
+    * `:changed`: the start's commits are not those that the person was shown;
+    * `:again`: the start is ordered to go on, so its end is not known;
+    * `{:not_here, told}`: the host has the told commit no more.
+  """
+  @spec choose(Store.db(), HostGit.at(), pos_integer, choice, keyword) ::
+          {:ok, %{end: String.t(), other: String.t(), without: non_neg_integer}}
+          | {:refused, term}
+          | {:unknown, term}
+  def choose(db, at, id, %{told: told, fetched: fetched, take: take}, opts) do
+    {notify, opts} = Keyword.pop!(opts, :notify)
+
+    with {:ok, other} <- other(take, told, fetched),
+         {:ok, start} <- shown(db, id, told, fetched),
+         {:ok, only} <- HostGit.keep(at, start, opts),
+         {:ok, _} <- act(db, id, notify, &chosen(db, &1, told, fetched, take)) do
+      without = if take == told, do: only.fetched, else: only.told
+      {:ok, %{end: take, other: other, without: without}}
+    end
+  end
+
+  defp other(told, told, fetched), do: {:ok, fetched}
+  defp other(fetched, told, fetched), do: {:ok, told}
+  defp other(take, _told, _fetched), do: {:refused, {:not_offered, take}}
+
+  # Before any git, so that a page that is old writes no ref.
+  defp shown(db, id, told, fetched) do
+    row = HostSeats.get(db, id)
+
+    cond do
+      row == nil -> {:refused, {:no_start, id}}
+      not waits?(db, row, ["moved"]) -> {:refused, :not_stuck}
+      true -> with(%{ended: ^told, got: ^fetched} = start <- Starts.get(db, id), do: {:ok, start})
+    end
+    |> case do
+      %{} -> {:refused, :changed}
+      answer -> answer
+    end
+  end
+
+  # The same is asked again here, since the start may have changed while git ran.
+  defp chosen(db, row, told, fetched, take) do
+    if waits?(db, row, ["moved"]) do
+      with {:ok, _} <- Starts.choose(db, row.id, %{told: told, fetched: fetched, take: take}),
+           do: {:ok, stuck: nil, stuck_since: nil}
+    else
+      {:refused, :not_stuck}
+    end
+  end
+
+  @doc "A person read that the worktree of a start was gone. Refused `:not_shown` when that is no symptom."
+  @spec seen(Store.db(), pos_integer, notify) :: {:ok, HostSeats.row()} | {:refused, term}
+  def seen(db, id, notify) do
+    act(db, id, notify, fn _row ->
+      if Enum.any?(HostSeats.trees_gone(db), &(&1.id == id)),
+        do: {:ok, seen: 1},
+        else: {:refused, :not_shown}
+    end)
+  end
+
+  @doc """
+  `HostSeats.give_up/2` on `link`, that of the start's host, and the cue. After `:unknown` the start may be given
+  up, so the cue goes out too, if there is such a start.
+  """
+  @spec give_up(Store.db(), GenServer.server(), pos_integer, notify) ::
+          {:ok, [pos_integer]} | {:refused, term} | {:unknown, term}
+  def give_up(db, link, id, notify) do
+    answer = Link.write(link, &HostSeats.give_up(&1, id))
+    row = if elem(answer, 0) != :refused, do: HostSeats.get(db, id)
+    if row, do: cue(notify, row)
+    answer
+  end
+
+  # `stuck` of a start that is over, and whose end is known.
+  defp waits?(db, row, kinds) do
+    row.state == "over" and row.stuck != nil and hd(JSON.decode!(row.stuck)) in kinds and
+      Starts.get(db, row.id).ended != nil
+  end
+
+  # `fun` answers the columns to set, in the transaction that sets them.
+  defp act(db, id, notify, fun) do
+    answer =
+      Store.transaction(
+        db,
+        fn ->
+          with %{} = row <- HostSeats.get(db, id) || {:refused, {:no_start, id}},
+               {:ok, fields} <- fun.(row) do
+            Store.update(db, "host_seats", id, fields)
+            {:ok, HostSeats.get(db, id)}
+          end
+        end,
+        named_by: fun
+      )
+
+    with {:ok, row} <- answer do
+      cue(notify, row)
+      answer
+    end
+  end
+
+  defp cue(notify, row), do: notify.(%{topic: "host_agents:#{row.host}", ids: [row.agent]})
+end

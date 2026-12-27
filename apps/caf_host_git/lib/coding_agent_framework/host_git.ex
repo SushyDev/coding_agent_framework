@@ -489,8 +489,55 @@ defmodule CodingAgentFramework.HostGit do
   end
 
   @doc """
-  `Remove`: the start's worktree and its branch go from the host, by an order that names the
-  commit fetched here. Refused by its row until its end was told and that commit is here
+  Before a person chooses between the end that was told and the commit that was fetched
+  (`Starts.choose/3`): both get a ref here, `refs/caf/kept/<host>/<start>/told/<commit>` and
+  `…/fetched/<commit>`. Nothing in this library ever removes those. A told commit that is not here
+  is brought by its name, also when no branch of the host has it any more. Answers how many commits
+  each has that the other has not.
+
+  Refused `{:not_here, commit}` when the host has the told commit no more.
+  """
+  @spec keep(at, Starts.row(), keyword) ::
+          {:ok, %{told: non_neg_integer, fetched: non_neg_integer}} | refused | unknown
+  def keep(at, %{ended: told, got: fetched} = row, opts) do
+    clock = clock(opts)
+    kept = "refs/caf/kept/#{row.host}/#{row.id}"
+
+    with :ok <- bring(at, row, told, clock),
+         refs = [told: told, fetched: fetched],
+         lines = for({name, commit} <- refs, do: "update #{kept}/#{name}/#{commit} #{commit}"),
+         :ok <- write(at, lines, clock),
+         {:ok, 0, counts} <-
+           local(at, ["rev-list", "--left-right", "--count", "#{told}...#{fetched}"], clock) do
+      [only_told, only_fetched] = counts |> String.split() |> Enum.map(&String.to_integer/1)
+      {:ok, %{told: only_told, fetched: only_fetched}}
+    else
+      {:ok, status, out} -> {:unknown, {:git, :keep, status, out}}
+      other -> other
+    end
+  end
+
+  defp bring(at, row, commit, clock) do
+    case local(at, ["rev-parse", "-q", "--verify", commit <> "^{commit}"], clock) do
+      {:ok, 0, _} -> :ok
+      {:ok, 1, _} -> bring_from_host(at, row, commit, clock)
+      {:ok, status, out} -> {:unknown, {:git, :keep, status, out}}
+      other -> other
+    end
+  end
+
+  defp bring_from_host(at, row, commit, clock) do
+    case run_host(at, [], @tip, row, commit, clock) do
+      {:ok, "tip", _} -> receive_commit(at, commit, clock)
+      {:ok, _why, _} -> {:refused, {:not_here, commit}}
+      other -> other
+    end
+  end
+
+  @doc """
+  `Remove`: the start's worktree and its branch go from the host, by an order that names the commit
+  fetched here last. A person may have chosen another end (`keep/3`): both are here then. Refused by
+  its row until its end was told and that commit is here
   (`Starts.here/1`). A start that was given up before it was made goes too, and is never made after.
 
   Uncommitted work is never deleted. What a setup that failed left is no work: it goes, if the word of
@@ -513,7 +560,11 @@ defmodule CodingAgentFramework.HostGit do
 
   def remove(at, row, opts) do
     with :ok <- Starts.here(row) do
-      removed(at, row, step(at, @remove, row, row.ended, opts, Integer.to_string(row.use)))
+      removed(
+        at,
+        row,
+        step(at, @remove, row, row.tip || row.ended, opts, Integer.to_string(row.use))
+      )
     end
   end
 

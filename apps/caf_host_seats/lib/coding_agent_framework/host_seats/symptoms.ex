@@ -13,9 +13,10 @@ defmodule CodingAgentFramework.HostSeats.Symptoms do
   - `host_head_held`: the last commit is late. `why` has the processes that hold it, or what the node could not
     read. It comes once they are gone;
   - `host_work`: the start is over, and what it did can't be taken in or cleared away. `why` is the row's `stuck`:
-    `lost`, `moved` or `kept`;
+    `lost`, `moved` or `kept`. `Acts.ask_again/3` asks the host once more, and `Acts.choose/5` takes one of the two
+    commits of a `moved`;
   - `host_tree_gone`: the worktree was gone when the agent was to go on. It was not done, and what it had not
-    committed is lost. It passes once a later start has its name or its branch.
+    committed is lost. It passes once a person read it (`Acts.seen/3`), or a later start has its name or its branch.
 
   A branch that is lost while its agent still runs is no symptom: the agent may have left it for a moment, and
   the fetch after its next turn settles that. A step that failed is none either: it is tried again, and its row says

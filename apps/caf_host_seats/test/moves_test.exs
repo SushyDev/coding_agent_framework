@@ -9,7 +9,7 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
 
   alias CodingAgentFramework.{Host, HostSeats, Link, Programs, Store, Watch}
   alias CodingAgentFramework.HostGit.Starts
-  alias CodingAgentFramework.HostSeats.Moves
+  alias CodingAgentFramework.HostSeats.{Acts, Moves}
 
   @brief "The brief that no log may hold."
 
@@ -537,6 +537,143 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     assert %{ended: ^told, got: ^tip, holds: true, removal: nil} = Starts.get(c.db, id)
     assert stuck(c, id) == ["moved", told, tip]
     assert HostSeats.due(c.db) == []
+  end
+
+  # A run whose branch is not at its end any more, and has no other way to it if `rewrite?`.
+  defp moved(c, rewrite?) do
+    {id, moves} = runs(c)
+    told = commit(c, "two")
+    if rewrite?, do: git(tree(c, "mac", "a"), ["reset", "-q", "--hard", c.base])
+    tip = commit(c, "three")
+    head(c, told)
+    ends(c)
+    pass(moves)
+    assert stuck(c, id) == ["moved", told, tip]
+    {id, moves, told, tip}
+  end
+
+  defp choose(c, id, choice) do
+    at = Agent.get(c.known, & &1["mac"].projects["app"])
+    test = self()
+    opts = [timeout: scaled(20_000), notify: &send(test, {:act, &1})]
+    Acts.choose(c.db, at, id, choice, opts)
+  end
+
+  defp kept(c, id, which, commit) do
+    ref = "refs/caf/kept/mac/#{id}/#{which}/#{commit}"
+    git(c.repo, ["for-each-ref", "--format=%(objectname)", ref]) == commit
+  end
+
+  defp tell(test \\ self()), do: &send(test, {:act, &1})
+
+  test "Choose: the told commit of a rewritten branch is the end, and the fetched one is kept",
+       c do
+    {id, moves, told, tip} = moved(c, true)
+    # No branch of the host has it, and it was not fetched.
+    choice = %{told: told, fetched: tip, take: told}
+    assert choose(c, id, choice) == {:ok, %{end: told, other: tip, without: 1}}
+    assert_received {:act, %{topic: "host_agents:mac", ids: ["a"]}}
+    assert kept(c, id, "told", told)
+    assert kept(c, id, "fetched", tip)
+    assert %{ended: ^told, got: ^told, tip: ^tip} = Starts.get(c.db, id)
+    pass(moves)
+    assert %{holds: false, removal: "gone"} = Starts.get(c.db, id)
+    assert stuck(c, id) == nil
+    refute File.exists?(tree(c, "mac", "a"))
+    assert kept(c, id, "fetched", tip)
+    assert choose(c, id, choice) == {:refused, :not_stuck}
+  end
+
+  test "Choose: the fetched commit is the end, and the told one is kept", c do
+    {id, moves, told, tip} = moved(c, true)
+    choice = %{told: told, fetched: tip, take: tip}
+    assert choose(c, id, choice) == {:ok, %{end: tip, other: told, without: 1}}
+    pass(moves)
+    assert %{ended: ^tip, got: ^tip, removal: "gone"} = Starts.get(c.db, id)
+    assert kept(c, id, "told", told)
+  end
+
+  test "Choose: only what a person was shown is taken, and by its name", c do
+    {id, _moves, told, tip} = moved(c, false)
+    choice = %{told: told, fetched: tip, take: c.base}
+    assert choose(c, id, choice) == {:refused, {:not_offered, c.base}}
+    old = %{told: told, fetched: c.base, take: told}
+    assert choose(c, id, old) == {:refused, :changed}
+    assert choose(c, id + 1, %{choice | take: told}) == {:refused, {:no_start, id + 1}}
+    refute kept(c, id, "told", told)
+    # All that the end has is in the fetched commit too.
+    assert choose(c, id, %{choice | take: tip}) == {:ok, %{end: tip, other: told, without: 0}}
+  end
+
+  test "Choose: a host that does not answer changes nothing, and one without the commit says so",
+       c do
+    {id, _moves, told, tip} = moved(c, true)
+    choice = %{told: told, fetched: tip, take: told}
+    off = Path.join(c.dir, "mac/off")
+    File.write!(off, "")
+    assert {:unknown, _} = choose(c, id, choice)
+    File.rm!(off)
+    host = Path.join(c.dir, "mac/caf/checkouts/app.git")
+    git(host, ["reflog", "expire", "--expire=now", "--all"])
+    git(tree(c, "mac", "a"), ["reflog", "expire", "--expire=now", "--all"])
+    git(tree(c, "mac", "a"), ["update-ref", "-d", "ORIG_HEAD"])
+    git(host, ["prune", "--expire=now"])
+    assert choose(c, id, choice) == {:refused, {:not_here, told}}
+    assert stuck(c, id) == ["moved", told, tip]
+    assert %{ended: ^told, got: ^tip} = Starts.get(c.db, id)
+  end
+
+  test "a choice stays when the host is asked again and has nothing new", c do
+    {id, moves, told, tip} = moved(c, false)
+    work = Path.join(tree(c, "mac", "a"), "work.txt")
+    File.write!(work, "not committed")
+    assert {:ok, _} = choose(c, id, %{told: told, fetched: tip, take: told})
+    pass(moves)
+    assert ["kept", ["dirty", _]] = stuck(c, id)
+    File.rm!(work)
+    assert {:ok, %{stuck: nil}} = Acts.ask_again(c.db, id, tell())
+    assert_received {:act, %{topic: "host_agents:mac", ids: ["a"]}}
+    pass(moves)
+    assert %{ended: ^told, got: ^told, removal: "gone"} = Starts.get(c.db, id)
+    assert Acts.ask_again(c.db, id, tell()) == {:refused, :not_stuck}
+  end
+
+  test "a kept tree whose branch moved is fetched before it is asked for again", c do
+    {id, moves} = runs(c)
+    told = commit(c, "two")
+    head(c, told)
+    work = Path.join(tree(c, "mac", "a"), "work.txt")
+    File.write!(work, "not committed")
+    ends(c)
+    pass(moves)
+    assert ["kept", _] = stuck(c, id)
+    File.rm!(work)
+    tip = commit(c, "three")
+    assert {:ok, _} = Acts.ask_again(c.db, id, tell())
+    pass(moves)
+    # Nothing is removed that a person did not decide on.
+    assert stuck(c, id) == ["moved", told, tip]
+    assert File.exists?(tree(c, "mac", "a"))
+  end
+
+  test "a give-up tells the host's page itself", c do
+    {id, _moves} = runs(c)
+    %{link: link} = Agent.get(c.known, & &1["mac"])
+    assert {:ok, [_ends]} = Acts.give_up(c.db, link, id, tell())
+    assert_received {:act, %{topic: "host_agents:mac", ids: ["a"]}}
+    assert %{state: "given_up"} = HostSeats.get(c.db, id)
+    assert {:refused, {:no_start, _}} = Acts.give_up(c.db, link, id + 1, tell())
+    refute_received {:act, _}
+  end
+
+  test "a give-up with no answer from the link tells the page only of a start that is there", c do
+    {id, _moves} = runs(c)
+    # A link that ends at the call, so nobody knows what it wrote.
+    ends = fn -> spawn(fn -> receive(do: (_ -> :ok)) end) end
+    assert {:unknown, _} = Acts.give_up(c.db, ends.(), id, tell())
+    assert_received {:act, %{topic: "host_agents:mac", ids: ["a"]}}
+    assert {:unknown, _} = Acts.give_up(c.db, ends.(), id + 1, tell())
+    refute_received {:act, _}
   end
 
   test "what waits for a person is in the Watch, and passes once it is settled", c do

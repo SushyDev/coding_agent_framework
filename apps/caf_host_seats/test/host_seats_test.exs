@@ -365,6 +365,19 @@ defmodule CodingAgentFramework.HostSeatsTest do
     {id, start}
   end
 
+  test "a resume that ends where the run before ended is fetched again", %{db: db} do
+    {id, start} = resumed(db)
+    Store.update(db, "host_seats", id, prepared: 1)
+    assert {:fetch, _start, asked} = HostSeats.due(db, id)
+    # Something moved the branch after that end.
+    {:ok, _} = Starts.fetched(db, id, String.duplicate("e", 40))
+    {:ok, _} = HostSeats.fetched(db, id, asked, nil)
+    assert HostSeats.due(db, id) == nil
+    outcome(db, start, "done")
+    {:ok, _} = Store.transaction(db, fn -> Starts.told(db, id, @base) end)
+    assert {:fetch, _start, ^asked} = HostSeats.due(db, id)
+  end
+
   test "OutcomeAwaited: a resume whose outcome was passed over does not wait for it", %{db: db} do
     {id, start} = resumed(db)
     passed(db, %{kind: "done", order: Map.put(start, :n, 3)})
@@ -593,6 +606,16 @@ defmodule CodingAgentFramework.HostSeatsTest do
     assert signs(db) == [{"host_head_held", "a", %{"reason" => "timeout", "since" => 7}}]
     head(db, 1, %{"reason" => "no_branch", "final" => true})
     assert signs(db) == [{"host_no_head", "a", "no_head"}]
+  end
+
+  test "a tree that is gone is a symptom until a person read it", %{db: db} do
+    id = ran(db)
+    none = fn _cue -> :ok end
+    assert HostSeats.Acts.seen(db, id, none) == {:refused, :not_shown}
+    {:ok, _} = HostSeats.tree_gone(db, id)
+    assert {:ok, %{seen: true}} = HostSeats.Acts.seen(db, id, none)
+    assert signs(db) == []
+    assert HostSeats.Acts.seen(db, id, none) == {:refused, :not_shown}
   end
 
   test "a tree that is gone is a symptom until a later start has the name or the branch", %{
