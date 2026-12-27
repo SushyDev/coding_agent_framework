@@ -193,6 +193,81 @@ defmodule CodingAgentFramework.Delegates.Turn do
     end
   end
 
+  @doc """
+  A finished turn's result `r` read on with the ends of its runs, jobs and held waits (F-975,
+  `Delegate.tla`'s RunJoins). `ends` are `Mailbox.notices/4`'s rows of them, oldest first. Answers
+  `{state, untaken}`: `{:finished, result}` with the reply of the last turn that took an end, or
+  `{:open, chain}` when such a turn left a command open; and the rows no ended turn has taken yet.
+
+  All of it is read from the stored fold, so a restart loses no held result. An end that went into
+  a running turn is taken only at that turn's end (StandsAfterTurns). An end that went into the
+  turn of another's message gives that reply as `outside`, beside the last reply to the brief.
+
+      iex> alias CodingAgentFramework.Delegates.Turn
+      iex> done = %{state: :delivered, result: %{text: "Green.", user_message_uuids: ["e1"]}}
+      iex> fold = %{messages: %{"e1" => done, "e2" => %{state: :delivered, result: nil}}}
+      iex> row = %{brief_uuid: "b1", resume_uuid: nil}
+      iex> [one, two] = for u <- ["e1", "e2"], do: %{status: "delivered", marks: [u], later: true}
+      iex> {{:finished, %{text: "Green."}}, []} = Turn.ends(row, fold, %{text: "It runs."}, [one])
+      iex> {{:finished, %{text: "Green."}}, [^two]} =
+      ...>   Turn.ends(row, fold, %{text: "It runs."}, [one, two])
+      iex> :ok
+      :ok
+  """
+  @spec ends(map, map, map, [map]) :: {{:finished, map} | {:open, map}, [map]}
+  def ends(row, fold, r, ends) do
+    ours = [row.brief_uuid, row.resume_uuid | Enum.map(ends, &hd(&1.marks))]
+
+    {state, untaken} =
+      Enum.reduce(ends, {{:finished, r}, []}, fn row, {state, untaken} ->
+        case took(fold, row) do
+          :untaken -> {state, [row | untaken]}
+          :before -> {state, untaken}
+          {uuid, turn} -> {goes_on(state, turn, fold, uuid, ours), untaken}
+        end
+      end)
+
+    {state, Enum.reverse(untaken)}
+  end
+
+  # A row stored before the turn the report is read from is in no turn of its chain.
+  defp took(_fold, %{status: status}) when status != "delivered", do: :untaken
+  defp took(_fold, %{later: false}), do: :before
+
+  defp took(fold, %{marks: marks}) do
+    Enum.find_value(marks, :untaken, fn uuid ->
+      with %{result: %{} = result} = m <- fold.messages[uuid],
+           false <- Fold.limited?(result) or Fold.logged_out(result) != nil do
+        case m[:chain] do
+          nil -> {uuid, {:finished, result}}
+          %{closed: false} = chain -> {uuid, {:open, chain}}
+          chain -> {nil, chained(chain, fold)}
+        end
+      else
+        _none -> nil
+      end
+    end)
+  end
+
+  defp goes_on({:open, _chain} = open, _turn, _fold, _uuid, _ours), do: open
+
+  defp goes_on({:finished, before}, {:open, chain}, _fold, _uuid, _ours),
+    do: {:open, if(chain.reply.text in [nil, ""], do: %{chain | reply: before}, else: chain)}
+
+  defp goes_on({:finished, before}, {:finished, result}, fold, uuid, ours) do
+    cond do
+      result.text in [nil, ""] ->
+        {:finished, before}
+
+      Enum.any?(result[:user_message_uuids] || [], &(&1 not in ours)) ->
+        {:finished, Map.merge(before, %{outside: result.text, turn: nil})}
+
+      true ->
+        # The turn that closed a chain of its own is not looked for: its copy is known by its text.
+        {:finished, Map.put(result, :turn, uuid && Fold.same_turn(fold, uuid))}
+    end
+  end
+
   defp chained(%{closed: closed} = chain, _fold) when closed != false,
     do: {:finished, Map.put(chain.reply, :outside, chain.outside && chain.outside.text)}
 

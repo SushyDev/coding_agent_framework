@@ -21,6 +21,39 @@ defmodule CodingAgentFramework.Delegates.TurnTest do
     assert {:refused, {:bad, :cap}} = Turn.check(projects, "zero", "unit/one")
   end
 
+  # F-975: an end's own turn may leave a command open, brought in as a line or by a hook.
+  test "a turn that took an end and left a command open holds the report" do
+    for hook? <- [false, true] do
+      fold = Enum.reduce(["b1", "p1"], Fold.new(), &Fold.mark(&2, {:message, &1, "hi"}, "", 0))
+      fold = fold |> begun("b1") |> Fold.event(turn_result("It runs.", "r1", ["b1"]))
+      fold = begun(fold, "p1")
+
+      {fold, end_uuid} =
+        if hook?, do: {elem(Fold.hook(fold, ["e1"], 1), 1), "e1"}, else: {fold, "p1"}
+
+      rows = [%{status: "delivered", marks: [end_uuid], later: true}]
+      first = fold.messages["b1"].result
+      assert {{:finished, %{text: "It runs."}}, ^rows} = Turn.ends(@row, fold, first, rows)
+
+      task = %{"type" => "system", "subtype" => "task_started", "task_id" => "t1"}
+      fold = Fold.event(fold, Map.put(task, "description", "the tests"))
+      fold = Fold.event(fold, turn_result("Red; I test.", "r2", ["p1"]))
+      assert {{:open, %{work: %{"t1" => "the tests"}}}, []} = Turn.ends(@row, fold, first, rows)
+
+      done = %{"type" => "system", "subtype" => "task_notification", "task_id" => "t1"}
+      fold = fold |> Fold.event(done) |> Fold.event(turn_result("Green.", "r3", []))
+      assert {{:finished, %{text: "Green."}}, []} = Turn.ends(@row, fold, first, rows)
+    end
+  end
+
+  defp begun(fold, uuid) do
+    line = %{"type" => "user", "isReplay" => true, "uuid" => uuid}
+    Fold.take(fold, JSON.encode!(line) <> "\n")
+  end
+
+  defp turn_result(text, uuid, uuids),
+    do: %{"type" => "result", "result" => text, "uuid" => uuid, "user_message_uuids" => uuids}
+
   test "a brief's turn waits for its result; the brief itself is Mailbox's to write" do
     assert :waiting = Turn.next(@row, fold(%{}))
     assert :waiting = Turn.next(@row, fold(%{"b1" => %{state: :writing}}))

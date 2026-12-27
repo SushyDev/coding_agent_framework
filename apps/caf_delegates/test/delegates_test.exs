@@ -1569,29 +1569,116 @@ defmodule CodingAgentFramework.DelegatesTest do
     await(fn -> if cue(ctx, current(ctx)).open_work[id], do: {:ok, 1} end)
   end
 
-  # F-960, today's code: a run of its is no work of the stream's fold. The report is taken with
-  # the run open, a person's message begins a turn, the run ends there, and that turn's reply
-  # goes to the person alone.
-  test "F-960 today: a run that ends in a person's turn is never told to the parent", ctx do
-    runs = start_supervised!({Agent, fn -> %{open: ["run-1"], ended: nil} end}, id: :f943_runs)
-    ctx = with_operator(ctx, runs: fn _name, _ms -> {:ok, Agent.get(runs, & &1)} end)
+  # F-975, `Delegate.tla`'s ReportArrives: the brief's result is held while a run of its is open,
+  # a person's turn in between is not the report, and the reply to the run's end is.
+  test "a run that ends in a person's turn is told to the parent as the report", ctx do
+    ctx = with_operator(ctx)
+    w = framework_work(ctx, %{open: ["run-1"]})
+    held(ctx, w, ["run run-1"])
+    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "operator", w.name, "And now?")
+    {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+
+    # Its end is stored before its part forgets it.
+    opts = [key: "run:run-1:ended", kind: :notice]
+    {:ok, {:queued, e}} = Mailbox.notify(ctx.mailbox, w.name, "caf-run run-1: ended", opts)
+    work(w, %{open: []})
+    assert {:ok, row} = cue_until(ctx, w.id, &(&1.report == "taken"))
+    %{uuid: eu} = Mailbox.Table.get(ctx.mtable, e)
+    assert %{status: "finished", taken_by: "result", text: text} = row
+    assert text == "done #{eu}"
+
+    for _ <- 1..3, do: cue(ctx, current(ctx))
+    assert [%{reply_to: u, kind: "reply"}] = Enum.filter(rows(ctx), &(&1.to_agent == "main"))
+    assert u == w.brief
+    assert Enum.any?(rows(ctx), &(&1.reply_to == mu and &1.to_agent == "operator"))
+  end
+
+  # The held result is read from `Stream`'s stored fold, so a restart loses nothing of it.
+  test "a held result is the report after a restart, when its run ends with nothing to tell",
+       ctx do
+    w = framework_work(ctx, %{open: ["run-1"]})
+    held(ctx, w, ["run run-1"])
+    tick(ctx, 18_000_000)
+    held(ctx, w, ["run run-1"])
+    restart(ctx, w.opts)
+    held(ctx, w, ["run run-1"])
+    work(w, %{open: []})
+    tick(ctx, 60_000)
+
+    assert {:ok, %{taken_by: "result", text: text}} =
+             cue_until(ctx, w.id, &(&1.report == "taken"))
+
+    assert text == "done #{w.brief}"
+  end
+
+  # `Delegate.tla`'s RunJoins and StandsAfterTurns: a held wait's end goes into a person's running
+  # turn by a hook. It is not taken before that turn ends, and the report holds both replies.
+  test "an end that a hook brings into a person's turn waits for that turn's end", ctx do
+    ctx = with_operator(ctx)
+    w = framework_work(ctx, %{ends: ["wait:7"]})
+    held(ctx, w, ["wait 7"])
+    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "operator", w.name, "ask me first")
+    {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+    stream_row(ctx, w.id, &Map.has_key?(&1.requests, "req-" <> mu))
+
+    opts = [key: "wait:test:7", mode: :now]
+    {:ok, {:queued, e}} = Mailbox.notify(ctx.mailbox, w.name, "Wait 7 on main landed", opts)
+    deadline = System.os_time(:millisecond) + scaled(5_000)
+    sid = session_row(ctx, w.name).session_id
+    assert {:ok, %{ids: [^e]}} = Mailbox.tool_context(ctx.mailbox, w.name, sid, 10_000, deadline)
+    assert {:ok, [^e]} = Mailbox.settle_tool_context(ctx.mailbox, [e], :delivered)
+    work(w, %{ends: []})
+    tick(ctx, 60_000)
+    held(ctx, w, ["wait 7"])
+
+    {:ok, _} = Stream.write(ctx.stream, sid, {:answer, "req-" <> mu, :allow})
+
+    assert {:ok, %{taken_by: "result", text: text}} =
+             cue_until(ctx, w.id, &(&1.report == "taken"))
+
+    assert text =~ "Its last reply to its brief:\n\ndone #{w.brief}"
+    assert text =~ "done #{mu}"
+  end
+
+  test "a held wait holds a headless report to the bound, which names it", ctx do
+    w = framework_work(ctx, %{ends: ["wait:7"]})
+    held(ctx, w, ["wait 7"])
+    tick(ctx, 14_400_000)
+    assert {:ok, row} = cue_until(ctx, w.id, &(&1.report == "taken"))
+    assert %{taken_by: "open_work", text: text} = row
+    assert text =~ "(wait 7)"
+    assert text =~ "done #{w.brief}"
+  end
+
+  # A headless delegate whose brief has its result, with `work` of the framework's.
+  defp framework_work(ctx, work) do
+    work = start_supervised!({Agent, fn -> Map.merge(%{open: [], ends: []}, work) end}, id: :work)
+    runs = fn _name, _ms -> {:ok, %{open: Agent.get(work, & &1.open), ended: nil}} end
+    ends = fn _name, _ms -> {:ok, Agent.get(work, & &1.ends)} end
+    opts = [runs: runs, run_ends: ends]
+    restart(ctx, opts)
 
     assert {:ok, %{id: id, name: name, brief_uuid: u}} =
              Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "go")
 
-    assert {:ok, %{report: "taken"}} = cue_until(ctx, id, &(&1.status == "finished"))
-    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "operator", name, "And now?")
-    {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
-    Agent.update(runs, fn _ -> %{open: [], ended: nil} end)
+    %{id: id, name: name, brief: u, work: work, opts: opts}
+  end
 
+  defp work(w, work), do: Agent.update(w.work, &Map.merge(&1, work))
+
+  # The report waits, and `look` names what for.
+  defp held(ctx, w, names) do
     {:ok, _} =
       await(fn ->
         cue(ctx, current(ctx))
-        if Enum.any?(rows(ctx), &(&1.reply_to == mu)), do: {:ok, :answered}
+
+        case Delegates.open_work(current(ctx), "main", w.name) do
+          {:ok, %{open: ^names}} = ok -> ok
+          other -> {:not_yet, other}
+        end
       end)
 
-    for _ <- 1..3, do: cue(ctx, current(ctx))
-    assert [%{reply_to: ^u, kind: "reply"}] = Enum.filter(rows(ctx), &(&1.to_agent == "main"))
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, w.id)
   end
 
   # The test's `Mailbox` and `Delegates` again, with an operator who may send to any agent.
