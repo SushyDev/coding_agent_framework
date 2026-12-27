@@ -24,7 +24,7 @@ defmodule CodingAgentFramework.NodeTest do
 
   alias CodingAgentFramework.{Accounts, Accounts.Declared, Acts, Accounts.LiveKeys, Prompts}
   alias CodingAgentFramework.{Intake, LoginEvents, Sessions, Store, Stream, Tmux, Transcripts}
-  alias CodingAgentFramework.{MCP, Watch}
+  alias CodingAgentFramework.{MCP, Runs, Watch}
 
   # The app's rules, as a node's config names them. `hold` asks the test, by its registered name.
   defmodule Rules do
@@ -509,16 +509,16 @@ defmodule CodingAgentFramework.NodeTest do
   # What an instance needs beside its hosts, once one of them has a node.
   defp noded(hosts), do: [hosts: hosts, pool: %{revision: "abc"}, commit: "c1"]
 
-  test "an instance that lends a login has four parts more, and is refused a loan of none",
+  test "an instance that lends a login has five parts more, and is refused a loan of none",
        ctx do
     lend = ["work"]
     c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), noded(lending(lend)))
     parts = order(start(c))
     # A node's host is a pool host, which has a beat.
-    more = [:host_caller, :lender, :links, :stuck_links, {:beat, "mac"}]
+    more = [:host_asker, :host_caller, :lender, :links, :stuck_links, {:beat, "mac"}]
     assert Enum.sort(parts -- @before_split) == more
     # Last but for what makes their calls and their detector, so their end restarts no other part.
-    assert Enum.take(parts, -3) == [:links, :host_caller, :stuck_links]
+    assert Enum.take(parts, -4) == [:links, :host_caller, :host_asker, :stuck_links]
 
     fields = Map.from_struct(c)
 
@@ -1126,6 +1126,7 @@ defmodule CodingAgentFramework.NodeTest do
   test "a fact goes to the tables of its kind, and one of no kind is refused", ctx do
     path = Path.join(ctx.dir, "ws.db")
     {:ok, _} = Logins.Table.open(path)
+    {:ok, _} = Runs.HostRuns.open(path)
     {:ok, db} = Sessions.Hosts.open(path)
     fact = &%{kind: &1, n: 1, agent: "d1", fence: 1, body: &2, order: nil}
     tell = &HostLinks.apply_fact(db, "ws", "mac", &1)
@@ -1181,6 +1182,38 @@ defmodule CodingAgentFramework.NodeTest do
     word = %{fact.("refused", %{"reason" => "gone"}) | order: Map.put(answer, :n, 9)}
     assert {:ok, [], ^owed, %{}} = HostLinks.passed(db, "mac", word)
     assert [%{state: "mail"}, %{state: "mail"}] = MCP.HostCalls.due(db, ["mac"])
+  end
+
+  # F-891, unit 10.
+  test "a run of an agent on a host goes to the table of the runs, and a removal ends it", ctx do
+    path = Path.join(ctx.dir, "runs.db")
+    for part <- [Logins.Table, Sessions.Hosts, MCP.HostCalls], do: {:ok, _} = part.open(path)
+    {:ok, db} = Runs.HostRuns.open(path)
+    [_] = Sessions.Hosts.orders(db, "mac", [start_order("d1")])
+
+    body = %{"run" => "toolu_1", "pid" => "42", "start" => "Mon", "class" => "heavy"}
+    body = Map.merge(body, %{"command" => "mix test", "place" => nil, "wait" => 60_000})
+    fact = %{n: 1, agent: "d1", kind: "run", fence: 1, age: 0, body: body, order: nil}
+    tell = &HostLinks.apply_fact(db, "ws", "mac", &1)
+    cues = [%{topic: "host_runs:mac"}]
+
+    assert tell.(%{fact | fence: 2}) == {:refused, {:not_ordered, "d1", 2}}
+    assert tell.(fact) == {:ok, [], cues}
+    [row] = Runs.HostRuns.due(db, ["mac"])
+    [granted] = Runs.HostRuns.answered(db, row, "granted 7")
+    word = %{fact | kind: "refused", body: %{}} |> Map.put(:order, Map.put(granted, :n, 3))
+    assert tell.(word) == {:ok, [], []}
+    assert HostLinks.passed(db, "mac", word) == {:ok, [], [], %{}}
+
+    # A new store has the run's order again, once, though the first one was open.
+    assert {:ok, orders, _} = HostLinks.lost(db, "mac", [Map.put(granted, :n, 3)])
+    assert [^granted] = for(%{kind: "run"} = order <- orders, do: order)
+    assert %{"mac toolu_1" => :live} = Runs.HostRuns.states(db, ["mac toolu_1"])
+
+    assert HostLinks.removed(db, "mac") == [%{topic: "host_calls:mac"} | cues]
+    assert %{"mac toolu_1" => :ended} = Runs.HostRuns.states(db, ["mac toolu_1"])
+    over = %{fact | kind: "run_over", body: %{"run" => "toolu_1"}}
+    assert HostLinks.passed(db, "mac", over) == {:ok, [], cues, %{run: "over"}}
   end
 
   # No cue comes for it: nothing on the node changed when the order arrived.

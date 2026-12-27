@@ -94,10 +94,11 @@ defmodule CodingAgentFramework.HostSeats.RemovalsTest do
   # The symptoms by the start.
   defp signs(c), do: for(s <- Symptoms.read(c.db), do: {s.evidence.start, s.kind, s.evidence.why})
 
-  test "an answer to a tool call that is open is closed too, and the calls end in the same commit",
+  test "an open answer to a call or to a run is closed too, and the calls end in the same commit",
        c do
     answer = %{agent: "a", kind: "answer", fence: 1, body: %{"call" => "c1", "outcome" => %{}}}
-    {:ok, [1]} = Link.write(c.link, fn _ -> [answer] end)
+    run = %{answer | kind: "run", body: %{"run" => "r1", "line" => "granted 7"}}
+    {:ok, [1, 2]} = Link.write(c.link, fn _ -> [answer, run] end)
     {:ok, closes} = Removals.shown(c.db, c.link, "mac")
     test = self()
 
@@ -108,7 +109,10 @@ defmodule CodingAgentFramework.HostSeats.RemovalsTest do
     end
 
     opts = [counts: counts(closes), who: "sam", calls: calls]
-    assert {:ok, %{orders: [%{kind: "answer"}]}} = Removals.remove(c.link, "mac", opts)
+
+    assert {:ok, %{orders: [%{kind: "answer"}, %{kind: "run"}]}} =
+             Removals.remove(c.link, "mac", opts)
+
     assert_received {:calls, "mac", nil}
     assert_receive {:link, {:cue, %{topic: "host_calls:mac"}}}, scaled(5_000)
   end

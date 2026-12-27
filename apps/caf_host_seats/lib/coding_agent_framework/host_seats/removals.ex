@@ -90,8 +90,8 @@ defmodule CodingAgentFramework.HostSeats.Removals do
         row = [host: host, who: who, at: System.os_time(:millisecond), closes: Store.text(closes)]
         # The row of an earlier removal goes. The agents that it noted stay so.
         Store.upsert(db, "host_removals", row)
-        # An answer is a call's, and no seat knows of it.
-        seats = Enum.reject(orders, &(&1.kind == "answer"))
+        # An answer is a call's, a `run` a command's, and no seat knows of them.
+        seats = Enum.reject(orders, &(&1.kind in ["answer", "run"]))
         {:ok, closes, HostSeats.removed(db, host, seats) ++ calls.(db, host)}
       else
         {:refused, {:changed, closes}}

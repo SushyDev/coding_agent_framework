@@ -2565,6 +2565,7 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 | `links` | the instance's links to other hosts (`HostLinks`, F-891) | `StuckLinks` (F-925, F-958); an app reads `host_links/1` again |
 | `host_agents:<host>` | the link's transaction, for an agent on another host (F-891) | `Mailbox`, `MCP.HostCaller` |
 | `host_calls:<host>` | the link's transaction, when a call of an agent there came or its answer is over (F-891) | `MCP.HostCaller` |
+| `host_runs:<host>` | the link's transaction, when a command of an agent there asked for a lease or is over (F-891) | `Runs.HostAsker`, `Scheduler` (a run's work ended) |
 | `tmux:<host>:<server>` | `TmuxSampler` | `Sessions`, `Recoveries` |
 | `owed:<host>` | `Sessions`, while a row owes an end (F-953) | `Recoveries` |
 | `watch` | `Watch` | `Prompts` (a `remedy` prompt opened or closed), the healers (`Recoveries`, `AbsentMains`, `StuckBackgrounds`, `Limits`: an answer is their clear) |
@@ -6215,8 +6216,8 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   and the `Link.Carrier` waits and dials again (`Carrier.tla`), so no restart is spent.
   The text has the part's name and the crash's name (`Hushed.tag/1`), never what the crash held.
 - **Where the links stand in the instance's tree** (F-891, `HostLinks`). `Link.Hosts` is the last
-  part but for `MCP.HostCaller` and `StuckLinks`, there only when a host has a node. The tree is
-  `rest_for_one`, so the end of `Link.Hosts` itself restarts no part but these two, though it uses one
+  part but for `MCP.HostCaller`, `Runs.HostAsker` and `StuckLinks`, there only when a host has a node. The tree is
+  `rest_for_one`, so the end of `Link.Hosts` itself restarts no part but these three, though it uses one
   of the tree's own restarts. When an earlier part
   ends, the links start again and go on from the store. What a node tells is written in the process
   of that host's `Link`, so a slow write holds up one host. That process calls no other part: the
@@ -6250,6 +6251,15 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   all. An outcome too long for the link keeps its `ok`, `refused` or `unknown` and says its size.
   When a person removes the host, its calls are over in that commit: one that had not begun is not made,
   one that began keeps its row in the call log, and nobody is told.
+- **A heavy command that an agent on another host runs there** (F-891, `HostRun.tla`, `Runs.HostRuns`,
+  `Runs.HostAsker`). Its wrapper asks its node, which tells the fact `run`. The instance keeps a row, and
+  `HostAsker` asks the pool for that host alone, under the run's id. The answer goes back as the order
+  `run`. The row outlives a restart of either side, so a run that waits is asked for again. The command is
+  the wrapper's own process, and has no timeout. So its lease ends with the fact `run_over`, or with the
+  removal of the host by a person, and **never `host_lost`**: silence does not say that it ended. The
+  `Scheduler` marks such a lease lost, warns, and `Scheduler.view/2` names the host it waits for. The end of
+  its agent frees nothing by itself: the node says when the process is gone. A node with a new store gets
+  the order of each open run again, with its process. The instance's build comes first, as for any new fact.
 - **The node's half of such a call** (F-891, `HostCall.tla`, `MCP.NodeCalls`, `MCP.NodeCaller`). The call's
   row and its fact are one commit, and a client that is gone before it gets nothing made. The row is
   `later` before the agent hears that the outcome comes as a message: at the client's bound, or once the

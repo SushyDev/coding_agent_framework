@@ -298,6 +298,16 @@
 (* Models CodingAgentFramework.Pool.Turn (the request and the host) and    *)
 (* CodingAgentFramework.Scheduler (the grant that reads it).               *)
 (*                                                                         *)
+(* A host's own run (F-891, the shape "own"). A command that an agent on a *)
+(* pool host runs there itself holds a lease of that host, and it has no   *)
+(* timeout (HostRun.tla). So the promise of the bound above does not hold  *)
+(* for it: the host may be `gone` while the command runs. `ReleaseLost`    *)
+(* leaves such a lease out (`RunningKeepsLease`; Break OwnReleased). Its   *)
+(* end is told by its host, or a person removes the host, and both are     *)
+(* HostRun.tla's. Until then it holds its room there, and it is not asked  *)
+(* again. Here both runs name host a, which alone registers, and run 1 is  *)
+(* its own. Models CodingAgentFramework.Scheduler (`lose`, by the holder). *)
+(*                                                                         *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_Pool_<value>.cfg that TLC must fail.                        *)
 (***************************************************************************)
@@ -318,7 +328,7 @@ CONSTANTS
                \* three runs, one of which may leave the slow host a for the fast b (F-904);
                \* "turn": a whole run on host a beside small runs that never stop asking (F-969);
                \* "turns": the same on two hosts, one of which may be held; "load": two hosts, one
-               \* with load from outside the pool
+               \* with load from outside the pool; "own": run 1 is host a's own, with no timeout
 
 Breaks == {
     "none",
@@ -356,13 +366,14 @@ Breaks == {
     "HeldBackBlocks",   \* a run held back also holds up the runs behind it
     "NoTurn",           \* no host is kept for a whole run past its bound (F-969)
     "TurnOutlives",     \* a host stays kept when the whole run's request is gone
-    "LoadHeld"          \* a host with load from outside the pool stays kept
+    "LoadHeld",         \* a host with load from outside the pool stays kept
+    "OwnReleased"       \* a lost lease of a host's own run is released past the bound (F-891)
 }
 
 ASSUME Break \in Breaks
 ASSUME MaxGrants \in Nat
 ASSUME Shape \in {"whole", "shared", "copy", "mixed", "held", "labels", "ws", "wswhole", "named",
-                  "member", "runs", "faster", "turn", "turns", "load"}
+                  "member", "runs", "faster", "turn", "turns", "load", "own"}
 
 \* The shape "held" (F-465): host a may be held by the operator. The shape "member" (F-635)
 \* asks run 1 alone too, and may hold host a.
@@ -379,6 +390,10 @@ NamedShape == Shape = "named"
 
 \* The shape "runs" (F-820): host a alone registers, and takes one run at a time.
 RunsShape == Shape = "runs"
+
+\* The shape "own" (F-891): run 1 is host a's own.
+OwnShape == Shape = "own"
+Own(r) == OwnShape /\ r = 1
 
 \* The shape "faster" (F-904): run 2 may leave the slow host for the fast one.
 FasterShape == Shape = "faster"
@@ -430,7 +445,7 @@ NeedOs == [r \in Runs |-> IF r = 2 /\ WholeShape THEN "linux" ELSE "any"]
 \* In the shape "faster" run 1 names the fast host, and run 3 the slow one (F-904).
 NeedHost == [r \in Runs |->
     IF FasterShape THEN (CASE r = 1 -> FastHost [] r = 3 -> SlowHost [] OTHER -> "any")
-    ELSE IF r = 2 /\ (WholeShape \/ RunsShape) THEN "a" ELSE "any"]
+    ELSE IF OwnShape \/ (r = 2 /\ (WholeShape \/ RunsShape)) THEN "a" ELSE "any"]
 Whole == [r \in Runs |-> r = 2 /\ (WholeShape \/ TurnShape \/ WsWholeShape)]
 NeedCores == [r \in Runs |-> IF r = 2 /\ TurnShape THEN 2 ELSE 1]
 NeedMemPerCore == [r \in Runs |-> IF r = 1 \/ ~WholeShape THEN 2 ELSE 1]
@@ -640,7 +655,7 @@ Ask(r) ==
 \* (A missing beat keeps a run waiting there, F-635.)
 Register(h) ==
     /\ hs[h] \in {"none", "expired", "gone"}
-    /\ MemberShape \/ RunsShape \/ Shape = "turn" => h = "a"
+    /\ MemberShape \/ RunsShape \/ OwnShape \/ Shape = "turn" => h = "a"
     /\ hs' = [hs EXCEPT ![h] = "live"]
     /\ age' = [age EXCEPT ![h] = 0]
     /\ Measure(h)
@@ -675,10 +690,10 @@ Expire(h) ==
     /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, rq, waits, fence, result, next, age, meas, veto, away, tried>>
 
 \* The expired host passes the bound. Every job sent there has ended on it by then, by its own
-\* timeout, which is the environment's promise the bound rests on.
+\* timeout, which is the environment's promise the bound rests on. The host's own run has none.
 Gone(h) ==
     /\ hs[h] = "expired"
-    /\ \A l \in On(h) : l.st # "running"
+    /\ \A l \in On(h) : l.st # "running" \/ Own(l.r)
     /\ hs' = [hs EXCEPT ![h] = "gone"]
     /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, rq, waits, fence, result, next, leases, age, meas, veto, away, tried>>
 
@@ -687,6 +702,7 @@ ReleaseLost(l) ==
     /\ l \in leases
     /\ l.lost
     /\ hs[l.h] = "gone" \/ Break = "ReleaseEarly"
+    /\ ~Own(l.r) \/ Break = "OwnReleased"
     /\ leases' = leases \ {l}
     /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, rq, waits, fence, result, next, hs, age, meas, veto, away, tried>>
 
@@ -831,6 +847,7 @@ Read(l) ==
 \* granted again. Under RegrantEarly a host only late is taken as lost.
 Requeue(r) ==
     /\ rq[r] = "sent"
+    /\ ~Own(r)
     /\ waits[r]
     /\ \E l \in Current(r) :
         \/ l.lost

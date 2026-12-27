@@ -127,6 +127,7 @@ defmodule CodingAgentFramework.HomeMove.Encoded do
     "host_heads" => [],
     "host_holds" => [],
     "host_logins" => [],
+    "host_runs" => [],
     "host_messages" => [],
     "host_removals" => [],
     "host_seats" => [],

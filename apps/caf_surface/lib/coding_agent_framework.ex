@@ -361,6 +361,7 @@ defmodule CodingAgentFramework do
          # Its tables, before a host's link writes to them.
          {:ok, _} <- Sessions.Hosts.open(db),
          {:ok, _} <- MCP.HostCalls.open(db),
+         {:ok, host_runs} <- Runs.HostRuns.open(db),
          {:ok, allowance} <- Usage.Allowance.open(db),
          {:ok, mains_allowance} <- Usage.Allowance.open(db),
          {:ok, mains_work} <- Mains.Work.open(db, db, c.workstation),
@@ -381,7 +382,7 @@ defmodule CodingAgentFramework do
       w = Map.merge(w, %{work: work, seats: seats, allowance: allowance, test_dbs: test_dbs})
       w = Map.merge(w, %{mains_allowance: mains_allowance, pane_agents: pane_agents})
       w = Map.put(w, :previous, previous(c, secrets, agents))
-      {:ok, Map.merge(w, %{mains_work: mains_work, runs: runs})}
+      {:ok, Map.merge(w, %{mains_work: mains_work, runs: runs, host_runs: host_runs})}
     end
   end
 
@@ -2032,6 +2033,7 @@ defmodule CodingAgentFramework do
       hooks_silent: HooksSilent.reads(),
       stuck_links: StuckLinks.reads(),
       host_caller: MCP.HostCaller.reads(),
+      host_asker: Runs.HostAsker.reads(),
       interventions: Interventions.reads(),
       login_events: LoginEvents.reads(),
       login_facts: Logins.Facts.reads(),
@@ -3651,17 +3653,31 @@ defmodule CodingAgentFramework do
     # No start on a host has a seat here yet, so nothing is fetched of one.
     no_seat = fn _host, _agent, _commit, asked? -> {:waits, :no_start, asked?} end
 
+    write = fn links ->
+      fn host, fun -> HostLinks.ask(links, host, &Link.write(&1, fun)) end
+    end
+
+    # F-891, unit 10: the leases of the commands that agents there run themselves.
+    asker = fn pid ->
+      {
+        Runs.HostAsker,
+        path: w.db,
+        hosts: HostLinks.hosts(c.hosts),
+        scheduler: fn -> pid.(:scheduler) end,
+        entry: &own_entry(c, w, &1),
+        write: write.(pid.(:links))
+      }
+    end
+
     # F-891, unit 8: the calls of agents on those hosts.
     caller = fn pid ->
-      links = pid.(:links)
-
       {
         MCP.HostCaller,
         path: w.db,
         hosts: HostLinks.hosts(c.hosts),
         mcp: pid.(:mcp),
         mailbox: {Mailbox, pid.(:mailbox)},
-        write: fn host, fun -> HostLinks.ask(links, host, &Link.write(&1, fun)) end,
+        write: write.(pid.(:links)),
         fence: &HostLinks.fence/3,
         commit: no_seat
       }
@@ -3669,8 +3685,27 @@ defmodule CodingAgentFramework do
 
     if HostLinks.hosts(c.hosts) == [],
       do: [],
-      else: [{:links, links}, {:host_caller, caller}, {:stuck_links, stuck}]
+      else: [
+        {:links, links},
+        {:host_caller, caller},
+        {:host_asker, asker},
+        {:stuck_links, stuck}
+      ]
   end
+
+  # What a command needs that an agent on another host runs there: the app's list says it, never the
+  # node. Only a heavy one is run there so far.
+  defp own_entry(c, w, %{class: "heavy", command: command}) do
+    with {:ok, %{class: :heavy, needs: needs, key: key}} <- Runs.entry(w.runs, command),
+         {:ok, units} <- pool_units(c, :heavy, nil) do
+      {:ok, %{needs: needs, key: key, units: units}}
+    else
+      {:refused, _} = refused -> refused
+      _ -> {:refused, :not_listed}
+    end
+  end
+
+  defp own_entry(_c, _w, _row), do: {:refused, :not_on_this_host}
 
   defp shown?({_kind, %{remedy: remedy}}), do: remedy == nil
 
@@ -4045,7 +4080,8 @@ defmodule CodingAgentFramework do
       "delegate" => &Delegates.Work.states(w.work, &1),
       "job" => &Jobs.Work.states(w.jobs_work, &1),
       "main" => &Mains.Work.states(w.mains_work, &1),
-      "run" => &Runs.states(w.runs, &1)
+      "run" => &Runs.states(w.runs, &1),
+      "host_run" => &Runs.HostRuns.states(w.host_runs, &1)
     }
   end
 

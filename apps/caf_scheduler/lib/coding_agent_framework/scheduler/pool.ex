@@ -211,7 +211,7 @@ defmodule CodingAgentFramework.Scheduler.Pool do
   What the beats at `now` say of the pool leases, `{lose, clear, release}`: `lose` the unreleased
   ones on an expired host not yet marked lost, `clear` those marked lost whose host has a good
   beat again (F-913), `release` those whose host has been expired for `bound` ms (`host_lost`).
-  A lease on a host with no beat row is in none.
+  A lease on a host with no beat row is in none, and one of a host's own run is never in `release`.
 
       iex> beat = %{host: "a", expires_at: 300}
       iex> l = %{id: 1, host: "a", lost_at: nil}
@@ -224,6 +224,9 @@ defmodule CodingAgentFramework.Scheduler.Pool do
       iex> marked = %{l | lost_at: 200}
       iex> CodingAgentFramework.Scheduler.Pool.lost([beat], [marked], 299, 1_000)
       {[], [marked], []}
+      iex> own = Map.put(l, :holder, {"host_run", "a r1"})
+      iex> CodingAgentFramework.Scheduler.Pool.lost([beat], [own], 1_300, 1_000)
+      {[own], [], []}
   """
   @spec lost([map], [map], integer, pos_integer) :: {[map], [map], [map]}
   def lost(beats, leases, now, bound) do
@@ -233,8 +236,20 @@ defmodule CodingAgentFramework.Scheduler.Pool do
 
     {for({l, _} <- expired, l.lost_at == nil, do: l),
      for({l, _} <- good, l.lost_at != nil, do: l),
-     for({l, at} <- expired, now >= at + bound, do: l)}
+     for({l, at} <- expired, now >= at + bound, not own?(l), do: l)}
   end
+
+  @doc """
+  Whether a lease is of a command that an agent on its host runs itself (F-891). It has no timeout, so
+  the host's silence never says that it ended.
+
+      iex> CodingAgentFramework.Scheduler.Pool.own?(%{holder: {"host_run", "mac toolu_1"}})
+      true
+      iex> CodingAgentFramework.Scheduler.Pool.own?(%{holder: {"job", "r1"}})
+      false
+  """
+  @spec own?(map) :: boolean
+  def own?(lease), do: match?(%{holder: {"host_run", _}}, lease)
 
   # F-820: a lease with no needs (one a slot request named the host by, before the host joined
   # the pool) counts as one run with the default needs, so the count never stops on it.
