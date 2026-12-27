@@ -585,6 +585,8 @@ defmodule CodingAgentFramework.Sessions.Orders do
   def answered({:end, _}, {:refused, {:not_delegate, _} = reason}, _act, _view),
     do: {:refused, reason}
 
+  # The agent runs again since, so the run that the end was for is over.
+  def answered({:end, _}, {:refused, {:other_run, _}}, _act, _view), do: {:done, nil}
   def answered({:end, _}, {:refused, _}, _act, _view), do: :wait
 
   # Why a start was refused. One whose process ran must say so: it may have changed the worktree.

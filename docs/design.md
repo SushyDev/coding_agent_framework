@@ -6074,7 +6074,9 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   is never tried again by that order. The outcome, the facts it makes due and what was told are one
   commit. A message that did not go in is passed over once its outcome is stored
   (`PassedOver.tla`), so a resume goes on without it. If it turns up after all, the node tells the
-  instance with a `late` fact.
+  instance with a `late` fact. A busy store ends the node's look over its agents. The look keeps the
+  acts that it began, and another one is due (`NodeLook.tla`). Every act dies with its node. An end is
+  for the run that its mark names, so a late one never ends the next run.
 - **A project's setup on a node** (F-891, `HostSeat.tla`, rules 10 to 12, `Sessions.Setup`,
   `Sessions.Setups`). A node's config names its `projects`, each with `setup`, `setup_timeout` and
   `env`. The order carries none of them. A start goes in this order: the worktree is found, the
