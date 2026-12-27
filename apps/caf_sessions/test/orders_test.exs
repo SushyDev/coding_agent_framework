@@ -155,6 +155,12 @@ defmodule CodingAgentFramework.Sessions.OrdersTest do
       for {act, view, expected} <- [
             {nil, view(row("stopped"), %{idle() | gone: true}), {:refused, :no_process}},
             {@begun, view(row("stopped"), %{idle() | gone: true}), {:refused, :no_process}},
+            {@begun, view(row("stopped")), {:refused, :no_process}},
+            # F-978: the stored fold can't be read, so it does not say that the message is not in.
+            {nil, view(row("stopped"), nil, %{unreadable: true}), {:refused, :no_process}},
+            {@begun, view(row("stopped"), nil, %{unreadable: true}), {:unknown, :row_unreadable}},
+            {@handed, view(row("running"), nil, %{unreadable: true}),
+             {:unknown, :row_unreadable}},
             {@begun, view(row("stopped"), %{delivered("u1") | gone: true}), {:done, nil}},
             {@handed, view(row("stopped"), fold("u1")), :wait},
             {@handed, view(row("stopped"), lost("u1")), {:unknown, :no_replay}},

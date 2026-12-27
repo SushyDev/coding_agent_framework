@@ -59,7 +59,12 @@ defmodule CodingAgentFramework.Stream do
   """
 
   @doc """
-  Starts a `Stream`. Options: `programs:` (naming sh, rm, mv, cat, tail, mkdir and mkfifo),
+  Starts a `Stream`. A session whose stored row is no fold at all (F-978) is logged here, once, and
+  neither read nor written: where its log was read to, and which messages went in, is not known,
+  and a new fold in its place would send them again. Every call that names it answers
+  `{:unknown, {:row_unreadable, session}}`, and the host's other sessions are followed as before.
+
+  Options: `programs:` (naming sh, rm, mv, cat, tail, mkdir and mkfifo),
   `holder:` (the `Holder` whose sockets hold the delegates), `home:` (the framework home on the
   host), `db:`, and optionally `notify:`, `read_mark:` (`Reader.mark/3`), `interval:` (ms between reads, as `read/2` reads;
   without it, reads happen only on `read/2`, and a `Delegates` given this `Stream` refuses to
@@ -261,7 +266,8 @@ defmodule CodingAgentFramework.Stream do
   @doc """
   Reads each followed delegate's log, claims again what a restart left unclaimed, and sees its
   exit. Answers `{:ok, %{ids: ids, failed: [{session, reason}]}}`; a failed read changes nothing
-  but a running compaction, which it makes unknown (F-884).
+  but a running compaction, which it makes unknown (F-884). A session whose row is unreadable is
+  in `failed` at each read.
   A read that changes no row writes nothing, its time included, except the host's first, which
   records that it was read (F-322).
   """
@@ -328,6 +334,16 @@ defmodule CodingAgentFramework.Stream do
     with :ok <- local(host),
          {:ok, paths} <- Programs.take(programs, [:sh, :rm, :mv, :cat, :tail, :mkdir, :mkfifo]),
          {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)) do
+      {bad, delegates} =
+        Map.split_with(Table.delegates(db, host.name), fn {_, d} -> d == :unreadable end)
+
+      for {session, _} <- bad do
+        Logger.error(
+          "Stream: the stored row of #{session} can't be read; it is left as it is, and nothing " <>
+            "is read from its event log or written to its process"
+        )
+      end
+
       {:ok,
        %{
          host: host,
@@ -337,7 +353,8 @@ defmodule CodingAgentFramework.Stream do
          home: Keyword.fetch!(opts, :home),
          timeout: Keyword.get(opts, :timeout, @timeout),
          wake: Keyword.get(opts, :wake, @wake),
-         delegates: Table.delegates(db, host.name),
+         delegates: delegates,
+         unreadable: bad,
          read?: Table.last_read(db, host.name) != :unread
        }
        |> Map.merge(Reader.loop(opts)), {:continue, :restarted}}
@@ -367,7 +384,12 @@ defmodule CodingAgentFramework.Stream do
      end)}
   end
 
+  # Each request that names a session names it first.
   @impl true
+  def handle_call(request, _from, s)
+      when is_tuple(request) and is_map_key(s.unreadable, elem(request, 1)),
+      do: {:reply, unreadable(elem(request, 1)), s}
+
   def handle_call(request, from, state),
     do: Skip.call(state, fn -> handle_request(request, from, state) end)
 
@@ -539,7 +561,8 @@ defmodule CodingAgentFramework.Stream do
     # Claim again what a restart left marked or spooled, for a live delegate only. Each line's
     # claim is a step (F-469): a busy store stops there and keeps the claims saved before it.
     {_ok_or_busy, s} = Skip.steps(__MODULE__, s, reclaims(s), &reclaim(&2, &1))
-    {{:ok, %{ids: written, failed: Enum.reverse(failed)}}, s}
+    unreadable = for {session, _} <- s.unreadable, do: {session, unreadable(session)}
+    {{:ok, %{ids: written, failed: Enum.reverse(failed, unreadable)}}, s}
   end
 
   # The delegate to write when its compaction ran and was not read, for `why`; else none.
@@ -557,6 +580,7 @@ defmodule CodingAgentFramework.Stream do
   end
 
   defp gone(d), do: {:unknown, {:log_place_gone, d.fold.offset}}
+  defp unreadable(session), do: {:unknown, {:row_unreadable, session}}
 
   # The answer to a caller that asked for this session's read. Its row is written once.
   defp cut(s, session, d) do

@@ -120,7 +120,10 @@ defmodule CodingAgentFramework.Runs.Table do
   @spec spec_text(term) :: String.t()
   def spec_text(spec), do: Base.encode64(:erlang.term_to_binary(spec))
 
-  @doc "A row's `spec`, read; it raises on a text this table did not write."
+  @doc """
+  A row's `spec`, read; it raises on a text this table did not write. Not `:safe`: a later
+  build's option has a name this one may not know, and the raise would end `Runs`.
+  """
   @spec spec(String.t()) :: term
-  def spec(text), do: :erlang.binary_to_term(Base.decode64!(text), [:safe])
+  def spec(text), do: :erlang.binary_to_term(Base.decode64!(text))
 end

@@ -587,6 +587,40 @@ defmodule CodingAgentFramework.MailboxTest do
     assert HeadlessStandIn.taken(ctx.dir) == Enum.map([brief, went, cut], &"message #{&1}")
   end
 
+  # F-978: a fold that can't be read says nothing of the row. Read as a new one it had no trace
+  # of it, and the row was due again, though its line may have gone in.
+  test "a row under way to a session whose fold can't be read stays, and is not sent again",
+       ctx do
+    {sid, brief} = started(ctx, "d1")
+    {_sid, other} = started(ctx, "d2")
+    until_taken(ctx, Enum.map([brief, other], &"message #{&1}"))
+    {:ok, _} = await(fn -> if fold(ctx, sid).idle, do: {:ok, 1} end)
+    GenServer.stop(ctx.mailbox)
+
+    text = %{from: "main", to: "d1", text: "went", uuid: Stream.uuid(), kind: "msg"}
+    a = Table.store(ctx.mtable, text)
+    Table.update(ctx.mtable, a, status: "sending", via: "stream", session_id: sid, at: 0)
+    b = Table.store(ctx.mtable, %{text | text: "behind", uuid: Stream.uuid()})
+    row = Table.get(ctx.mtable, a)
+
+    # The second time `Stream` starts on the row as the first one left it.
+    for unreadable <- [sid, nil], reduce: ctx do
+      ctx ->
+        ctx = SessionsSetup.unreadable(ctx, unreadable)
+        if Process.alive?(mailbox(ctx)), do: GenServer.stop(mailbox(ctx))
+        Process.put(:mailbox, restart(Keyword.put(ctx.mopts, :stream, ctx.stream)))
+
+        # Another delegate's row goes in, so the passes that met this one ran to their end.
+        c = Table.store(ctx.mtable, %{text | to: "d2", uuid: Stream.uuid()})
+        assert {:ok, _} = until(ctx, c, &(&1.status == "delivered"))
+        assert Table.get(ctx.mtable, a) == row
+        assert %{status: "queued"} = Table.get(ctx.mtable, b)
+        ctx
+    end
+
+    refute "message #{row.uuid}" in HeadlessStandIn.taken(ctx.dir)
+  end
+
   # SettleExit: undelivered is final; due again first, under its same uuid, to the resumed
   # process only, before a row stored later; a resumed delegate's word to go on goes first too.
   test "a line its process never read is undelivered, and goes first, same uuid, to the next",

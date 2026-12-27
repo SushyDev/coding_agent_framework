@@ -435,7 +435,8 @@ defmodule CodingAgentFramework.Jobs.Table do
   @doc "A row's `record`, read: `{:ok, term}`, or `:error` for a text this table did not write."
   @spec record(String.t()) :: {:ok, term} | :error
   def record(text) do
-    {:ok, :erlang.binary_to_term(Base.decode64!(text), [:safe])}
+    # Not `:safe`: a later build's record may hold a name this one does not know.
+    {:ok, :erlang.binary_to_term(Base.decode64!(text))}
   rescue
     ArgumentError -> :error
   end

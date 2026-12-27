@@ -46,6 +46,30 @@ defmodule CodingAgentFramework.TestHost do
   def instance_name(label), do: "#{label}-#{System.unique_integer([:positive])}"
 
   @doc """
+  The bytes of `term` as a later build would store it: each atom `atom` in it is a name that no
+  code in this VM has, drawn at random (F-978). Answers the bytes and the name. The name is
+  written into the bytes by hand, since a test that made the atom would make it known.
+
+      iex> {bytes, name} = CodingAgentFramework.TestHost.unseen(%{a: 1, later: 2}, :later)
+      iex> try do
+      ...>   :erlang.binary_to_term(bytes, [:safe])
+      ...> rescue
+      ...>   ArgumentError -> :refused
+      ...> end
+      :refused
+      iex> :erlang.binary_to_term(bytes) == %{:a => 1, String.to_atom(name) => 2}
+      true
+  """
+  @spec unseen(term, atom) :: {binary, String.t()}
+  def unseen(term, atom) do
+    name = "unseen_" <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+    [old, new] = for text <- [Atom.to_string(atom), name], do: <<119, byte_size(text)>> <> text
+    bytes = :erlang.term_to_binary(term)
+    true = :binary.match(bytes, old) != :nomatch
+    {:binary.replace(bytes, old, new, [:global]), name}
+  end
+
+  @doc """
   A `Runs` secret of the calling test's own, drawn at random. A test's node frees its port when
   it goes down, and another test's listener may take it. With one shared secret, that listener
   answers the first test's wrapper; with its own, it answers 401, as no node does (F-592).

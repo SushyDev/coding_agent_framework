@@ -567,7 +567,8 @@ defmodule CodingAgentFramework.Stream.Fold do
   Whether `line` may be marked now, and why not (`Mark`, `EndMarked`). A message needs no end
   marked, the turn ended (`idle`) and every other message delivered: one waiting for its replay
   refuses it as `:message_waiting`, one found undelivered as `{:undelivered, uuid}`, since that
-  one goes again first, under its own uuid. One passed over (`pass_over/2`) refuses nothing. A
+  one goes again first, under its own uuid. One in a state only a later build knows refuses it as
+  `{:message_state, uuid, state}`. One passed over (`pass_over/2`) refuses nothing. A
   uuid already used is refused unless its message was found undelivered. An answer needs its request held. An end needs the turn ended and no
   message under way or found undelivered; behind `Sessions`' check of the report, this is
   defense in depth.
@@ -624,6 +625,8 @@ defmodule CodingAgentFramework.Stream.Fold do
       nil -> :ok
       {_, %{state: :writing}} -> {:refused, :message_waiting}
       {u, %{state: :undelivered}} -> {:refused, {:undelivered, u}}
+      # A later build's state (F-978): no write goes past a message that may still be under way.
+      {u, %{state: state}} -> {:refused, {:message_state, u, state}}
     end
   end
 

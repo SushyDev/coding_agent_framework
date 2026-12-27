@@ -20,6 +20,8 @@ defmodule CodingAgentFramework.MCP.AgentView do
     start said (F-893): each its `kind`, `name` and `reason`.
   - `log_cuts`, when a headless delegate's event log lost its end (F-974): how often (`count`),
     the `offset` it was read to last, and `open` while nothing of it can be read.
+  - `row_unreadable`, true when what the framework stored of a headless delegate can't be read
+    (F-978): nothing it does is read, and nothing is sent to it.
   - `session_name`, the name Claude Code shows for the session (F-427b), when it is not `name`:
     a title, a name Claude Code chose when a live session held the launch's, or a `/rename`.
   - `tool`, the call it runs now, as its name and age (`"Bash 3s"`): whether it is stuck.
@@ -189,7 +191,9 @@ defmodule CodingAgentFramework.MCP.AgentView do
   on, `held_waits=` the count of waits the framework holds for it (F-888), `dialog=` the
   startup dialog's id, `retrying=` its last API request's error,
   `start_errors=` the count of servers and plugins that failed to load, `log_cuts=` how often its
-  event log lost its end, with `open` while it can't be read, `tool=` the call it runs with its age, and `last=` the age of its last act. Lists and paths are in `detail: true`
+  event log lost its end, with `open` while it can't be read, `row_unreadable=true` when what is
+  stored of it can't be read, `tool=` the call it runs with its age, and `last=` the age of its
+  last act. Lists and paths are in `detail: true`
   (F-489). A name, kind, state, parent, project or account longer than 64 characters, a tool
   longer than 40 and a dialog longer than 60 are cut and end in `…`.
 
@@ -222,6 +226,7 @@ defmodule CodingAgentFramework.MCP.AgentView do
       flag("retrying", cut(retry_word(a[:retrying], now), :retrying)),
       flag("start_errors", if(List.wrap(a[:start_errors]) != [], do: length(a.start_errors))),
       flag("log_cuts", log_cuts(a[:log_cuts])),
+      flag("row_unreadable", a[:row_unreadable] || nil),
       # F-690: a move under way, and how many things its drain waits on.
       flag("move", a[:move] && a.move.phase),
       flag("move_waits_on", move_waits(a[:move])),
@@ -298,6 +303,7 @@ defmodule CodingAgentFramework.MCP.AgentView do
         retrying: retrying(a[:retrying], now),
         start_errors: a[:start_errors],
         log_cuts: a[:log_cuts],
+        row_unreadable: a[:row_unreadable] == true,
         session_name: if(a[:session_name] != a[:name], do: a[:session_name]),
         tool: call(a[:tool], now),
         last: ago(a[:last_event_at], now),

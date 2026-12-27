@@ -215,6 +215,14 @@ defmodule CodingAgentFramework.MCP.AgentViewTest do
     assert {:ok, %{agents: [shown]}} = AgentView.detail(%{agents: [without]}, "app-e", @now)
     assert shown.start_errors == errors
 
+    # F-978: its stored row can't be read.
+    bad = agent("app-b", %{row_unreadable: true, last_event_at: nil})
+    assert AgentView.line(bad, @now) =~ ~r/ row_unreadable=true$/
+    refute AgentView.line(%{bad | row_unreadable: false}, @now) =~ "row_unreadable"
+
+    assert {:ok, %{agents: [%{row_unreadable: true}]}} =
+             AgentView.detail(%{agents: [bad]}, "app-b", @now)
+
     # F-974: how often the event log lost its end, and that it can't be read now.
     cuts = %{count: 1, offset: 812, open: true}
     cut = agent("app-c", %{log_cuts: cuts, last_event_at: nil})

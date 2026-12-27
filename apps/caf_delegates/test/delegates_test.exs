@@ -2822,13 +2822,12 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   # F-391 (F-390's new-1): a waiting row whose kept bytes do not read as a request is refused
   # `{:request, :unreadable}` at its repick, with one warning naming its id, not
-  # `{:unknown_project, nil}`. Two such rows: a term that is not a map, and a map whose key is
-  # an atom this build never saw (written by hand, so this test never makes the atom).
+  # `{:unknown_project, nil}`. Two such rows: a term that is not a map, and bytes that are no
+  # term. A request with a key only a later build knows is read without that key (F-978).
   test "a waiting start whose kept request does not read is refused for that", ctx do
-    name = "f391_an_atom_this_vm_never_saw_#{System.unique_integer([:positive])}"
-    unseen = <<131, 116, 1::32, 119, byte_size(name), name::binary, 97, 1>>
-    assert {_, [:unreadable]} = CodingAgentFramework.Store.load(unseen, %{})
-    bad = [:erlang.term_to_binary([:not, :a, :map]), unseen]
+    {later, _name} = unseen(%{project: "app", later: 1}, :later)
+    assert {:ok, %{project: "app", brief: nil}} = Table.request(%{id: 3, start: later})
+    bad = [:erlang.term_to_binary([:not, :a, :map]), "not a term"]
 
     {ids, log} =
       ExUnit.CaptureLog.with_log(fn ->
@@ -4295,6 +4294,77 @@ defmodule CodingAgentFramework.DelegatesTest do
     tick(ctx, 60_000)
     cue(ctx, current(ctx))
     ended(ctx, name)
+  end
+
+  # F-978. Nothing says what it does, so no other fix is judged, and nothing else ends it.
+  test "a delegate whose stream row can't be read is ended by the forced stop alone", ctx do
+    {id, name, pid} = retrying(ctx)
+    ctx = unreadable(ctx, name)
+    unknown = {:unknown, {:row_unreadable, session_row(ctx, name).session_id}}
+    cue(ctx, current(ctx))
+
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+    allow = {:answer, "r1", "allow"}
+
+    for fix <- [:end, {:end, :unreported}, :interrupt, :resume, allow] do
+      assert Delegates.fix_check(fix, state) == unknown
+      assert Delegates.fix(current(ctx), "main", name, fix, state) == unknown
+    end
+
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    assert alive?(pid)
+    assert Delegates.fix_check({:end, :force}, state) == :ok
+
+    assert {:ok, {:stopped, :row_unreadable}} =
+             Delegates.fix(current(ctx), "main", name, {:end, :force}, state)
+
+    refute alive?(pid)
+
+    assert %{status: "finished", report: "unreported", reason: "row_unreadable"} =
+             Table.get(ctx.dtable, id)
+
+    # Asked again, it has nothing left to stop; and the project's cap is one.
+    cue(ctx, current(ctx))
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+    assert Delegates.fix_check(:end, state) == {:ok, :already_stopped}
+    assert {:ok, _} = start(ctx, "app", "unit/two")
+  end
+
+  test "a delegate whose stream row can't be read, its process gone, is settled by that stop",
+       ctx do
+    {id, name, pid} = retrying(ctx)
+    ctx = unreadable(ctx, name)
+    kill(pid)
+
+    {:ok, _} =
+      await(fn ->
+        cue(ctx, current(ctx))
+        # The sampler's, once the held socket went: `Stream` says nothing of this one's end.
+        :ok = Sessions.cue(ctx.sessions, %{topic: "tmux:test:caf", ids: []})
+        if Agents.free?(session_row(ctx, name)), do: {:ok, 1}, else: session_row(ctx, name)
+      end)
+
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+    assert {:unknown, {:row_unreadable, _}} = Delegates.fix_check(:end, state)
+    assert %{status: "running"} = Table.get(ctx.dtable, id)
+
+    assert {:ok, :already_stopped} =
+             Delegates.fix(current(ctx), "main", name, {:end, :force}, state)
+
+    assert %{status: "failed"} = Table.get(ctx.dtable, id)
+  end
+
+  # `name`'s row in `Stream` can't be read from here on, as each part finds it at its start.
+  defp unreadable(ctx, name) do
+    ctx = SessionsSetup.unreadable(ctx, session_row(ctx, name).session_id)
+    :ok = stop_supervised(:mailbox)
+    mopts = Keyword.put(ctx.mopts, :stream, ctx.stream)
+    mailbox = start_supervised!(Supervisor.child_spec({Mailbox, mopts}, id: :mailbox))
+    Process.put(:mailbox, mailbox)
+    ctx = %{ctx | mopts: mopts, mailbox: mailbox}
+    ctx = %{ctx | dopts: Keyword.put(ctx.dopts, :stream, ctx.stream)}
+    restart(ctx)
+    ctx
   end
 
   # F-437, Delegate.tla's Active: the cap counts only the delegates still at work.

@@ -9,7 +9,8 @@ defmodule CodingAgentFramework.HomeMoveTest do
   alias CodingAgentFramework.Store.Places
   alias Exqlite.Sqlite3
 
-  import CodingAgentFramework.TestHost, only: [program!: 1, test_dir: 0, test_timeout: 0, user: 0]
+  import CodingAgentFramework.TestHost,
+    only: [program!: 1, test_dir: 0, test_timeout: 0, unseen: 2, user: 0]
 
   doctest HomeMove
   doctest Files
@@ -417,8 +418,10 @@ defmodule CodingAgentFramework.HomeMoveTest do
     assert HomeMove.written_after_start(c.move) == {:ok, []}
 
     # A list a call cut before its mark wrote: the verify run again writes the list that counts.
-    cut = [{:written_after_start, {:text, Path.join(c.new, "gone.txt"), 1}}]
-    items = Base.encode64(:erlang.term_to_binary(cut))
+    # Its finding has a name this VM never saw, as one of a later build (F-978).
+    gone = Path.join(c.new, "gone.txt")
+    {bytes, name} = unseen([{:written_after_start, {:later, gone, 1}}], :later)
+    items = Base.encode64(bytes)
 
     Journal.record(Journal.path(c.new), %{
       step: "verify",
@@ -426,7 +429,10 @@ defmodule CodingAgentFramework.HomeMoveTest do
       items: items
     })
 
-    assert HomeMove.written_after_start(c.move) == {:ok, cut}
+    assert {:ok, [{:written_after_start, {kind, ^gone, 1}}]} =
+             HomeMove.written_after_start(c.move)
+
+    assert Atom.to_string(kind) == name
 
     later = Path.join(c.new, "projects/repo/agent.txt")
     File.write!(later, "cd #{c.w1}\n")

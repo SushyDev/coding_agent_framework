@@ -127,6 +127,28 @@ defmodule CodingAgentFramework.StreamTableTest do
     assert later.start_errors == [%{kind: "mcp", name: "tools", reason: "failed"}]
   end
 
+  # F-978: a row of a later build keeps its offset and messages here, whatever it names anew.
+  test "a fold with names this VM never saw keeps its offset, messages and requests", ctx do
+    {bytes, name} = TestHost.unseen(Map.put(ctx.fold, :later, %{later: 1}), :later)
+    rewrite(ctx.db, bytes)
+    assert %{offset: 42, load_problems: [{:unknown_fields, [field]}]} = row(ctx.db)
+    assert Atom.to_string(field) == name
+    assert writers_fold(ctx.db) == ctx.fold
+
+    fold = ctx.fold
+    {bytes, name} = TestHost.unseen(put_in(fold.messages["u1"].state, :later), :later)
+    rewrite(ctx.db, bytes)
+    assert %{offset: 42, load_problems: []} = row(ctx.db)
+    fold = %{writers_fold(ctx.db) | ending: false}
+    state = fold.messages["u1"].state
+    assert Atom.to_string(state) == name
+
+    refused = {:refused, {:message_state, "u1", state}}
+    assert Fold.check(fold, {:message, "u2", "hi"}) == refused
+    assert Fold.check(fold, {:end_session, "e1"}) == refused
+    assert Fold.check(fold, {:message, "u1", "hi"}) == {:refused, :duplicate_uuid}
+  end
+
   # F-974: gone back to, a release from before the field must still know every name in the row.
   test "a fold is stored with its cuts only once a place in the log was lost", ctx do
     stored = fn ->
@@ -206,19 +228,21 @@ defmodule CodingAgentFramework.StreamTableTest do
              row(db)
   end
 
-  test "bytes that are not a term load as a new fold, with a problem", %{db: db} do
-    rewrite(db, "not a term")
+  # F-978: it was read as a new fold, offset 0 and no messages.
+  test "bytes that are no term, or no map, are an unreadable row, never a new fold", %{db: db} do
+    %{id: id, unreadable: false} = row(db)
 
-    assert %{offset: 0, messages: messages, load_problems: [:unreadable]} = row(db)
-    assert messages == %{}
-    assert writers_fold(db) == Fold.new()
-  end
-
-  test "a term that is not a map loads as a new fold, with a problem", %{db: db} do
-    rewrite(db, :erlang.term_to_binary([1, 2]))
-
-    assert %{offset: 0, load_problems: [:not_a_map]} = row(db)
-    assert writers_fold(db) == Fold.new()
+    for {bytes, problem} <- [
+          {"not a term", :unreadable},
+          {:erlang.term_to_binary([1, 2]), :not_a_map}
+        ] do
+      rewrite(db, bytes)
+      assert Table.rows(db, @host) == {:ok, %{read_at: 1_000, rows: [], unreadable: ["s1"]}}
+      assert Table.delegates(db, @host) == %{"s1" => :unreadable}
+      assert %{unreadable: true, load_problems: [^problem]} = Table.get(db, @host, "s1")
+      # What the `Tracker`'s source reads.
+      assert [%{session: "s1", unreadable: true}] = Table.rows_by_id(db, @host, [id])
+    end
   end
 
   test "rows_by_id answers the same problems as rows", %{db: db, fold: fold} do

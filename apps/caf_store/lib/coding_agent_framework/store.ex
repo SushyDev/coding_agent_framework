@@ -972,8 +972,11 @@ defmodule CodingAgentFramework.Store do
   @doc """
   Loads a map stored as a term by this build or another, total: a field this build added takes
   its value in `fresh`, and a field it does not know is dropped and named. Bytes that are not a
-  map, or that `:safe` refuses (an atom this build never saw), load as `fresh`. Answers the map
-  and its problems, `[]` when none.
+  map load as `fresh`. Answers the map and its problems, `[]` when none.
+
+  The bytes are read without `:safe`, which would refuse a whole row for one name that only a
+  later build has (F-978). So give it only bytes that the framework itself stored: the names in
+  them are the few that its builds use.
 
       iex> bytes = :erlang.term_to_binary(%{a: 1, old: 2})
       iex> CodingAgentFramework.Store.load(bytes, %{a: 0, b: 0})
@@ -981,7 +984,7 @@ defmodule CodingAgentFramework.Store do
   """
   @spec load(term, map) :: {map, list}
   def load(bytes, fresh) when is_binary(bytes) do
-    case :erlang.binary_to_term(bytes, [:safe]) do
+    case :erlang.binary_to_term(bytes) do
       %{} = stored ->
         unknown = Map.keys(stored) -- Map.keys(fresh)
         problems = if unknown == [], do: [], else: [{:unknown_fields, Enum.sort(unknown)}]

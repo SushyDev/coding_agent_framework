@@ -74,6 +74,12 @@ defmodule CodingAgentFramework.Tracker.TreeTest do
     assert [_, %{state: "gone", log_cuts: ^cuts}] = agents.(%{cuts: cuts, gone: true})
     assert [_, %{log_cuts: nil}] = agents.(%{cuts: %{count: 0, offset: nil, open: false}})
     assert [_, %{log_cuts: nil}] = agents.(%{})
+
+    # F-978: a row that can't be read has a new fold's fields, which say nothing of the agent.
+    bad = %{unreadable: true, start_errors: errors, cuts: cuts}
+    assert [%{row_unreadable: false}, %{row_unreadable: true} = unread] = agents.(bad)
+    assert %{state: "unread", start_errors: [], log_cuts: nil} = unread
+    assert [_, %{row_unreadable: false}] = agents.(%{unreadable: false})
   end
 
   # F-884: a headless one's from its stream's row, an interactive one's from its own.

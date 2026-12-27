@@ -14,10 +14,10 @@ defmodule CodingAgentFramework.SessionsSetup do
   """
 
   import CodingAgentFramework.TestHost
-  import ExUnit.Callbacks, only: [on_exit: 1, start_supervised!: 1]
+  import ExUnit.Callbacks, only: [on_exit: 1, start_supervised!: 1, stop_supervised!: 1]
 
   alias CodingAgentFramework.{Accounts, ClaudeStandIn, HeadlessStandIn, Holder, Registry}
-  alias CodingAgentFramework.{Inlet, ScreenStandIn, Sessions, Shell, Stream, Tmux}
+  alias CodingAgentFramework.{Inlet, ScreenStandIn, Sessions, Shell, Store, Stream, Tmux}
   alias CodingAgentFramework.Sessions.{Table, Turn}
   alias CodingAgentFramework.Stream.Fold
   alias CodingAgentFramework.Tmux.CLI
@@ -101,7 +101,25 @@ defmodule CodingAgentFramework.SessionsSetup do
      open: open,
      registry: registry,
      stream: stream,
+     stream_opts: stream_opts,
      sessions: start_supervised!(Supervisor.child_spec({Sessions, opts}, restart: :temporary))}
+  end
+
+  @doc """
+  Puts bytes that are no term where `session`'s fold was stored, as nothing in the framework does,
+  and starts this setup's `Stream` on them (F-978); with nil, starts it again as it is. Answers
+  `ctx` with the new `Stream`, which its `Sessions` has from here on.
+
+      ctx = SessionsSetup.unreadable(ctx, sid)
+  """
+  def unreadable(ctx, session) do
+    stop_supervised!(Stream)
+    {:ok, db} = Stream.Table.open(ctx.stream_opts[:db])
+    sql = "UPDATE stream_delegates SET fold = ?1 WHERE session = ?2"
+    if session, do: Store.query(db, sql, [{:blob, "not a term"}, session])
+    stream = start_supervised!(Supervisor.child_spec({Stream, ctx.stream_opts}, id: Stream))
+    :sys.replace_state(ctx.sessions, &%{&1 | stream: stream}, scaled(5_000))
+    %{ctx | stream: stream}
   end
 
   @doc """

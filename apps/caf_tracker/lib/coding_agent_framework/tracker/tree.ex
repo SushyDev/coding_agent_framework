@@ -39,6 +39,8 @@ defmodule CodingAgentFramework.Tracker.Tree do
   - A headless delegate's `log_cuts` (F-974) says that its event log lost its end, so events of
     it may be lost: `%{count, offset, open}` from its `Stream` row (`Stream.Fold.place_gone/1`),
     else nil. While `open`, nothing of what it does is read. It stays, as `start_errors` does.
+  - A headless delegate's `row_unreadable` (F-978) is true when its stored `Stream` row can't be
+    read. Nothing it does is read then, so while its process runs its `state` is `"unread"`.
   - **An interactive delegate** (role `parent`) has no `Stream` row: its state is its session
     file's, as a main session's is (F-153's new-6).
   - **A session on a startup dialog** (its row `dialog`, F-140) is `dialog`, never `idle`
@@ -224,6 +226,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
       compacting: compacting(full, state, ev),
       start_errors: start_errors(full, ev),
       log_cuts: log_cuts(full, ev),
+      row_unreadable: row_unreadable?(full, ev),
       session_name: full[:session_name],
       cwd: full[:cwd],
       transcript: transcript(ev.transcripts[key(full)]),
@@ -394,7 +397,18 @@ defmodule CodingAgentFramework.Tracker.Tree do
   end
 
   defp file(row, ev), do: ev.files[Join.process({row[:host], row[:account]}, row)]
-  defp own_stream(row, ev), do: ev.streams[Join.stream(row[:session_id])]
+  # One that can't be read has a new fold's fields, which say nothing of its session (F-978).
+  defp own_stream(row, ev) do
+    case ev.streams[Join.stream(row[:session_id])] do
+      %{unreadable: true} -> nil
+      stream -> stream
+    end
+  end
+
+  defp row_unreadable?(row, ev) do
+    Agents.headless?(row) and
+      match?(%{unreadable: true}, ev.streams[Join.stream(row[:session_id])])
+  end
 
   defp newer(nil, b), do: b
   defp newer(a, nil), do: a

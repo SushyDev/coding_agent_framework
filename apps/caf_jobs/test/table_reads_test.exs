@@ -56,6 +56,12 @@ defmodule CodingAgentFramework.Jobs.TableReadsTest do
     {s.marks, List.flatten(calls)}
   end
 
+  # F-978: a release that is gone back to fetches against the record a later build kept.
+  test "a record with a name this VM never saw is read" do
+    {bytes, _name} = unseen(%{"a.ex" => %{size: 3, later: 1}}, :later)
+    assert {:ok, %{"a.ex" => %{size: 3}}} = Table.record(Base.encode64(bytes))
+  end
+
   test "rows in every state give the marks and the swept worktrees the rule names", c do
     own = for s <- @states, do: Path.join(c.dir, "wt-" <> s)
     shared = Path.join(c.dir, "wt-shared")
