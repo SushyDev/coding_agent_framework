@@ -8638,6 +8638,11 @@ Specs live in `model/tla/`, checked with TLC:
   failure named. A run that is interrupted, signaled or stopped by an error prints how many
   configurations it did not run and exits nonzero, so a cut-short log never reads as "the rest
   passed" (F-670's new-2);
+- each check that ends as it should saves its pass at once, named by a hash of all its verdict
+  rests on: the configuration, the spec and every module below it, the script, devenv's lock and
+  the TLC it runs. `bin/check-model --skip-passed` prints such a pass instead of checking again,
+  so a run that was cut goes on where it stopped. It is never the default, and the gates run
+  without it (F-966);
 - a fast configuration finishes within 30 s on an idle workstation. The next unit that changes a
   spec times the whole fast set on an idle machine and records the times in its build note; a
   configuration over the bound moves to `slow/` or gets smaller bounds (F-115's new-13). A spec

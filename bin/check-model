@@ -10,6 +10,8 @@
 #   devenv shell -- bin/check-model Delivery       the fast configurations of the spec Delivery
 #                                                  and of every spec that uses it (below)
 #   devenv shell -- bin/check-model --list Delivery   print those users, one per line, and stop
+#   devenv shell -- bin/check-model --skip-passed [<any of the names above>]
+#                                                  the same, but not what passed before (below)
 #
 # A spec's users are found in the specs themselves: a spec uses another when an `EXTENDS` line
 # names it or an `INSTANCE` line instances it, and the users of its users count too. A change to
@@ -18,6 +20,21 @@
 # Every run ends with a summary: the configurations run, passed and failed, each failure named.
 # A run cut short (an interrupt, a signal, an error in this script) prints how many it did not
 # run and exits nonzero, so it never reads as "the rest passed".
+#
+# Every check that ends as it should saves its pass at once, in
+# ${XDG_CACHE_HOME:-~/.cache}/caf/model-passes, which every worktree of the user on this host
+# shares. With --skip-passed a configuration that has a pass is not checked: its heading is
+# followed by what its check printed, and `ok (passed at <commit>, <time>)`. So a run that was cut
+# goes on where it stopped. Without the option everything is checked, and passes are saved too.
+#   - The file's name holds hashes of everything the verdict rests on: the configuration; its spec
+#     and every module below it; this script; devenv.lock and devenv.yaml; and the TLC wrapper,
+#     path and text, which names its jar and JDK. The files on disk count, not the commit, which
+#     is there to read. An input that changes during the check leaves no pass.
+#   - A failure removes the pass of the same inputs. A cut check saves none.
+#   - A check over 30 s that was not judged (below) is a pass, and its kept lines say so.
+#   - A `Break_` stops at its first violation, so its counts are those of the run that saved them.
+#   - A parse of a slow configuration has a pass of its own, never read as a check.
+#   - A pass is removed 30 days after its check. Passes never go to another host.
 #
 # TLC runs on every core while the host is quiet, and on 1 worker while it is busy, so a busy
 # shared host keeps its cores for others. The host is busy when the 1-minute load is at or over
@@ -53,10 +70,21 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 specs="$root/model/tla"
 out="$root/_build/tlc"
+skip=0
+if [[ "${1-}" == --skip-passed ]]; then
+  skip=1
+  shift
+fi
 what="${1-all}"
 # One name a run. The rest once went unread, and the summary said "passed" for the first alone.
 most=1
-if [[ "$what" == --list ]]; then most=2; fi
+if [[ "$what" == --list ]]; then
+  if ((skip)); then
+    echo "check-model: --list checks nothing, so it takes no --skip-passed" >&2
+    exit 2
+  fi
+  most=2
+fi
 if [[ -z "$what" ]]; then
   echo "check-model: the name is empty; for every fast check, give no name or \"all\"" >&2
   exit 2
@@ -68,13 +96,15 @@ fi
 
 # Every program comes from devenv's lock: TLC by its path, and the text tools from a PATH that
 # holds only them.
-if [[ -z "${CAF_TLC:-}" || -z "${CAF_TOOLS_PATH:-}" ]]; then
-  echo "check-model: CAF_TLC or CAF_TOOLS_PATH unset; run it inside devenv: devenv shell -- bin/check-model" >&2
+if [[ -z "${CAF_TLC:-}" || -z "${CAF_TOOLS_PATH:-}" || -z "${CAF_FIND:-}" || -z "${CAF_GIT:-}" ]]; then
+  echo "check-model: CAF_TLC, CAF_TOOLS_PATH, CAF_FIND or CAF_GIT unset; run it inside devenv: devenv shell -- bin/check-model" >&2
   exit 2
 fi
 tlc="$CAF_TLC"
 export PATH="$CAF_TOOLS_PATH"
 cores=$(nproc)
+# Read first: bash runs the script as it was now, whatever an edit makes of the file later.
+script_sum=$(sha256sum <"$root/bin/check-model")
 
 # The 1-minute load average: /proc/loadavg on Linux, `sysctl -n vm.loadavg` (`{ 1.2 3.4 5.6 }`)
 # on macOS, by devenv's sysctl.
@@ -151,7 +181,7 @@ case "$what" in
     ;;
   slow) configs=("$specs"/slow/*.cfg) ;;
   -h | --help)
-    echo "usage: bin/check-model [all | slow | <spec> | <configuration> | slow/<configuration>]"
+    echo "usage: bin/check-model [--skip-passed] [all | slow | <spec> | <configuration> | slow/<configuration>]"
     echo "       bin/check-model --list <spec>"
     exit 0
     ;;
@@ -236,15 +266,135 @@ done
 mkdir -p "$out"
 bad=0 # the configuration in hand failed
 passed=0
+kept=0
 failures=()
 total=$((${#configs[@]} + ${#parsed[@]}))
 
-# Settles the configuration in hand under its name: a pass or a named failure.
+# Where the passes are, and why none is read or saved (`no_passes`) or none more is saved
+# (`unsaved`); the summary prints the reason.
+cache="${XDG_CACHE_HOME:-${HOME:+$HOME/.cache}}"
+passes="$cache/caf/model-passes"
+no_passes=""
+unsaved=""
+if [[ ! -f "$tlc" || ! -r "$tlc" ]]; then
+  no_passes="CAF_TLC is no file that can be read: $tlc"
+elif [[ -z "$cache" ]]; then
+  no_passes="neither XDG_CACHE_HOME nor HOME is set"
+elif ! mkdir -p "$passes" 2>/dev/null || [[ ! -w "$passes" ]]; then
+  no_passes="$passes cannot be written"
+else
+  "$CAF_FIND" "$passes" -type f -mmin +$((30 * 24 * 60)) -delete || true
+fi
+
+# The spec $1 and every module of model/tla below it, one per line, sorted. The standard modules
+# are in TLC's jar, which the wrapper names.
+modules_below() {
+  local next module
+  local -A seen=([$1]=1)
+  local queue=("$1")
+  while ((${#queue[@]})); do
+    next="${queue[0]}"
+    queue=("${queue[@]:1}")
+    for module in $(modules_of "$specs/$next.tla" 2>/dev/null); do
+      if [[ -z "${seen[$module]:-}" && -f "$specs/$module.tla" ]]; then
+        seen[$module]=1
+        queue+=("$module")
+      fi
+    done
+  done
+  printf '%s\n' "${!seen[@]}" | LC_ALL=C sort
+}
+
+# The hash of what every configuration of the spec $1 rests on. The paths are the repository's
+# own, so that worktrees share a pass. False when a file cannot be read.
+shared_sum() {
+  local module sum
+  local files=(bin/check-model devenv.lock devenv.yaml "$tlc")
+  for module in $(modules_below "$1"); do files+=("model/tla/$module.tla"); done
+  sum=$(cd "$root" && sha256sum "${files[@]}" 2>/dev/null) && sum=$(sha256sum <<<"$sum") &&
+    echo "${sum%% *}"
+}
+
+# The pass's file name for the kind $1 (check, parse), the configuration $2 (its path in
+# model/tla), its hash $3 and the shared hash $4.
+file_of() { echo "$1.${2//\//.}.$3.$4"; }
+
+# The same, from the files as they are now. False when one cannot be read, or when this script is
+# no longer the one that runs.
+file_now() {
+  local config shared
+  [[ "$(sha256sum <"$root/bin/check-model")" == "$script_sum" ]] &&
+    config=$(sha256sum <"$specs/$2") && shared=$(shared_sum "$3") &&
+    file_of "$1" "$2" "${config%% *}" "$shared"
+}
+
+# With --skip-passed, one hash of each configuration and one of each spec's shared part serve all
+# the look-ups of this run. What is checked is hashed again, right before its check.
+declare -A config_sums=() shared_sums=()
+if ((skip)) && [[ -z "$no_passes" ]]; then
+  while read -r sum path; do
+    config_sums[$path]="$sum"
+  done < <(cd "$specs" && sha256sum "${configs[@]#"$specs"/}" "${parsed[@]#"$specs"/}")
+fi
+
+lines=() # what the check in hand printed, for its pass
+say() {
+  echo "$1"
+  lines+=("$1")
+}
+
+# Starts the kind $1 of the configuration $2 of the spec $3. True when it has a pass to skip it
+# by, which is then printed and counted; else `before` names the pass its check may save. A file
+# that lacks the last line was not written whole, and is no pass.
+skipped() {
+  local file
+  lines=()
+  before=""
+  if [[ -n "$no_passes" ]]; then return 1; fi
+  if ((skip)); then
+    if [[ -z "${shared_sums[$3]+set}" ]]; then shared_sums[$3]=$(shared_sum "$3" || true); fi
+    file="$passes/$(file_of "$1" "$2" "${config_sums[$2]:-}" "${shared_sums[$3]}")"
+    if [[ -f "$file" ]] && mapfile -t lines 2>/dev/null <"$file" && ((${#lines[@]})) &&
+      [[ "${lines[-1]}" == "   ok (passed at "*")" ]]; then
+      echo "   kept, not checked in this run; its check printed:"
+      printf '%s\n' "${lines[@]}"
+      kept=$((kept + 1))
+      return 0
+    fi
+    lines=()
+  fi
+  before=$(file_now "$@") || before=""
+  return 1
+}
+
+# Saves the pass $1: whole or not at all, as another run may write or read the same one.
+save() {
+  local new="" commit
+  commit=$("$CAF_GIT" --no-optional-locks -C "$root" describe --always --dirty --abbrev=9 \
+    --exclude='*' 2>/dev/null) || commit="no commit"
+  if ! { new=$(mktemp "$passes/.new.XXXXXX") &&
+    printf '%s\n' "${lines[@]}" "   ok (passed at $commit, $(date -u +%FT%TZ))" >"$new" &&
+    mv -f "$new" "$passes/$1"; } 2>/dev/null; then
+    if [[ -n "$new" ]]; then rm -f "$new"; fi
+    unsaved="$passes could not be written"
+  fi
+}
+
+# Settles the kind $1 of the configuration $2 of the spec $3 under the name $4: a pass, which is
+# saved when its inputs are still those it started with, or a named failure.
 settle() {
   if ((bad)); then
-    failures+=("$1")
+    failures+=("$4")
+    if [[ -n "$before" ]]; then rm -f "$passes/$before" || true; fi
   else
     passed=$((passed + 1))
+    if [[ -z "$no_passes$unsaved" ]]; then
+      if [[ -n "$before" && "$(file_now "$1" "$2" "$3")" == "$before" ]]; then
+        save "$before"
+      else
+        echo "   its pass is not saved: an input changed during the check, or cannot be read"
+      fi
+    fi
   fi
   bad=0
 }
@@ -252,12 +402,21 @@ settle() {
 finished=0
 summary() {
   local code=$? ran=$((passed + ${#failures[@]})) name
-  echo "== summary: $ran of $total configurations run, $passed passed, ${#failures[@]} failed"
+  if ((skip)); then
+    echo "== summary: $((ran + kept)) of $total configurations: $ran run, $kept kept, $passed passed, ${#failures[@]} failed"
+  else
+    echo "== summary: $ran of $total configurations run, $passed passed, ${#failures[@]} failed"
+  fi
+  if [[ -n "$no_passes" ]]; then
+    echo "   no pass was read or saved: $no_passes"
+  elif [[ -n "$unsaved" ]]; then
+    echo "   passes were not saved: $unsaved"
+  fi
   for name in "${failures[@]}"; do
     echo "   FAILED: $name"
   done
   if ((!finished)); then
-    echo "   CUT SHORT: $((total - ran)) configurations were not run (exit $code before the end)"
+    echo "   CUT SHORT: $((total - ran - kept)) configurations were not run (exit $code before the end)"
     exit $((code == 0 ? 1 : code))
   fi
   exit $((${#failures[@]} > 0))
@@ -268,12 +427,14 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 for cfg in "${configs[@]}"; do
-  name="$(basename "$cfg" .cfg)"
+  name="${cfg##*/}"
+  name="${name%.cfg}"
   # Break_Agent_NoPaneCheck.cfg and Agent_Viewers.cfg both check Agent.tla.
   spec="${name#Break_}"
   spec="${spec%%_*}"
   relative="${cfg#"$specs"/}"
   echo "== $name ($spec.tla)"
+  if skipped check "$relative" "$spec"; then continue; fi
 
   status=0
   under=$(load)
@@ -293,17 +454,17 @@ for cfg in "${configs[@]}"; do
     tail -1 || true)
   depth=$(grep -Eo 'depth of the complete state graph search is [0-9]+' "$out/$name.out" |
     grep -Eo '[0-9]+$' || true)
-  echo "   ${states:-no state count}; depth ${depth:-?}; ${seconds} s at load $under on $cores cores, $workers workers"
+  say "   ${states:-no state count}; depth ${depth:-?}; ${seconds} s at load $under on $cores cores, $workers workers"
   if [[ -n "$busy" ]]; then
-    echo "   $processors processors; host busy: $busy"
+    say "   $processors processors; host busy: $busy"
   else
-    echo "   $processors processors; host quiet: load $under, pressure ${psi:-not read} under $psi_bound"
+    say "   $processors processors; host quiet: load $under, pressure ${psi:-not read} under $psi_bound"
   fi
 
   # The 30 s rule, for a fast configuration, judged only under a load below the core count.
   if [[ "$relative" != slow/* && $seconds -gt 30 ]]; then
     if [[ "$workers" != auto ]]; then
-      echo "   over 30 s on $workers workers, not every core: not judged"
+      say "   over 30 s on $workers workers, not every core: not judged"
     elif [[ "$under" == "?" ]]; then
       echo "   FAILED: over 30 s, and the load is unknown, so it cannot be judged"
       bad=1
@@ -311,7 +472,7 @@ for cfg in "${configs[@]}"; do
       echo "   FAILED: over 30 s at load $under, under $cores cores; move it to slow/ or shrink it"
       bad=1
     else
-      echo "   over 30 s at load $under, not under $cores cores: not judged"
+      say "   over 30 s at load $under, not under $cores cores: not judged"
     fi
   fi
 
@@ -324,7 +485,7 @@ for cfg in "${configs[@]}"; do
       bad=1
     elif [[ $status -eq 12 || $status -eq 13 ]] &&
       grep -qE "is violated|were violated" "$out/$name.out"; then
-      grep -E "is violated|were violated" "$out/$name.out" | head -1 | sed 's/^/   /'
+      say "   $(grep -m 1 -E "is violated|were violated" "$out/$name.out")"
       echo "   ok: TLC found the counterexample (trace in _build/tlc/$name.out)"
     else
       echo "   FAILED: TLC exited $status with no violation; see _build/tlc/$name.out"
@@ -337,14 +498,16 @@ for cfg in "${configs[@]}"; do
   else
     echo "   ok"
   fi
-  settle "$name"
+  settle check "$relative" "$spec" "$name"
 done
 
 for cfg in "${parsed[@]}"; do
-  name="$(basename "$cfg" .cfg)"
+  name="${cfg##*/}"
+  name="${name%.cfg}"
   spec="${name%%_*}"
   relative="${cfg#"$specs"/}"
   echo "== parse $relative ($spec.tla)"
+  if skipped parse "$relative" "$spec"; then continue; fi
   status=0
   # A parse runs on 1 worker on any host; on a busy one its JVM also sees 1 processor.
   if [[ -n "$(busy_because "$(load)" "$(pressure)")" ]]; then
@@ -363,7 +526,7 @@ for cfg in "${parsed[@]}"; do
     echo "   FAILED: TLC exited $status; see _build/tlc/parse-$name.out"
     bad=1
   fi
-  settle "parse $relative"
+  settle parse "$relative" "$spec" "parse $relative"
 done
 
 finished=1
