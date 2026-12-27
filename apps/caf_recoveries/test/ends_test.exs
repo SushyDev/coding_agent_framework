@@ -247,6 +247,7 @@ defmodule CodingAgentFramework.RecoveriesEndsTest do
       press: ctx.press,
       launch: fn _ -> {:refused, :none} end,
       tree: fn _agent, _start -> {:refused, :none} end,
+      mcp: fn _agent, _start -> {:ok, "/none/mcp.json"} end,
       left: fn _groups -> {:ok, []} end,
       head: fn _agent, _run -> {:unknown, :no_checkout} end,
       setup: nil

@@ -100,13 +100,23 @@ defmodule CodingAgentFramework.SessionsNodeTest do
 
   # The test is the node's `Sessions`, so it says when each call is answered.
   test "an act runs alone, and one that must wait is made again only later", ctx do
-    node = start_node(ctx, sessions: self(), again_after: 60_000, timeout: 10_000)
+    me = self()
+
+    mcp = fn agent, key ->
+      {:ok, tap("/mcp/#{agent}.json", fn _ -> send(me, {:issued, key}) end)}
+    end
+
+    node = start_node(ctx, sessions: me, again_after: 60_000, timeout: 10_000, mcp: mcp)
     order(ctx, 1, "start", start(Stream.uuid()))
 
     assert_receive {:"$gen_call", from, {{:start, "d1", _, launch, nil, by}, 10_000}},
                    scaled(5_000)
 
     assert launch[:order] == Orders.key(ctx.store, %{n: 1, fence: 1})
+    # Its MCP config has the token of this start.
+    assert launch[:mcp] == "/mcp/d1.json"
+    key = launch[:order]
+    assert_received {:issued, ^key}
     # The last call that is taken still answers by the deadline an end waits for.
     [[deadline]] = Store.query(ctx.db, "SELECT deadline FROM node_acts", [])
     assert by + Sessions.start_wait(10_000, nil) == deadline
@@ -1145,6 +1155,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
       press: ctx.press,
       launch: launches(ctx, ctx.claude),
       tree: fn _agent, _start -> {:ok, headless(ctx, :on_message)[:cwd]} end,
+      mcp: fn _agent, _start -> {:ok, "/none/mcp.json"} end,
       left: fn _groups -> {:ok, []} end,
       head: fn _agent, _run -> {:unknown, :no_checkout} end,
       setup: nil,

@@ -103,6 +103,9 @@ defmodule CodingAgentFramework.Sessions.Node do
   - `launch:`, a function of a start (`Orders.read/1`) that answers `{:ok, account, launch}`, what
     this host adds to it (`claude:`, `env:` with the start's variables), or `{:refused, reason}`.
     It is called within `write:` too, so it waits for nothing;
+  - `mcp:`, a function of an agent's name and its start's key (`Orders.key/2`) that answers `{:ok, path}`, the
+    MCP config with the agent's token, or why not. The same start gets the same token, since a start can be
+    made twice. It is called in the act's own process;
   - `tree:`, a function of an agent's name and its start that answers `{:ok, path}`, the worktree
     made for that start, or why not. It may run git: it is called in the act's own process, and must
     answer well before `timeout:`. After `{:unknown, reason}` it is asked again until the start's
@@ -272,7 +275,7 @@ defmodule CodingAgentFramework.Sessions.Node do
          {:ok, db} <- Store.open(path, @schema <> Setups.schema(), added: @added) do
       given =
         for key <-
-              ~w(host store commit orders write sessions stream launch press)a ++
+              ~w(host store commit orders write sessions stream launch mcp press)a ++
                 ~w(behind tree left head setup)a,
             do: key
 
@@ -914,9 +917,10 @@ defmodule CodingAgentFramework.Sessions.Node do
     with :ok <- swept(s, agent, act.setup),
          {:ok, account, launch} <- s.launch.(start),
          {said, cwd} when said in [:ok, :setting] <- s.tree.(agent, start),
-         :ok <- set_up(s, agent, start, {said, cwd}, by - s.timeout) do
+         :ok <- set_up(s, agent, start, {said, cwd}, by - s.timeout),
+         {:ok, mcp} <- s.mcp.(agent, start.order) do
       opts = [timeout: s.timeout, caller_deadline: by]
-      launch = order(start) ++ [cwd: cwd] ++ launch
+      launch = order(start) ++ [cwd: cwd, mcp: mcp] ++ launch
 
       if start.resume,
         do: Sessions.resume(s.sessions, agent, account, start.resume, launch, opts),

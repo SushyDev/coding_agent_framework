@@ -48,9 +48,9 @@ defmodule CodingAgentFramework.MCP.NodeCaller do
   @spec look(GenServer.server()) :: :ok
   def look(server), do: GenServer.cast(server, :look)
 
-  @doc "The link's state changed. Any but `:up` counts as down: no fact crosses then."
-  @spec link(GenServer.server(), atom) :: :ok
-  def link(server, state), do: GenServer.cast(server, {:link, state == :up})
+  @doc "The link's state changed, so it is read again. Any but up counts as down: no fact crosses then."
+  @spec link(GenServer.server()) :: :ok
+  def link(server), do: GenServer.cast(server, :link)
 
   @doc """
   Makes `call`, and answers what `write` answered. `call` is a `t:NodeCalls.call/0` with `when_down:`,
@@ -137,6 +137,7 @@ defmodule CodingAgentFramework.MCP.NodeCaller do
           db: db,
           write: Keyword.fetch!(opts, :write),
           orders: Keyword.fetch!(opts, :orders),
+          up?: Keyword.fetch!(opts, :up?),
           down_after: Keyword.get(opts, :down_after, 15_000),
           again_after: Keyword.get(opts, :again_after, 5_000),
           again: nil,
@@ -150,7 +151,7 @@ defmodule CodingAgentFramework.MCP.NodeCaller do
           timer: nil
         }
 
-        {:ok, if(Keyword.fetch!(opts, :up?).(), do: s, else: down(s))}
+        {:ok, linked(s)}
 
       {:refused, reason} ->
         {:stop, reason}
@@ -158,20 +159,13 @@ defmodule CodingAgentFramework.MCP.NodeCaller do
   end
 
   @impl true
-  def handle_call({:call, %{when_down: :refuse}}, _from, %{late: true} = s),
-    do: {:reply, {:refused, {:link_down, s.since}}, s}
+  def handle_call({:call, call}, from, s) do
+    # A change of the link that came as this process started may have been told to nobody.
+    s = linked(s)
 
-  def handle_call({:call, call}, {pid, _}, s) do
-    id = uuid()
-    state = if s.late, do: "later", else: "open"
-
-    case write(s, &NodeCalls.call(&1, id, call, state)) do
-      {{:ok, _}, s} when s.late -> {:reply, {:later, id, s.since}, s}
-      {{:ok, _}, s} -> {:reply, {:ok, id}, put_in(s.waits[id], {pid, Process.monitor(pid), nil})}
-      # It may be stored. Nobody waits for it then, so its outcome comes as a message.
-      {{:unknown, why}, s} -> {:reply, {:unknown, {:call, id, why}}, owe(s, {:later, id})}
-      {not_stored, s} -> {:reply, not_stored, s}
-    end
+    if s.late and call.when_down == :refuse,
+      do: {:reply, {:refused, {:link_down, s.since}}, s},
+      else: store(call, from, s)
   end
 
   def handle_call({:later, id}, _from, s) do
@@ -216,13 +210,7 @@ defmodule CodingAgentFramework.MCP.NodeCaller do
     end
   end
 
-  def handle_cast({:link, true}, s) do
-    if s.timer, do: Process.cancel_timer(s.timer)
-    {:noreply, %{s | since: nil, late: false, timer: nil}}
-  end
-
-  def handle_cast({:link, false}, %{since: nil} = s), do: {:noreply, down(s)}
-  def handle_cast({:link, false}, s), do: {:noreply, s}
+  def handle_cast(:link, s), do: {:noreply, linked(s)}
 
   @impl true
   def handle_info(:look, s) do
@@ -234,19 +222,8 @@ defmodule CodingAgentFramework.MCP.NodeCaller do
   def handle_info({:late, since}, %{since: now} = s) when since != now, do: {:noreply, s}
 
   def handle_info({:late, since}, s) do
-    ids = for {id, {_pid, _ref, nil}} <- s.waits, do: id
-    late = fn db -> Enum.flat_map(ids, &NodeCalls.later(db, &1)) end
-
-    case write(s, late) do
-      {{:ok, _}, s} ->
-        for id <- ids, do: send(elem(s.waits[id], 0), {:node_later, id, since})
-        {:noreply, Enum.reduce(ids, %{s | late: true}, &leaves(&2, &1))}
-
-      {why, s} ->
-        warn(s, why)
-        Process.send_after(self(), {:late, since}, s.again_after)
-        {:noreply, %{s | late: true}}
-    end
+    s = linked(s)
+    if s.since == since, do: {:noreply, late(s)}, else: {:noreply, s}
   end
 
   # The request's process ended, so its connection broke.
@@ -263,9 +240,22 @@ defmodule CodingAgentFramework.MCP.NodeCaller do
     s |> leaves(id) |> owe(if(order, do: {:cut, order}, else: {:later, id}))
   end
 
-  defp down(s) do
-    since = now()
-    %{s | since: since, timer: Process.send_after(self(), {:late, since}, s.down_after)}
+  defp linked(s) do
+    case {s.up?.(), s.since} do
+      {true, nil} ->
+        s
+
+      {true, _} ->
+        Process.cancel_timer(s.timer)
+        %{s | since: nil, late: false, timer: nil}
+
+      {false, nil} ->
+        since = now()
+        %{s | since: since, timer: Process.send_after(self(), {:late, since}, s.down_after)}
+
+      {false, _} ->
+        s
+    end
   end
 
   defp leaves(s, id) do
@@ -355,5 +345,34 @@ defmodule CodingAgentFramework.MCP.NodeCaller do
     hex = u |> Integer.to_string(16) |> String.downcase() |> String.pad_leading(32, "0")
     <<a::binary-8, b::binary-4, c::binary-4, d::binary-4, e::binary-12>> = hex
     Enum.join([a, b, c, d, e], "-")
+  end
+
+  defp store(call, {pid, _}, s) do
+    id = uuid()
+    state = if s.late, do: "later", else: "open"
+
+    case write(s, &NodeCalls.call(&1, id, call, state)) do
+      {{:ok, _}, s} when s.late -> {:reply, {:later, id, s.since}, s}
+      {{:ok, _}, s} -> {:reply, {:ok, id}, put_in(s.waits[id], {pid, Process.monitor(pid), nil})}
+      # It may be stored. Nobody waits for it then, so its outcome comes as a message.
+      {{:unknown, why}, s} -> {:reply, {:unknown, {:call, id, why}}, owe(s, {:later, id})}
+      {not_stored, s} -> {:reply, not_stored, s}
+    end
+  end
+
+  defp late(%{since: since} = s) do
+    ids = for {id, {_pid, _ref, nil}} <- s.waits, do: id
+    late = fn db -> Enum.flat_map(ids, &NodeCalls.later(db, &1)) end
+
+    case write(s, late) do
+      {{:ok, _}, s} ->
+        for id <- ids, do: send(elem(s.waits[id], 0), {:node_later, id, since})
+        Enum.reduce(ids, %{s | late: true}, &leaves(&2, &1))
+
+      {why, s} ->
+        warn(s, why)
+        Process.send_after(self(), {:late, since}, s.again_after)
+        %{s | late: true}
+    end
   end
 end

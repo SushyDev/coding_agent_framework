@@ -68,6 +68,7 @@ defmodule CodingAgentFramework.NodeLookMeasureTest do
       press: 1_000,
       launch: fn _ -> {:refused, :no_account} end,
       tree: fn _, _ -> {:refused, :not_made} end,
+      mcp: fn _agent, _start -> {:ok, "/none/mcp.json"} end,
       left: fn _ -> {:ok, []} end,
       head: fn _, _ -> {:refused, :not_made} end,
       setup: nil

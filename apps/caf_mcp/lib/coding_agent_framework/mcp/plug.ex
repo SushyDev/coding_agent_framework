@@ -45,10 +45,15 @@ defmodule CodingAgentFramework.MCP.Plug do
   }
 
   @impl true
-  def init(opts), do: %{mcp: Keyword.fetch!(opts, :mcp)}
+  # `call:` makes a call and writes its answer: `MCP.answer/6`, or a node's `MCP.OnNode.call/6`.
+  def init(opts) do
+    mcp = Keyword.fetch!(opts, :mcp)
+    here = &MCP.answer(mcp, &1, &2, &3, &4, &5)
+    %{mcp: mcp, call: Keyword.get(opts, :call, here)}
+  end
 
   @impl true
-  def call(conn, %{mcp: mcp}) do
+  def call(conn, %{mcp: mcp} = opts) do
     given = get_req_header(conn, @header)
 
     with {:path, ["mcp"]} <- {:path, conn.path_info},
@@ -58,7 +63,7 @@ defmodule CodingAgentFramework.MCP.Plug do
          {:method, "POST"} <- {:method, conn.method},
          {:ok, body, conn} <- read_body(conn, length: @max_body),
          {:ok, %{"jsonrpc" => "2.0", "method" => method} = msg} <- JSON.decode(body) do
-      answer(conn, mcp, agent, method, msg)
+      answer(conn, opts, agent, method, msg)
     else
       {:path, _} -> send_resp(conn, 404, "")
       {:method, _} -> send_resp(conn, 405, "")
@@ -72,10 +77,10 @@ defmodule CodingAgentFramework.MCP.Plug do
   end
 
   # A notification has no id and gets no answer.
-  defp answer(conn, _mcp, _agent, _method, msg) when not is_map_key(msg, "id"),
+  defp answer(conn, _opts, _agent, _method, msg) when not is_map_key(msg, "id"),
     do: send_resp(conn, 202, "")
 
-  defp answer(conn, _mcp, _agent, "initialize", %{"id" => id} = msg) do
+  defp answer(conn, _opts, _agent, "initialize", %{"id" => id} = msg) do
     result = %{
       protocolVersion: get_in(msg, ["params", "protocolVersion"]) || @protocol,
       capabilities: %{tools: %{listChanged: true}},
@@ -87,11 +92,11 @@ defmodule CodingAgentFramework.MCP.Plug do
     reply(conn, id, result)
   end
 
-  defp answer(conn, _mcp, _agent, "ping", %{"id" => id}), do: reply(conn, id, %{})
+  defp answer(conn, _opts, _agent, "ping", %{"id" => id}), do: reply(conn, id, %{})
 
   # The caller's own list: the framework's tools and the app's its scope holds.
-  defp answer(conn, mcp, agent, "tools/list", %{"id" => id}) do
-    case MCP.tools(mcp, agent) do
+  defp answer(conn, opts, agent, "tools/list", %{"id" => id}) do
+    case MCP.tools(opts.mcp, agent) do
       tools when is_list(tools) -> reply(conn, id, %{tools: tools})
       _not_read -> send_resp(conn, 503, "")
     end
@@ -102,7 +107,7 @@ defmodule CodingAgentFramework.MCP.Plug do
   # once the socket took every byte (Bandit: `:gen_tcp.send/2` answered `:ok`), and raises when
   # the socket refuses it; it cannot tell whether the client read the bytes. The exception is
   # raised again after `MCP` has heard of it, so the server sees what it would have seen.
-  defp answer(conn, mcp, agent, "tools/call", %{"id" => id, "params" => %{"name" => name} = p}) do
+  defp answer(conn, opts, agent, "tools/call", %{"id" => id, "params" => %{"name" => name} = p}) do
     args = Map.get(p, "arguments") || %{}
     # An alias runs as its tool, so `reload` also tells the client its tools changed.
     tool = MCP.Renamed.tool(name)
@@ -111,7 +116,7 @@ defmodule CodingAgentFramework.MCP.Plug do
 
     written =
       if is_map(args),
-        do: MCP.answer(mcp, agent, tool, args, write, fn -> client(conn) end),
+        do: opts.call.(agent, tool, args, write, fn -> client(conn) end),
         else: write.({:refused, {:bad, :args}})
 
     case written do
@@ -120,7 +125,7 @@ defmodule CodingAgentFramework.MCP.Plug do
     end
   end
 
-  defp answer(conn, _mcp, _agent, _method, %{"id" => id}) do
+  defp answer(conn, _opts, _agent, _method, %{"id" => id}) do
     send_json(conn, %{jsonrpc: "2.0", id: id, error: %{code: -32601, message: "Method not found"}})
   end
 

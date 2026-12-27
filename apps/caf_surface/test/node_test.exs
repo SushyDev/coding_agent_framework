@@ -99,7 +99,7 @@ defmodule CodingAgentFramework.NodeTest do
 
   defp node_config(dir, host, home \\ nil, more \\ []) do
     own = [role: :node, instance: name(host), commit: "c1", workstation: host]
-    own = own ++ [claude: claude(dir, host), ports: %{intake: free_port()}]
+    own = own ++ [claude: claude(dir, host), ports: %{intake: free_port(), mcp: free_port()}]
     {:ok, c} = Config.new(fields(dir, home || Path.join(dir, "home-#{host}")) ++ own ++ more)
     # A delegate's viewer starts the server of this home; with none it is not there to end.
     {:ok, server} = CodingAgentFramework.server(c)
@@ -848,7 +848,7 @@ defmodule CodingAgentFramework.NodeTest do
   # the socket that the node opened.
   defp linked(ctx) do
     node = node_config(ctx.dir, "mac")
-    start(node)
+    tree = start(node)
     socket = Link.Listener.path(node.home)
     # The command that ssh was given names the same socket.
     line = "case $last in *#{socket}*) exec #{program!(:nc)} -N -U #{socket} ;; esac"
@@ -858,7 +858,7 @@ defmodule CodingAgentFramework.NodeTest do
     parts = CodingAgentFramework.parts(start(c))
     {:ok, %{ref: ref}} = CodingAgentFramework.subscribe(c.instance, ["links", "host_agents"])
     row_when(c, "mac", &up?/1)
-    %{node: node, c: c, parts: parts, ref: ref}
+    %{node: node, tree: tree, c: c, parts: parts, ref: ref}
   end
 
   defp up?(row),
@@ -973,6 +973,60 @@ defmodule CodingAgentFramework.NodeTest do
     assert CodingAgentFramework.refused_fact(c.instance, "box") == no
     assert CodingAgentFramework.passed_facts(c.instance, "box", 1) == no
     assert CodingAgentFramework.pass_fact(c.instance, "box", at, "sam") == no
+  end
+
+  test "a tool call of an agent on a node is made by the instance, and its answer comes back",
+       ctx do
+    %{node: node, tree: tree, c: c, parts: parts} = linked(ctx)
+
+    # The instance orders a start, so it knows the agent and its fence. The node refuses that one, since it
+    # has no such project, and the test starts the agent under the order's key itself.
+    {:ok, link} = Link.Hosts.part(parts.links, "mac", :link)
+    assert {:ok, [1]} = Link.write(link, &Sessions.Hosts.orders(&1, "mac", [start_order("d1")]))
+    assert_receive {:caf_cue, %{topic: "host_agents:mac", ids: ["d1"]}}, scaled(10_000)
+
+    own = Path.join(ctx.dir, "agent-call")
+    claude = HeadlessStandIn.write!(own)
+    on_exit(fn -> HeadlessStandIn.kill_all(own) end)
+    there = CodingAgentFramework.parts(tree)
+    {:ok, accounts} = Accounts.new(node.home, node.accounts)
+    {:ok, account} = Accounts.ready(accounts, "work")
+    key = Sessions.Orders.key("s", %{n: 1, fence: 1})
+    {:ok, path} = MCP.issue(there.mcp, "d1", start: key)
+
+    launch = [role: :delegate, parent: "main", project: "app", cwd: own, claude: claude]
+    launch = launch ++ [model: "opus", order: key, mcp: path, env: node.env]
+    launch = launch ++ [tool_timeout: 3_600_000, first: %{uuid: Stream.uuid(), text: "begin"}]
+    assert {:ok, _} = Sessions.start(there.sessions, "d1", account, launch)
+
+    # Until 7f no agent of a host is in the instance's tree, so that is its answer.
+    assert tool_call(path, "agents", %{}) == %{"refused" => ["unknown_agent", "d1"]}
+    assert [%{agent: "d1", tool: "agents", state: "answered"}] = MCP.calls(parts.mcp)
+
+    refute_file(node, "mcp/mcp.db")
+
+    # What the node does itself makes no call there.
+    assert %{"ok" => %{"tools" => tools}} = tool_call(path, "reload_tools", %{})
+    assert "message" in tools
+    assert [_] = MCP.calls(parts.mcp)
+    assert CodingAgentFramework.refused_fact(c.instance, "mac") == {:ok, nil}
+  end
+
+  # Posts a call as the agent's Claude Code does, by the config that its start was given.
+  defp tool_call(path, tool, args) do
+    %{"mcpServers" => %{"caf" => server}} = path |> File.read!() |> JSON.decode!()
+    headers = for {k, v} <- server["headers"], do: {to_charlist(k), to_charlist(v)}
+    params = %{"name" => tool, "arguments" => args}
+    body = JSON.encode!(%{jsonrpc: "2.0", id: 1, method: "tools/call", params: params})
+    Mix.ensure_application!(:inets)
+    {:ok, _} = Application.ensure_all_started(:inets)
+    request = {to_charlist(server["url"]), headers, ~c"application/json", body}
+    options = [timeout: scaled(20_000)]
+    {:ok, {{_, 200, _}, _, answer}} = :httpc.request(:post, request, options, [])
+    # A tool that changes the list is answered as a stream, whose last message is the result.
+    [line] = answer |> to_string() |> String.split("\n") |> Enum.filter(&(&1 =~ ~s("result")))
+    answer = line |> String.replace_prefix("data: ", "") |> JSON.decode!()
+    JSON.decode!(hd(answer["result"]["content"])["text"])
   end
 
   # The one symptom of the link, once the `Watch` has it with this status.
@@ -1203,7 +1257,7 @@ defmodule CodingAgentFramework.NodeTest do
 
   test "a node's project with half a setup is refused", ctx do
     own = [role: :node, instance: name("mac"), commit: "c1", workstation: "mac"]
-    own = own ++ [claude: claude(ctx.dir, "mac"), ports: %{intake: free_port()}]
+    own = own ++ [claude: claude(ctx.dir, "mac"), ports: %{intake: free_port(), mcp: free_port()}]
     fields = fields(ctx.dir, Path.join(ctx.dir, "home-mac")) ++ own
 
     assert Config.new(fields ++ [projects: %{"app" => %{setup: [], env: %{}}}]) ==

@@ -630,7 +630,7 @@ defmodule CodingAgentFramework.Config do
     keeps its one database, `node.db`, in a home of its own: a node on an instance's home, or an
     instance on a node's, is refused `{:home_kind, recorded}`. It takes the accounts of its host
     and tells the instance of their logins. Its config needs `home`, `instance`, `programs`,
-    `env`, `user`, `accounts`, `claude`, `ports` with its `intake`, and `commit`; its
+    `env`, `user`, `accounts`, `claude`, `ports`, and `commit`; its
     `workstation` is its own host's name. A key that only an instance reads is refused by name.
     Its `tool_hooks` decide its agents' tool calls there, and a call with no word is refused. A
     command of its `heavy` list is denied (`CodingAgentFramework.NodeRules`), so the hosts its
@@ -642,7 +642,7 @@ defmodule CodingAgentFramework.Config do
 
         iex> node = [role: :node, home: "/srv/caf-node", instance: "a", programs: %{},
         ...>   env: %{path: "/bin"}, user: "caf", accounts: ["work"], claude: "/bin/claude",
-        ...>   ports: %{intake: 1}, workstation: "mac"]
+        ...>   ports: %{intake: 1, mcp: 2}, workstation: "mac"]
         iex> CodingAgentFramework.Config.new(node)
         {:refused, {:bad, :commit}}
         iex> {:ok, _} = CodingAgentFramework.Config.new(node ++ [commit: "abc"])
@@ -802,6 +802,8 @@ defmodule CodingAgentFramework.Config do
     :workstation,
     :programs,
     :env,
+    :extensions,
+    :margin,
     :user,
     :accounts,
     :claude,
@@ -915,7 +917,17 @@ defmodule CodingAgentFramework.Config do
   # The parts of the tree's first list a node starts, then its own (F-891). The rest of that list
   # joins as the units that give a node its agents build it.
   @node_parts [:reaper, :names, :cues, :acts, :stream, :logins, :intake, :intake_http] ++
-                [:intake_drain, :registry, :transcripts, :sessions, :link, :orders] ++
+                [
+                  :intake_drain,
+                  :registry,
+                  :transcripts,
+                  :sessions,
+                  :link,
+                  :calls,
+                  :mcp,
+                  :mcp_http,
+                  :orders
+                ] ++
                 [:node_ends, :login_facts, :login_events, :once_ends, :listener]
 
   # macOS cuts a unix socket path at 103 bytes (`Holder`). The tmux server's socket,
@@ -1003,7 +1015,7 @@ defmodule CodingAgentFramework.Config do
       not lent?(Map.get(fields, :lent, []), fields, node?) ->
         {:refused, {:bad, :lent}}
 
-      agents? and not ports?(fields.ports, node?) ->
+      agents? and not ports?(fields.ports) ->
         {:refused, {:bad, :ports}}
 
       # Every tree runs jobs with the PATH of `env` (F-201), and one that runs agents reads it
@@ -1844,8 +1856,8 @@ defmodule CodingAgentFramework.Config do
 
       iex> CodingAgentFramework.Config.node_parts()
       [:reaper, :names, :cues, :acts, :stream, :logins, :intake, :intake_http, :intake_drain,
-       :registry, :transcripts, :sessions, :link, :orders, :node_ends, :login_facts, :login_events,
-       :once_ends, :listener]
+       :registry, :transcripts, :sessions, :link, :calls, :mcp, :mcp_http, :orders, :node_ends,
+       :login_facts, :login_events, :once_ends, :listener]
   """
   @spec node_parts() :: [atom]
   def node_parts, do: @node_parts
@@ -2120,9 +2132,8 @@ defmodule CodingAgentFramework.Config do
   defp meets?(needs, {name, has}), do: Place.declared?(needs, %{name: name, has: has})
 
   # A node has the hooks' port alone: the tools' endpoint is the instance's.
-  defp ports?(%{intake: i}, true), do: is_integer(i)
-  defp ports?(%{intake: i, mcp: m}, false), do: is_integer(i) and is_integer(m)
-  defp ports?(_ports, _node?), do: false
+  defp ports?(%{intake: i, mcp: m}), do: is_integer(i) and is_integer(m)
+  defp ports?(_ports), do: false
 
   # Hosts out of shape are refused by their own check.
   defp noded?(%{} = hosts), do: Enum.any?(hosts, &match?({_, %{node: _}}, &1))

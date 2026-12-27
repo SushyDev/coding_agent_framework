@@ -6205,10 +6205,17 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   row and its fact are one commit, and a client that is gone before it gets nothing made. The row is
   `later` before the agent hears that the outcome comes as a message: at the client's bound, or once the
   link is down for 15 s. An answer is marked `writing` before it is written. So a node that restarts in
-  between says `unknown`, and an answer that finds nobody is `refused`. Nothing calls it yet: the node's
-  listener comes next. **`run_delegate` holds up no later call**: the node leaves it out of `after`,
+  between says `unknown`, and an answer that finds nobody is `refused`.
+  **`run_delegate` holds up no later call**: the node leaves it out of `after`,
   since its answer waits for another agent's work. The cost: a later call may begin before that delegate
   has started. One that names it can then be refused as an unknown agent, and the agent sends it again.
+- **Where a call of a node's agent is made** (F-891, `MCP.OnNode`). A node has an MCP listener and an `MCP` of
+  its own, whose tables are in the node's one file. An agent's config names that listener and has the token
+  of its start. A start that is made twice keeps its token. The node itself makes `reload_tools`,
+  `deps_bump`, `kill_own` by pid, and an app's tool with `place: :node`. That tool gets nil for each part
+  that only an instance has. What a host can't do yet is refused by name. All else goes to the instance.
+  Once the link is down for 15 s, a read of caf's own and a call of the moment are refused, with since
+  when. Any other call is stored, and its outcome comes as a message.
 - **How old such a call is, and what it waits for.** A node says each fact's age as it sends it, by its own
   clock, and this host adds the time that the call is here. A call of the moment (`interrupt`, `merge`, an
   app's tool with `moment: true`) that is older than 60 s is refused `{:too_old, ms}` just before the act. A

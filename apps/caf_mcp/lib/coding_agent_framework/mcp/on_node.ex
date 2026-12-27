@@ -1,0 +1,154 @@
+defmodule CodingAgentFramework.MCP.OnNode do
+  @moduledoc """
+  Where a tool call of a node's agent is made (F-891, unit 8): `CodingAgentFramework.MCP.Plug`'s `call:` on a
+  node. The node's own `MCP` lists the tools, holds the tokens and makes the calls of this host.
+
+  - **Here:** `reload_tools`, `deps_bump`, `kill_own` by pid, and an app's tool with `place: :node`.
+  - **Refused by name:** what this host can't do yet, and an app's tool with no place.
+  - **At the instance:** all others, through `CodingAgentFramework.MCP.NodeCaller`. A read of caf's own and a
+    call of the moment are refused while the link is down. Any other is stored, and made later.
+
+      iex> alias CodingAgentFramework.MCP.OnNode
+      iex> app = %{"lint" => %{name: "lint", place: :node, moment: false, commit: false}}
+      iex> OnNode.where(app, "app-fix", "lint", %{})
+      :here
+      iex> OnNode.where(app, "app-fix", "agents", %{})
+      {:instance, :read}
+      iex> OnNode.where(app, "app-fix", "interrupt", %{"agent" => "app-two"})
+      {:instance, :moment}
+      iex> OnNode.where(app, "app-fix", "message", %{"to" => "app-main", "text" => "hi"})
+      {:instance, :store}
+      iex> OnNode.where(app, "app-fix", "unit_git", %{"op" => "push"})
+      {:refused, {:not_on_this_host, "unit_git push"}}
+  """
+
+  alias CodingAgentFramework.MCP
+  alias CodingAgentFramework.MCP.{NodeCaller, Renamed}
+
+  @here ~w(reload_tools deps_bump)
+  @reads ~w(agents look transcript screen waits leases cost services service_logs)
+  # Each needs a part that no node has yet, or the workstation's checkout or login.
+  @not_yet ~w(keep_background test_db_reset service_start)
+
+  @enforce_keys [:mcp, :app, :caller, :fence, :commit, :bound]
+  defstruct @enforce_keys
+
+  @typedoc """
+  `app`: the app's tools by name, as `CodingAgentFramework.MCP.extensions/3` answers them. `caller`: a function
+  that answers the `NodeCaller`, or nil. `fence`: a function of an agent that answers the fence of its
+  run, or nil. `commit`: one that answers the commit of its branch, as `CodingAgentFramework.UnitGit.commit/2`.
+  `bound`: how long an agent waits for the instance, in ms.
+  """
+  @type t :: %__MODULE__{
+          mcp: GenServer.server(),
+          app: %{String.t() => map},
+          caller: (-> pid | nil),
+          fence: (String.t() -> pos_integer | nil),
+          commit: (String.t() -> {:ok, String.t() | nil} | {:refused | :unknown, term}),
+          bound: pos_integer
+        }
+
+  @doc "Makes the call, and answers what `write` answered, as `CodingAgentFramework.MCP.answer/6`."
+  @spec call(t, String.t(), String.t(), map, (term -> written), (-> term)) :: written
+        when written: term
+  def call(%__MODULE__{} = on, agent, tool, args, write, client) do
+    case where(on.app, agent, tool, args) do
+      :here -> MCP.answer(on.mcp, agent, tool, args, write, client)
+      {:refused, {:not_on_this_host, what}} -> write.(not_here(what))
+      {:refused, _} = refused -> write.(refused)
+      {:instance, how} -> cross(on, agent, tool, args, how, write, client)
+    end
+  end
+
+  @doc "Where a call is made, and how while the link is down. `app` is as in `t:t/0`."
+  @spec where(map, String.t(), String.t(), map) ::
+          :here | {:instance, :read | :moment | :store} | {:refused, term}
+  def where(app, agent, tool, args) do
+    cond do
+      t = app[tool] -> placed(t)
+      # `MCP` says of a name that is no tool what it says on the workstation.
+      tool in @here or not MCP.own?(tool) -> :here
+      tool in @not_yet -> not_yet(tool)
+      tool == "kill_own" -> if args["run"], do: not_yet("kill_own by run"), else: :here
+      tool == "stop_background" and args["agent"] in [nil, agent] -> not_yet("your own #{tool}")
+      tool == "unit_git" and args["op"] in ~w(push sync) -> not_yet("unit_git #{args["op"]}")
+      tool in @reads -> {:instance, :read}
+      MCP.moment?(app, tool, args) -> {:instance, :moment}
+      true -> {:instance, :store}
+    end
+  end
+
+  defp placed(%{place: :node}), do: :here
+  defp placed(%{place: nil, name: name}), do: {:refused, {:no_place, name}}
+  defp placed(%{moment: true}), do: {:instance, :moment}
+  defp placed(_), do: {:instance, :store}
+
+  defp not_yet(what), do: {:refused, {:not_on_this_host, what}}
+
+  defp cross(on, agent, tool, args, how, write, client) do
+    # Here too, since a hint on a new name is read from this refusal, and not from the instance's.
+    with :ok <- Renamed.arguments(tool, args),
+         {:caller, caller} when caller != nil <- {:caller, on.caller.()},
+         {:fence, fence} when fence != nil <- {:fence, on.fence.(agent)},
+         {:commit, {:ok, commit}} <- {:commit, commit(on, agent, tool)} do
+      call = %{agent: agent, fence: fence, tool: tool, args: args, commit: commit}
+      call = Map.put(call, :when_down, if(how == :store, do: :store, else: :refuse))
+      opts = [client: client, write: &write.(said(&1, how)), bound: on.bound]
+      NodeCaller.call(caller, call, opts)
+    else
+      {:caller, nil} -> write.({:refused, :no_link})
+      {:fence, nil} -> write.({:refused, {:no_run, agent}})
+      {:commit, {kind, why}} -> write.({kind, {:caller_commit, why}})
+      {:refused, _} = refused -> write.(refused)
+    end
+  end
+
+  # The commit as the call comes. An app's tool alone can ask for it.
+  defp commit(on, agent, tool) do
+    if match?(%{commit: true}, on.app[tool]) do
+      with {:ok, nil} <- on.commit.(agent), do: {:refused, :none}
+    else
+      {:ok, nil}
+    end
+  end
+
+  # As `MCP.json/1` said it at the instance. It says the same of the tuple again.
+  defp said({:outcome, %{"ok" => value}}, _how), do: {:ok, value}
+  defp said({:outcome, %{"refused" => why}}, _how), do: {:refused, why}
+  defp said({:outcome, %{"unknown" => why}}, _how), do: {:unknown, why}
+
+  defp said({:later, id, nil}, _how) do
+    text = "The outcome of your call `#{id}` comes as a message. Do not make it again."
+    {:ok, %{call: id, outcome: :message, text: text}}
+  end
+
+  defp said({:later, id, since}, _how) do
+    text =
+      "#{no_link(since)} Your call `#{id}` is stored and is made once the link is back. " <>
+        "Its outcome comes as a message. Do not make it again."
+
+    {:ok, %{call: id, outcome: :message, text: text}}
+  end
+
+  defp said({:refused, {:link_down, since}}, how) do
+    rest =
+      if how == :read,
+        do: "Nothing was read. Ask again later.",
+        else:
+          "Nothing was done, and nothing will be. Look at how things are before you ask again."
+
+    {:refused, %{reason: :link_down, since: time(since), text: "#{no_link(since)} #{rest}"}}
+  end
+
+  defp said(other, _how), do: other
+
+  defp not_here(what) do
+    text = "caf can't do `#{what}` for an agent on this host yet. Nothing was done."
+    {:refused, %{reason: :not_on_this_host, what: what, text: text}}
+  end
+
+  defp no_link(since), do: "This host has no link to caf since #{time(since)}."
+
+  defp time(ms),
+    do: ms |> div(1000) |> DateTime.from_unix!() |> DateTime.to_iso8601()
+end
