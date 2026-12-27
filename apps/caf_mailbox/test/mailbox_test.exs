@@ -1015,7 +1015,7 @@ defmodule CodingAgentFramework.MailboxTest do
   end
 
   defp take(ctx) do
-    until = System.os_time(:millisecond) + 5_000
+    until = System.os_time(:millisecond) + scaled(5_000)
     Mailbox.tool_context(mailbox(ctx), "d1", ctx.sid, 10_000, until)
   end
 
@@ -1053,7 +1053,7 @@ defmodule CodingAgentFramework.MailboxTest do
       match?([_], answers(ctx, uuid)) && {:ok, 1}
     end
 
-    await(check, 10_000)
+    await(check, scaled(10_000))
   end
 
   # The row goes in once as a line, after the brief's turn, and its own turn's reply is its one.

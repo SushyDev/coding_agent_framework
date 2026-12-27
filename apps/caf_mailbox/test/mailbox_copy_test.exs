@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.MailboxCopyTest do
   """
   use ExUnit.Case, async: true
 
-  import CodingAgentFramework.TestHost, only: [state_of: 1]
+  import CodingAgentFramework.TestHost, only: [await: 1, scaled: 1, state_of: 1]
   alias CodingAgentFramework.{Grants, Mailbox, SessionsSetup, Stream}
   alias CodingAgentFramework.Mailbox.Table
 
@@ -100,10 +100,13 @@ defmodule CodingAgentFramework.MailboxCopyTest do
   test "a call that waits for a carried report takes the row that carries it", ctx do
     m = ctx.mailbox
     {:ok, {:queued, said}} = Mailbox.message(m, "d1", "main", "Built.")
-    wait = Task.async(fn -> Mailbox.await(m, "main", ctx.brief, 10_000) end)
-    {:ok, _} = CodingAgentFramework.TestHost.await(fn -> waiting(m, ctx.brief) end, 5_000)
+    wait = Task.async(fn -> Mailbox.await(m, "main", ctx.brief, scaled(10_000)) end)
+    {:ok, _} = await(fn -> waiting(m, ctx.brief) end)
     {:ok, {:queued, id}} = Mailbox.report(m, "d1", "main", ctx.brief, {:reply, "Built.", %{}})
-    assert {:ok, %{id: ^said, kind: "reply", text: "Built."}} = Task.await(wait)
+
+    assert {:ok, %{id: ^said, kind: "reply", text: "Built."}} =
+             Task.await(wait, scaled(15_000))
+
     assert %{status: "carried", replaced_by: ^said} = Table.get(ctx.mtable, id)
   end
 
@@ -111,12 +114,12 @@ defmodule CodingAgentFramework.MailboxCopyTest do
     m = ctx.mailbox
     {:ok, {:queued, said}} = Mailbox.message(m, "d1", "main", "Built.")
     :ok = Table.update(ctx.mtable, said, status: "delivered")
-    wait = Task.async(fn -> Mailbox.await(m, "main", ctx.brief, 10_000) end)
-    {:ok, _} = CodingAgentFramework.TestHost.await(fn -> waiting(m, ctx.brief) end, 5_000)
+    wait = Task.async(fn -> Mailbox.await(m, "main", ctx.brief, scaled(10_000)) end)
+    {:ok, _} = await(fn -> waiting(m, ctx.brief) end)
     {:ok, {:queued, _}} = Mailbox.report(m, "d1", "main", ctx.brief, {:reply, "Built.", %{}})
     %{uuid: uuid} = Table.get(ctx.mtable, said)
     carried = {:refused, {:carried, %{id: said, uuid: uuid, status: "delivered"}}}
-    assert Task.await(wait) == carried
+    assert Task.await(wait, scaled(15_000)) == carried
     assert Mailbox.await(m, "main", ctx.brief, 0) == carried
   end
 

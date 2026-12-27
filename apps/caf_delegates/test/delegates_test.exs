@@ -1408,7 +1408,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
       stream_row(ctx, id, &is_map_key(&1.requests, "req-#{u}"))
       %{uuid: uuid} = hook_in(ctx, "main", name, "And the docs?")
-      wait = caller(ctx, u, 10_000)
+      wait = caller(ctx, u, scaled(10_000))
       File.rm!(Path.join(ctx.dir, "hold"))
       allow(ctx, id, u)
 
@@ -1534,7 +1534,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     defp hook_take(ctx, from, name, text) do
       {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, from, name, text, mode: :now)
-      until = System.os_time(:millisecond) + 5_000
+      until = System.os_time(:millisecond) + scaled(5_000)
       sid = session_row(ctx, name).session_id
       assert {:ok, %{ids: [^m]}} = Mailbox.tool_context(ctx.mailbox, name, sid, 10_000, until)
       Mailbox.Table.get(ctx.mtable, m)
@@ -5139,7 +5139,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   defp settle(wait, said) do
     send(wait.pid, {:settle, said})
-    Task.await(wait)
+    Task.await(wait, scaled(5_000))
   end
 
   defp start(ctx, project, branch),
