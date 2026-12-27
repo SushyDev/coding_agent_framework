@@ -20,6 +20,7 @@ defmodule CafMcp.MixProject do
       {:caf_acts, in_umbrella: true},
       {:caf_grants, in_umbrella: true},
       {:caf_screen, in_umbrella: true},
+      {:caf_shell, in_umbrella: true},
       {:caf_store, in_umbrella: true},
       {:caf_tmux, in_umbrella: true},
       {:plug, "~> 1.20"},

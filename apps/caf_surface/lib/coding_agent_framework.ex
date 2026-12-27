@@ -2566,7 +2566,8 @@ defmodule CodingAgentFramework do
       {:mcp, &node_mcp(c, w, grants, &1)},
       {:mcp_http,
        fn pid ->
-         with {:ok, on} <- on_node(c, w, pid) do
+         with {:ok, on} <- on_node(c, w, pid),
+              :ok <- MCP.Command.prepare(c.home, w.programs, c.ports.mcp) do
            call = &MCP.OnNode.call(on, &1, &2, &3, &4, &5)
            take = &MCP.OnNode.take(on, &1, &2, &3, &4, &5)
            plug = {MCP.Plug, mcp: on.mcp, call: call, take: take}
@@ -2716,7 +2717,8 @@ defmodule CodingAgentFramework do
   defp node_launch(c, w, agent, start) do
     with {:ok, account} <- Accounts.ready(w.accounts, start.account) do
       header = MCP.header(Config.path(c, "mcp"), agent)
-      own = Map.to_list(start.variables) ++ [{"CAF_CALL_HEADER", header}]
+      call = [{"CAF_CALL", MCP.Command.path(c.home)}, {"CAF_CALL_HEADER", header}]
+      own = Map.to_list(start.variables) ++ call
       env = Map.update(c.env, :tools, own, &(&1 ++ own))
       {:ok, account, [claude: c.claude, env: env, tool_timeout: c.tool_timeout]}
     end

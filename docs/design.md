@@ -6268,6 +6268,15 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   instance. The id alone makes nothing: when the node does not have it, that is refused
   `{:unknown_call, id}`, which does not say that nothing was done. When a person removed the host, the
   call stays open at the node, and the caller's own bound ends its wait.
+- **`caf-call`, the command that waits** (F-891, `MCP.Command`, `MCP.OnNode.take/6`). A node writes the script,
+  and a start there names it in `CAF_CALL` and the file with the agent's token in `CAF_CALL_HEADER`. An agent
+  that is not on a node has neither. The script asks the node's own listener, `POST /call/<tool>`, and
+  its id comes from there first. With no outcome after 5 s it names its id on the standard error, since a shell
+  may kill it at any time. Its status says what is known: 0 `ok`, 1 `refused`, 64 a wrong command, 69 unknown,
+  75 nothing made. Once the call may be stored, no answer says that nothing was made. A tool that is made on
+  the node itself is refused `not_by_command`: its call has no row that can be taken up. That is about where the
+  call is recorded, not about rights. A command line is readable by every process of the host's user, so
+  anything secret goes through the standard input.
 - **Where a call of a node's agent is made** (F-891, `MCP.OnNode`). A node has an MCP listener and an `MCP` of
   its own, whose tables are in the node's one file. An agent's config names that listener and has the token
   of its start. A start that is made twice keeps its token. The node itself makes `reload_tools`,
