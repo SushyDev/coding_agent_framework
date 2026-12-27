@@ -26,6 +26,12 @@ person still reads them in the list of what is closed.
 - A call that began just before the removal goes on to its end. An early tool's outcome is still a message then. The
   mailbox ends it, as it does each message to an agent there.
 
+## Checked
+
+`bin/check-model HostCall`: 21 of 21 configurations as expected. All tests of `caf_mcp` (201) and of `caf_host_seats` (104),
+and `mailbox_removed_test.exs` (4) passed. After the last change, in tests alone, `caf_host_seats` and
+`mcp_host_calls_test.exs` ran again.
+
 ## Findings
 
 None.
