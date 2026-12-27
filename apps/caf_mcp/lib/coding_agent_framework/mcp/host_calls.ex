@@ -24,7 +24,7 @@ defmodule CodingAgentFramework.MCP.HostCalls do
   - `answered`: its outcome is kept, and the order `answer` was written in the same commit;
   - `mail`: that answer was refused, or it is not known whether the agent read it. The outcome is owed
     as a message;
-  - `told`: nothing is owed any more.
+  - `told`: nothing is owed any more. Each call of a host that a person removed is so (`removed/2`).
 
   An `early` answer (`CodingAgentFramework.MCP.Later`) is never owed as a message. Its outcome comes as
   one by itself, under the same key, and the early answer would take that key.
@@ -198,6 +198,22 @@ defmodule CodingAgentFramework.MCP.HostCalls do
   end
 
   def passed(_db, _host, _fact), do: {:ok, [], [], %{call: nil}}
+
+  @doc """
+  A person removed `host`, so each of its calls is `told`. One that had not begun is not made, and one that
+  began keeps its row in the call log. Nobody is told an outcome, since the agents there are lost. One that had
+  none is `unknown`, `removed`, should the host come back and tell its id again. In the transaction of
+  `CodingAgentFramework.Link.remove/2`. Answers the cues.
+  """
+  @spec removed(Store.db(), String.t()) :: [map]
+  def removed(db, host) do
+    sql =
+      "UPDATE host_calls SET state = 'told', outcome = coalesce(outcome, ?2) " <>
+        "WHERE host = ?1 AND state != 'told'"
+
+    Store.query(db, sql, [host, JSON.encode!(%{"unknown" => "removed"})])
+    cues(host)
+  end
 
   @doc "The outcome of `row`, which was `mail`, is stored as a message."
   @spec told(Store.db(), row) :: []

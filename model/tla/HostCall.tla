@@ -40,6 +40,10 @@
 (*    was at. It acts only once that commit is here: it is what was        *)
 (*    fetched, or what was fetched contains it. Past a bound it is         *)
 (*    refused, with the commit's name.                                     *)
+(* 11. A person removes the host (HostSeat.tla, rule 9). In that commit    *)
+(*    its calls are over: one that had not begun is not made, and one that *)
+(*    began keeps its row in the call log. No message is owed, since the   *)
+(*    agents there are lost. The link takes no fact and no order of it.    *)
 (*                                                                         *)
 (* Models CodingAgentFramework.MCP.NodeCalls and MCP.NodeCaller on the     *)
 (* node, MCP.HostCalls and MCP.HostCaller on the instance, and what they   *)
@@ -53,13 +57,16 @@
 (* message reaches the agent is HostMail.tla's. How an early answer waits  *)
 (* for its claim is Later.tla's. The look at the fence and the call log's  *)
 (* row are one step here. In the code a give-up can come between the two,  *)
-(* and then it came as the call began. A repeat of a call by the agent     *)
-(* itself, under a new id, is a new call, as today (LateCall.tla).         *)
+(* and then it came as the call began. So can a removal. An answer that the *)
+(* node had stored may still reach its agent after a removal; here it does *)
+(* not. What a host that comes back tells is HostSeat.tla's. A repeat of a *)
+(* call by the agent itself, under a new id, is a new call, as today       *)
+(* (LateCall.tla).                                                         *)
 (*                                                                         *)
 (* Fairness: every step of the framework, and a command that asks again.   *)
 (* None for a restart, a client that goes, a give-up, a lost store, a      *)
-(* person's pass, the age or the fetch, nor for the bound of the agent's   *)
-(* wait. The bound of the wait for a commit does come.                     *)
+(* person's pass or removal, the age or the fetch, nor for the bound of the *)
+(* agent's wait. The bound of the wait for a commit does come.             *)
 (*                                                                         *)
 (* Break: "none" is the design. Every other value changes one rule and has *)
 (* a Break_HostCall_<value>.cfg that TLC must fail.                        *)
@@ -74,6 +81,7 @@ CONSTANTS
     MaxWipes,        \* times the node's store is lost
     MayPass,         \* TRUE: a person may pass over the call's fact
     MayGiveUp,
+    MayRemove,       \* TRUE: a person may remove the host
     Moment,          \* TRUE: a call of the moment, which must not act late
     Commit,          \* TRUE: a call about the commit that the caller's branch is at
     Break            \* "none", or the rule changed (see Breaks)
@@ -91,13 +99,14 @@ Breaks == {
     "EarlyMailed",    \* an early answer that was refused is sent as the message
     "AskIsNew",       \* a command that asks again makes another call
     "LateActs",       \* the age is read as the fact is applied, and not again before the act
+    "RowsStay",       \* a removal leaves the call's row as it is
     "OldHead",        \* a call acts though its commit is not here
     "IdPerStore"      \* the instance takes an id that it knows as new, after a lost store
 }
 
 ASSUME /\ Tool \in {"plain", "early", "command"} /\ Break \in Breaks
        /\ {MaxNodeRestarts, MaxRestarts, MaxGone, MaxWipes} \subseteq Nat
-       /\ {MayPass, MayGiveUp, Moment, Commit} \subseteq BOOLEAN
+       /\ {MayPass, MayGiveUp, MayRemove, Moment, Commit} \subseteq BOOLEAN
 
 VARIABLES
     client,  \* "none", "waits", "broken", "later" (told so) or "got"
@@ -117,13 +126,14 @@ VARIABLES
     given,   \* the agent was given up: the call's fence is an older one
     old,     \* the call is older than one of the moment may be
     here,    \* the call's commit was fetched
+    out,     \* the host was removed
     \* Ghosts and bounds.
     acts, stale, late, nodes, restarts, gones, wipes, passed
 
 node == <<row, kept>>
 inst == <<owed, val, log, work, mail, mailed>>
 ghosts == <<acts, stale, late>>
-world == <<given, old, here>>
+world == <<given, old, here, out>>
 bounds == <<nodes, restarts, gones, wipes, passed>>
 vars == <<client, node, fact, ord, inst, world, ghosts, bounds>>
 
@@ -131,6 +141,7 @@ Init ==
     /\ client = "none" /\ row = "none" /\ kept = "none" /\ fact = "none" /\ ord = "none"
     /\ owed = "none" /\ val = "none" /\ log = "none" /\ work = "none" /\ mail = 0
     /\ mailed = "none" /\ given = FALSE /\ old = FALSE /\ here = FALSE
+    /\ out = FALSE
     /\ acts = 0 /\ stale = FALSE /\ late = FALSE
     /\ nodes = 0 /\ restarts = 0 /\ gones = 0 /\ wipes = 0 /\ passed = FALSE
 
@@ -218,7 +229,7 @@ Wipe ==
 
 \* Rule 2. An id that is known makes no second call. It has its answer once more, if there is one.
 Apply ==
-    /\ fact = "sent" /\ ord \in {"none", "closed"} /\ fact' = "applied"
+    /\ ~out /\ fact = "sent" /\ ord \in {"none", "closed"} /\ fact' = "applied"
     /\ CASE owed = "none" \/ Break = "IdPerStore" ->
               IF (given /\ Break # "StaleActs") \/ (Moment /\ old)
                 THEN /\ owed' = "answered" /\ ord' = "sent" /\ UNCHANGED <<log, work>>
@@ -230,7 +241,7 @@ Apply ==
 
 \* A person passes over the call's fact (Link.tla, rule 11). Nothing acts.
 Pass ==
-    /\ MayPass /\ ~passed /\ fact = "sent" /\ owed = "none"
+    /\ MayPass /\ ~out /\ ~passed /\ fact = "sent" /\ owed = "none"
     /\ passed' = TRUE /\ fact' = "applied"
     /\ owed' = "answered" /\ val' = "unknown" /\ ord' = "sent"
     /\ UNCHANGED <<client, node, log, work, mail, mailed, world, ghosts, nodes, restarts, gones,
@@ -328,15 +339,24 @@ Restart ==
 
 GiveUp ==
     /\ MayGiveUp /\ ~given /\ fact # "none" /\ given' = TRUE
-    /\ UNCHANGED <<client, node, fact, ord, inst, old, here, ghosts, bounds>>
+    /\ UNCHANGED <<client, node, fact, ord, inst, old, here, out, ghosts, bounds>>
 
 Age ==
     /\ Moment /\ ~old /\ client # "none" /\ old' = TRUE
-    /\ UNCHANGED <<client, node, fact, ord, inst, given, here, ghosts, bounds>>
+    /\ UNCHANGED <<client, node, fact, ord, inst, given, here, out, ghosts, bounds>>
 
 Fetch ==
     /\ Commit /\ ~here /\ owed = "owed" /\ here' = TRUE
-    /\ UNCHANGED <<client, node, fact, ord, inst, given, old, ghosts, bounds>>
+    /\ UNCHANGED <<client, node, fact, ord, inst, given, old, out, ghosts, bounds>>
+
+\* Rule 11. A call that had no outcome is unknown, should its id be told again.
+Remove ==
+    /\ MayRemove /\ ~out /\ fact # "none" /\ out' = TRUE
+    /\ ord' = IF ord = "none" THEN "none" ELSE "closed"
+    /\ IF owed = "none" \/ Break = "RowsStay" THEN UNCHANGED <<owed, val>>
+       ELSE /\ owed' = "told"
+            /\ val' = IF owed = "owed" THEN "unknown" ELSE val
+    /\ UNCHANGED <<client, node, fact, log, work, mail, mailed, given, old, here, ghosts, bounds>>
 
 -----------------------------------------------------------------------------
 
@@ -347,13 +367,14 @@ Framework ==
 Next ==
     \/ Call \/ Framework
     \/ Bound \/ Gone \/ NodeRestart \/ Wipe \/ Pass \/ Restart \/ GiveUp \/ Age \/ Fetch
+    \/ Remove
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Framework)
 
 Refusals == {"stale", "old", "nothere"}
 
 TypeOK ==
-    /\ {given, old, here} \subseteq BOOLEAN
+    /\ {given, old, here, out} \subseteq BOOLEAN
     /\ client \in {"none", "waits", "broken", "later", "got"}
     /\ row \in {"none", "open", "later", "writing", "answered"}
     /\ {kept, val, mailed} \subseteq {"none", "real", "early", "unknown"} \cup Refusals
@@ -385,16 +406,21 @@ OneMessage == mail <= 1
 \* An agent that was told "later" has a row that says so.
 LaterIsStored == client = "later" => row \in {"later", "answered", "none"}
 
+\* Of a host that was removed nothing is made and no message is owed.
+RemovedOwesNothing == out => owed \in {"none", "told"}
+
 \* The message carries an outcome, never an early answer.
 OutcomeMailed == mailed # "early"
 
 \* The outcome is heard: by the connection, or as a message. A command reads it in the end. Only a
 \* call whose fact went with the node's store has none, and it never acted.
+\* After a removal nobody is told.
 Heard ==
     \/ client = "got" /\ Tool # "early"
     \/ mail > 0
     \/ client = "got" /\ val \in Refusals \cup {"unknown"}
     \/ fact = "lost" /\ acts = 0
+    \/ out
 AllHeard == (client = "waits") ~> Heard
 
 =============================================================================
