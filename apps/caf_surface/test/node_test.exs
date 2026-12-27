@@ -547,6 +547,15 @@ defmodule CodingAgentFramework.NodeTest do
     assert with_hosts.(lending(["work"], %{home: longest <> "n"})) ==
              {:refused, {:bad, :hosts, {"mac", {:node, {:longer_than, 69}}}}}
 
+    # How many agents it takes.
+    assert {:ok, %{hosts: %{"mac" => %{node: %{cap: 2}}}}} =
+             with_hosts.(lending(["work"], Map.put(@node, :cap, 2)))
+
+    for cap <- [0, -1, nil, "2"] do
+      assert with_hosts.(lending(["work"], Map.put(@node, :cap, cap))) ==
+               {:refused, {:bad, :hosts, {"mac", {:node, :cap}}}}
+    end
+
     # The two ends of a link compare their builds.
     none = %{Map.from_struct(c) | hosts: lending(["work"]), commit: nil}
     assert Config.new(none) == {:refused, {:bad, :commit}}

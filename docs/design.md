@@ -1626,7 +1626,8 @@ and a crash is healed by its supervisor, deterministically, from the rows.
   it refuses a sweep, `:no_uses`, and runs no tidy pass. A delegate's viewer opens on a tmux server
   of the node's own home. `Link.Listener`, its last part, opens the socket that the instance's ssh
   comes to, `<home>/link/node.sock`, in a folder that only its user may enter. The instance knows
-  that home from the host's entry, `node: %{home: dir}`. The node's home is its own, with one
+  that home from the host's entry, `node: %{home: dir, cap: n}`, where `n` is how many agents the
+  host takes at once, and none without `cap`. The node's home is its own, with one
   database, `node.db`, which is also the mark of its kind: a node is refused on an instance's home
   and an instance on a node's, `{:home_kind, recorded}`, before either writes anything.
 - **One agent process per agent.** `Sessions` keeps a `DynamicSupervisor` of agent processes,
