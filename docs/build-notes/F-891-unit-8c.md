@@ -13,6 +13,8 @@ order `answer` back to the connection. The tests play the link, the instance and
   tools whose answer waits for another agent's work.
 - **The link is down.** After 15 s each call that waits is told `later`, and a new one is told so at once. A call with
   `when_down: :refuse` is refused `{:link_down, since}`, and is not stored.
+- **A request that is over says so**, `{:left, pid}`, even when its write raised. Its process may live on with the
+  connection, so its end alone does not tell.
 - **A write that failed is owed.** It goes first in the next write of any kind, in the same commit. So a later call can't
   miss an earlier one in its `after`.
 
@@ -27,12 +29,14 @@ order `answer` back to the connection. The tests play the link, the instance and
 
 ## What is not there yet
 
+- A row of `node_calls` whose answer never comes stays in the store: its agent was given up, or its host was removed.
+  The unit that sweeps old rows of the stores should remove them.
 - The wiring into the node's tree, and with it any test over a real link.
 - The removal's part of 8b2, which waits for the removal.
 
 ## Checked
 
-All tests of `caf_mcp`: 196 passed, 7 of them new. `bin/check-model HostCall`: 18 of 18 configurations as expected. In
+All tests of `caf_mcp`: 198 passed, 9 of them new. `bin/check-model HostCall`: 18 of 18 configurations as expected. In
 the spec its comment alone changed.
 
 ## Findings

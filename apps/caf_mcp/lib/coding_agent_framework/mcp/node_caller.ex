@@ -72,6 +72,10 @@ defmodule CodingAgentFramework.MCP.NodeCaller do
         said -> write.(said)
       end
     end
+  after
+    # A connection that is kept alive has a process that lives on. So the server hears that this request is
+    # over, whatever it still held for it: an `ask` that came too late, or a write that raised.
+    GenServer.cast(server, {:left, self()})
   end
 
   # Past the bound the row is `later` first, then the agent hears so. A write of that which fails is owed,
@@ -165,7 +169,7 @@ defmodule CodingAgentFramework.MCP.NodeCaller do
       {{:ok, _}, s} when s.late -> {:reply, {:later, id, s.since}, s}
       {{:ok, _}, s} -> {:reply, {:ok, id}, put_in(s.waits[id], {pid, Process.monitor(pid), nil})}
       # It may be stored. Nobody waits for it then, so its outcome comes as a message.
-      {{:unknown, why}, s} -> {:reply, {:unknown, {:call, id, why}}, s}
+      {{:unknown, why}, s} -> {:reply, {:unknown, {:call, id, why}}, owe(s, {:later, id})}
       {not_stored, s} -> {:reply, not_stored, s}
     end
   end
@@ -201,6 +205,14 @@ defmodule CodingAgentFramework.MCP.NodeCaller do
     case handed(s, n) do
       nil -> {:noreply, s}
       {id, order} -> {:noreply, s |> leaves(id) |> owe({:over, order, word}) |> look_now()}
+    end
+  end
+
+  # After every other word of that request, since casts of one process keep their order.
+  def handle_cast({:left, pid}, s) do
+    case for {id, {^pid, _, _}} <- s.waits, do: id do
+      [] -> {:noreply, s}
+      ids -> {:noreply, ids |> Enum.reduce(s, &broken/2) |> look_now()}
     end
   end
 
@@ -241,9 +253,14 @@ defmodule CodingAgentFramework.MCP.NodeCaller do
   def handle_info({:DOWN, ref, :process, _pid, _reason}, s) do
     case Enum.find(s.waits, fn {_id, {_, waits, _}} -> waits == ref end) do
       nil -> {:noreply, s}
-      {id, {_, _, nil}} -> {:noreply, s |> leaves(id) |> owe({:later, id}) |> look_now()}
-      {id, {_, _, order}} -> {:noreply, s |> leaves(id) |> owe({:cut, order}) |> look_now()}
+      {id, _} -> {:noreply, id |> broken(s) |> look_now()}
     end
+  end
+
+  # Nobody waits for call `id` any more, and the agent did not hear how it ended.
+  defp broken(id, s) do
+    {_pid, _ref, order} = s.waits[id]
+    s |> leaves(id) |> owe(if(order, do: {:cut, order}, else: {:later, id}))
   end
 
   defp down(s) do

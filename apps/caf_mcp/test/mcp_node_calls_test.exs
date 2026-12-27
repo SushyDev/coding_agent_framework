@@ -23,10 +23,11 @@ defmodule CodingAgentFramework.MCPNodeCallsTest do
         %{down: true} ->
           {:refused, :no_link}
 
-        %{db: db} ->
+        %{db: db, down: down} ->
           facts = Store.transaction(db, fn -> fun.(db) end)
           for fact <- facts, do: send(me, {:fact, fact})
-          {:ok, facts}
+          # It was written, and the word of that came too late.
+          if down == :unknown, do: {:unknown, :timeout}, else: {:ok, facts}
       end)
     end
 
@@ -44,7 +45,8 @@ defmodule CodingAgentFramework.MCPNodeCallsTest do
   defp start(c, more \\ []), do: start_supervised!({NodeCaller, Keyword.merge(c.opts, more)})
 
   # A request of the agent. Its connection asks the test before each step.
-  defp request(c, more \\ [], bound \\ 60_000) do
+  # `lives`: its process goes on after the call, as that of a connection that is kept alive.
+  defp request(c, more \\ [], bound \\ 60_000, lives \\ false) do
     me = self()
     call = %{agent: "app-fix", fence: 2, tool: "message", args: %{"a" => 1}, commit: nil}
     call = Map.merge(call, Map.new([when_down: :store] ++ more))
@@ -56,11 +58,20 @@ defmodule CodingAgentFramework.MCPNodeCallsTest do
 
     write = fn said ->
       send(me, {:said, self(), said})
-      asks.(:write)
+      with :raise <- asks.(:write), do: raise("closed")
     end
 
     opts = [client: fn -> asks.(:client) end, write: write, bound: bound]
-    spawn(fn -> NodeCaller.call(c.caller, call, opts) end)
+    make = fn -> NodeCaller.call(c.caller, call, opts) end
+
+    spawn(fn ->
+      if lives do
+        send(me, {:ended, self(), catch_error(make.())})
+        receive(do: (:end -> :ok), after: (30_000 -> :ok))
+      else
+        make.()
+      end
+    end)
   end
 
   defp client(pid, answer) do
@@ -158,6 +169,32 @@ defmodule CodingAgentFramework.MCPNodeCallsTest do
     refute_received {:fact, _}
   end
 
+  test "AllHeard: a request whose write raised is over, though its process lives on", c do
+    pid = request(c, [], 60_000, true)
+    client(pid, :waiting)
+    %{body: %{"call" => id}} = fact("call")
+    orders(c, [order(1, id)])
+    client(pid, :waiting)
+    said(pid)
+    send(pid, {:write, :raise})
+    assert_receive {:ended, ^pid, %RuntimeError{}}, scaled(5_000)
+    assert %{about: 1} = fact("unknown")
+    assert Process.alive?(pid)
+    send(pid, :end)
+  end
+
+  test "a call whose write is not known is not made to wait for, and the next one names it", c do
+    # What the start owes is written, so the next write owes nothing but this call.
+    state_of(c.caller)
+    Agent.update(c.link, &%{&1 | down: :unknown})
+    pid = request(c)
+    client(pid, :waiting)
+    %{body: %{"call" => id}} = fact("call")
+    assert said(pid) == {:unknown, {:call, id, :timeout}}
+    Agent.update(c.link, &%{&1 | down: false})
+    {_, %{"after" => [^id]}} = made(c)
+  end
+
   # How long an agent waits in the test of that bound.
   @subject_bound 50
 
@@ -239,7 +276,10 @@ defmodule CodingAgentFramework.MCPNodeCallsTest do
         refused = request(c)
         client(refused, :waiting)
         assert said(refused) == {:refused, :no_link}
+        ref = Process.monitor(pid)
         send(pid, {:write, {:ok, :conn}})
+        # Its last word to the server is sent by then.
+        assert_receive {:DOWN, ^ref, _, _, _}, scaled(5_000)
         state_of(c.caller)
         Agent.update(c.link, &%{&1 | down: false})
         assert %{about: 1} = fact("done")
