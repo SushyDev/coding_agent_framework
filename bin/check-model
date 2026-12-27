@@ -504,7 +504,9 @@ done
 for cfg in "${parsed[@]}"; do
   name="${cfg##*/}"
   name="${name%.cfg}"
-  spec="${name%%_*}"
+  # As above: slow/Break_Link_ResumesAtOnce.cfg is of Link.tla.
+  spec="${name#Break_}"
+  spec="${spec%%_*}"
   relative="${cfg#"$specs"/}"
   echo "== parse $relative ($spec.tla)"
   if skipped parse "$relative" "$spec"; then continue; fi

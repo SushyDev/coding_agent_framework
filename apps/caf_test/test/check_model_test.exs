@@ -24,24 +24,28 @@ defmodule CodingAgentFramework.CheckModelTest do
     "model/tla/Other_One.cfg" => "SPECIFICATION Spec\n",
     "model/tla/Top_One.cfg" => "SPECIFICATION Spec\n",
     "model/tla/Top_Two.cfg" => "SPECIFICATION Spec\n",
+    "model/tla/slow/Break_Top_Deep.cfg" => "SPECIFICATION Spec\n",
     "model/tla/slow/Top_Big.cfg" => "SPECIFICATION Spec\n"
   }
-  @all ~w(Break_Top_Bug Other_One Top_One Top_Two parse.slow.Top_Big)
-  @of_top ~w(Break_Top_Bug Top_One Top_Two parse.slow.Top_Big)
+  @parses ~w(parse.slow.Break_Top_Deep parse.slow.Top_Big)
+  @all ~w(Break_Top_Bug Other_One Top_One Top_Two) ++ @parses
+  @of_top ~w(Break_Top_Bug Top_One Top_Two) ++ @parses
 
   @tlc ~S"""
   tree=${0%/*}; kind=""
   while (($#)); do
     if [[ $1 == -simulate ]]; then kind=parse.; fi
     if [[ $1 == -config ]]; then name=${2%.cfg}; fi
+    spec=$1
     shift
   done
+  if [[ ! -f $spec ]]; then echo "Error: no source file $spec"; exit 150; fi
   name=$kind${name//\//.}
   echo "$name" >>"$tree/calls"
   if [[ -f "$tree/on/$name" ]]; then . "$tree/on/$name"; fi
   echo "42 states generated, 7 distinct states found, 0 states left on queue."
   echo "The depth of the complete state graph search is 5."
-  if [[ $name == Break_* ]]; then echo "Error: Invariant Safe is violated."; exit 12; fi
+  if [[ -z $kind && $name == *Break_* ]]; then echo "Error: Invariant Safe is violated."; exit 12; fi
   """
 
   setup do
@@ -88,18 +92,23 @@ defmodule CodingAgentFramework.CheckModelTest do
 
   test "an unchanged configuration is not checked again, and says what its check printed", ctx do
     assert {0, first, @all} = check(ctx, [])
-    assert first =~ "== summary: 5 of 5 configurations run, 5 passed, 0 failed\n"
+    assert first =~ "== summary: 6 of 6 configurations run, 6 passed, 0 failed\n"
 
     assert {0, kept, []} = check(ctx, ["--skip-passed"])
 
     assert kept =~
-             "== summary: 5 of 5 configurations: 0 run, 5 kept, 0 passed, 0 failed\n"
+             "== summary: 6 of 6 configurations: 0 run, 6 kept, 0 passed, 0 failed\n"
 
     assert [_, broken] = Regex.run(~r/^== Break_Top_Bug \(Top\.tla\)\n((?:   .*\n)+)/m, kept)
     assert broken =~ "   42 states generated, 7 distinct states found; depth 5; "
     assert broken =~ ", 1 workers\n"
     assert broken =~ "   Error: Invariant Safe is violated.\n"
     assert broken =~ ~r/^   ok \(passed at no commit, \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\)$/m
+  end
+
+  test "a slow Break_ is parsed with the spec it breaks", ctx do
+    assert {0, output, @all} = check(ctx, [])
+    assert output =~ "== parse slow/Break_Top_Deep.cfg (Top.tla)\n   ok\n"
   end
 
   test "without the option everything is checked", ctx do
@@ -115,15 +124,15 @@ defmodule CodingAgentFramework.CheckModelTest do
 
     write(ctx.tree, "on/Top_One", cut)
     assert {143, output, ~w(Break_Top_Bug Other_One Top_One)} = check(ctx, ["--skip-passed"])
-    assert output =~ "CUT SHORT: 3 configurations were not run"
+    assert output =~ "CUT SHORT: 4 configurations were not run"
 
     File.rename!(Path.join(ctx.tree, "on/Top_One"), Path.join(ctx.tree, "on/Top_Two"))
     assert {143, output, ~w(Top_One Top_Two)} = check(ctx, ["--skip-passed"])
-    assert output =~ "== summary: 3 of 5 configurations: 1 run, 2 kept, 1 passed, 0 failed\n"
-    assert output =~ "CUT SHORT: 2 configurations were not run"
+    assert output =~ "== summary: 3 of 6 configurations: 1 run, 2 kept, 1 passed, 0 failed\n"
+    assert output =~ "CUT SHORT: 3 configurations were not run"
 
     File.rm!(Path.join(ctx.tree, "on/Top_Two"))
-    assert {0, _, ~w(Top_Two parse.slow.Top_Big)} = check(ctx, ["--skip-passed"])
+    assert {0, _, ["Top_Two" | @parses]} = check(ctx, ["--skip-passed"])
   end
 
   for {path, again} <- [
@@ -178,7 +187,7 @@ defmodule CodingAgentFramework.CheckModelTest do
 
   test "a parse is no check: the same configuration run as a slow one is checked", ctx do
     assert {0, _, @all} = check(ctx, [])
-    assert {0, _, ["slow.Top_Big"]} = check(ctx, ["--skip-passed", "slow"])
+    assert {0, _, ~w(slow.Break_Top_Deep slow.Top_Big)} = check(ctx, ["--skip-passed", "slow"])
     assert {0, _, []} = check(ctx, ["--skip-passed", "slow"])
   end
 
