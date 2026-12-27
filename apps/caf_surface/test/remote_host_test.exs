@@ -435,6 +435,20 @@ defmodule CodingAgentFramework.RemoteHostTest do
       assert {:ok, _} = await(fn -> released(c, "run-toolu_r1") end, 10_000)
     end
 
+    test "fresh_copy has the next run build from nothing", c do
+      fresh = &CodingAgentFramework.fresh_copy(c.config.instance, &1, "app", nil)
+      assert fresh.("mac") == {:refused, :no_copy}
+      assert {:refused, {:no_host, "none"}} = fresh.("none")
+
+      keeps = "mix test 2>/dev/null; if [ -e built ]; then echo old; else echo new; fi; : > built"
+      run = &wrapped(c, &1, keeps, c.repo).run.()
+      assert {0, "new\n", _} = run.("toolu_f1")
+      assert {0, "old\n", _} = run.("toolu_f2")
+      assert {:ok, _} = await(fn -> released(c, "run-toolu_f2") end, scaled(10_000))
+      assert {:ok, "+copy-1"} = await(fn -> fresh.("mac") end, scaled(10_000))
+      assert {0, "new\n", _} = run.("toolu_f3")
+    end
+
     @tag :app_shape
     test "on a host declared as an app declares it, it runs with the programs found there", c do
       w = wrapped(c, "toolu_a1", "mix test >/dev/null 2>&1; cat a.txt; exit 5", c.repo)

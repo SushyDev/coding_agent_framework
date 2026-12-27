@@ -169,6 +169,24 @@ defmodule CodingAgentFramework.Copies.Held do
     end)
   end
 
+  @doc """
+  What a sweep does with the copies of the worktree it removed, `%{project:, name:, path:}`. It takes
+  the worktree off the rows of the numbered copies at once (`CodingAgentFramework.Copies.forget/2`,
+  F-923), since they stay. It answers the copies to remove: `of_worktree/4`'s, and with the project's
+  `checkout`, `gone_nested/4`'s.
+
+      {:ok, [%{host: "mac", name: "app-fix"}]} =
+        Held.swept(config, %{project: "app", name: "app-fix", path: "/w/app-fix"}, nil, 30_000)
+  """
+  @spec swept(map, map, String.t() | nil, pos_integer) :: {:ok, [map]} | {:unknown, term}
+  def swept(config, %{project: project, name: name, path: path}, checkout, timeout) do
+    with {:ok, _} <- Copies.forget(config.copies, path),
+         {:ok, own} <- of_worktree(config, project, name, timeout),
+         {:ok, gone} <-
+           if(checkout, do: gone_nested(config, project, checkout, timeout), else: {:ok, []}),
+         do: {:ok, own ++ gone}
+  end
+
   defp listed(%{hosts: hosts, copies: copies}, project, timeout, take?) do
     case Copies.turns(copies) do
       rows when is_list(rows) ->

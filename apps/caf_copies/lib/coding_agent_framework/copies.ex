@@ -670,6 +670,19 @@ defmodule CodingAgentFramework.Copies do
       else: {:refused, {:not_numbered, name}}
   end
 
+  @doc """
+  Takes the removed worktree at `path`, and each git worktree in it, off the row of every numbered
+  copy that names it, on every host, held or not (F-923, `CopyPick.tla`'s `Swept`). Another worktree
+  made at that path is then a new one for the copy, and its first sync cleans. It writes rows alone:
+  a run that holds the copy keeps it, and nothing is reached on a host. A sync of the removed worktree
+  that still runs writes no name at its end. Call it only once the worktree is known to be gone.
+  Answers how many copies named it.
+
+      {:ok, 1} = Copies.forget(copies, "/w/fix-1")
+  """
+  @spec forget(GenServer.server(), String.t()) :: {:ok, non_neg_integer} | {:unknown, term}
+  def forget(copies, path), do: call(copies, {:forget, path})
+
   defp left(deadline), do: max(deadline - System.monotonic_time(:millisecond), 1)
 
   defp host_needs(%Host{reach: :local} = host), do: @host_needs ++ Host.awake_needs(host)
@@ -1163,6 +1176,52 @@ defmodule CodingAgentFramework.Copies do
 
         not_begun ->
           not_begun
+      end
+    end
+  end
+
+  @doc """
+  Removes one numbered copy, so the next run that takes its number builds it from nothing (F-923): for
+  a person or an app that does not trust an old build. `copy`'s `name` says which; `nil` is the one of
+  the project used last on the host. It goes by an eviction's own step (`evict/4`, `Evict.tla`), so it is
+  refused by the same names while something may run in it: `{:turn_held, holder, until}`,
+  `{:project_busy, name}`, `:in_use` (a job, or a run that holds it) and `:locked`. A copy with no number
+  is refused, `{:not_numbered, name}`: a stopped service may keep its data there. `:no_copy` when the
+  project has none by that name there. Options: `:timeout` (ms) of each host step. Answers the name.
+
+      {:ok, "+copy-2"} = Copies.fresh(copies, %{copy | name: nil}, timeout: 30_000)
+  """
+  @spec fresh(GenServer.server(), map, keyword) ::
+          {:ok, String.t()} | {:refused, term} | {:unknown, term}
+  def fresh(copies, %{name: name} = copy, opts) do
+    timeout = Keyword.fetch!(opts, :timeout)
+    {host, project, _} = key(copy)
+
+    with true <- (name == nil or Keep.numbered?(name)) || {:refused, {:not_numbered, name}},
+         {:ok, _} <- Programs.take(copy.programs, @remove_needs),
+         {:ok, %{in_use: in_use}} <- call(copies, :config),
+         rows when is_list(rows) <- call(copies, :turns),
+         mine = for(%{host: ^host, project: ^project} = r <- rows, Keep.numbered?(r.name), do: r),
+         mine = Enum.filter(mine, &(name in [nil, &1.name])),
+         %{name: found} <- Enum.max_by(mine, &(&1.used || 0), fn -> {:refused, :no_copy} end),
+         copy = %{copy | name: found},
+         {:ok, _} <- place(copy) do
+      case evict_one(copies, copy, nil, %{in_use: in_use, timeout: timeout}) do
+        {:ok, :removed} ->
+          clear(copy, nil, timeout)
+          {:ok, found}
+
+        {:kept, why} ->
+          {:refused, why}
+
+        {:stop, why} ->
+          {:unknown, why}
+
+        {:unknown, why, _until} ->
+          {:unknown, why}
+
+        other ->
+          other
       end
     end
   end
@@ -1868,7 +1927,9 @@ defmodule CodingAgentFramework.Copies do
           {current, worktree, head} = current
           {_previous, others} = sent(row.sent, tree)
           sent = Enum.join(others ++ in_tree(tree, current), <<0>>)
-          entry = %{worktree: worktree, commit: if(head != :none, do: head)}
+          # The sweep may have removed the worktree since the sync began (`forget/2`).
+          named = if Table.trees(row)[tree]["from"] == worktree, do: worktree
+          entry = %{worktree: named, commit: if(head != :none, do: head)}
           trees = if row.trees, do: row |> Table.trees() |> Map.put(tree, entry) |> JSON.encode!()
           put(s, key, %{row | state: "synced", sent: sent, used: now(), trees: trees})
 
@@ -1891,6 +1952,20 @@ defmodule CodingAgentFramework.Copies do
   # watch from the take or the last step stays, and finds the row `starting`.
   defp handle_request({:starting, key, run}, _from, s),
     do: with_turn(s, key, run, ["synced"], &put(s, key, %{&1 | state: "starting", used: now()}))
+
+  defp handle_request({:forget, path}, _from, s) do
+    of = &(is_binary(&1) and (&1 == path or String.starts_with?(&1, path <> "/")))
+
+    named =
+      for %{name: name} = row <- Table.all(s.db),
+          Keep.numbered?(name),
+          trees = Table.trees(row),
+          left = Map.new(trees, fn {tree, e} -> {tree, Map.reject(e, &of.(elem(&1, 1)))} end),
+          left != trees,
+          do: put(s, row_key(row), %{row | trees: JSON.encode!(left)})
+
+    {:reply, {:ok, length(named)}, s}
+  end
 
   defp handle_request({:mark_cut, key}, _from, s) do
     row = Table.get(s.db, key)
@@ -2065,7 +2140,8 @@ defmodule CodingAgentFramework.Copies do
   # What a sync from `worktree` removes first, and the row's trees while it runs (F-923,
   # CopyPick.tla's SyncBegin). A tree that holds another worktree's files, or nobody knows what,
   # is cleaned. Its name goes from the row now, so a cut sync leaves none. A tree with a build
-  # that may be half done keeps nothing, and says so until the sync is whole.
+  # that may be half done keeps nothing, and says so until the sync is whole. `from` is the sync's own
+  # mark: at its end it writes the name only while that is there.
   defp begun(s, %{project: project, name: name} = row, tree, worktree) do
     trees = Table.trees(row)
     entry = Map.get(trees, tree, %{})
@@ -2077,11 +2153,11 @@ defmodule CodingAgentFramework.Copies do
         {nil, nil}
 
       entry["cut"] ->
-        {[[]], JSON.encode!(Map.put(trees, tree, %{cut: true}))}
+        {[[]], JSON.encode!(Map.put(trees, tree, %{cut: true, from: worktree}))}
 
       true ->
         cleans = if entry["worktree"] != worktree, do: Keep.cleans(kept, drop)
-        {cleans, JSON.encode!(Map.put(trees, tree, %{}))}
+        {cleans, JSON.encode!(Map.put(trees, tree, %{from: worktree}))}
     end
   end
 

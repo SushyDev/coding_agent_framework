@@ -37,6 +37,14 @@
 (* does not name go before it syncs: a build that looks beside it would    *)
 (* else find another worktree's.                                           *)
 (*                                                                         *)
+(* A worktree may be removed and another made at the same path. The sweep  *)
+(* that removed it takes its name off every copy's row, also of a held     *)
+(* one, so the next run from that path cleans the copy. It writes the row  *)
+(* alone and nothing on the host. A path it could not read changes nothing.*)
+(* A sync that began before the sweep may end after it. So the row says    *)
+(* which worktree a sync comes from, the sweep takes that off too, and the *)
+(* sync writes its name only while it is there.                            *)
+(*                                                                         *)
 (* No service starts in a numbered copy: it may keep data there that git   *)
 (* does not track, and the next clean would remove it.                     *)
 (*                                                                         *)
@@ -44,6 +52,7 @@
 (*   Jobs    the pick, the holds, and the jobs of a run;                   *)
 (*   Copies  sync/5: the clean, the files, the name written last;          *)
 (*           only_trees/5: the siblings; setup/5: the step's mark;         *)
+(*           forget/3: the sweep of a worktree;                            *)
 (*   Runs.Remote, Runs.Follow  the run's client: it asks each job, fetches *)
 (*           and says that the run ended. A new client may adopt a run.    *)
 (*                                                                         *)
@@ -83,7 +92,11 @@ Breaks == {
     "RemovalUnmarks", \* a refused removal takes the mark off
     "KeepsTrees",     \* a sibling's tree that the run does not name stays beside it
     "ServiceInCopy",  \* a service may start in a numbered copy, and keeps its data there
-    "MarkOffFirst"    \* the sync takes the mark off before it removes the build
+    "MarkOffFirst",   \* the sync takes the mark off before it removes the build
+    "SweepKeepsName", \* the sweep of a worktree leaves its name on the copies' rows
+    "SweepSkipsHeld", \* the sweep leaves its name on the row of a copy that is held
+    "UnreadIsGone",   \* a worktree whose path could not be read counts as removed
+    "LateName"        \* a sync that ends after the sweep still writes its worktree's name
 }
 
 ASSUME Break \in Breaks /\ MaxJobs \in Nat /\ MaxCuts \in Nat
@@ -116,9 +129,10 @@ VARIABLES
     jobs,    \* r -> its jobs started so far
     name,    \* c -> the worktree its row names, or None (durable)
     mark,    \* c -> its row says that a killed job may have left a cut build (durable)
-    plan,    \* r -> what its sync removes, read from the row as it began
-    left,    \* c -> what is in it: a worktree's untracked files, "svc", a service's, or "sib",
-             \* a sibling's tree
+    plan,    \* r -> what its sync removes, read from the row as it began, and whether the sweep
+             \* removed its worktree since
+    left,    \* c -> what is in it: a worktree's untracked files, "svc", a service's, "sib",
+             \* a sibling's tree, or "gone", those of a removed worktree
     broken,  \* c -> a cut build is in it
     files,   \* c -> the run whose job or sync wrote it last, or None
     cuts,    \* cuts so far
@@ -138,7 +152,7 @@ Init ==
     /\ jobs = [r \in Runs |-> 0]
     /\ name = [c \in Copies |-> None]
     /\ mark = [c \in Copies |-> FALSE]
-    /\ plan = [r \in Runs |-> [clean |-> FALSE, build |-> FALSE]]
+    /\ plan = [r \in Runs |-> [clean |-> FALSE, build |-> FALSE, swept |-> FALSE]]
     /\ left = [c \in Copies |-> {}]
     /\ broken = [c \in Copies |-> FALSE]
     /\ files = [c \in Copies |-> None]
@@ -188,20 +202,26 @@ SyncBegin(r) ==
     /\ client[r]
     /\ hold[c] = r
     /\ jobs[r] < MaxJobs
+    /\ ~plan[r].swept
     /\ pc' = [pc EXCEPT ![r] = "syncing"]
     /\ name' = [name EXCEPT ![c] = IF Break = "NameFirst" THEN Tree[r] ELSE
                                    IF keep THEN name[c] ELSE None]
     /\ mark' = [mark EXCEPT ![c] = IF Break = "MarkOffFirst" THEN FALSE ELSE @]
-    /\ plan' = [plan EXCEPT ![r] = [clean |-> ~keep, build |-> mark[c]]]
-    /\ bad' = IF jobs[r] > 0 /\ files[c] # r THEN bad \cup {"lostbuild"} ELSE bad
+    /\ plan' = [plan EXCEPT ![r] = [clean |-> ~keep, build |-> mark[c], swept |-> FALSE]]
+    /\ bad' = IF jobs[r] > 0 /\ (files[c] # r \/ ~keep) THEN bad \cup {"lostbuild"} ELSE bad
     /\ UNCHANGED <<procs, copy, hold, ended, client, jobs, left, broken, files, cuts>>
+
+\* What a run brings into its copy, and the name its whole sync writes. Once the sweep removed its
+\* worktree, its files are the gone one's and it writes no name.
+Brings(r) == IF plan[r].swept THEN (Own(r) \ {Tree[r]}) \cup {"gone"} ELSE Own(r)
+Named(r) == IF plan[r].swept /\ Break # "LateName" THEN None ELSE Tree[r]
 
 \* What a whole sync of the run leaves: a clean spares the sibling's tree, which is not its own,
 \* and a sibling's tree that the run does not name was removed before the sync.
 Synced(r) ==
     LET was == left[copy[r]]
         kept == IF plan[r].clean THEN was \cap {"sib"} ELSE was
-    IN  Own(r) \cup (IF Break = "KeepsTrees" THEN kept ELSE kept \ {"sib"})
+    IN  Brings(r) \cup (IF Break = "KeepsTrees" THEN kept ELSE kept \ {"sib"})
 
 \* The host's side of the sync did all of its work, and the row says so in one write.
 SyncEnd(r) ==
@@ -211,7 +231,7 @@ SyncEnd(r) ==
     /\ left' = [left EXCEPT ![c] = Synced(r)]
     /\ broken' = [broken EXCEPT ![c] = @ /\ ~plan[r].build]
     /\ mark' = [mark EXCEPT ![c] = FALSE]
-    /\ name' = [name EXCEPT ![c] = Tree[r]]
+    /\ name' = [name EXCEPT ![c] = Named(r)]
     /\ files' = [files EXCEPT ![c] = r]
     /\ jobs' = [jobs EXCEPT ![r] = @ + 1]
     /\ pc' = [pc EXCEPT ![r] = "running"]
@@ -225,7 +245,7 @@ SyncCut(r) ==
     /\ pc[r] = "syncing"
     /\ cuts < MaxCuts
     /\ cuts' = cuts + 1
-    /\ left' = [left EXCEPT ![c] = @ \cup Own(r)]
+    /\ left' = [left EXCEPT ![c] = @ \cup Brings(r)]
     /\ files' = [files EXCEPT ![c] = r]
     /\ pc' = [pc EXCEPT ![r] = "picked"]
     /\ UNCHANGED <<procs, copy, hold, ended, client, jobs, name, mark, plan, broken, bad>>
@@ -240,7 +260,7 @@ StepCut(r) ==
     /\ cuts' = cuts + 1
     /\ left' = [left EXCEPT ![c] = Synced(r)]
     /\ files' = [files EXCEPT ![c] = r]
-    /\ name' = [name EXCEPT ![c] = Tree[r]]
+    /\ name' = [name EXCEPT ![c] = Named(r)]
     /\ broken' = [broken EXCEPT ![c] = TRUE]
     /\ mark' = [mark EXCEPT ![c] = Break # "NoStepMark"]
     /\ pc' = [pc EXCEPT ![r] = "picked"]
@@ -398,7 +418,40 @@ RemovalRefused(c) ==
     /\ mark' = [mark EXCEPT ![c] = FALSE]
     /\ UNCHANGED <<procs, pc, copy, hold, ended, client, jobs, name, plan, left, broken, files, cuts, bad>>
 
+SweepClears(c) ==
+    /\ name[c] = "w1"
+    /\ Break # "SweepKeepsName"
+    /\ Break = "SweepSkipsHeld" => hold[c] = None
+
+\* The worktree w1 is removed, and another is made at its path. The sweep keeps a worktree with a job
+\* under way, but a run may begin to sync after the sweep read that. A lost job of an ended run may
+\* still hold a copy. What the copies have of w1 is now another worktree's.
+Swept ==
+    /\ \A r \in Runs : Tree[r] = "w1" =>
+        pc[r] \in {"idle", "ended", "syncing"} \/ ended[r] # "none"
+    /\ \/ \E c \in Copies : "w1" \in left[c]
+       \/ \E r \in Runs : Tree[r] = "w1" /\ pc[r] = "syncing" /\ ~plan[r].swept
+    /\ plan' = [r \in Runs |->
+                  IF Tree[r] = "w1" /\ pc[r] = "syncing" THEN [plan[r] EXCEPT !.swept = TRUE]
+                  ELSE plan[r]]
+    /\ left' = [c \in Copies |->
+                  IF "w1" \in left[c] THEN (left[c] \ {"w1"}) \cup {"gone"} ELSE left[c]]
+    /\ name' = [c \in Copies |-> IF SweepClears(c) THEN None ELSE name[c]]
+    /\ UNCHANGED <<procs, pc, copy, hold, ended, client, jobs, mark, broken, files, cuts, bad>>
+
+\* What a configuration puts in the place of `Swept` to leave the sweep out, for its size:
+\* CopyPick_Sweep.cfg has it, with one cut.
+NoSweep == FALSE
+
+\* The worktree w1 stands, and the sweep could not read its path. In the design that changes
+\* nothing, so only its break is a step.
+SweepUnread ==
+    /\ Break = "UnreadIsGone"
+    /\ name' = [c \in Copies |-> IF name[c] = "w1" THEN None ELSE name[c]]
+    /\ UNCHANGED <<procs, pc, copy, hold, ended, client, jobs, mark, plan, left, broken, files, cuts, bad>>
+
 Next ==
+    \/ Swept \/ SweepUnread
     \/ \E c \in Copies : ServiceStarts(c) \/ RemovalRefused(c)
     \/ \E r \in Runs :
         \/ Ask(r) \/ Pick(r) \/ PickRead(r) \/ PickWrite(r)
@@ -433,8 +486,8 @@ TypeOK ==
     /\ jobs \in [Runs -> 0..MaxJobs]
     /\ name \in [Copies -> {"w1", "w2", None}]
     /\ mark \in [Copies -> BOOLEAN]
-    /\ plan \in [Runs -> [clean : BOOLEAN, build : BOOLEAN]]
-    /\ left \in [Copies -> SUBSET {"w1", "w2", "svc", "sib"}]
+    /\ plan \in [Runs -> [clean : BOOLEAN, build : BOOLEAN, swept : BOOLEAN]]
+    /\ left \in [Copies -> SUBSET {"w1", "w2", "svc", "sib", "gone"}]
     /\ broken \in [Copies -> BOOLEAN]
     /\ files \in [Copies -> Runs \cup {None}]
     /\ cuts \in 0..MaxCuts
@@ -450,14 +503,14 @@ OneRunPerCopy == \A c \in Copies : Cardinality(Writers(c)) <= 1
 \* What a run fetches and compares is what its own jobs left.
 FetchesItsOwn == "fetch" \notin bad
 
-\* A run's next job finds what its last one built.
+\* A run's next job finds what its last one built, and no clean removes its other files.
 KeepsItsBuild == "lostbuild" \notin bad
 
 \* A job runs in a copy with no untracked file of another worktree, with no sibling's tree that
 \* it does not name, and with no cut build.
 StartsClean ==
     \A r \in Runs :
-        pc[r] = "running" => left[copy[r]] = Own(r) /\ ~broken[copy[r]]
+        pc[r] = "running" => left[copy[r]] = Brings(r) /\ ~broken[copy[r]]
 
 \* No clean removes a service's data.
 ServiceDataStays == "data" \notin bad
