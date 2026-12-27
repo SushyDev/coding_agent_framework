@@ -149,11 +149,12 @@ defmodule CodingAgentFramework.Delegates do
   the framework's notice in place of a report (`taken_by` `open_work`): it names the work still
   open and holds the last reply.
 
-  **An interactive report waits for the framework's work too** (F-960, StandsWithNothingDue): a
+  **A report waits for the framework's work too** (F-960, F-975, StandsWithNothingDue): a
   run, a job or a held wait of the delegate's, and an end of one that no turn has taken in. The
   reply of the turn that takes the end is the report, or the chain's last reply when the work
   ended with nothing to tell. It needs `runs:` and `run_ends:`. `open_bound:` counts a held
-  wait's time and not a run's.
+  wait's time and not a run's. A headless one's held result stays in `Stream`'s stored fold, so
+  a restart loses none (`Delegates.Turn.ends/4`).
 
   **An ended delegate**: once no process of it may live, a failed one at once (it is never
   resumed again), one whose start was refused after its call reached `Sessions` at once too
@@ -336,6 +337,7 @@ defmodule CodingAgentFramework.Delegates do
   until its row's deadline plus `check_wait:`; past it the row is refused `{:unchecked, bound}`
   (F-932, `Limit.tla`'s PickUnsure); it wakes once at its bound, so no cue is needed. With `again_after:` (ms, default 5 000), a seat pass that a
   busy store skipped, or whose reads did not all answer, runs again that long after (F-860).
+  So does the ask for a report's runs and held waits when a part did not answer it (F-975).
   With `long_settle:` (ms, default 10 000), a settle that ran longer logs where its time went
   (`CodingAgentFramework.Delegates.SettleTime`, F-903).
   With `row_budget:` (ms, default 7 500), the bound of one row's
@@ -624,13 +626,16 @@ defmodule CodingAgentFramework.Delegates do
     goes on to Sessions. A forced stop skips the report checks too (F-516): a delegate whose
     report will never come is ended, its row `finished` with report `unreported` when it had
     none, once its turn reads ended (else `{:refused, {:not_idle, "busy"}}`); a held report
-    stays held and is delivered as before. A headless delegate that lives while its event log
-    lost its end (F-974) answers each stop `{:unknown, {:log_place_gone, offset}}` and runs on:
-    nothing can say that its turn ended. The operator's forced stop alone ends it, whatever its
-    turn does: `{:ok, {:stopped, :log_lines_lost}}`, its row's reason `log_lines_lost` when it
-    had no report. One whose stored `Stream` row can't be read (F-978) answers each fix
-    `{:unknown, {:row_unreadable, session}}`, but for the forced stop, which ends it the same
-    way: `{:ok, {:stopped, :row_unreadable}}`. With its process gone already, that stop settles
+    stays held and is delivered as before. A last reply whose report still waited for open work
+    goes to the parent in a notice that names the work, `{:ok, {:stopped, :last_reply}}`; one
+    that could not be read is told as such, `{:ok, {:stopped, :reply_unread}}` (F-975). A
+    headless delegate that lives while its event log lost its end (F-974) answers each stop
+    `{:unknown, {:log_place_gone, offset}}` and runs on: nothing can say that its turn ended. The
+    operator's forced stop alone ends it, whatever its turn does: `{:ok, {:stopped,
+    :log_lines_lost}}`, its row's reason `log_lines_lost` when it had no report. One whose stored
+    `Stream` row can't be read (F-978) answers each fix `{:unknown, {:row_unreadable, session}}`,
+    but for the forced stop, which ends it the same way: `{:ok, {:stopped, :row_unreadable}}`. Its
+    parent is told that its last reply was not read. With its process gone already, that stop settles
     its row `failed` and answers `{:ok, :already_stopped}`. A refusal means the delegate may
     still run: a report not delivered, a row open to it, a move under way. One exception: a
     `running` row whose agent row ended is
@@ -3495,7 +3500,7 @@ defmodule CodingAgentFramework.Delegates do
       case Turn.next(row, fold) do
         {:finished, r} ->
           r = Map.put(r, :turn, Stream.Fold.same_turn(fold, Turn.uuid(row)))
-          finish(s, row, "finished", {:reply, headless_text(r), r}, "result")
+          headless_ends(s, row, agent, fold, r)
 
         {:open, chain} ->
           headless_open(s, row, agent, fold, chain)
@@ -3527,9 +3532,14 @@ defmodule CodingAgentFramework.Delegates do
   # for a caller moves nothing of the walk's.
   defp open_now(s, row, agent, fold) do
     if how(agent) == :headless do
+      held = Map.get(s.open_work[row.id] || %{}, :names, [])
+
       case Turn.next(row, fold) do
         {:open, %{work: work} = chain} when work != %{} ->
-          {:ok, %{open: names(chain), reply: said(chain.reply.text)}}
+          {:ok, %{open: Enum.uniq(names(chain) ++ held), reply: said(chain.reply.text)}}
+
+        {:finished, r} when held != [] ->
+          {:ok, %{open: held, reply: said(headless_text(r))}}
 
         _none ->
           {:ok, nil}
@@ -3566,16 +3576,105 @@ defmodule CodingAgentFramework.Delegates do
 
   defp headless_open(s, row, agent, fold, chain) do
     act = fn s ->
-      text = open_notice(row, said(chain.reply.text), names(chain), {:bound, s.open_bound})
-
-      cond do
-        not fold.idle -> s
-        still(s, agent, fold) == :ok -> open_work(s, row, text, [])
-        true -> owe(s)
-      end
+      held = Map.get(s.open_work[row.id] || %{}, :names, [])
+      headless_bound(s, row, agent, fold, said(chain.reply.text), names(chain) ++ held)
     end
 
-    bounded_open(s, row, {:work, length(chain.own)}, {s.open_bound, &open_runs/2, act})
+    bounded_open(s, row, {:work, length(chain.own)}, {s.open_bound, &named_runs/2, act})
+  end
+
+  defp headless_bound(s, row, agent, fold, reply, names) do
+    cond do
+      not fold.idle -> s
+      still(s, agent, fold) == :ok -> open_work(s, row, bound_notice(s, row, reply, names), [])
+      true -> owe(s)
+    end
+  end
+
+  defp bound_notice(s, row, reply, names),
+    do: open_notice(row, reply, names, {:bound, s.open_bound})
+
+  # F-975 (`Delegate.tla`'s Looks, LastStands, OpenBound): what `after_ends/5` is for an interactive
+  # one. Its brief has a result, and a run, a job or a held wait of its may not have ended. The
+  # result is in the stored fold, so nothing is kept of it here: a restart asks again.
+  defp headless_ends(s, row, agent, fold, r) do
+    now = s.clock.()
+    entry = open_entry(s, row, {:ends, :result}, now, @rest)
+    moved = fold.idle and entry[:stamp] != fold.offset
+
+    cond do
+      fold.gone ->
+        headless_gone(s, row, r, fold)
+
+      resting?(entry, now, moved) ->
+        put_in(s.open_work[row.id], entry)
+
+      true ->
+        # Asked while a turn runs, it is asked again at that turn's end.
+        stamp = if fold.idle, do: fold.offset, else: :running
+        headless_ask(s, row, agent, {fold, r}, Map.merge(entry, %{asked: now, stamp: stamp}))
+    end
+  end
+
+  # The parts first and Mailbox's rows after, as `ask_ends/5` says. The fold is older than both, so
+  # an end taken since it was read is still untaken here, and a run begun since is open.
+  defp headless_ask(s, row, agent, {fold, r}, %{asked: now} = entry) do
+    keep = &put_in(&1.open_work[row.id], Map.merge(entry, &2))
+
+    with {:ok, work} <- framework_work(s, row),
+         {:ok, rows} <- end_rows(s, row, Turn.uuid(row)) do
+      {state, untaken} = Turn.ends(row, fold, r, rows)
+      keep = &keep.(&1, Map.put(&2, :stamp, mark_stamp(entry, untaken)))
+      {reply, own} = headless_state(state)
+      names = own ++ work.runs ++ work.waits ++ Enum.map(untaken, &end_name(&1.key))
+      since = max(entry.since, min(work.ended || 0, now))
+      kept = %{names: names, since: since, waits: false}
+
+      cond do
+        # Its turn is at a limit or its login is lost: the healer goes on with it.
+        untaken != [] and Stream.Fold.limited?(fold.last_result) ->
+          keep.(s, Map.put(kept, :at, now + @rest))
+
+        why = untaken != [] && Stream.Fold.logged_out(fold.last_result) ->
+          logged_out(s, row, agent, why, fold)
+
+        # A run's own time is not counted.
+        work.runs != [] ->
+          keep.(s, %{names: names, since: now, waits: true, at: now + @rest})
+
+        names != [] and now - since < s.open_bound ->
+          keep.(s, Map.put(kept, :at, min(since + s.open_bound, now + @rest)))
+
+        own != [] or work.waits != [] ->
+          s = keep.(s, Map.put(kept, :at, now + @rest))
+          headless_bound(s, row, agent, fold, reply, names)
+
+        true ->
+          headless_report(s, row, state)
+      end
+    else
+      _unread -> keep.(s, %{at: now + unread_rest(s, now), stamp: :unread})
+    end
+  end
+
+  defp headless_state({:finished, r}), do: {said(headless_text(r)), []}
+  defp headless_state({:open, chain}), do: {said(chain.reply.text), names(chain)}
+
+  defp headless_report(s, row, {:finished, r}) do
+    s = finish(s, row, "finished", {:reply, headless_text(r), r}, "result")
+    %{s | open_work: Map.delete(s.open_work, row.id)}
+  end
+
+  # No turn comes any more: the last reply is the report, with the ends its turns took.
+  defp headless_gone(s, row, r, fold) do
+    with {:ok, rows} <- gone_rows(s, row, Turn.uuid(row)) do
+      case Turn.ends(row, fold, r, rows) do
+        {{:open, chain}, _untaken} -> open_work(s, row, headless_cut(row, chain), [])
+        {finished, _untaken} -> headless_report(s, row, finished)
+      end
+    else
+      _unread -> unheard(s)
+    end
   end
 
   defp headless_cut(row, %{work: work} = chain) when work == %{} do
@@ -4482,7 +4581,7 @@ defmodule CodingAgentFramework.Delegates do
     entry = open_entry(s, row, {:ends, at}, now, @rest)
     moved = entry[:stamp] != stamp and turn_ended?(s, agent)
 
-    if entry.asked && now - entry.asked < @rest && not moved,
+    if resting?(entry, now, moved),
       do: put_in(s.open_work[row.id], entry),
       else:
         ask_ends(
@@ -4493,6 +4592,25 @@ defmodule CodingAgentFramework.Delegates do
           Map.merge(entry, %{asked: now, stamp: at_rest(s, agent, stamp)})
         )
   end
+
+  # An ask with no answer rests to its own time, whatever cue comes: a cue of any agent would
+  # else bring one more.
+  defp resting?(%{stamp: :unread, at: at}, now, _moved), do: now < at
+  defp resting?(%{asked: nil}, _now, _moved), do: false
+  defp resting?(%{asked: asked}, now, moved), do: now - asked < @rest and not moved
+
+  # These parts start after `Delegates`, so the first ask after a restart normally has no answer,
+  # and an idle delegate brings no cue for the next. So it comes after `again_after:`, not a rest
+  # later (F-975). An ask that ran out of time held the whole settle, so that one does rest.
+  defp unread_rest(s, asked),
+    do: if(s.clock.() - asked < @least_wake, do: s.again_after, else: @rest)
+
+  # F-975 (`Delegate.tla`'s RowMarked): a turn may be over before `Mailbox` marks the row of the end
+  # it took. The mark comes as a `mailbox` cue, which picks this row again, and that ask must not
+  # rest. Only a row `sending` can be marked so. One still `queued` is in no turn yet, for hours at
+  # a limit, and the turn that takes it moves the stamp. One that rests `unknown` goes nowhere.
+  defp mark_stamp(entry, untaken),
+    do: if(Enum.any?(untaken, &(&1.status == "sending")), do: :unmarked, else: entry.stamp)
 
   # Asked while a turn runs, it is asked again at that turn's end, moved or not.
   defp at_rest(s, agent, stamp), do: if(turn_ended?(s, agent), do: stamp, else: :running)
@@ -4506,8 +4624,9 @@ defmodule CodingAgentFramework.Delegates do
     with {:ok, work} <- framework_work(s, row),
          {:ok, rows} <- end_rows(s, row, uuid),
          {{:ok, {:ok, turn}}, s} <- turn_with(s, row, agent, uuid, {turn, rows}) do
-      untaken = for r <- rows, not taken?(r, turn), do: end_name(r.key)
-      names = turn.open ++ work.runs ++ work.waits ++ untaken
+      untaken = Enum.reject(rows, &taken?(&1, turn))
+      keep = &keep.(&1, Map.put(&2, :stamp, mark_stamp(entry, untaken)))
+      names = turn.open ++ work.runs ++ work.waits ++ Enum.map(untaken, &end_name(&1.key))
       since = max(entry.since, min(work.ended || 0, now))
       done = turn_closed?({:ok, turn}) or (turn.reply != nil and turn_ended?(s, agent))
 
@@ -4535,7 +4654,7 @@ defmodule CodingAgentFramework.Delegates do
           ended_report(s, row, agent, turn)
       end
     else
-      _unread -> keep.(s, %{at: now + @rest})
+      _unread -> keep.(s, %{at: now + unread_rest(s, now), stamp: :unread})
     end
   end
 
@@ -4589,7 +4708,7 @@ defmodule CodingAgentFramework.Delegates do
 
   # The chain of a process that is gone, with the turns that took an end. None comes any more.
   defp gone_chain(s, row, agent, uuid, {:ok, %{open: []}} = turn) do
-    with {:ok, rows} <- end_rows(s, row, uuid),
+    with {:ok, rows} <- gone_rows(s, row, uuid),
          {{:ok, turn}, s} <- turn_with(s, row, agent, uuid, {turn, rows}),
          do: {:ok, turn, s}
   end
@@ -4617,6 +4736,13 @@ defmodule CodingAgentFramework.Delegates do
       _unread ->
         :unread
     end
+  end
+
+  # The same for a process that is gone (`Delegate.tla`'s MarkAwaited): no mark is waited for, as
+  # the log or the transcript itself says which of them a turn took.
+  defp gone_rows(s, row, uuid) do
+    with {:ok, rows} <- end_rows(s, row, uuid),
+         do: {:ok, Enum.map(rows, &%{&1 | status: "delivered"})}
   end
 
   # The name of the work whose end a notice of this key tells, or nil. A rerun is no end.
@@ -4813,10 +4939,16 @@ defmodule CodingAgentFramework.Delegates do
         {:bound, ms} ->
           "its turn ended with background work still open, and no turn closed it within " <>
             "#{div(ms, 1000)} s"
+
+        :forced when open == [] ->
+          "the operator ended it before its report was taken"
+
+        :forced ->
+          "the operator ended it while its report waited for open work"
       end
 
-    "Delegate #{row.name} has no report: #{lead} (#{Enum.join(open, "; ")}). " <>
-      last_reply(reply)
+    work = if open != [], do: " (#{Enum.join(open, "; ")})"
+    "Delegate #{row.name} has no report: #{lead}#{work}. " <> last_reply(reply)
   end
 
   defp last_reply(nil), do: "It has no reply."
@@ -5515,7 +5647,7 @@ defmodule CodingAgentFramework.Delegates do
         with {:ok, fold} <- followed(s, agent) do
           case Turn.next(row, fold) do
             :limited -> {:ok, not fold.gone}
-            other -> {:refused, {:not_limited, other}}
+            other -> later_limit(row, fold, other)
           end
         end
 
@@ -5526,6 +5658,15 @@ defmodule CodingAgentFramework.Delegates do
         end
     end
   end
+
+  # F-975: its brief has a result, and the turn that took a run's end is at the limit.
+  defp later_limit(%{status: "running", report: "none"}, fold, {:finished, _} = other) do
+    if Stream.Fold.limited?(fold.last_result),
+      do: {:ok, not fold.gone},
+      else: {:refused, {:not_limited, other}}
+  end
+
+  defp later_limit(_row, _fold, other), do: {:refused, {:not_limited, other}}
 
   # An interactive delegate's transcript, read now: `:limited` while its last limit line is the
   # last turn's end (no turn followed it), `:none` otherwise; a read that fails, `:unread`.
@@ -5744,6 +5885,8 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   # Its turn is not read again here, so a headless report is carried by no other message's reply.
+  defp answer(%{taken_by: "open_work"} = row), do: {:notice, row.text}
+
   defp answer(%{status: "finished", taken_by: "result"} = row),
     do: {:reply, row.text, %{turn: []}}
 
@@ -6022,12 +6165,12 @@ defmodule CodingAgentFramework.Delegates do
     else
       {:unknown, {:log_place_gone, _}} = unknown ->
         if force and lost?(fold),
-          do: stop_lost(s, row, agent, from, :log_lines_lost),
+          do: stop_lost(s, row, agent, fold, from, :log_lines_lost),
           else: {:reply, unknown, s}
 
       # Only a forced stop comes here with such a row (`fix_check/2`).
       {:unknown, {:row_unreadable, _}} when force ->
-        stop_lost(s, row, agent, from, :row_unreadable)
+        stop_lost(s, row, agent, fold, from, :row_unreadable)
 
       other ->
         {:reply, other, s}
@@ -6040,9 +6183,11 @@ defmodule CodingAgentFramework.Delegates do
   # turn ended, and nothing else ends it, so SIGTERM goes whatever it does. Its row and the
   # answer say that lines of the log were lost: a report may have been in them. F-978: the same
   # for one whose stored row can't be read; `why` is what both say.
-  defp stop_lost(s, row, agent, from, why) do
-    if row.report == "none",
-      do: write(s, row, status: "finished", report: "unreported", reason: Atom.to_string(why))
+  defp stop_lost(s, row, agent, fold, from, why) do
+    {s, _said} =
+      if row.report == "none",
+        do: forced(s, row, agent, fold, reason: Atom.to_string(why)),
+        else: {s, nil}
 
     handed(s, row, from, [for: :now] ++ stop_opts(s, agent), why)
     {:noreply, s}
@@ -6053,8 +6198,13 @@ defmodule CodingAgentFramework.Delegates do
 
     with {:ok, %{status: "delivered"} = report} <- reported(s, row, agent, fold, how, took),
          {:ok, []} <- open_before_stop(s, row, force, report[:rows] || :open) |> open() do
-      said = if row.report == "none", do: :unreported, else: took
-      if said == :unreported, do: write(s, row, status: "finished", report: "unreported")
+      {s, said} =
+        cond do
+          row.report != "none" -> {s, took}
+          force -> forced(s, row, agent, fold, [])
+          true -> {unreported_row(s, row, []), :unreported}
+        end
+
       # F-938 (`Owed.tla`'s EndIsQuiet): the parent that ends it is not told of its end.
       s = if force, do: s, else: put_in(s.parent_ends[row.id], :asked)
       handed(s, row, from, [force: force] ++ stop_opts(s, agent), said)
@@ -6062,6 +6212,93 @@ defmodule CodingAgentFramework.Delegates do
     else
       {:ok, %{status: status}} -> {:reply, {:refused, {:report, status}}, s}
       other -> {:reply, other, s}
+    end
+  end
+
+  defp unreported_row(s, row, more) do
+    write(s, row, [status: "finished", report: "unreported"] ++ more)
+    s
+  end
+
+  # F-975: the operator's forced stop of a row with no report yet. A last reply that waited for
+  # open work goes to the parent in a notice, as at the bound. The row keeps the notice as `held`
+  # before the stop, and the settle hands it over: so the stop never waits for `Mailbox`, and a
+  # restart in between loses nothing. A reply that can't be read never holds the stop.
+  defp forced(s, row, agent, fold, more) do
+    case last_held(s, row, agent, fold) do
+      {:none, s} ->
+        {unreported_row(s, row, more), :unreported}
+
+      {held, s} ->
+        {text, said} = forced_notice(row, held)
+        fields = [status: "finished", report: "held", text: text, taken_by: "open_work"]
+        write(s, row, fields ++ more)
+        {%{s | open_work: Map.delete(s.open_work, row.id)}, said}
+    end
+  end
+
+  defp forced_notice(row, {:held, reply, open}),
+    do: {open_notice(row, reply, open, :forced), :last_reply}
+
+  defp forced_notice(row, :unread) do
+    {"Delegate #{row.name} has no report: the operator ended it, and its last reply was not read.",
+     :reply_unread}
+  end
+
+  # The last reply of the brief's chain, with what was open at its last ask. It is read as for a
+  # process that is gone, since no turn comes after the stop.
+  defp last_held(s, %{status: "running"} = row, agent, fold) do
+    names = Map.get(s.open_work[row.id] || %{}, :names, [])
+
+    {read, s} =
+      if Agents.headless?(agent),
+        do: {headless_last(s, row, fold), s},
+        else: interactive_last(s, row, agent)
+
+    case read do
+      {:ok, nil, _open} -> {:none, s}
+      {:ok, reply, open} -> {{:held, reply, Enum.uniq(open ++ names)}, s}
+      _unread -> {:unread, s}
+    end
+  end
+
+  defp last_held(s, _row, _agent, _fold), do: {:none, s}
+
+  # F-978: the stored row can't be read, so nothing says what its last reply was.
+  defp headless_last(_s, _row, %{row_unreadable: _}), do: :unread
+
+  defp headless_last(s, row, fold) do
+    case Turn.next(row, fold) do
+      {:finished, r} ->
+        with {:ok, rows} <- gone_rows(s, row, Turn.uuid(row)) do
+          {state, _untaken} = Turn.ends(row, fold, r, rows)
+          {reply, open} = headless_state(state)
+          {:ok, reply, open}
+        end
+
+      {:open, chain} ->
+        {reply, open} = headless_state({:open, chain})
+        {:ok, reply, open}
+
+      _no_result ->
+        {:ok, nil, []}
+    end
+  end
+
+  defp interactive_last(s, row, agent) do
+    uuid = Turn.uuid(row)
+    {turn, read} = s |> pin(agent) |> turn_of(row, agent, uuid)
+
+    with {:ok, turn} <- turn,
+         {:ok, turn, read} <- gone_chain(read, row, agent, uuid, turn) do
+      last =
+        with {:ok, turn} <- turn,
+             do: {:ok, chain_reply(turn), turn.open},
+             else: (_ -> {:ok, nil, []})
+
+      {last, %{read | shared: s.shared}}
+    else
+      _unread -> {:unread, %{read | shared: s.shared}}
     end
   end
 

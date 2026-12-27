@@ -327,6 +327,71 @@ defmodule CodingAgentFramework.DelegatesTest.HeldClaim do
   end
 end
 
+defmodule CodingAgentFramework.DelegatesTest.LateMarkMailbox do
+  @moduledoc false
+  # Plays a `Mailbox` that has not marked the row of an end yet, though its turn may be over
+  # (F-975): until `mark/1` it answers each notice's row with the status it was started with, and
+  # it counts those asks. Every other request goes to the real `Mailbox`.
+  use GenServer
+
+  def start_link({mailbox, status}), do: GenServer.start_link(__MODULE__, {mailbox, status})
+  def mark(standin), do: GenServer.call(standin, :mark)
+  def asks(standin), do: GenServer.call(standin, :asks)
+
+  @impl true
+  def init({mailbox, status}),
+    do: {:ok, %{mailbox: mailbox, status: status, marked: false, asks: 0}}
+
+  @impl true
+  def handle_call(:mark, _from, s), do: {:reply, :ok, %{s | marked: true}}
+  def handle_call(:asks, _from, s), do: {:reply, s.asks, s}
+
+  def handle_call(request, _from, s) do
+    answer = GenServer.call(s.mailbox, request, 30_000)
+    ask? = is_tuple(request) and elem(request, 0) == :notices
+    s = if ask?, do: update_in(s.asks, &(&1 + 1)), else: s
+    {:reply, if(ask? and not s.marked, do: unmarked(answer, s.status), else: answer), s}
+  end
+
+  @impl true
+  def handle_cast(request, s) do
+    GenServer.cast(s.mailbox, request)
+    {:noreply, s}
+  end
+
+  defp unmarked({:ok, rows}, status), do: {:ok, Enum.map(rows, &%{&1 | status: status})}
+  defp unmarked(unread, _status), do: unread
+end
+
+defmodule CodingAgentFramework.DelegatesTest.UnansweredMailbox do
+  @moduledoc false
+  # Plays a `Mailbox` that does not answer one kind of request, which it tells the test of. Every
+  # other one goes to the real `Mailbox`.
+  use GenServer
+
+  def start_link({mailbox, kind, test}),
+    do: GenServer.start_link(__MODULE__, {mailbox, kind, test})
+
+  @impl true
+  def init(s), do: {:ok, s}
+
+  @impl true
+  def handle_call(request, _from, {_mailbox, kind, test} = s)
+      when is_tuple(request) and elem(request, 0) == kind do
+    send(test, {:unanswered, kind})
+    {:reply, {:unknown, :stand_in}, s}
+  end
+
+  def handle_call(request, _from, {mailbox, _kind, _test} = s),
+    do: {:reply, GenServer.call(mailbox, request, 30_000), s}
+
+  @impl true
+  def handle_cast(request, {mailbox, _kind, _test} = s) do
+    GenServer.cast(mailbox, request)
+    {:noreply, s}
+  end
+end
+
 defmodule CodingAgentFramework.DelegatesTest.StoringMailbox do
   @moduledoc false
   # Plays `Mailbox` for a seat pass (F-654): once armed, the next `stored_after` read is
@@ -1569,29 +1634,229 @@ defmodule CodingAgentFramework.DelegatesTest do
     await(fn -> if cue(ctx, current(ctx)).open_work[id], do: {:ok, 1} end)
   end
 
-  # F-960, today's code: a run of its is no work of the stream's fold. The report is taken with
-  # the run open, a person's message begins a turn, the run ends there, and that turn's reply
-  # goes to the person alone.
-  test "F-960 today: a run that ends in a person's turn is never told to the parent", ctx do
-    runs = start_supervised!({Agent, fn -> %{open: ["run-1"], ended: nil} end}, id: :f943_runs)
-    ctx = with_operator(ctx, runs: fn _name, _ms -> {:ok, Agent.get(runs, & &1)} end)
+  # F-975, `Delegate.tla`'s ReportArrives: the brief's result is held while a run of its is open,
+  # a person's turn in between is not the report, and the reply to the run's end is.
+  test "a run that ends in a person's turn is told to the parent as the report", ctx do
+    ctx = with_operator(ctx)
+    w = framework_work(ctx, %{open: ["run-1"]})
+    held(ctx, w, ["run run-1"])
+    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "operator", w.name, "And now?")
+    {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+
+    # Its end is stored before its part forgets it.
+    opts = [key: "run:run-1:ended", kind: :notice]
+    {:ok, {:queued, e}} = Mailbox.notify(ctx.mailbox, w.name, "caf-run run-1: ended", opts)
+    work(w, %{open: []})
+    %{uuid: eu} = Mailbox.Table.get(ctx.mtable, e)
+    # The turn may end before its row is marked. The mark's cue then brings the next ask.
+    {:ok, _} = mailbox_until(ctx, e, &(&1.status == "delivered"))
+    stream_row(ctx, w.id, &(&1.idle and get_in(&1.messages, [eu, :result]) != nil))
+    {:ok, row} = mailed_until(ctx, current(ctx), w.id, &(&1.report == "taken"))
+    assert %{status: "finished", taken_by: "result", text: text} = row
+    assert text == "done #{eu}"
+
+    for _ <- 1..3, do: cue(ctx, current(ctx))
+    assert [%{reply_to: u, kind: "reply"}] = Enum.filter(rows(ctx), &(&1.to_agent == "main"))
+    assert u == w.brief
+    assert Enum.any?(rows(ctx), &(&1.reply_to == mu and &1.to_agent == "operator"))
+  end
+
+  # `Delegate.tla`'s RowMarked and MarkUncued: the turn that took the end is over, and its row is
+  # not marked delivered yet. The clock stands still, so only the mark's cue brings the report.
+  test "an end's row marked after its turn brings the report by that cue", ctx do
+    late = start_supervised!({__MODULE__.LateMarkMailbox, {mailbox(ctx), "sending"}})
+    w = framework_work(ctx, %{open: ["run-1"]}, mailbox: late)
+    held(ctx, w, ["run run-1"])
+    opts = [key: "run:run-1:ended", kind: :notice]
+    {:ok, {:queued, e}} = Mailbox.notify(ctx.mailbox, w.name, "caf-run run-1: ended", opts)
+    work(w, %{open: []})
+    %{uuid: eu} = Mailbox.Table.get(ctx.mtable, e)
+    stream_row(ctx, w.id, &(&1.idle and get_in(&1.messages, [eu, :result]) != nil))
+    held(ctx, w, ["run run-1"])
+
+    :ok = __MODULE__.LateMarkMailbox.mark(late)
+    # Any other cue finds nothing new of this delegate.
+    for _ <- 1..3, do: cue(ctx, current(ctx))
+    {:ok, row} = mailed_until(ctx, current(ctx), w.id, &(&1.report == "taken"))
+    assert row.text == "done #{eu}"
+  end
+
+  # A row to a delegate at its limit, or with a lost login, stays `queued` for hours. It is in no
+  # turn, so no mark of it is due, and a cue of any agent must not bring an ask each time.
+  test "an end's row that stays queued brings no ask before the rest is over", ctx do
+    queued = start_supervised!({__MODULE__.LateMarkMailbox, {mailbox(ctx), "queued"}})
+    w = framework_work(ctx, %{open: ["run-1"]}, mailbox: queued)
+    held(ctx, w, ["run run-1"])
+    opts = [key: "run:run-1:ended", kind: :notice]
+    {:ok, {:queued, e}} = Mailbox.notify(ctx.mailbox, w.name, "caf-run run-1: ended", opts)
+    work(w, %{open: []})
+    %{uuid: eu} = Mailbox.Table.get(ctx.mtable, e)
+    stream_row(ctx, w.id, &(&1.idle and get_in(&1.messages, [eu, :result]) != nil))
+    mail_cue(ctx)
+    asks = __MODULE__.LateMarkMailbox.asks(queued)
+
+    for _ <- 1..3, do: mail_cue(ctx)
+    assert __MODULE__.LateMarkMailbox.asks(queued) == asks
+
+    tick(ctx, 60_000)
+    mail_cue(ctx)
+    assert __MODULE__.LateMarkMailbox.asks(queued) == asks + 1
+    held(ctx, w, ["run run-1"])
+  end
+
+  # The operator's forced stop takes no report. The reply that waited goes to the parent all the
+  # same, once. `Mailbox` takes no report here, so the stop is seen not to wait for it, and the
+  # restart comes between the stop and the notice.
+  test "a forced stop hands over the last reply that is held, once, over a restart", ctx do
+    standin = start_supervised!({__MODULE__.UnansweredMailbox, {mailbox(ctx), :report, self()}})
+    w = framework_work(ctx, %{open: ["run-1"]}, mailbox: standin)
+    held(ctx, w, ["run run-1"])
+
+    assert forced_stop(ctx, w.name) == {:ok, {:stopped, :last_reply}}
+    assert %{status: "finished", report: "held"} = Table.get(ctx.dtable, w.id)
+    assert {:refused, :no_answer} = Mailbox.answer_to(ctx.mailbox, w.brief)
+
+    for _ <- 1..2 do
+      restart(ctx)
+      {:ok, _} = cue_until(ctx, w.id, &(&1.report == "taken"))
+    end
+
+    assert [%{kind: "notice", id: id}] = Enum.filter(rows(ctx), &(&1.reply_to == w.brief))
+    assert {:ok, %{id: ^id}} = Mailbox.answer_to(ctx.mailbox, w.brief)
+    text = Table.get(ctx.dtable, w.id).text
+    assert text =~ "the operator ended it while its report waited for open work (run run-1)"
+    assert text =~ "done #{w.brief}"
+  end
+
+  test "a forced stop goes on when the last reply can't be read, and says so", ctx do
+    standin = start_supervised!({__MODULE__.UnansweredMailbox, {mailbox(ctx), :notices, self()}})
+    w = framework_work(ctx, %{open: ["run-1"]}, mailbox: standin)
+    stream_row(ctx, w.id, &(&1.idle and get_in(&1.messages, [w.brief, :result]) != nil))
+
+    assert forced_stop(ctx, w.name) == {:ok, {:stopped, :reply_unread}}
+    {:ok, row} = cue_until(ctx, w.id, &(&1.report == "taken"))
+    assert row.text =~ "its last reply was not read"
+  end
+
+  # F-974's stop of a delegate whose log was cut: its fold still has the reply.
+  test "a forced stop of a delegate whose log was cut hands over its held reply", ctx do
+    w = framework_work(ctx, %{open: ["run-1"]})
+    held(ctx, w, ["run run-1"])
+    cut_log(ctx, w.id)
+
+    assert forced_stop(ctx, w.name) == {:ok, {:stopped, :log_lines_lost}}
+    {:ok, row} = cue_until(ctx, w.id, &(&1.report == "taken"))
+    assert row.reason == "log_lines_lost"
+    assert row.text =~ "(run run-1)"
+    assert row.text =~ "done #{w.brief}"
+  end
+
+  # The held result is read from `Stream`'s stored fold, so a restart loses nothing of it.
+  test "a held result is the report after a restart, when its run ends with nothing to tell",
+       ctx do
+    w = framework_work(ctx, %{open: ["run-1"]})
+    held(ctx, w, ["run run-1"])
+    tick(ctx, 18_000_000)
+    held(ctx, w, ["run run-1"])
+    restart(ctx, w.opts)
+    held(ctx, w, ["run run-1"])
+    work(w, %{open: []})
+    tick(ctx, 60_000)
+
+    assert {:ok, %{taken_by: "result", text: text}} =
+             cue_until(ctx, w.id, &(&1.report == "taken"))
+
+    assert text == "done #{w.brief}"
+  end
+
+  # `Delegate.tla`'s RunJoins and StandsAfterTurns: a held wait's end goes into a person's running
+  # turn by a hook. It is not taken before that turn ends, and the report holds both replies.
+  test "an end that a hook brings into a person's turn waits for that turn's end", ctx do
+    ctx = with_operator(ctx)
+    w = framework_work(ctx, %{ends: ["wait:7"]})
+    held(ctx, w, ["wait 7"])
+    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "operator", w.name, "ask me first")
+    {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+    stream_row(ctx, w.id, &Map.has_key?(&1.requests, "req-" <> mu))
+
+    opts = [key: "wait:test:7", mode: :now]
+    {:ok, {:queued, e}} = Mailbox.notify(ctx.mailbox, w.name, "Wait 7 on main landed", opts)
+    deadline = System.os_time(:millisecond) + scaled(5_000)
+    sid = session_row(ctx, w.name).session_id
+    assert {:ok, %{ids: [^e]}} = Mailbox.tool_context(ctx.mailbox, w.name, sid, 10_000, deadline)
+    assert {:ok, [^e]} = Mailbox.settle_tool_context(ctx.mailbox, [e], :delivered)
+    work(w, %{ends: []})
+    tick(ctx, 60_000)
+    held(ctx, w, ["wait 7"])
+
+    {:ok, _} = Stream.write(ctx.stream, sid, {:answer, "req-" <> mu, :allow})
+
+    assert {:ok, %{taken_by: "result", text: text}} =
+             cue_until(ctx, w.id, &(&1.report == "taken"))
+
+    assert text =~ "Its last reply to its brief:\n\ndone #{w.brief}"
+    assert text =~ "done #{mu}"
+  end
+
+  test "a held wait holds a headless report to the bound, which names it", ctx do
+    w = framework_work(ctx, %{ends: ["wait:7"]})
+    held(ctx, w, ["wait 7"])
+    tick(ctx, 14_400_000)
+    assert {:ok, row} = cue_until(ctx, w.id, &(&1.report == "taken"))
+    assert %{taken_by: "open_work", text: text} = row
+    assert text =~ "(wait 7)"
+    assert text =~ "done #{w.brief}"
+  end
+
+  # A headless delegate whose brief has its result, with `work` of the framework's.
+  defp framework_work(ctx, work, more \\ []) do
+    work = start_supervised!({Agent, fn -> Map.merge(%{open: [], ends: []}, work) end}, id: :work)
+    runs = fn _name, _ms -> {:ok, %{open: Agent.get(work, & &1.open), ended: nil}} end
+    ends = fn _name, _ms -> {:ok, Agent.get(work, & &1.ends)} end
+    opts = [runs: runs, run_ends: ends] ++ more
+    restart(ctx, opts)
 
     assert {:ok, %{id: id, name: name, brief_uuid: u}} =
              Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "go")
 
-    assert {:ok, %{report: "taken"}} = cue_until(ctx, id, &(&1.status == "finished"))
-    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "operator", name, "And now?")
-    {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
-    Agent.update(runs, fn _ -> %{open: [], ended: nil} end)
+    %{id: id, name: name, brief: u, work: work, opts: opts}
+  end
 
+  defp work(w, work), do: Agent.update(w.work, &Map.merge(&1, work))
+
+  defp mail_cue(ctx) do
+    Delegates.cue(current(ctx), %{topic: "mailbox", ids: []})
+    state_of(current(ctx))
+  end
+
+  defp forced_stop(ctx, name) do
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+    Delegates.fix(current(ctx), "main", name, {:end, :force}, state)
+  end
+
+  # As the wiring does it: `Mailbox` tells of each row it writes, and `Delegates` gets that cue.
+  defp mailed_until(ctx, delegates, id, ready?) do
+    await(fn ->
+      Delegates.cue(delegates, %{topic: "mailbox", ids: []})
+      state_of(delegates)
+      row = Table.get(ctx.dtable, id)
+      if row && ready?.(row), do: {:ok, row}, else: row
+    end)
+  end
+
+  # The report waits, and `look` names what for.
+  defp held(ctx, w, names) do
     {:ok, _} =
       await(fn ->
         cue(ctx, current(ctx))
-        if Enum.any?(rows(ctx), &(&1.reply_to == mu)), do: {:ok, :answered}
+
+        case Delegates.open_work(current(ctx), "main", w.name) do
+          {:ok, %{open: ^names}} = ok -> ok
+          other -> {:not_yet, other}
+        end
       end)
 
-    for _ <- 1..3, do: cue(ctx, current(ctx))
-    assert [%{reply_to: ^u, kind: "reply"}] = Enum.filter(rows(ctx), &(&1.to_agent == "main"))
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, w.id)
   end
 
   # The test's `Mailbox` and `Delegates` again, with an operator who may send to any agent.
@@ -4350,11 +4615,14 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     refute alive?(pid)
 
-    assert %{status: "finished", report: "unreported", reason: "row_unreadable"} =
-             Table.get(ctx.dtable, id)
+    # Its last reply can't be read either, and its parent is told so, once.
+    {:ok, row} = cue_until(ctx, id, &(&1.report == "taken"))
+    assert %{status: "finished", taken_by: "open_work", reason: "row_unreadable"} = row
+    assert row.text =~ "the operator ended it, and its last reply was not read"
+    cue(ctx, current(ctx))
+    assert [%{to_agent: "main"}] = Enum.filter(rows(ctx), &(&1.text == row.text))
 
     # Asked again, it has nothing left to stop; and the project's cap is one.
-    cue(ctx, current(ctx))
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
     assert Delegates.fix_check(:end, state) == {:ok, :already_stopped}
     assert {:ok, _} = start(ctx, "app", "unit/two")
@@ -4789,18 +5057,23 @@ defmodule CodingAgentFramework.DelegatesTest do
     {:ok, _} =
       await(fn -> with %{status: "ended"} = row <- session_row(ctx, name), do: {:ok, row} end)
 
-    # Each settle walks only the rows that may still move: the 10 running ones. The stop's own
-    # cue, cast once its answer is sent, may bring one more settle; a cue first ends any under
-    # way.
+    # The settle by a cue walks each running row once, and no settle walks a row that ended. A
+    # wake may bring one more settle at any time, so the trace begins and ends with the process
+    # suspended: it holds whole settles only, and the first is the cue's.
     cue(ctx, delegates)
-    :erlang.trace_pattern({Delegates, :settle, 1}, true, [:local])
-    :erlang.trace_pattern({Delegates, :settle_row, 3}, true, [:local])
-    :erlang.trace(delegates, true, [:call])
-    on_exit(fn -> :erlang.trace_pattern({:_, :_, :_}, false, [:local]) end)
-    cue(ctx, delegates)
-    :erlang.trace(delegates, false, [:call])
-    assert {settles, rows} = walked(delegates, {0, 0})
-    assert settles >= 1 and rows == settles * length(running)
+    :ok = :sys.suspend(delegates, scaled(@hold))
+    session = trace_settles(delegates)
+    Delegates.cue(delegates, %{topic: "stream:test", ids: []})
+    :ok = :sys.resume(delegates, scaled(@hold))
+    state_of(delegates)
+    :ok = :sys.suspend(delegates, scaled(@hold))
+    ref = :trace.delivered(session, delegates)
+    assert_receive {:trace_delivered, ^delegates, ^ref}, scaled(5_000)
+    :trace.session_destroy(session)
+    :ok = :sys.resume(delegates, scaled(@hold))
+    assert [by_cue | by_wakes] = walked(delegates, [])
+    assert Enum.sort(by_cue) == Enum.sort(running)
+    assert Enum.all?(by_wakes, &(&1 -- running == []))
 
     # The list and the cap are as before: every ended row finished with its report taken, and
     # only the running ones hold their parent's cap.
@@ -4835,8 +5108,9 @@ defmodule CodingAgentFramework.DelegatesTest do
       end)
 
     {:ok, _} = await(fn -> queued(delegates) end)
-    assert {:ok, %{id: id, name: name}, rows} = answered_between(task, standin, 1)
-    # Its call at one boundary, the answer of its call of `Sessions` at a later one.
+    assert {:ok, %{id: id, name: name}, rows} = answered_between(task, delegates, standin, 1)
+    # The ask for its bound (F-901), its call and the answer of its call of `Sessions`, each at a
+    # boundary of its own at most.
     assert rows <= 3 and rows < length(running)
     assert %{name: ^name, status: status} = Table.get(ctx.dtable, id)
     assert status in ~w(starting running)
@@ -5266,12 +5540,11 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   # Delegate.tla's Report: handed once, under the brief's key, across restarts of Delegates.
   test "a report Mailbox did not take is handed again, once taken never twice", ctx do
+    mailbox = mailbox(ctx)
+    standin = {__MODULE__.UnansweredMailbox, {mailbox, :report, self()}}
+    restart(ctx, mailbox: start_supervised!(standin))
     assert {:ok, %{id: id, brief_uuid: u}} = start(ctx, "app", "unit/one")
-    GenServer.stop(ctx.mailbox)
     {:ok, %{report: "held", text: "done " <> _}} = cue_until(ctx, id, &(&1.status == "finished"))
-
-    mailbox = start_mailbox(ctx)
-    Process.put(:mailbox, mailbox)
     restart(ctx)
     {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
 
@@ -5281,6 +5554,83 @@ defmodule CodingAgentFramework.DelegatesTest do
     restart(ctx)
     cue(ctx, current(ctx))
     assert [_] = for(r <- Mailbox.Table.open_rows(ctx.mtable), r.reply_to == u, do: r)
+  end
+
+  # F-975: with no answer to whether an end is still to come, no report is taken. The result stays
+  # in `Stream`'s stored fold, and is the report once `Mailbox` answers.
+  test "a report waits for a Mailbox that does not say whether an end is due", ctx do
+    standin = {__MODULE__.UnansweredMailbox, {mailbox(ctx), :notices, self()}}
+    restart(ctx, mailbox: start_supervised!(standin))
+    assert {:ok, %{id: id}} = start(ctx, "app", "unit/one")
+
+    {:ok, _} =
+      await(fn ->
+        cue(ctx, current(ctx))
+
+        receive do
+          {:unanswered, :notices} -> {:ok, :asked}
+        after
+          0 -> :not_asked
+        end
+      end)
+
+    # A call after the settle: what it did with no answer is done.
+    cue(ctx, current(ctx))
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    restart(ctx)
+    {:ok, %{text: "done " <> _}} = cue_until(ctx, id, &(&1.report == "taken"))
+  end
+
+  # At a start the parts come up after `Delegates`, and an idle delegate brings no cue. So its
+  # first ask has no answer, and the report must not wait a whole rest for the next one.
+  test "a report comes soon after the parts answer, with no cue", ctx do
+    parts = start_supervised!({Agent, fn -> {:unknown, :down} end}, id: :parts)
+    test = self()
+
+    runs = fn _name, _ms ->
+      answer = Agent.get(parts, & &1)
+      send(test, {:asked, answer})
+      answer
+    end
+
+    opts = [runs: runs, run_ends: fn _name, _ms -> {:ok, []} end, again_after: 50]
+    restart(ctx, opts)
+    assert {:ok, %{id: id, brief_uuid: u}} = start(ctx, "app", "unit/one")
+    stream_row(ctx, id, &(&1.idle and &1.messages[u].result != nil))
+    cue(ctx, current(ctx))
+    assert_receive {:asked, {:unknown, :down}}, scaled(5_000)
+    # No other cue brings the next ask before its time.
+    for _ <- 1..3, do: cue(ctx, current(ctx))
+    refute_received {:asked, _}
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+
+    Agent.update(parts, fn _ -> {:ok, %{open: [], ended: nil}} end)
+    tick(ctx, 50)
+
+    {:ok, %{taken_by: "result"}} =
+      await(fn ->
+        row = Table.get(ctx.dtable, id)
+        if row.report == "taken", do: {:ok, row}, else: row
+      end)
+  end
+
+  # An ask that runs out of time holds the settle for as long, so it is not made again soon.
+  test "a part that is slow to give no answer is asked again a rest later", ctx do
+    runs = fn _name, _ms ->
+      tick(ctx, 2_000)
+      {:unknown, {:timeout, 2_000}}
+    end
+
+    restart(ctx, runs: runs, run_ends: fn _name, _ms -> {:ok, []} end)
+    assert {:ok, %{id: id}} = start(ctx, "app", "unit/one")
+
+    {:ok, %{asked: asked, at: at}} =
+      await(fn ->
+        entry = cue(ctx, current(ctx)).open_work[id]
+        if entry && entry.asked, do: {:ok, entry}, else: {:not_yet, entry}
+      end)
+
+    assert at - asked == 60_000
   end
 
   # A caller as MCP's: one process waits on the report, sends what it took, then says how its
@@ -5426,23 +5776,40 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   # Lets the held row go, one at a time, until the task's call is answered: the answer and how
-  # many rows were let go first. A call that waited behind the whole settle is not answered
-  # while a row is held, so it would run out of the six rows.
-  defp answered_between(task, standin, rows) do
+  # many rows were let go first. A row is held until the start's next message is queued, however
+  # long `Sessions` takes on a loaded host, so the count is of boundaries and not of time. A call
+  # that waited behind the whole settle stays queued, so it would run out of the six rows.
+  defp answered_between(task, delegates, standin, rows) do
     :ok = __MODULE__.HeldTranscripts.release(standin, true)
 
     receive do
       {:holding, ^standin} ->
-        case Task.yield(task, 5_000) do
-          {:ok, {:ok, answer}} -> {:ok, answer, rows}
-          {:ok, other} -> {:not_started, other}
-          nil when rows < 6 -> answered_between(task, standin, rows + 1)
-          nil -> {:not_answered_while_held, Task.shutdown(task, :brutal_kill)}
+        case await(fn -> answered_or_queued(task, delegates) end, scaled(@hold)) do
+          {:ok, {:answered, {:ok, answer}}} -> {:ok, answer, rows}
+          {:ok, {:answered, other}} -> {:not_started, other}
+          {:ok, :queued} when rows < 6 -> answered_between(task, delegates, standin, rows + 1)
+          {:ok, :queued} -> {:not_answered_while_held, Task.shutdown(task, :brutal_kill)}
         end
     after
       scaled(@hold) -> {:settle_done, Task.await(task, 70_000)}
     end
   end
+
+  # The task's answer, or that a call or the answer of a call waits for `delegates`.
+  defp answered_or_queued(task, delegates) do
+    case Task.yield(task, 0) do
+      {:ok, answer} ->
+        {:ok, {:answered, answer}}
+
+      nil ->
+        {:messages, messages} = Process.info(delegates, :messages)
+        if Enum.any?(messages, &call_or_answer?/1), do: {:ok, :queued}
+    end
+  end
+
+  defp call_or_answer?({:"$gen_call", _from, _request}), do: true
+  defp call_or_answer?({ref, _answer}), do: is_reference(ref)
+  defp call_or_answer?(_message), do: false
 
   # Lets the held row go, one at a time, until row `id` has asked for its seat for row `mid`:
   # how many rows were let go first. An ask that waited for the row's own step, or for the
@@ -5462,13 +5829,28 @@ defmodule CodingAgentFramework.DelegatesTest do
     end
   end
 
-  # The settles traced, and the rows they walked.
-  defp walked(pid, {settles, rows}) do
+  # A trace session of the test's own, which tells it of each settle and of each row walked, by
+  # the row's id.
+  defp trace_settles(pid) do
+    session = :trace.session_create(:settles, self(), [])
+    row_id = [{[:_, :"$1", :_], [], [{:message, {:map_get, :id, :"$1"}}]}]
+    1 = :trace.function(session, {Delegates, :settle, 1}, true, [:local])
+    1 = :trace.function(session, {Delegates, :settle_row, 3}, row_id, [:local])
+    1 = :trace.process(session, pid, true, [:call, :arity])
+    session
+  end
+
+  # The settles traced, in order: each as the ids of the rows it walked.
+  defp walked(pid, settles) do
     receive do
-      {:trace, ^pid, :call, {_, :settle, _}} -> walked(pid, {settles + 1, rows})
-      {:trace, ^pid, :call, {_, :settle_row, _}} -> walked(pid, {settles, rows + 1})
+      {:trace, ^pid, :call, {_, :settle, 1}} ->
+        walked(pid, [[] | settles])
+
+      {:trace, ^pid, :call, {_, :settle_row, 3}, id} ->
+        [rows | before] = settles
+        walked(pid, [[id | rows] | before])
     after
-      0 -> {settles, rows}
+      0 -> Enum.reverse(settles)
     end
   end
 

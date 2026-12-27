@@ -288,18 +288,19 @@ defmodule CodingAgentFramework.Stream.Fold do
     result = Map.put(result, :began, if(is_integer(fold[:began]), do: fold.began))
     fold = Map.put(fold, :began, nil)
     messages = Enum.reduce(uuids, fold.messages, &keep(&2, &1, result))
-    messages = chained(messages, fold, uuids, e["uuid"], result)
+    # A turn no message began is known by its own uuid.
+    named? = Enum.any?(uuids, &Map.has_key?(messages, &1))
+    turn = if named? or not is_binary(e["uuid"]), do: %{}, else: %{uuid: e["uuid"]}
+    # A hook's message first, so that work its turn leaves open begins a chain of it too (F-975).
+    messages =
+      messages |> hooked(Map.merge(result, turn)) |> chained(fold, uuids, e["uuid"], result)
+
     fold = Map.put(fold, :started, [])
     fold = %{fold | idle: true, waking: nil, last_result: result, error: nil, messages: messages}
     fold = %{fold | retrying: nil, compacting: nil}
 
-    if Enum.any?(uuids, &Map.has_key?(messages, &1)) do
-      hooked(fold, result)
-    else
-      # The turn stays in `own` too: a message that is taken out again leaves it there.
-      uuid = if is_binary(e["uuid"]), do: %{uuid: e["uuid"]}, else: %{}
-      fold |> own(e["uuid"], result) |> hooked(Map.merge(result, uuid))
-    end
+    # The turn stays in `own` too: a message that is taken out again leaves it there.
+    if named?, do: fold, else: own(fold, e["uuid"], result)
   end
 
   def event(fold, %{"type" => "control_request", "request_id" => id, "request" => r})
@@ -414,14 +415,11 @@ defmodule CodingAgentFramework.Stream.Fold do
 
   # `HostNow.tla`'s Given: Claude Code does not name a message that a hook brought, so the next
   # result is its.
-  defp hooked(fold, result) do
-    messages =
-      Map.new(fold.messages, fn
-        {uuid, %{hook: true, result: nil} = m} -> {uuid, %{m | result: result}}
-        other -> other
-      end)
-
-    %{fold | messages: messages}
+  defp hooked(messages, result) do
+    Map.new(messages, fn
+      {uuid, %{hook: true, result: nil} = m} -> {uuid, %{m | result: result}}
+      other -> other
+    end)
   end
 
   # `Delegate.tla`'s OwnTurnEnds: the turn of its own, by its result's uuid.
@@ -548,6 +546,10 @@ defmodule CodingAgentFramework.Stream.Fold do
   end
 
   # A result that names messages names them once, so they stand for its turn.
+  # A hook's message is answered by the turn it went into, whatever closed its chain (F-975).
+  defp turn_of(%{hook: true, result: %{} = result}),
+    do: result[:uuid] || result.user_message_uuids
+
   defp turn_of(%{chain: %{closed: closed}}), do: if(is_binary(closed), do: closed)
   defp turn_of(%{result: %{uuid: uuid}}), do: uuid
   defp turn_of(%{result: %{user_message_uuids: uuids}}), do: uuids

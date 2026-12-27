@@ -1152,7 +1152,7 @@ as before. One whose report waits still counts for its parent's cap: it works.
 `run_delegate` at its own limit answers `last_reply` and `open`, not a bare timeout. A row
 reported before this rule keeps its report and gets no second one.
 
-An interactive report waits for work of the framework's too (F-960, `StandsWithNothingDue`): a
+A report waits for work of the framework's too (F-960, F-975, `StandsWithNothingDue`): a
 run, a job or a held wait of the delegate's that is open, and an end of one that no turn has
 taken in yet. The turn that takes the end closes the chain, and its reply is the report. When
 the work ends with nothing to tell, the last reply of the chain is the report. `Delegates` asks
@@ -1164,7 +1164,27 @@ of an end whose row rests `unknown` (`RestHolds`). Past the bound a held wait br
 which names `wait <id>`; a resting row brings the last reply as the report. A parent's `end`
 meanwhile is refused with `why: "work"` and the names in `work`. The parts are asked once in
 60 s, and at once when a turn has ended since. So work that ends with no notice is seen up to
-60 s later. A headless report does not wait for these yet.
+60 s later.
+
+A headless delegate's held result needs no store of its own (F-975). It is a line of the log, and
+`Stream` writes its fold, with each message's result, in one transaction with the log's offset.
+So a restart reads the result there and asks the parts and `Mailbox` again. An end is a message
+too, and its result in the fold is the reply of the turn that took it. One that a hook brings
+into a running turn is taken only at that turn's end (`StandsAfterTurns`,
+`Break_Delegate_JoinStands`). When another's message began that turn, the report holds the last
+reply to the brief and that turn's. A command such a turn leaves open holds the report as well.
+While `Mailbox` or a part does not answer, no report is taken, since an end may be in it. The
+question is asked again after `again_after:`, for either kind of delegate.
+
+A turn may be over before `Mailbox` marks the row of the end it took as delivered. The report
+waits for that mark, which comes as a `mailbox` cue and brings the next ask at once (`RowMarked`,
+`Break_Delegate_MarkUncued`). Once the process is gone, no mark is waited for.
+
+The operator's forced stop takes no report, but it drops no reply that is held. The last reply
+goes to the parent in a notice that names the open work, as at the bound. The delegate's row keeps
+the notice as `held` before the stop, and the settle hands it over. So the stop waits for no
+`Mailbox`, and a restart in between tells it once. When the reply can't be read, the stop goes on
+and the notice says so.
 
 The command's end
 (`task_notification`, and `background_tasks_changed` listing none) starts a turn of Claude
@@ -6422,7 +6442,8 @@ reading for delegates:
   writes it. Each call for that session answers `{:unknown, {:row_unreadable, session}}`, and the other
   sessions are read as before. `Mailbox` keeps the session's messages as they are. `agents` and `look`
   show `row_unreadable`. The operator's forced stop alone ends the process, by SIGTERM, and answers
-  `{:stopped, :row_unreadable}`. Nothing removes such a row yet.
+  `{:stopped, :row_unreadable}`. A notice tells the parent that the last reply was not read (F-975).
+  Nothing removes such a row yet.
 - **Writes are lines, claimed once.** A message, an answer, an interrupt or an end is one JSON
   line. Its row is marked first (a message's in `Mailbox`, an answer's, an interrupt's or an
   end's in `Stream`), then the line goes to a spool file `out/<uuid>.json`, and the
@@ -7597,10 +7618,12 @@ not be stopped by anyone, so the operator's forced stop ends it whatever its rep
 - It skips the check for rows open to the delegate, and an unsettled agent row (`not_settled`).
 - It keeps the rest: a move under way refuses it, an already stopped delegate answers
   `already_stopped`, a headless stop still compares the log's offset, and the session is ended
-  only once its turn reads ended. A forced stop never cuts a turn (`NoCutTurn`). One exception: a
-  live headless delegate whose event log was cut, whose turn nobody can read (F-974, `StreamCut.tla`).
-- A row with no report is written `finished` with report `unreported`, as a parent's stop of an
-  unreported delegate writes it, so a cue after its end does not resume it.
+  only once its turn reads ended. A forced stop never cuts a turn (`NoCutTurn`). The exception is a
+  live headless delegate whose turn nobody can read: its event log was cut (F-974,
+  `StreamCut.tla`), or its stored row can't be read (F-978).
+- A row with no report and no reply held is written `finished` with report `unreported`, as a
+  parent's stop of an unreported delegate writes it, so a cue after its end does not resume it. A
+  reply that is held, or that can't be read, goes to the parent in a notice (F-975).
 - A report taken from the delegate is not lost: a held one stays held and is delivered as
   before, and its agent row is ended only after that (`EndsAfterDelivery`).
 

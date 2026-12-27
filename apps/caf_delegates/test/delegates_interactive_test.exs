@@ -73,6 +73,42 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest.HeldNotice do
   end
 end
 
+defmodule CodingAgentFramework.DelegatesInteractiveTest.LateMarkMailbox do
+  @moduledoc false
+  # Plays a `Mailbox` that has not marked the row of an end yet, though its turn may be over
+  # (F-975): until `mark/1` it answers each notice's row with the status it was started with, and
+  # it counts those asks. Every other request goes to the real `Mailbox`.
+  use GenServer
+
+  def start_link({mailbox, status}), do: GenServer.start_link(__MODULE__, {mailbox, status})
+  def mark(standin), do: GenServer.call(standin, :mark)
+  def asks(standin), do: GenServer.call(standin, :asks)
+
+  @impl true
+  def init({mailbox, status}),
+    do: {:ok, %{mailbox: mailbox, status: status, marked: false, asks: 0}}
+
+  @impl true
+  def handle_call(:mark, _from, s), do: {:reply, :ok, %{s | marked: true}}
+  def handle_call(:asks, _from, s), do: {:reply, s.asks, s}
+
+  def handle_call(request, _from, s) do
+    answer = GenServer.call(s.mailbox, request, 30_000)
+    ask? = is_tuple(request) and elem(request, 0) == :notices
+    s = if ask?, do: update_in(s.asks, &(&1 + 1)), else: s
+    {:reply, if(ask? and not s.marked, do: unmarked(answer, s.status), else: answer), s}
+  end
+
+  @impl true
+  def handle_cast(request, s) do
+    GenServer.cast(s.mailbox, request)
+    {:noreply, s}
+  end
+
+  defp unmarked({:ok, rows}, status), do: {:ok, Enum.map(rows, &%{&1 | status: status})}
+  defp unmarked(unread, _status), do: unread
+end
+
 defmodule CodingAgentFramework.DelegatesInteractiveTest.NotTakenStall do
   @moduledoc false
   # Plays `Mailbox` for a stall notice (F-860b): every call and cast goes to the real `Mailbox`
@@ -910,6 +946,66 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert text =~ "Green: it landed."
   end
 
+  # `Delegate.tla`'s RowMarked and MarkUncued, as in the headless test: the clock stands still, so
+  # only the cue of the row's mark brings the report.
+  test "an end's row marked after its turn brings the report by that cue", ctx do
+    late = &start_supervised!({__MODULE__.LateMarkMailbox, {&1, "sending"}})
+    {ctx, w} = framework_turn(ctx, %{open: ["run-1"]}, late: late)
+    held(ctx, w, ["run run-1"])
+    m = told(ctx, w, "run:run-1:ended", "caf-run run-1: ended, exit 0")
+    work(w, %{open: []})
+    taken_in(ctx, w, m, :idle, [reply("m2", "Green: it landed."), turn_end()])
+    held(ctx, w, ["run run-1"])
+
+    :ok = __MODULE__.LateMarkMailbox.mark(w.late)
+
+    {:ok, row} =
+      await(fn ->
+        Delegates.cue(ctx.delegates, %{topic: "mailbox", ids: []})
+        state_of(ctx.delegates)
+        row = Table.get(ctx.dtable, w.id)
+        if row.report == "taken", do: {:ok, row}, else: row
+      end)
+
+    assert row.text == "Green: it landed."
+  end
+
+  # As in the headless test: a delegate at its limit keeps the row of its end `queued` for hours.
+  test "an end's row that stays queued brings no ask before the rest is over", ctx do
+    late = &start_supervised!({__MODULE__.LateMarkMailbox, {&1, "queued"}})
+    {ctx, w} = framework_turn(ctx, %{open: ["run-1"]}, late: late)
+    held(ctx, w, ["run run-1"])
+    m = told(ctx, w, "run:run-1:ended", "caf-run run-1: ended, exit 0")
+    work(w, %{open: []})
+    taken_in(ctx, w, m, :idle, [reply("m2", "Green: it landed."), turn_end()])
+    held(ctx, w, ["run run-1"])
+
+    cue = fn ->
+      Delegates.cue(ctx.delegates, %{topic: "mailbox", ids: []})
+      state_of(ctx.delegates)
+    end
+
+    cue.()
+    asks = __MODULE__.LateMarkMailbox.asks(w.late)
+    for _ <- 1..3, do: cue.()
+    assert __MODULE__.LateMarkMailbox.asks(w.late) == asks
+  end
+
+  # As in the headless test: the operator's forced stop takes no report, and the last reply that
+  # waited for the run goes to the parent in a notice.
+  test "a forced stop hands over the last reply that is held", ctx do
+    {ctx, w} = framework_turn(ctx, %{open: ["run-1"]})
+    held(ctx, w, ["run run-1"])
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", w.name)
+
+    assert Delegates.fix(ctx.delegates, "main", w.name, {:end, :force}, state) ==
+             {:ok, {:stopped, :last_reply}}
+
+    row = reported(ctx, w)
+    assert row.text =~ "the operator ended it while its report waited for open work (run run-1)"
+    assert row.text =~ "It runs; I'll report."
+  end
+
   # A held wait's end is told as a message, not a notice, and it is an end all the same.
   test "a report waits for a held wait, and is the reply to its end", ctx do
     {ctx, w} = framework_turn(ctx, %{ends: ["wait:7"]})
@@ -945,6 +1041,29 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     held(ctx, w, ["run run-1"])
     Agent.update(ctx.clock, &(&1 + 14_400_000))
     assert %{taken_by: "turn_end", text: "It runs; I'll report."} = reported(ctx, w)
+  end
+
+  # At a start the parts come up after `Delegates`, and an idle delegate brings no cue. So its
+  # first ask has no answer, and the report must not wait a whole rest for the next one (F-975).
+  test "a report comes soon after the parts answer, with no cue", ctx do
+    {ctx, w} = framework_turn(ctx, %{down: true}, again_after: 50)
+
+    {:ok, _} =
+      await(fn ->
+        cue_read(ctx)
+        entry = state_of(ctx.delegates).open_work[w.id]
+        if entry && entry.asked, do: {:ok, entry}, else: {:not_yet, entry}
+      end)
+
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, w.id)
+    work(w, %{down: false})
+    Agent.update(ctx.clock, &(&1 + 50))
+
+    {:ok, %{taken_by: "turn_end", text: "It runs; I'll report."}} =
+      await(fn ->
+        row = Table.get(ctx.dtable, w.id)
+        if row.report == "taken", do: {:ok, row}, else: row
+      end)
   end
 
   # Its turn ended with a command open, and a run of its is open too: its parent's end had no
@@ -984,15 +1103,26 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   end
 
   # An interactive delegate whose brief's turn has ended with no work of its own open, while the
-  # framework has `work` of it: `open` runs, and `ends` still to be told.
+  # framework has `work` of it: `open` runs, and `ends` still to be told. While `down`, the part
+  # that knows its runs does not answer.
   defp framework_turn(ctx, work, opts \\ []) do
-    work = start_supervised!({Agent, fn -> Map.merge(%{open: [], ends: []}, work) end}, id: :work)
-    runs = fn _name, _ms -> {:ok, %{open: Agent.get(work, & &1.open), ended: nil}} end
+    work = Map.merge(%{open: [], ends: [], down: false}, work)
+    work = start_supervised!({Agent, fn -> work end}, id: :work)
+
+    runs = fn _name, _ms ->
+      case Agent.get(work, & &1) do
+        %{down: true} -> {:unknown, :down}
+        %{open: open} -> {:ok, %{open: open, ended: nil}}
+      end
+    end
+
     ends = fn _name, _ms -> {:ok, Agent.get(work, & &1.ends)} end
     held = start_supervised!({CodingAgentFramework.DelegatesInteractiveTest.Held, self()})
     mopts = Keyword.put(ctx.mopts, :intake, held)
     mailbox = quiet_stream(ctx, fn -> start_supervised!(mailbox_spec(mopts)) end)
-    opts = [runs: runs, run_ends: ends, mailbox: mailbox] ++ opts
+    {late, opts} = Keyword.pop(opts, :late, & &1)
+    late = late.(mailbox)
+    opts = [runs: runs, run_ends: ends, mailbox: late] ++ opts
     ctx = %{restart_with(ctx, Keyword.merge(ctx.dopts, opts)) | mailbox: mailbox}
 
     assert {:ok, %{id: id, name: name, brief_uuid: u, session_id: sid}} =
@@ -1006,7 +1136,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
     lines(path, [user(text), reply("m1", "It runs; I'll report."), turn_end()])
     {:ok, _} = await(fn -> delivered(ctx, u) end)
-    {ctx, %{id: id, name: name, sid: sid, brief: u, path: path, work: work}}
+    {ctx, %{id: id, name: name, sid: sid, brief: u, path: path, work: work, late: late}}
   end
 
   defp work(w, work), do: Agent.update(w.work, &Map.merge(&1, work))
