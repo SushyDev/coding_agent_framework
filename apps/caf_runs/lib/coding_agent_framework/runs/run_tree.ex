@@ -40,7 +40,7 @@ defmodule CodingAgentFramework.Runs.RunTree do
 
   # A step that waited may find that the folder went meanwhile: its lock is then no longer there.
   @locked ~S"""
-  k=$1 f=$2 w=$3 s=$4 x=$5; shift 4
+  k=$1 f=$2 w=$3 s=$4 x=$5; shift 5
   "$k" -E 75 -w "$w" "$f/lock" "$s" -c "$x" "$@"; s=$?
   [ "$s" = 75 ] && echo "caf-run-tree busy"
   exit "$s"
