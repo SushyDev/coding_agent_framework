@@ -205,6 +205,89 @@ defmodule CodingAgentFramework.Sessions.OrdersTest do
     end
   end
 
+  # HostNow.tla. The end of the hook is a word of the view, and the deadline is 100.
+  describe "a now order" do
+    defp now(n, uuid \\ "u1", text \\ "hi"),
+      do: %{message(n, uuid) | kind: "now", body: %{"uuid" => uuid, "text" => text}}
+
+    defp hooked(uuid) do
+      {:ok, fold} = Fold.hook(delivered("u0"), [uuid], 0)
+      view(row("running"), fold)
+    end
+
+    defp running(uuid \\ "u0"),
+      do: {Map.put(row("running"), :session_id, "s1"), delivered(uuid)}
+
+    defp took(orders, acts \\ %{}, rows \\ running(), ask \\ %{}) do
+      ask = Map.merge(%{session: "s1", room: 100}, ask)
+      for order <- Orders.hookable(orders, acts, rows, ask), do: order.n
+    end
+
+    test "goes in as any message does once no turn runs" do
+      view = view(row("running"), idle())
+      assert Orders.next([now(2)], %{}, view) == {:act, 2, {:message, "u1", "hi"}}
+      done = view(row("running"), delivered("u1"))
+      assert Orders.next([now(2)], %{2 => @handed}, done) == {:settle, 2, :done, nil}
+    end
+
+    test "that a hook has waits for its end, and no fold and no turn's end settles it" do
+      hooked = %{2 => %{@begun | state: :hooked}}
+      view = hooked("u1")
+      next = &Orders.next([now(2)], hooked, Map.merge(view, &1))
+      ended = Fold.event(view.fold, %{"type" => "result", "user_message_uuids" => ["u0"]})
+      assert next.(%{}) == :wait
+      assert next.(%{fold: ended}) == :wait
+      # It is neither lost nor over with its process.
+      assert next.(%{row: row("stopped"), fold: Fold.exit_seen(ended, fn _ -> false end)}) ==
+               :wait
+
+      assert next.(%{words: %{2 => :delivered}}) == {:settle, 2, :done, :tool_call}
+      assert next.(%{words: %{2 => :back}}) == {:act, 2, {:unhook, "u1", :back, 100}}
+      assert next.(%{words: %{2 => :unknown}}) == {:act, 2, {:unhook, "u1", :unknown, 100}}
+      assert next.(%{now: 100}) == {:act, 2, {:unhook, "u1", :unknown, 100}}
+      # A word that came before the deadline was read is the better one.
+      assert next.(%{now: 100, words: %{2 => :delivered}}) == {:settle, 2, :done, :tool_call}
+    end
+
+    test "is out of the fold before it is open again or unknown" do
+      act = %{@begun | state: :hooked}
+      answered = &Orders.answered({:unhook, "u1", &1, 100}, &2, &3, hooked("u1"))
+      assert answered.(:back, {:ok, :out}, act) == :open
+      assert answered.(:unknown, {:ok, :out}, act) == {:unknown, :tool_call}
+      assert answered.(:back, {:unknown, :store_busy}, act) == :wait
+      # A hook took it again since.
+      assert answered.(:back, {:ok, :out}, %{act | deadline: 200}) == :look
+    end
+
+    test "that a hook has lets an end now pass, and holds up one after the messages" do
+      acts = %{2 => %{@begun | state: :hooked}}
+      ends = view(row("running"), idle())
+      assert Orders.next([now(2), stop(3, "now")], acts, ends) == {:act, 3, {:end, :now}}
+      assert Orders.next([now(2), stop(3, "after_messages")], acts, ends) == :wait
+    end
+
+    test "is taken by a hook, oldest first and as many as fit, past the messages that wait" do
+      assert took([message(2, "u2"), now(3, "u3"), now(4, "u4")]) == [3, 4]
+      long = String.duplicate("é", 99)
+      assert took([now(3, "u3", long), now(4, "u4")]) == [3]
+      assert took([now(3, "u3", long <> "éé"), now(4, "u4")]) == []
+    end
+
+    test "is taken by no hook that is not its run's, or beside a start, an end or another hook" do
+      assert took([now(2)]) == [2]
+      assert took([%{now(2) | fence: 2}]) == []
+      assert took([now(2)], %{}, running(), %{session: "s2"}) == []
+      assert took([now(2)], %{}, {nil, nil}) == []
+      assert took([start(), now(2)]) == []
+      assert took([start(), now(2)], %{1 => %{@begun | state: :settled}}) == [2]
+      for how <- ["now", "after_messages"], do: assert(took([now(2), stop(3, how)]) == [])
+      assert took([now(2), now(3, "u3")], %{2 => %{@begun | state: :hooked}}) == []
+      # One whose line is being written, and one that the fold has of an earlier order.
+      assert took([now(2), now(3, "u3")], %{2 => @begun}) == []
+      assert took([now(2)], %{}, running("u1")) == []
+    end
+  end
+
   describe "an end" do
     test "now passes the messages before it, and takes back a line that no claim has" do
       orders = [message(1), message(2, "u2"), stop(3, "now")]

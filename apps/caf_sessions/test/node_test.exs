@@ -316,6 +316,168 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     assert row(ctx).status == "stopped"
   end
 
+  # HostNow.tla. A turn is held open, and the test plays the tool call's hook.
+  describe "a now order" do
+    setup ctx do
+      waiting = :atomics.new(1, [])
+      node = start_node(ctx, waiting: waiting)
+      uuids = for _ <- 1..3, do: Stream.uuid()
+      order(ctx, 1, "start", start(hd(uuids)))
+      facts_until(ctx, node, &told?(&1, "turn", 1))
+      open = Enum.at(uuids, 1)
+      order(ctx, 2, "message", %{"uuid" => open, "text" => "retry"})
+      facts_until(ctx, node, &fact(&1, 2))
+      %{node: node, waiting: waiting, open: open, uuid: Enum.at(uuids, 2)}
+    end
+
+    test "goes in by the hook, and the turn that it went into answers it", ctx do
+      now(ctx)
+      assert :atomics.get(ctx.waiting, 1) == 1
+      assert Sessions.Node.tool_context(ctx.node, ask(ctx)) == {:ok, %{text: "stop", ids: [3]}}
+      settled(ctx.node)
+      assert [_, _, [3, "hooked"]] = marks(ctx)
+      assert :atomics.get(ctx.waiting, 1) == 0
+      # A second call finds nothing, and the turn's end does not settle it.
+      assert Sessions.Node.tool_context(ctx.node, ask(ctx)) == {:ok, :none}
+      ends_turn(ctx)
+      settled(ctx.node)
+      refute fact(facts(ctx), 3)
+      refute told?(facts(ctx), "turn", 2)
+
+      :ok = Sessions.Node.settle_tool_context(ctx.node, [3], :delivered)
+      facts = facts_until(ctx, ctx.node, &told?(&1, "turn", 2))
+      assert %{outcome: {3, "done"}, body: %{"way" => "tool_call"}} = fact(facts, 3)
+      assert %{body: %{"messages" => both}} = Enum.find(Enum.reverse(facts), &(&1.kind == "turn"))
+      assert Enum.sort(both) == Enum.sort([ctx.open, ctx.uuid])
+      refute "message #{ctx.uuid}" in HeadlessStandIn.taken(ctx.dir)
+    end
+
+    test "goes in at the turn's end when no call comes, though the number is too low", ctx do
+      now(ctx)
+      :atomics.put(ctx.waiting, 1, 0)
+      ends_turn(ctx)
+      facts = facts_until(ctx, ctx.node, &told?(&1, "turn", 3))
+      assert %{outcome: {3, "done"}, body: %{"way" => "line"}} = fact(facts, 3)
+      assert "message #{ctx.uuid}" in HeadlessStandIn.taken(ctx.dir)
+      # Too high, a call asks and finds nothing. The next look sets it right.
+      :atomics.put(ctx.waiting, 1, 5)
+      assert Sessions.Node.tool_context(ctx.node, ask(ctx)) == {:ok, :none}
+      settled(ctx.node)
+      assert :atomics.get(ctx.waiting, 1) == 0
+    end
+
+    test "that was put back goes in at the next call", ctx do
+      now(ctx)
+      assert {:ok, %{ids: [3]}} = Sessions.Node.tool_context(ctx.node, ask(ctx))
+      :ok = Sessions.Node.settle_tool_context(ctx.node, [3], :put_back)
+      cues_until(ctx, ctx.node, fn -> marks(ctx) == [[1, "settled"], [2, "settled"]] end)
+      settled(ctx.node)
+      assert :atomics.get(ctx.waiting, 1) == 1
+      assert Fold.outcome(fold(ctx, row(ctx).session_id), ctx.uuid) == :none
+      assert {:ok, %{ids: [3]}} = Sessions.Node.tool_context(ctx.node, ask(ctx))
+    end
+
+    test "is unknown when nobody can say, and names no turn then", ctx do
+      now(ctx)
+      assert {:ok, %{ids: [3]}} = Sessions.Node.tool_context(ctx.node, ask(ctx))
+      :ok = Sessions.Node.settle_tool_context(ctx.node, [3], :unknown)
+      facts = facts_until(ctx, ctx.node, &fact(&1, 3))
+      assert %{outcome: {3, "unknown"}, body: body} = fact(facts, 3)
+      assert body == %{"reason" => "tool_call"}
+      ends_turn(ctx)
+      facts = facts_until(ctx, ctx.node, &told?(&1, "turn", 2))
+      assert List.last(for %{kind: "turn", body: b} <- facts, do: b["messages"]) == [ctx.open]
+      refute told?(facts, "late", 1)
+    end
+
+    test "is hooked over a node that starts again, which hears of its end", ctx do
+      now(ctx)
+      assert {:ok, %{ids: [3]}} = Sessions.Node.tool_context(ctx.node, ask(ctx))
+      stop_supervised!(Sessions.Node)
+      node = start_node(ctx, waiting: ctx.waiting)
+      settled(node)
+      assert Sessions.Node.tool_context(node, ask(ctx)) == {:ok, :none}
+      refute fact(facts(ctx), 3)
+      :ok = Sessions.Node.settle_tool_context(node, [3], :delivered)
+      facts = facts_until(ctx, node, &fact(&1, 3))
+      assert %{outcome: {3, "done"}, body: %{"way" => "tool_call"}} = fact(facts, 3)
+    end
+
+    test "that a node finds at its start is counted", ctx do
+      stop_supervised!(Sessions.Node)
+      :atomics.put(ctx.waiting, 1, 0)
+      body = JSON.encode!(%{"uuid" => ctx.uuid, "text" => "stop"})
+      row = [n: 3, agent: "d1", kind: "now", fence: 1, body: body, at: 0]
+      Store.insert(ctx.db, "node_orders", row)
+      node = start_node(ctx, waiting: ctx.waiting)
+      settled(node)
+      assert :atomics.get(ctx.waiting, 1) == 1
+      assert {:ok, %{ids: [3]}} = Sessions.Node.tool_context(node, ask(ctx))
+    end
+
+    # The test is the node's `Stream`, so it says when the take goes on. The clock is the node's.
+    test "leaves with no hook that comes back after its deadline", ctx do
+      ahead = :atomics.new(1, [])
+      clock = fn -> System.os_time(:millisecond) + :atomics.get(ahead, 1) end
+      stop_supervised!(Sessions.Node)
+      node = start_node(ctx, stream: self(), clock: clock)
+      now(ctx)
+      ask = %{ask(ctx) | until: System.os_time(:millisecond) + 600_000}
+      take = Task.async(fn -> Sessions.Node.tool_context(node, ask) end)
+      assert_receive {:"$gen_call", from, {:hook, _, [uuid], _}}, scaled(5_000)
+      assert uuid == ctx.uuid
+      assert [[deadline]] = Store.query(ctx.db, "SELECT deadline FROM node_acts WHERE n = 3", [])
+
+      # Just before the deadline it is not settled.
+      :atomics.put(ahead, 1, 9_000)
+      settled(node)
+      refute fact(facts(ctx), 3)
+      :atomics.put(ahead, 1, 13_000)
+      assert clock.() > deadline
+      Sessions.Node.look(node)
+      assert_receive {:"$gen_call", out, {:unhook, _, [^uuid]}}, scaled(5_000)
+      GenServer.reply(out, {:ok, :out})
+      assert %{outcome: {3, "unknown"}} = fact(facts_until(ctx, node, &fact(&1, 3)), 3)
+
+      GenServer.reply(from, {:ok, :in})
+      assert Task.await(take) == {:refused, :late}
+      # And a word that comes late changes nothing.
+      before = facts(ctx)
+      :ok = Sessions.Node.settle_tool_context(node, [3], :delivered)
+      settled(node)
+      assert facts(ctx) == before
+    end
+
+    test "stays open while the store is busy", ctx do
+      now(ctx)
+      {:ok, other} = Store.open(db(ctx), "")
+      Store.query(other, "BEGIN IMMEDIATE", [])
+      assert {:unknown, :store_busy} = Sessions.Node.tool_context(ctx.node, ask(ctx))
+      Store.query(other, "COMMIT", [])
+      assert [_, _] = marks(ctx)
+      assert {:ok, %{ids: [3]}} = Sessions.Node.tool_context(ctx.node, ask(ctx))
+    end
+
+    defp now(ctx) do
+      order(ctx, 3, "now", %{"uuid" => ctx.uuid, "text" => "stop"})
+      settled(Process.get(:node))
+    end
+
+    defp ask(ctx) do
+      until = System.os_time(:millisecond) + scaled(8_000)
+      ask = %{agent: "d1", session_id: row(ctx).session_id, room: 10_000}
+      Map.merge(ask, %{until: until, timeout: scaled(8_000)})
+    end
+
+    defp ends_turn(ctx) do
+      log = Path.join([ctx.dir, "streams", row(ctx).session_id, "events.jsonl"])
+      result = %{type: "result", subtype: "success", is_error: false, result: "ok", uuid: "r9"}
+      line = JSON.encode!(Map.put(result, :user_message_uuids, [ctx.open])) <> "\n"
+      File.write!(log, line, [:append])
+      {:ok, _} = Stream.read(ctx.stream)
+    end
+  end
+
   # HostSeat.tla's NoDoomedStart.
   test "a start is not made when its agent was given up behind it", ctx do
     # The node reads the orders with no end in them; the end is stored before the start's mark.

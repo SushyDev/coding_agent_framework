@@ -148,6 +148,48 @@ defmodule CodingAgentFramework.IntakeToolContextTest do
     assert_receive {:settle, [1], :put_back}, 5_000
   end
 
+  # HostNow.tla, rule 4: whoever gave the rows calls them unknown some time past the deadline.
+  test "an Intake that comes to an answer past the hold's deadline hands no text on",
+       %{db: db, start: start} do
+    me = self()
+    context = tool_context(me, waiting_take(me))
+    intake = start.([tool_context: context, tool_deadline: 1_000] ++ agent())
+    task = Task.async(fn -> post(intake, call("t1")) end)
+    assert_receive {:taking, taker}, 5_000
+    [%{deadline: deadline}] = rows(db)
+
+    # The answer is in its mailbox before the deadline's own message, and it reads both late.
+    :sys.suspend(intake)
+    mon = Process.monitor(taker)
+    send(taker, :go)
+    assert_receive {:DOWN, ^mon, :process, _, _}, 5_000
+    Process.send_after(me, :past, max(deadline - System.os_time(:millisecond), 0) + 5)
+    assert_receive :past, 5_000
+    :sys.resume(intake)
+
+    assert %{status: 200, resp_body: ""} = Task.await(task)
+    assert_receive {:settle, [1], :put_back}, 5_000
+    assert [%{hold: "expired"}] = rows(intake, db)
+  end
+
+  test "with waits? a call is held only while it answers true", %{db: db, start: start} do
+    waiting = :atomics.new(1, [])
+    context = Map.put(tool_context(self()), :waits?, fn -> :atomics.get(waiting, 1) > 0 end)
+    intake = start.([tool_context: context] ++ agent())
+
+    assert %{status: 200, resp_body: ""} = post(intake, call("t1"))
+    :sys.get_state(intake)
+    refute_received {:take, _}
+    assert [%{hold: nil}] = rows(db)
+
+    :atomics.put(waiting, 1, 1)
+    # A subagent's call names it, and takes nothing though a row waits.
+    assert %{status: 200, resp_body: ""} = post(intake, call("t2", %{"agent_id" => "a1"}))
+    refute_received {:take, _}
+    assert %{"additionalContext" => "Stop."} = output(post(intake, call("t3")))
+    assert_receive {:settle, [1], :delivered}, 5_000
+  end
+
   # ToolContextPutBack: a drain passes the request while the take runs; its answer finds no hold.
   test "a drain while the take runs puts its rows back", %{start: start} do
     me = self()

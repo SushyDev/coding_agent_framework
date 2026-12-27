@@ -1086,6 +1086,57 @@ defmodule CodingAgentFramework.NodeTest do
              {:refused, {:bad, :projects, {"app", {:missing, :project, [:setup_timeout]}}}}
   end
 
+  # F-937, through the link, the node's tree and the hook that the account's settings name.
+  test "a now order goes in with the answer to a tool call", ctx do
+    own = Path.join(ctx.dir, "agent")
+    c = node_config(ctx.dir, "mac", nil, claude: HeadlessStandIn.write!(own))
+    on_exit(fn -> HeadlessStandIn.kill_all(own) end)
+    ws = instance_config(ctx.dir, Path.join(ctx.dir, "ws"))
+    start(ws)
+    me = self()
+
+    hears = fn _db, fact ->
+      send(me, {:fact, fact})
+      {:ok, [], []}
+    end
+
+    pair = pair(ctx.dir, "mac", ws, c, hears)
+    LinkPair.carry_all(pair)
+    made(ctx.dir, c, 7)
+    line = &%{agent: "d1", kind: &1, fence: 1, body: %{"uuid" => Stream.uuid(), "text" => &2}}
+    assert {:ok, [1, 2]} = Link.write(pair.link, [start_order("d1"), line.("message", "retry")])
+    assert %{kind: "done"} = outcome(pair, 2)
+    assert after_tool(c) == ""
+
+    assert {:ok, [3]} = Link.write(pair.link, [line.("now", "Stop.")])
+    LinkPair.carry_all(pair)
+    # A subagent's call names it, and takes nothing.
+    {:ok, out} =
+      await(fn ->
+        assert after_tool(c, %{agent_id: "a1"}) == ""
+        with "" <- after_tool(c), do: {:not_yet, nil}, else: (out -> {:ok, JSON.decode!(out)})
+      end)
+
+    assert out["hookSpecificOutput"]["additionalContext"] == "Stop."
+    assert %{kind: "done", body: %{"way" => "tool_call"}} = outcome(pair, 3)
+    assert after_tool(c) == ""
+  end
+
+  # Posts a tool call's end as Claude Code's own `http` hook does, and answers the response.
+  defp after_tool(c, more \\ %{}) do
+    {:ok, accounts} = Accounts.new(c.home, c.accounts)
+    {:ok, account} = Accounts.ready(accounts, "work")
+    hooks = JSON.decode!(File.read!(account.settings[:delegate]))["hooks"]
+    [%{"hooks" => [%{"type" => "http"} = hook]}] = hooks["PostToolUse"]
+    event = %{hook_event_name: "PostToolUse", session_id: row(c).session_id, tool_name: "Bash"}
+    event = Map.merge(event, %{tool_use_id: Stream.uuid(), tool_input: %{command: "ls"}})
+    body = JSON.encode!(event |> Map.put(:tool_response, %{stdout: ""}) |> Map.merge(more))
+    headers = for {k, v} <- hook["headers"], arg <- ["-H", "#{k}: #{v}"], do: arg
+    args = ["-sS", "-H", "content-type: application/json", "-d", body, hook["url"]]
+    {out, 0} = System.cmd(program!(:curl), headers ++ args)
+    out
+  end
+
   # What the instance does on a host before it orders a start there, with this machine as the host.
   defp made(dir, c, id) do
     repo = Path.join(dir, "repo")

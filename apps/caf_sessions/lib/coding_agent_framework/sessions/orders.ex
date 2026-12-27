@@ -16,7 +16,12 @@ defmodule CodingAgentFramework.Sessions.Orders do
   session. `Stream` is told to pass over it (`{:word, uuid}`) before anything else of the agent goes
   on (`model/tla/PassedOver.tla`).
 
-  An act is marked in the node's store before it is made: `state` is `:begun`, `:handed` or
+  A `now` order is a message that may also go in before the turn's end, by the answer to a tool call's
+  hook (`model/tla/HostNow.tla`). `hookable/4` says which ones a hook may take. Such an order is
+  `:hooked` until the hook's end is known (`words` of the view) or its deadline comes. No line of it is
+  written meanwhile. With no tool call it goes in as any message does.
+
+  An act is marked in the node's store before it is made: `state` is `:begun`, `:handed`, `:hooked` or
   `:settled`, `boot` names the boot it began under, and `deadline` is wall-clock ms.
 
   The view of the agent:
@@ -26,7 +31,9 @@ defmodule CodingAgentFramework.Sessions.Orders do
   - `fold`: the fold of the row's session in `Stream`, or nil;
   - `ran`: whether the record of a process is newer than the row;
   - `boot` and `now`: this boot's id and the wall-clock time;
-  - `commit` and `store`: the node's build, and the id of its store.
+  - `commit` and `store`: the node's build, and the id of its store;
+  - optionally `words`: by number, how the hook that has an order ended. `:delivered` is written,
+    `:back` surely not, and `:unknown` neither.
 
       iex> alias CodingAgentFramework.Sessions.Orders
       iex> view = %{row: nil, fold: nil, ran: false, boot: "b", now: 0, commit: "c", store: "5f"}
@@ -44,21 +51,27 @@ defmodule CodingAgentFramework.Sessions.Orders do
           :body => map,
           optional(any) => any
         }
-  @type act :: %{state: :begun | :handed | :settled, boot: String.t(), deadline: integer | nil}
-  @type view :: %{
-          row: map | nil,
-          fold: map | nil,
-          ran: boolean,
+  @type act :: %{
+          state: :begun | :handed | :hooked | :settled,
           boot: String.t(),
-          now: integer,
-          commit: String.t(),
-          store: String.t()
+          deadline: integer | nil
+        }
+  @type view :: %{
+          :row => map | nil,
+          :fold => map | nil,
+          :ran => boolean,
+          :boot => String.t(),
+          :now => integer,
+          :commit => String.t(),
+          :store => String.t(),
+          optional(:words) => %{pos_integer => :delivered | :back | :unknown}
         }
   @type outcome :: :done | :refused | :unknown
   @type job ::
           {:start, map}
           | {:message, String.t(), String.t()}
           | {:take_back, String.t()}
+          | {:unhook, String.t(), :back | :unknown, integer}
           | {:end, :after_messages | :now}
   @type step ::
           {:settle, pos_integer, outcome, term}
@@ -111,7 +124,7 @@ defmodule CodingAgentFramework.Sessions.Orders do
     end
   end
 
-  def read(%{kind: "message", body: body}) do
+  def read(%{kind: kind, body: body}) when kind in ["message", "now"] do
     with :ok <- fields(body, message_fields()),
          do: {:ok, {:message, body["uuid"], body["text"]}}
   end
@@ -226,7 +239,71 @@ defmodule CodingAgentFramework.Sessions.Orders do
   @spec next([order], %{pos_integer => act}, view) :: step
   def next(orders, acts, view) do
     open = Enum.reject(orders, &(state(acts, &1) == :settled))
-    if uuid = owed(open, view.fold), do: {:word, uuid}, else: line(open, acts, view)
+
+    cond do
+      step = Enum.find_value(open, &hook_ended(&1, acts[&1.n], view)) -> step
+      uuid = owed(open, view.fold) -> {:word, uuid}
+      true -> line(open, acts, view)
+    end
+  end
+
+  # What the end of a hook comes to (`HostNow.tla`, rule 4), or nil. It comes before every other order
+  # of the agent. One that did not go in surely is out of the fold before its order changes.
+  defp hook_ended(%{n: n} = order, %{state: :hooked, deadline: deadline} = act, view) do
+    case Map.get(view, :words, %{})[n] do
+      :delivered -> {:settle, n, :done, :tool_call}
+      nil -> if late?(act, view), do: {:act, n, {:unhook, uuid(order), :unknown, deadline}}
+      word -> {:act, n, {:unhook, uuid(order), word, deadline}}
+    end
+  end
+
+  defp hook_ended(_order, _act, _view), do: nil
+
+  @doc """
+  The `now` orders that a tool call's hook may take for `session` (`HostNow.tla`, rule 2): the oldest
+  ones whose texts, with a blank line between two, have at most `room` characters. It passes the
+  messages that wait for the turn's end. None goes while a hook has one, while a start or an end
+  waits, or to another run than the one it is for.
+
+      iex> alias CodingAgentFramework.Sessions.Orders
+      iex> now = &%{n: &1, kind: "now", fence: 1, body: %{"uuid" => &2, "text" => "hi"}}
+      iex> row = %{status: "running", session_id: "s1", start_order: "5f:1:1"}
+      iex> fold = %{messages: %{}}
+      iex> ask = %{session: "s1", room: 6}
+      iex> orders = [now.(2, "u2"), now.(3, "u3"), now.(4, "u4")]
+      iex> for o <- Orders.hookable(orders, %{}, {row, fold}, ask), do: o.n
+      [2, 3]
+  """
+  @spec hookable([order], %{pos_integer => act}, {map | nil, map | nil}, map) :: [order]
+  def hookable(orders, acts, {row, fold}, %{session: session, room: room}) do
+    open = Enum.reject(orders, &(state(acts, &1) == :settled))
+    here? = match?(%{status: "running", session_id: ^session}, row) and fold != nil
+    alone? = Enum.all?(open, &(&1.kind in ["message", "now"] and state(acts, &1) != :hooked))
+
+    if here? and alone? do
+      open
+      |> Enum.filter(&(&1.kind == "now" and state(acts, &1) != :handed))
+      |> Enum.take_while(&(acts[&1.n] == nil and hookable?(&1, row, fold)))
+      |> fit(room)
+    else
+      []
+    end
+  end
+
+  # One that the fold has is of an earlier order: it goes in again as a line.
+  defp hookable?(order, row, fold) do
+    match?({:ok, _}, read(order)) and fence(row) == order.fence and
+      not is_map_key(fold.messages, uuid(order))
+  end
+
+  defp fit(orders, room) do
+    {fit, _left} =
+      Enum.flat_map_reduce(orders, room + 2, fn order, left ->
+        left = left - String.length(order.body["text"]) - 2
+        if left >= 0, do: {[order], left}, else: {:halt, left}
+      end)
+
+    fit
   end
 
   # The word that is owed (`Owed`): an undelivered message with no open order has its outcome, since
@@ -260,20 +337,21 @@ defmodule CodingAgentFramework.Sessions.Orders do
 
   defp line([order | rest], acts, view) do
     passed = Enum.any?(rest, &now?/1)
+    state = state(acts, order)
 
-    case {step(order, acts[order.n], passed, view), state(acts, order)} do
-      # Its line went in, so the orders behind it go on. An end `after_messages` waits for the
-      # outcome of each message before it.
-      {:wait, :handed} when order.kind == "message" ->
+    case if(state == :hooked, do: :wait, else: step(order, acts[order.n], passed, view)) do
+      # Its line went in, or a hook has it, so the orders behind it go on. An end `after_messages`
+      # waits for the outcome of each message before it.
+      :wait when state == :hooked or (state == :handed and order.kind in ["message", "now"]) ->
         line(Enum.take_while(rest, &(&1.kind != "end" or now?(&1))), acts, view)
 
-      {:wait, _} ->
+      :wait ->
         :wait
 
-      {{:act, job}, _} ->
+      {:act, job} ->
         {:act, order.n, job}
 
-      {{outcome, reason}, _} ->
+      {outcome, reason} ->
         {:settle, order.n, outcome, reason}
     end
   end
@@ -442,8 +520,9 @@ defmodule CodingAgentFramework.Sessions.Orders do
 
   @doc """
   What the answer of an act settles, with the rows read after it: an outcome, `:handed` for a
-  message whose line a claim took, `:look` when the rows say it now (`next/3`), or `:wait` when
-  only a later cue can: asked again at once, the same act would get the same answer.
+  message whose line a claim took, `:open` for one that a hook had and that may go in anew, `:look`
+  when the rows say it now (`next/3`), or `:wait` when only a later cue can: asked again at once, the
+  same act would get the same answer.
 
       iex> alias CodingAgentFramework.Sessions.Orders
       iex> view = %{row: nil, fold: nil, ran: false, boot: "b", now: 0, commit: "c", store: "5f"}
@@ -453,7 +532,7 @@ defmodule CodingAgentFramework.Sessions.Orders do
       iex> Orders.answered({:message, "u1", "hi"}, {:ok, %{uuid: "u1"}}, act, view)
       :handed
   """
-  @spec answered(job, term, act, view) :: {outcome, term} | :handed | :look | :wait
+  @spec answered(job, term, act, view) :: {outcome, term} | :handed | :open | :look | :wait
   # The row of the start says what became of it. A refusal that wrote no row is its own word.
   def answered({:start, _}, {:refused, {:order_made, _}}, _act, _view), do: :look
 
@@ -490,6 +569,13 @@ defmodule CodingAgentFramework.Sessions.Orders do
 
   def answered({:take_back, _}, {:refused, :claimed}, _act, _view), do: :handed
   def answered({:take_back, _}, _other, _act, _view), do: :wait
+
+  # The deadline names the mark: a write that ran late must not open what another hook has by then.
+  def answered({:unhook, _, why, deadline}, {:ok, :out}, %{deadline: deadline}, _view),
+    do: if(why == :back, do: :open, else: {:unknown, :tool_call})
+
+  def answered({:unhook, _, _, _}, {:ok, :out}, _act, _view), do: :look
+  def answered({:unhook, _, _, _}, _other, _act, _view), do: :wait
 
   def answered({:end, _}, {:ok, :stopped}, _act, _view), do: {:done, nil}
   # Its first write met a busy store, so it did nothing (`Sessions.stop/3`).

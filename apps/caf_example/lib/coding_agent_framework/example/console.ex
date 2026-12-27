@@ -224,9 +224,6 @@ defmodule CodingAgentFramework.Example.Console do
       {:ok, {:queued, id}} ->
         say("queued as message #{id}; status(caf, #{id}) follows it")
 
-      {:ok, {:queued, id, :next_turn}} ->
-        say("queued as message #{id} for the next turn; status(caf, #{id}) follows it")
-
       other ->
         show(other)
     end

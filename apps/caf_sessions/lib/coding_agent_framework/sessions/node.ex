@@ -35,6 +35,12 @@ defmodule CodingAgentFramework.Sessions.Node do
   order's number are stored with that outcome, so a restart of `Sessions` loses neither, and
   `ends_owed/2` names the run until its process is gone.
 
+  **A `now` order goes in at a tool call** (`model/tla/HostNow.tla`). `Intake` holds the call's hook and
+  asks `tool_context/2`, in the hook's own process. The order is marked `hooked` first, then `Stream`
+  puts the message into the fold, and then the text goes to the hook. `settle_tool_context/3` tells how
+  the hook ended: the order is `done`, open again, or `unknown`. With no word by the mark's deadline it
+  is `unknown`, and no text leaves after that. With no tool call the order goes in at the turn's end.
+
   **A start that nobody wants any more is refused**, `given_up` (`model/tla/HostSeat.tla`, rule 5):
   an end `now` of the same agent is stored behind it. The look is in the transaction that begins the
   start. An end that is stored later ends a running agent. An end `after_messages` refuses no start,
@@ -57,13 +63,20 @@ defmodule CodingAgentFramework.Sessions.Node do
   @timeout 30_000
   # Beside a setup's own time: to end its last group, and git's two steps.
   @around_setup 40_000
+  # How long after its mark a `hooked` order with no word is `unknown`. By then the text can leave no
+  # more: `Intake` holds a call under 8.5 s and hands nothing on past that, its plug answers at most
+  # 1.5 s later, and Claude Code ends the hook 10 s after the post, which came before the mark. The rest
+  # is one wait for a busy store (`Store.busy_bound/0`, 2 s), which `Intake`'s own write may take
+  # between its look at the time and the plug.
+  @hooked_for 12_000
   @boot "/proc/sys/kernel/random/boot_id"
   @schema """
   CREATE TABLE IF NOT EXISTS node_acts (n INTEGER PRIMARY KEY, state TEXT NOT NULL,
     boot TEXT NOT NULL, deadline INTEGER);
   CREATE TABLE IF NOT EXISTS agents_told (agent TEXT PRIMARY KEY, body TEXT NOT NULL);
   """
-  @states %{"begun" => :begun, "handed" => :handed, "settled" => :settled}
+  @states %{"begun" => :begun, "handed" => :handed, "hooked" => :hooked, "settled" => :settled}
+  @words %{delivered: :delivered, put_back: :back, unknown: :unknown}
   @outcomes %{"done" => :done, "refused" => :refused, "unknown" => :unknown}
 
   @doc """
@@ -93,8 +106,12 @@ defmodule CodingAgentFramework.Sessions.Node do
     of an agent's name and its start that answer as `HostGit.setup/3` and `HostGit.set_up/3` do; `programs`,
     the host's; `reaper`; and optionally `grace` (`Setup.run/4`) and `every`, the ms between two tries to
     end what an unknown start left (60 000 by default);
+  - optionally `waiting:`, an `:atomics` of one number, which it sets to the `now` orders that a hook
+    may take, of all agents: at its start and after each change. `Intake` reads it, so a tool call
+    costs no more while there are none. Too low, such an order waits for the turn's end; too high, a
+    hook is held for nothing;
   - optionally `timeout:`, a start's own (ms, 30 000 by default); `again_after:` (ms, 5 000 by
-    default); `clock:`, a function answering wall-clock ms; and `boot:`, this boot's id, or
+    default); `hooked_for:` (ms, 12 000 by default), how long a hook may have an order; `clock:`, a function answering wall-clock ms; and `boot:`, this boot's id, or
     `programs:`, the host's, for `boot/2` to read it. A host whose boot can't be told does not
     start.
   """
@@ -115,6 +132,69 @@ defmodule CodingAgentFramework.Sessions.Node do
   @doc "Tells it that an order came. Answers `:ok` at once."
   @spec look(GenServer.server()) :: :ok
   def look(node), do: GenServer.cast(node, :look)
+
+  @doc """
+  The `now` orders that go in with a held tool call, as `Intake`'s `tool_context:` asks for them:
+  `ask` has the `agent`, its `session_id`, the `room` in characters, `until` (wall-clock ms) and
+  `timeout` (ms). It runs in the hook's own process. `{:ok, %{text: text, ids: numbers}}` once each is
+  marked and in the fold, or `{:ok, :none}`. Any other answer says why a step failed: nothing of it
+  leaves then, and the orders go in later.
+
+      Sessions.Node.tool_context(node, %{agent: "app-fix", session_id: "6f1c…", room: 10_000,
+        until: until, timeout: 4_500})
+      #=> {:ok, %{text: "Stop.", ids: [17]}}
+  """
+  @spec tool_context(GenServer.server(), map) ::
+          {:ok, %{text: String.t(), ids: [pos_integer]} | :none}
+          | {:refused, term}
+          | {:unknown, term}
+  def tool_context(node, ask) do
+    ref = make_ref()
+
+    case call(node, {:hook, ref, ask}, ask.timeout) do
+      {:ok, %{text: text, ids: ids} = took} ->
+        with {:ok, :in} <- into_fold(took, ask),
+             {:ok, :go} <- call(node, {:hands, ref, ask}, left(ask)) do
+          {:ok, %{text: text, ids: ids}}
+        else
+          no -> dropped(node, ref, no)
+        end
+
+      {:ok, :none} ->
+        {:ok, :none}
+
+      # The mark may be written all the same.
+      no ->
+        dropped(node, ref, no)
+    end
+  end
+
+  defp into_fold(%{stream: stream, session: session, uuids: uuids}, ask),
+    do: Stream.hook(stream, session, uuids, timeout: left(ask))
+
+  defp left(ask), do: max(ask.until - System.os_time(:millisecond), 1)
+
+  defp dropped(node, ref, why) do
+    GenServer.cast(node, {:dropped, ref})
+    why
+  end
+
+  defp call(node, request, timeout) do
+    GenServer.call(node, request, timeout)
+  catch
+    :exit, {:timeout, _} -> {:unknown, {:timeout, timeout}}
+    :exit, {reason, _} -> {:unknown, {:exit, reason}}
+  end
+
+  @doc """
+  Tells it how the hook ended that has the orders `ids`: `:delivered`, its answer was written;
+  `:put_back`, it surely was not; `:unknown`, neither. An order that has its outcome keeps it. Answers
+  `:ok` at once.
+  """
+  @spec settle_tool_context(GenServer.server(), [pos_integer], :delivered | :put_back | :unknown) ::
+          :ok
+  def settle_tool_context(node, ids, outcome),
+    do: GenServer.cast(node, {:hook_ended, ids, Map.fetch!(@words, outcome)})
 
   @doc """
   The id of this boot of the host, from the kernel: a file on Linux, and
@@ -193,6 +273,10 @@ defmodule CodingAgentFramework.Sessions.Node do
         boot: boot,
         timeout: Keyword.get(opts, :timeout, @timeout),
         again: Keyword.get(opts, :again_after, @again),
+        hooked_for: Keyword.get(opts, :hooked_for, @hooked_for),
+        waiting: Keyword.get(opts, :waiting),
+        # By the number of an order that a hook took: that call, and how the hook ended.
+        hooks: %{},
         clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
         # The act that runs, by its monitor; and by agent the answer of one that no look read yet.
         jobs: %{},
@@ -212,10 +296,106 @@ defmodule CodingAgentFramework.Sessions.Node do
   end
 
   @impl true
+  def handle_call({:hook, ref, ask}, _from, s) do
+    with {:ok, orders} <- s.orders.(),
+         [_ | _] = took <- hook(s, Enum.filter(orders, &(&1.agent == ask.agent)), ask) do
+      hooks = Map.new(took, &{&1.n, %{ref: ref, word: nil}})
+      s = again(%{s | hooks: Map.merge(s.hooks, hooks)})
+      texts = Enum.map(took, & &1.body["text"])
+
+      took = %{
+        text: Enum.join(texts, "\n\n"),
+        ids: Enum.map(took, & &1.n),
+        uuids: Enum.map(took, &Orders.uuid/1),
+        session: ask.session_id,
+        stream: s.stream
+      }
+
+      {:reply, {:ok, took}, soon(s)}
+    else
+      [] -> {:reply, {:ok, :none}, s}
+      no -> {:reply, no, s}
+    end
+  rescue
+    Store.Busy -> {:reply, {:unknown, :store_busy}, s}
+  end
+
+  # The last look before the text leaves: the store still says that this call has the orders.
+  def handle_call({:hands, ref, ask}, _from, s) do
+    orders = for {n, %{ref: ^ref, word: nil}} <- s.hooks, do: %{n: n}
+    now = s.clock.()
+    mine? = fn {_n, act} -> act.state == :hooked and now < act.deadline end
+    acts = acts(s.db, orders)
+
+    if orders != [] and map_size(acts) == length(orders) and Enum.all?(acts, mine?) and
+         now < ask.until,
+       do: {:reply, {:ok, :go}, s},
+       else: {:reply, {:refused, :late}, s}
+  rescue
+    Store.Busy -> {:reply, {:unknown, :store_busy}, s}
+  end
+
+  # The marks alone, so the store is written here and not by `write:`. It reads again within the
+  # transaction: an end may have come.
+  defp hook(s, orders, ask) do
+    if hookable(s, orders, ask) == [] do
+      []
+    else
+      Store.transaction(s.db, fn ->
+        now = s.clock.()
+        took = hookable(s, orders, ask)
+        ended? = took != [] and Enum.any?(s.behind.(s.db, hd(took)), &(&1.kind == "end"))
+        took = if ended? or now >= ask.until, do: [], else: took
+
+        for order <- took do
+          row = [n: order.n, state: "hooked", boot: s.boot, deadline: now + s.hooked_for]
+          Store.upsert(s.db, "node_acts", row)
+        end
+
+        took
+      end)
+    end
+  end
+
+  defp hookable(s, orders, ask) do
+    # Most calls find no `now` order of their agent, and read no more than the orders.
+    if Enum.any?(orders, &(&1.kind == "now")) do
+      {row, fold} = rows(s.db, s, ask.agent)
+      ask = %{session: ask.session_id, room: ask.room}
+      Orders.hookable(orders, acts(s.db, orders), {row, fold}, ask)
+    else
+      []
+    end
+  end
+
+  # Set from the store and never counted up or down, so it can't drift.
+  defp waiting(%{waiting: nil} = s, _orders), do: s
+
+  defp waiting(s, orders) do
+    now = Enum.filter(orders, &(&1.kind == "now"))
+    acts = if now == [], do: %{}, else: acts(s.db, now)
+    :atomics.put(s.waiting, 1, Enum.count(now, &(not is_map_key(acts, &1.n))))
+    s
+  rescue
+    # The acts that this look began stay in the state. The next look sets the number.
+    Store.Busy -> again(s)
+  end
+
+  @impl true
   def handle_cast(:look, s) do
     # An order came. A start whose setup runs looks whether it is its end.
     for {_ref, {_agent, _n, {:start, _}, pid}} <- s.jobs, do: send(pid, :look)
     {:noreply, soon(s)}
+  end
+
+  def handle_cast({:hook_ended, ids, word}, s) do
+    hooks = Map.new(ids, &{&1, %{ref: nil, word: word}})
+    {:noreply, soon(%{s | hooks: Map.merge(s.hooks, hooks)})}
+  end
+
+  def handle_cast({:dropped, ref}, s) do
+    back = fn {n, hook} -> {n, if(hook.ref == ref, do: %{hook | word: :back}, else: hook)} end
+    {:noreply, soon(%{s | hooks: Map.new(s.hooks, back)})}
   end
 
   def handle_cast({:cue, ids}, s) do
@@ -272,11 +452,14 @@ defmodule CodingAgentFramework.Sessions.Node do
         s = %{s | heads: Map.take(s.heads, telling)}
         agents = Enum.uniq(Map.keys(by_agent) ++ telling) -- (busy ++ left)
         numbers = Enum.map(orders, & &1.n)
+        s = %{s | hooks: Map.take(s.hooks, numbers)}
 
-        Enum.reduce(agents, s, fn agent, s ->
+        agents
+        |> Enum.reduce(s, fn agent, s ->
           at = %{agent: agent, orders: by_agent[agent] || [], numbers: numbers}
           one(s, Map.merge(at, %{hold: false, asked: false}))
         end)
+        |> waiting(orders)
 
       no ->
         not_yet(s, no)
@@ -401,8 +584,7 @@ defmodule CodingAgentFramework.Sessions.Node do
   # What the rows of an agent, its orders and the last act's answer come to: the facts, the acts
   # that change, and the act to make next. It reads `db` alone, so it holds in a transaction too.
   defp plan(db, s, at) do
-    row = Table.get(db, s.host, at.agent)
-    fold = row && row.session_id && Stream.Table.get(db, s.host, row.session_id)
+    {row, fold} = rows(db, s, at.agent)
     acts = acts(db, at.orders)
     told = told(db, at.agent)
     key = row && row.start_order
@@ -414,14 +596,16 @@ defmodule CodingAgentFramework.Sessions.Node do
       boot: s.boot,
       now: s.clock.(),
       commit: s.commit,
-      store: s.store
+      store: s.store,
+      words: for({n, %{word: word}} when word != nil <- s.hooks, into: %{}, do: {n, word})
     }
 
     p = %{acts: acts, told: told, facts: [], job: nil, mark: nil, owed?: false}
     p = p |> Map.merge(Map.take(at, [:hold, :asked])) |> read(s.answers[at.agent], at.agent, view)
     p = p |> answer(s.answers[at.agent], at.orders, view) |> next(db, s, at.orders, view, key)
     open? = Enum.any?(p.acts, fn {_, act} -> act.state != :settled end)
-    now = %{row: row, fold: fold, start: started(p.told, key), open?: open?}
+    hooked? = Enum.any?(p.acts, fn {_, act} -> act.state == :hooked end)
+    now = %{row: row, fold: fold, start: started(p.told, key), open?: open?, hooked?: hooked?}
     # A run is told gone before the next start's mark: that start makes the row its own.
     {facts, told_now} = Facts.due(p.told, now)
     told_now = Heads.ended(told_now, now)
@@ -434,10 +618,16 @@ defmodule CodingAgentFramework.Sessions.Node do
       session: row && row.session_id,
       ids: if(row, do: [row.id, row.session_id], else: []),
       changed: Map.reject(Map.merge(p.acts, p.mark || %{}), fn {n, act} -> acts[n] == act end),
+      opened: Map.keys(acts) -- Map.keys(p.acts),
       told?: told_now != told,
       writes?: p.mark != nil or p.acts != acts or told_now != told,
       open?: p.owed? or Enum.any?(at.orders, &(get_in(p.acts, [&1.n, :state]) != :settled))
     })
+  end
+
+  defp rows(db, s, agent) do
+    row = Table.get(db, s.host, agent)
+    {row, row && row.session_id && Stream.Table.get(db, s.host, row.session_id)}
   end
 
   # What the host answered about the branch.
@@ -475,7 +665,7 @@ defmodule CodingAgentFramework.Sessions.Node do
   defp answer(p, {n, job, reply}, orders, view) do
     order = Enum.find(orders, &(&1.n == n))
     # Settled already when the write that settled it lost its own answer.
-    open? = order != nil and p.acts[n].state != :settled
+    open? = order != nil and get_in(p.acts, [n, :state]) not in [nil, :settled]
 
     case open? && Orders.answered(job, reply, p.acts[n], view) do
       false -> p
@@ -483,6 +673,7 @@ defmodule CodingAgentFramework.Sessions.Node do
       # Asked again at once, it would answer the same.
       :wait -> %{p | hold: true}
       :handed -> put_in(p.acts[n].state, :handed)
+      :open -> %{p | acts: Map.delete(p.acts, n)}
       {outcome, reason} -> settle(p, order, outcome, reason, view)
     end
   end
@@ -629,6 +820,7 @@ defmodule CodingAgentFramework.Sessions.Node do
     # The instance applied the outcome of each order that is gone, and its number comes no more.
     gone = "state = 'settled' AND n NOT IN (SELECT value FROM json_each(?1))"
     Store.query(db, "DELETE FROM node_acts WHERE #{gone}", [Store.text(at.numbers)])
+    for n <- plan.opened, do: Store.query(db, "DELETE FROM node_acts WHERE n = ?1", [n])
 
     for {n, act} <- plan.changed do
       row = [n: n, state: Atom.to_string(act.state), boot: act.boot, deadline: act.deadline]
@@ -678,6 +870,9 @@ defmodule CodingAgentFramework.Sessions.Node do
 
   defp make(s, _agent, session, {:take_back, uuid}, _act),
     do: Stream.take_back(s.stream, session, uuid)
+
+  defp make(s, _agent, session, {:unhook, uuid, _why, _deadline}, _act),
+    do: Stream.unhook(s.stream, session, [uuid])
 
   defp make(s, _agent, session, {:word, uuid}, _act),
     do: Stream.pass_over(s.stream, session, uuid)
