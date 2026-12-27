@@ -341,6 +341,17 @@ defmodule CodingAgentFramework.MCPNodeCallsTest do
       assert take(c, nil) == {:outcome, %{"ok" => 1}}
     end
 
+    # Long enough for the caller to stop first.
+    @subject_wait 500
+    test "is open, and not refused, when the node's caller is gone at the bound", c do
+      task = takes(c, own(), @subject_wait)
+      fact("call")
+      stop_supervised!(NodeCaller)
+      assert Task.await(task, scaled(5_000)) == {:open, @id, nil}
+      # Asked now, nobody can say.
+      assert take(c, nil) == {:refused, :no_link}
+    end
+
     test "is refused under an id that is not known, not its own, or no uuid", c do
       assert take(c, nil) == {:refused, {:unknown_call, @id}}
       assert take(c, own(), 1) == {:open, @id, nil}

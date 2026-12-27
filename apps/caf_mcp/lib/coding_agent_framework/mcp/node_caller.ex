@@ -122,7 +122,8 @@ defmodule CodingAgentFramework.MCP.NodeCaller do
     receive do
       {:node_kept, ^id, outcome} -> {:outcome, outcome}
     after
-      0 -> with s when is_integer(s) or s == nil <- since, do: {:open, id, s}
+      # The call is stored, so it is open also when the server is gone.
+      0 -> {:open, id, if(is_integer(since), do: since)}
     end
   end
 
