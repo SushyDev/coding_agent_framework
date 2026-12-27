@@ -109,15 +109,20 @@ defmodule CodingAgentFramework.HomeMovePrepareRewriteTest do
     assert early.names == Files.folder_names(olds, mapping)
     assert early.pairs == Files.folder_pairs(olds, mapping)
 
+    # The early trees as the prepare left them; without them, the move is today's.
+    early_home = tree(Path.join(Prepare.early(c.new), "tree"), [])
+    early_account = tree(Path.join(Prepare.early(c.new_account), "tree"), [])
+    record = :erlang.binary_to_term(File.read!(Path.join(Prepare.early(c.new_account), "record")))
+    File.rm_rf!(Prepare.early(c.new))
+    File.rm_rf!(Prepare.early(c.new_account))
+
     assert {:ok, _} = HomeMove.run(c.move, until: "rewrite")
 
     made = [Journal.path(c.new) | Drain.lock_files(c.new)]
     leave_out = Enum.map(made, &Path.relative_to(&1, c.new))
 
-    assert tree(Path.join(Prepare.early(c.new), "tree"), []) == tree(c.new, leave_out)
-
-    assert tree(Path.join(Prepare.early(c.new_account), "tree"), []) ==
-             tree(c.new_account, [])
+    assert early_home == tree(c.new, leave_out)
+    assert early_account == tree(c.new_account, [])
 
     # Each part the fixture means to prove is in it.
     x = Path.join(c.new, "projects/x")
@@ -125,8 +130,6 @@ defmodule CodingAgentFramework.HomeMovePrepareRewriteTest do
     assert File.read!(Path.join(folder, "s.jsonl")) =~ Path.join(folder, "s.jsonl")
     assert File.read_link!(Path.join(c.new, "x-link")) == x
     assert File.read!(Stream.log(c.new, "s1")) =~ Path.join(c.old, "checkouts/x")
-
-    record = :erlang.binary_to_term(File.read!(Path.join(Prepare.early(c.new_account), "record")))
 
     assert %{at: at, stage: :done} =
              Enum.find(record.entries, &String.ends_with?(&1.path, ".jsonl"))

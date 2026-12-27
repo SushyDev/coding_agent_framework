@@ -132,7 +132,17 @@ defmodule CodingAgentFramework.HomeMove do
       #=> {:ok, [{"verify", :passed}, {"remove", […]}]}
   """
 
-  alias CodingAgentFramework.HomeMove.{Drain, Encoded, Files, Journal, Listing, Progress}
+  alias CodingAgentFramework.HomeMove.{
+    Drain,
+    Encoded,
+    Files,
+    Hold,
+    Journal,
+    Listing,
+    Prepare,
+    Progress
+  }
+
   alias CodingAgentFramework.{Sessions, Store, Stream}
   alias CodingAgentFramework.Store.Places
 
@@ -662,30 +672,52 @@ defmodule CodingAgentFramework.HomeMove do
       {:unknown, Exception.message(error)}
   end
 
+  # Every prepared tree is held first (`Hold`), before anything moves: the hold reads the
+  # project folders' names from the old places, as the prepare read them. A held home's
+  # names then go in from its early tree, each by its early name (`checkouts` as `projects`).
   defp step(%__MODULE__{home: {old, new}} = move, "move 0") do
     locks = Drain.lock_files(old)
     names = if File.dir?(old), do: Enum.sort(File.ls!(old)), else: []
     names = Enum.reject(names, &(Path.join(old, &1) in locks))
 
-    for lock <- locks,
-        Files.exists?(lock),
-        do: Journal.record(journal(move), %{step: "move 0", kind: "lock", old: lock})
+    with :ok <- holds(move) do
+      for lock <- locks,
+          Files.exists?(lock),
+          do: Journal.record(journal(move), %{step: "move 0", kind: "lock", old: lock})
 
-    result =
-      Enum.reduce_while(names, {:ok, []}, fn name, {:ok, acc} ->
-        case moved(move, "move 0", Path.join(old, name), Path.join(new, name)) do
-          {:ok, how} -> {:cont, {:ok, acc ++ [{name, how}]}}
-          refused -> {:halt, refused}
-        end
-      end)
+      held = held?(move, new)
+      stages = Enum.map(move.renames, &Map.new([&1]))
 
-    with {:ok, _} <- result, :ok <- synced(move, [old, new]), do: result
+      result =
+        Enum.reduce_while(names, {:ok, []}, fn name, {:ok, acc} ->
+          at = if held, do: Prepare.at(name, stages), else: name
+          places = {Path.join(old, name), Path.join(new, at)}
+
+          case if(held,
+                 do: placed(move, "move 0", places, Path.join([Prepare.early(new), "tree", at])),
+                 else: moved(move, "move 0", places)
+               ) do
+            {:ok, how} -> {:cont, {:ok, acc ++ [{name, how}]}}
+            refused -> {:halt, refused}
+          end
+        end)
+
+      with {:ok, _} <- result,
+           :ok <- if(held, do: rest_placed(new), else: :ok),
+           :ok <- synced(move, [old, new]),
+           do: result
+    end
   end
 
   defp step(move, "move " <> i = step) do
     {old, new} = Enum.at(move.trees, String.to_integer(i) - 1)
 
-    with {:ok, how} <- moved(move, step, old, new),
+    moved =
+      if held?(move, new),
+        do: placed(move, step, {old, new}, Path.join(Prepare.early(new), "tree")),
+        else: moved(move, step, {old, new})
+
+    with {:ok, how} <- moved,
          :ok <- synced(move, [Path.dirname(old), Path.dirname(new)]),
          do: {:ok, how}
   end
@@ -714,6 +746,7 @@ defmodule CodingAgentFramework.HomeMove do
   defp step(%__MODULE__{home: {_, home}} = move, "rewrite") do
     kept = Stream.logs(home)
     {:ok, %{entries: entries}} = Journal.read(journal(move))
+    held = for {_, new} <- [move.home | move.trees], held?(move, new), do: Hold.kept(new)
     begun = Enum.any?(entries, &match?(%{"step" => "rewrite", "kind" => "begun"}, &1))
 
     for path <- kept,
@@ -725,7 +758,7 @@ defmodule CodingAgentFramework.HomeMove do
     syncs = Files.syncs()
 
     opts = [
-      kept: kept,
+      kept: kept ++ Enum.concat(held),
       binaries: true,
       sweep: begun,
       syncs: syncs,
@@ -971,7 +1004,7 @@ defmodule CodingAgentFramework.HomeMove do
   # copy across filesystems, the old place is listed and its filesystem synced, and only then
   # cloned (F-910): the removal compares that list. A copy an earlier run made has no list taken
   # before its clone, so its removal compares digests.
-  defp moved(move, step, old, new) do
+  defp moved(move, step, {old, new}) do
     with {:ok, list} <- list_first(move, old, new) do
       case Files.move(old, new, move.programs.cp, move.programs.sync, progress: move.meter) do
         {:ok, how, print} ->
@@ -986,6 +1019,83 @@ defmodule CodingAgentFramework.HomeMove do
           other
       end
     end
+  end
+
+  # Each prepared tree not yet held, checked all before the first hold, so a refusal changes
+  # nothing; each hold journaled as it ends.
+  defp holds(move) do
+    with {:ok, ways} <- ways(move) do
+      todo =
+        for {old, new, :copy} <- ways, not held?(move, new), Hold.prepared?(new), do: {old, new}
+
+      if todo == [] do
+        :ok
+      else
+        with {:ok, words} <- Prepare.words(move, ways),
+             {:ok, checked} <- all(todo, &Hold.check(move, &1, words)) do
+          Enum.reduce_while(checked, :ok, fn held, :ok ->
+            case Hold.run(held, move.meter) do
+              {:ok, counts} ->
+                entry = %{step: "move 0", kind: "held", new: held.new, counts: counts}
+                Journal.record(journal(move), entry)
+                {:cont, :ok}
+
+              other ->
+                {:halt, other}
+            end
+          end)
+        end
+      end
+    end
+  end
+
+  defp all(items, fun) do
+    Enum.reduce_while(items, {:ok, []}, fn item, {:ok, acc} ->
+      case fun.(item) do
+        {:ok, done} -> {:cont, {:ok, acc ++ [done]}}
+        other -> {:halt, other}
+      end
+    end)
+  end
+
+  defp held?(move, new) do
+    {:ok, %{entries: entries}} = Journal.read(journal(move))
+    Enum.any?(entries, &match?(%{"kind" => "held", "new" => ^new}, &1))
+  end
+
+  # An entry of a held tree goes in from the early tree by rename, journaled as a copy with
+  # the list taken first, as `moved/3` journals one. One an earlier run put in is there.
+  defp placed(move, step, {old, new}, early) do
+    case {Files.exists?(early), Files.exists?(new)} do
+      {true, false} ->
+        with {:ok, list} <- list_first(move, old, new) do
+          File.rename!(early, new)
+          entry = %{step: step, kind: "copied", old: old, new: new, print: nil, way: "prepared"}
+          Journal.record(journal(move), if(list, do: Map.put(entry, :list, list), else: entry))
+          {:ok, {:copied, :prepared}}
+        end
+
+      {false, true} ->
+        {:ok, :moved_before}
+
+      {true, true} ->
+        {:refused, {:target_exists, new}}
+
+      {false, false} ->
+        {:refused, {:missing, early}}
+    end
+  end
+
+  # A name of the early home that no old name gave, as a rename's target inside a folder.
+  defp rest_placed(new) do
+    tree = Path.join(Prepare.early(new), "tree")
+
+    for name <- listing(tree),
+        Files.exists?(Path.join(tree, name)),
+        do: File.rename!(Path.join(tree, name), Path.join(new, name))
+
+    if Files.exists?(tree), do: File.rmdir!(tree)
+    :ok
   end
 
   defp list_first(move, old, new) do
