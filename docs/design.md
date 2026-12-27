@@ -6818,7 +6818,7 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | `tidy_worktrees(scope, dry, cap)` | the operator | one tidy pass over the worktrees: removes a tree that is clean, unused, and landed or pushed, with no release; dry by default (F-689) |
 | `unit_git(op, force_with_lease, agent)` | any agent, on its own branch and tree; `remove_worktree` also a parent on its ended delegate's | `push` (with a lease on the sha caf last recorded), `sync` (fetch and rebase onto trunk, refused dirty), `remove_worktree` (the tidy checks); each an act (F-696) |
 | `start_delegate(…)` | main session | starts a delegate and answers at once, once its row claims the name; the start's outcome comes as a message (F-708, "A call that answers at once") and the report later as a message ("The delegate protocol"); `wait: true` holds the call for the outcome |
-| `run_delegate(…, timeout)` | main session | starts a delegate and holds the call for its report, up to `timeout`, for short work; at the timeout it answers `{:unknown, :timeout}` with the delegate's name, and the report then arrives as a message, as `start_delegate`'s does |
+| `run_delegate(…, timeout)` | main session | starts a delegate and holds the call for its report, up to `timeout`, for short work; at the timeout it answers `{:unknown, :timeout}` with the delegate's name, and the report then arrives as a message, as `start_delegate`'s does; when the report's text reached the caller already in another message of the delegate's, it is refused `carried`, and the answer says not to start the work again (F-950) |
 | `start_main(project, name, brief)` | main session | starts a main session of a project under a name not in use |
 | `run(host, argv, timeout, opts)` | main session, delegate | runs a job in a copy of the caller's worktree on `host`, and answers its exit code and the end of its log, or `{:unknown, :timeout}` once it ended it; after the job ends, the paths `fetch:` names, and only those, are copied by rsync from the copy into the caller's worktree |
 | `service_start(name, argv, opts)` | main session, delegate | holds `argv` by dtach on a host (`host:`, the workstation by default) in a copy of the caller's worktree, with its output in a log, and a port forwarded to the workstation if `forward:` names one (to the same port unless `local:` names another); `timeout` bounds the whole start, sync and forward included |
@@ -6974,6 +6974,11 @@ and a newer message replaces an older one. `Mailbox.word/5` stores the word and 
 write, so a restart neither loses the word nor tells it twice. The word for a turn of the
 delegate's own has that turn's key, so the turn is told once, by the word or quietly.
 
+A message that a hook brought into a headless delegate's turn is answered by that turn's `result`, so
+that turn is the one its reply came in (F-950, `Owed.tla`'s JoinedToldOnce). When the turn is the
+brief's, its result is also the report. Then the report closes the debt too, but only once the message
+has its own reply stored: a report never stands for a reply that did not come.
+
 `Delegates` reads the last turn from the place in the transcript for an interactive delegate, and
 from `Stream`'s fold for a headless one. When that turn began decides which messages of the
 delegate's were sent in it: the transcript has the time of the turn's first line, and the fold keeps
@@ -6989,7 +6994,7 @@ by the turn's result uuid, which `Mailbox` takes once, so no restart tells it tw
 headless delegate's `Stream` fold keeps each such result in `own`, and an interactive one's is
 the turn its transcript shows begun by a `<task-notification>` with no delivery mark in it,
 keyed by its reply line's uuid. A turn a message was queued into is that message's, never its
-own (`Reply.tla`'s NotToldAsOwn). The notice is quiet (`wake: false`, F-488): it never wakes
+own (`Reply.tla`'s NotToldAsOwn), and so is one a hook brought a message into (F-950). The notice is quiet (`wake: false`, F-488): it never wakes
 the parent and goes in with the parent's next waking row. While a word is owed, the last turn waits
 for it. A later turn a delivery from the parent
 began answers that row as its reply, which wakes the parent, as any reply does. A person's turn in an interactive delegate is not told. A
@@ -7000,10 +7005,12 @@ after a later one that names another head (F-642, `Reply.tla`'s OneCopy and
 StaleNeverDelivered). `Delegates` names on each the head the delegate's worktree has as it hands
 it over, through the app's `head:`. `Mailbox` stores it `carried` when a message or reply of the
 delegate's to the same agent already holds its text, whitespace aside, since the brief or the
-message it answers went in. A report or reply naming a head supersedes each earlier one of the
+message it answers went in. A reply carries a headless delegate's report only when it answers a message
+of the report's own turn (F-950). A report or reply naming a head supersedes each earlier one of the
 delegate's to that agent, not yet delivered, that names another head. A `carried` or
 `superseded` row is never delivered; its `replaced_by` names the row that holds its word, and a
-report answers as that row (`Mailbox.answer_to/3`), so its stop waits for that row's delivery. Cues queued while `Delegates` settles
+report answers as that row (`Mailbox.answer_to/3`), so its stop waits for that row's delivery. A call that
+waits for the report takes that row, or is refused `{:carried, …}` when its caller has it (F-950). Cues queued while `Delegates` settles
 are answered by one settle, as `Interventions`' and `HooksSilent`'s queued checks are by one
 check (F-261), `Prompts`' queued cues by one read (F-316) and `Sessions`' by one settle per scope they name (F-795): each reads afresh, so a fix's call never waits behind a backlog of reads.
 Nor does it wait behind one whole settle (F-344, `Team.tla`'s RowWalked and ReadInBound): between
@@ -7433,11 +7440,19 @@ the framework's own word (`Mailbox.notify/4`) goes at the turn's end unless its 
   less 500 ms. `Mailbox` takes nothing once `until` has passed. Otherwise it takes a non-empty
   prefix, in id order, of the `now` rows open to that session, while no row to the agent is in
   flight or unknown, and marks them `sending`, `via` `tool_context`, in one write.
-- **Settle.** The plug's `written` settles them `delivered`. Only an answer lost after that
-  write loses its rows, which the model names as a loss, not a second send.
+- **Fold** (F-950, `ToolContextFold`). A headless agent's `result` names only what went in as a line.
+  So its rows that wake go into the fold of the running turn (`Stream.hook/4`) before the text is
+  answered, and the turn's `result` is their reply. `Stream` reads the log to its end first, so the
+  next `result` is that turn's. The caller's process does this, within what is left of `until`. When
+  it fails, no text goes in. A quiet row asks for no reply and is not put in. With `tool_deadline:`
+  at about 2 s or less the read has no time, and no `now` row goes into a headless turn by a hook.
+- **Settle.** The plug's `written` settles the rows of one answer `delivered`, all in one write. Only
+  an answer lost after that write loses its rows, which the model names as a loss, not a second send.
 - **Put back.** Every end where `Intake` knows the answer was never handed to the plug puts
   them back `queued`: a release, the deadline, a drain, and an answer that comes with no hold.
-  The next turn's transport then takes them as any row.
+  The next turn's transport then takes them as any row. A headless agent's rows come out of the fold
+  first (`Stream.unhook/4`, `ToolContextOut`), or a turn they never went into would answer them. While
+  `Stream` does not answer, they stay `sending`, then `unknown` at the bound below.
 - **Unknown.** Where the write is not known, the rows are `unknown`, `via` `tool_context`:
   never queued again and never left `sending`. The plug ended after it was handed the answer
   (`attempt` `plug_gone`), or no hold settled them within `Mailbox`'s `tool_context_bound:`
@@ -7452,12 +7467,13 @@ the framework's own word (`Mailbox.notify/4`) goes at the turn's end unless its 
   settles it `delivered`. With no mark it is due again, first, once no write of it can still
   come: its turn ended (a held hook holds its turn, so no write comes after that end), or the
   tool context bound and then the take bound (the line's latency, not measured) passed since
-  its take.
+  its take. A headless agent's row comes out of the fold before it is due again (`MarkerOut`, F-950);
+  while `Stream` does not answer, it stays `unknown` and the next pass asks again.
   So a turn that never ends still gets the row at a later tool call (`WorkingGets`).
 
 A turn that ends with no tool call leaves them `queued` as well, and an idle session gets a
-`now` row as any row. A headless session's turn needs no other check: the hook's post is the
-evidence that its turn runs.
+`now` row as any row. For an interactive session the hook's post is the evidence that its turn runs.
+For a headless one `Stream.hook/4` also checks that its fold has a running turn.
 
 **Order is per sender and mode.** Rows from one sender in one mode go in the order they were
 stored. A `now` row may go before its sender's queued rows, which is what it is for, and a

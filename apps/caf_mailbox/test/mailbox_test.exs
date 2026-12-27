@@ -9,12 +9,30 @@ defmodule CodingAgentFramework.MailboxTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Grants, HeadlessStandIn, Mailbox, Sessions, SessionsSetup, Stream}
+  alias CodingAgentFramework.{Accounts, Grants, HeadlessStandIn, Intake, Mailbox, Sessions}
+  alias CodingAgentFramework.{SessionsSetup, Store, Stream, Transcripts}
   alias CodingAgentFramework.Mailbox.{Table, Transport}
 
   doctest Transport
   doctest Transport.Stream
   doctest Transport.Call
+
+  defmodule StreamBetween do
+    @moduledoc """
+    A `Stream` whose answers a test decides. `answer` is called with each request and a function
+    that asks the real one.
+    """
+    use GenServer
+
+    def start_link({stream, answer}), do: GenServer.start_link(__MODULE__, {stream, answer})
+
+    @impl true
+    def init(state), do: {:ok, state}
+
+    @impl true
+    def handle_call(request, _from, {stream, answer} = s),
+      do: {:reply, answer.(request, fn -> GenServer.call(stream, request, 30_000) end), s}
+  end
 
   setup {SessionsSetup, :sessions}
 
@@ -847,6 +865,205 @@ defmodule CodingAgentFramework.MailboxTest do
       [] -> nil
       owed -> {:ok, owed}
     end
+  end
+
+  describe "a hook's message into a headless turn (F-950)" do
+    # The turn is the brief's, held at its tool call until `go/3`.
+    setup ctx do
+      hold = Path.join(ctx.dir, "hold")
+      File.write!(hold, "")
+      {sid, brief} = started(ctx, "d1")
+      {:ok, _} = await(fn -> Map.fetch(fold(ctx, sid).requests, "req-#{brief}") end)
+      {:ok, hold: hold, sid: sid, brief: brief}
+    end
+
+    test "gets that turn's reply, and a quiet one gets none", ctx do
+      m = mailbox(ctx)
+      {:ok, {:queued, one}} = Mailbox.message(m, "main", "d1", "now this", mode: :now)
+      {:ok, {:queued, q}} = Mailbox.message(m, "main", "d1", "fyi", mode: :now, wake: false)
+      assert {:ok, %{ids: [^one, ^q]} = took} = take(ctx)
+      refute Map.has_key?(took, :fold)
+      assert {:ok, [^one, ^q]} = Mailbox.settle_tool_context(m, [one, q], :delivered)
+      [one, q] = for id <- [one, q], do: Table.get(ctx.mtable, id).uuid
+      {:ok, {:queued, two}} = Mailbox.message(m, "main", "d1", "the next turn")
+      go(ctx)
+      {:ok, %{uuid: two}} = until(ctx, two, &(&1.status == "delivered"))
+      {:ok, _} = replied(ctx, two)
+      # The next turn's reply is here, so the first turn's would be too. The turn was the brief's,
+      # whose answer is the report that Delegates makes, so none is stored here.
+      text = "done #{ctx.brief}"
+      assert [%{kind: "reply", text: ^text, to_agent: "main"}] = answers(ctx, one)
+      assert answers(ctx, ctx.brief) == []
+      assert answers(ctx, q) == []
+    end
+
+    # One answer carried both, so a settle that is cut at the second row moves neither.
+    @tag :capture_log
+    test "is settled with the other rows of its answer, or none is", ctx do
+      m = mailbox(ctx)
+      {:ok, {:queued, one}} = Mailbox.message(m, "main", "d1", "one", mode: :now)
+      {:ok, {:queued, two}} = Mailbox.message(m, "main", "d1", "two", mode: :now)
+      assert {:ok, %{ids: [^one, ^two]}} = take(ctx)
+
+      Store.query(
+        ctx.mtable,
+        "CREATE TRIGGER cut BEFORE UPDATE ON messages WHEN NEW.id = #{two} " <>
+          "BEGIN SELECT RAISE(ABORT, 'cut'); END",
+        []
+      )
+
+      assert {:unknown, {:exit, _}} = Mailbox.settle_tool_context(m, [one, two], :delivered)
+      assert %{status: "sending"} = Table.get(ctx.mtable, one)
+      assert %{status: "sending"} = Table.get(ctx.mtable, two)
+    end
+
+    # `Reply.tla`'s OneCopy: the report is stored first here, and the reply with its text is not
+    # sent again. In `Delegates`' tests the reply comes first.
+    test "is answered by the report, when that was stored first", ctx do
+      m = mailbox(ctx)
+      {:ok, {:queued, one}} = Mailbox.message(m, "main", "d1", "now this", mode: :now)
+      assert {:ok, %{ids: [^one]}} = take(ctx)
+      assert {:ok, [^one]} = Mailbox.settle_tool_context(m, [one], :delivered)
+      text = "done #{ctx.brief}"
+      result = %{subtype: "success", is_error: false}
+
+      assert {:ok, {:queued, report}} =
+               Mailbox.report(m, "d1", "main", ctx.brief, {:reply, text, result})
+
+      go(ctx)
+      %{uuid: uuid} = Table.get(ctx.mtable, one)
+      {:ok, _} = replied(ctx, uuid)
+      assert [%{status: "carried", replaced_by: ^report, text: ^text}] = answers(ctx, uuid)
+    end
+
+    # Most tool calls have no message waiting. They never wait for the log to be read.
+    test "costs a tool call with no message nothing of Stream's", ctx do
+      test = self()
+
+      m =
+        between(ctx, fn request, ask ->
+          if is_tuple(request), do: send(test, {:asked, elem(request, 0)})
+          ask.()
+        end)
+
+      assert take(ctx) == {:ok, :none}
+      refute_received {:asked, :hook}
+      {:ok, {:queued, id}} = Mailbox.message(m, "main", "d1", "now this", mode: :now)
+      assert {:ok, %{ids: [^id]}} = take(ctx)
+      assert_received {:asked, :hook}
+    end
+
+    test "does not go when the fold refuses it, and goes in later as a line", ctx do
+      refuse = fn
+        {:hook, _, _, _}, _ask -> {:refused, :late}
+        _request, ask -> ask.()
+      end
+
+      m = between(ctx, refuse)
+      {:ok, {:queued, id}} = Mailbox.message(m, "main", "d1", "now this", mode: :now)
+      assert take(ctx) == {:refused, :late}
+      assert %{status: "queued", via: nil} = Table.get(ctx.mtable, id)
+      goes_once(ctx, id)
+    end
+
+    # The call may have put it in, so it stays `sending` until the bound, and is out of the fold
+    # before it is due again.
+    test "whose way into the fold is unknown is taken out at the bound", ctx do
+      lose = fn
+        {:hook, _, _, _}, ask -> {:unknown, {:lost, ask.()}}
+        _request, ask -> ask.()
+      end
+
+      m = between(ctx, lose, bounds(ctx))
+      {:ok, {:queued, id}} = Mailbox.message(m, "main", "d1", "now this", mode: :now)
+      assert take(ctx) == {:unknown, {:lost, {:ok, :in}}}
+      %{uuid: uuid} = Table.get(ctx.mtable, id)
+      assert {:ok, _} = until(ctx, id, &(&1.status == "queued"))
+      refute Map.has_key?(fold(ctx, ctx.sid).messages, uuid)
+      goes_once(ctx, id)
+    end
+
+    test "stays as it is while the fold keeps it, and the pass after a restart takes it out",
+         ctx do
+      keep = fn
+        {:unhook, _, _}, _ask -> {:unknown, :no_answer}
+        _request, ask -> ask.()
+      end
+
+      bounds = bounds(ctx)
+      m = between(ctx, keep, bounds)
+      {:ok, {:queued, id}} = Mailbox.message(m, "main", "d1", "now this", mode: :now)
+      assert {:ok, %{ids: [^id]}} = take(ctx)
+      %{uuid: uuid} = Table.get(ctx.mtable, id)
+      assert Mailbox.settle_tool_context(m, [id], :put_back) == {:unknown, :no_answer}
+      assert {:ok, _} = until(ctx, id, &(&1.status == "unknown"))
+
+      # Past the bound and the grace, each pass still asks, and leaves the row.
+      state = state_of(m)
+      past = Table.get(ctx.mtable, id).sent_at + state.tool_context_bound + state.waiter.bound
+      {:ok, _} = await(fn -> if System.os_time(:millisecond) > past, do: {:ok, 1} end)
+      cue(ctx)
+      assert %{status: "unknown"} = Table.get(ctx.mtable, id)
+      assert %{hook: true} = fold(ctx, ctx.sid).messages[uuid]
+
+      :ok = GenServer.stop(m)
+      Process.put(:mailbox, restart(ctx.mopts ++ bounds))
+      assert {:ok, _} = until(ctx, id, &(&1.status == "queued"))
+      refute Map.has_key?(fold(ctx, ctx.sid).messages, uuid)
+      goes_once(ctx, id)
+    end
+  end
+
+  defp take(ctx) do
+    until = System.os_time(:millisecond) + scaled(5_000)
+    Mailbox.tool_context(mailbox(ctx), "d1", ctx.sid, 10_000, until)
+  end
+
+  # A Mailbox in place of the test's, which asks `Stream` through `answer`.
+  defp between(ctx, answer, more \\ []) do
+    :ok = GenServer.stop(mailbox(ctx))
+    stream = start_supervised!({StreamBetween, {ctx.stream, answer}})
+    m = restart(ctx.mopts |> Keyword.put(:stream, stream) |> Keyword.merge(more))
+    Process.put(:mailbox, m)
+    m
+  end
+
+  # Short bounds, and the transcripts that an `unknown` row is looked up in: there are none. A
+  # Mailbox reads transcripts only beside an Intake, whose hooks take the rows.
+  defp bounds(ctx) do
+    db = ctx.mopts[:db]
+    {:ok, accounts} = Accounts.new(Path.join(ctx.dir, "home"), ["work"])
+    intake = start_supervised!({Intake, db: db, host: "test"})
+
+    transcripts =
+      start_supervised!({Transcripts, programs: programs(), accounts: ["work"], db: db})
+
+    parts = [intake: intake, transcripts: transcripts, accounts: accounts]
+    parts ++ [take_bound: 200, tool_context_bound: 200]
+  end
+
+  defp go(ctx) do
+    File.rm!(ctx.hold)
+    {:ok, _} = Stream.write(ctx.stream, ctx.sid, {:answer, "req-#{ctx.brief}", :allow})
+  end
+
+  defp replied(ctx, uuid) do
+    check = fn ->
+      cue(ctx)
+      match?([_], answers(ctx, uuid)) && {:ok, 1}
+    end
+
+    await(check, scaled(10_000))
+  end
+
+  # The row goes in once as a line, after the brief's turn, and its own turn's reply is its one.
+  defp goes_once(ctx, id) do
+    go(ctx)
+    {:ok, %{uuid: uuid}} = until(ctx, id, &(&1.status == "delivered"))
+    {:ok, _} = replied(ctx, uuid)
+    assert Enum.count(HeadlessStandIn.taken(ctx.dir), &(&1 == "message #{uuid}")) == 1
+    text = "done #{uuid}"
+    assert [%{kind: "reply", text: ^text}] = answers(ctx, uuid)
   end
 
   defp answers(ctx, uuid),

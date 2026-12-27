@@ -126,8 +126,15 @@ checks the invariants on one interactive session with two senders; `Delivery_Tur
 liveness; `Delivery_Stream`, `Delivery_Replies` and `Delivery_Answers` a headless one;
 `Delivery_Calls` a call; `Delivery_Shell` a session with no waiter whose turn ends with a
 background command that may never end (`ShellEnds`), which the stop's `IdleRead` waits for and
-the typed write does not (`IntoShell`). Liveness costs much more than the invariants, so the liveness
-configurations are the smaller ones.
+the typed write does not (`IntoShell`). `Delivery_HookedReply`, `Delivery_HookedArrives`,
+`Delivery_HookedTwo` and `Delivery_HookedQuiet` turn on `HookFolds`: a tool call's hook puts a
+`now` row into a headless session's fold (`ToolContextFold`), so the end of that turn answers it,
+and a row that is due again is out of the fold first (`ToolContextOut`, `MarkerOut`). The larger
+ones are `slow/Delivery_HookedReplyRestart`, `slow/Delivery_HookedEnds` and
+`slow/Delivery_HookedEndsLarge`. Liveness costs much more than the invariants, so the liveness
+configurations are the smaller ones. That a hooked message and the brief are answered
+(`HookAnswered`, `BriefReported`) is checked in `slow/Delivery_HookedReplyRestart` alone: a change of
+`Delivery.tla` runs it too. The fast set has only their breaks, `HookNotFolded` and `HookTakesReport`.
 
 ## `Agent.tla`
 

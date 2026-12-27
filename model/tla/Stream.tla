@@ -233,7 +233,7 @@ D == INSTANCE Delivery WITH
        unsure <- {}, lost <- {},
        restarts <- 0, lives <- 0, ends <- 0, prompts <- 0, stops <- 0, readAt <- 0,
        forced <- {}, fcall <- {},
-       Shells <- {}, NowIds <- {}, Quiets <- FALSE,
+       Shells <- {}, NowIds <- {}, Quiets <- FALSE, HookFolds <- FALSE,
        shell <- [a \in {Dg} |-> FALSE],
        ev <- 0, asks <- FALSE, late <- FALSE
 

@@ -12,7 +12,7 @@ defmodule CodingAgentFramework.MailboxNowTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, Grants, Intake, Mailbox, Sessions, SessionsSetup, Store}
-  alias CodingAgentFramework.{Transcripts, WaiterStandIn}
+  alias CodingAgentFramework.{Stream, Transcripts, WaiterStandIn}
   alias CodingAgentFramework.Mailbox.{Table, Transport}
   alias CodingAgentFramework.Sessions.Table, as: Agents
   alias CodingAgentFramework.Transcripts.Fold
@@ -60,7 +60,8 @@ defmodule CodingAgentFramework.MailboxNowTest do
     {:ok, secret} = Intake.secret(secret_file)
     agent = fn "work", sid -> if sid == "hs", do: "h1", else: "main" end
     iopts = [db: db, host: "test", notify: notify, tool_context: tool_context, agent: agent]
-    intake = start_supervised!({Intake, iopts ++ [tool_deadline: @tool_deadline]})
+    tool_deadline = ctx[:tool_deadline] || @tool_deadline
+    intake = start_supervised!({Intake, iopts ++ [tool_deadline: tool_deadline]})
     plug = {Intake.Plug, intake: intake, secret: secret}
 
     server =
@@ -84,7 +85,7 @@ defmodule CodingAgentFramework.MailboxNowTest do
       transcripts: transcripts,
       accounts: accounts,
       take_bound: 1_000,
-      tool_context_bound: @tool_context_bound
+      tool_context_bound: max(@tool_context_bound, tool_deadline + 1_000)
     ]
 
     spec = Supervisor.child_spec({Mailbox, mopts}, id: :mailbox, restart: :temporary)
@@ -124,6 +125,41 @@ defmodule CodingAgentFramework.MailboxNowTest do
     assert {:ok, %{via: "tool_context"}} = until(ctx, one, &(&1.status == "delivered"))
     assert tool_call(ctx, main, "t2") == nil
     assert %{status: "delivered", via: "tool_context"} = Table.get(ctx.mtable, one)
+  end
+
+  # F-950: only a headless target's fold is told of a hook's message. An interactive one's reply is
+  # read from its transcript, by the mark, so `Stream` is not asked, neither at the take nor at a put back.
+  test "an interactive target's `now` row never asks Stream", ctx do
+    test = self()
+
+    seen = fn
+      s, {:in, {:"$gen_call", _from, request}}, _state ->
+        send(test, {:asked, if(is_tuple(request), do: elem(request, 0), else: request)})
+        s
+
+      s, _event, _state ->
+        s
+    end
+
+    :ok = :sys.install(ctx.stream, {seen, nil})
+    main = main(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Stop.", mode: :now)
+
+    take = fn ->
+      assert {:ok, %{ids: [^one]}} =
+               Mailbox.tool_context(ctx.mailbox, "main", main.sid, 10_000, later())
+    end
+
+    take.()
+    assert {:ok, [^one]} = Mailbox.settle_tool_context(ctx.mailbox, [one], :put_back)
+    take.()
+    assert {:ok, [^one]} = Mailbox.settle_tool_context(ctx.mailbox, [one], :delivered)
+    assert %{status: "delivered"} = Table.get(ctx.mtable, one)
+
+    {:ok, %{rows: _}} = Stream.rows(ctx.stream)
+    assert_received {:asked, :rows}
+    refute_received {:asked, :hook}
+    refute_received {:asked, :unhook}
   end
 
   # F-859: the framework's own word may be a `now` row; without the mode it waits for the turn's end.
@@ -368,8 +404,10 @@ defmodule CodingAgentFramework.MailboxNowTest do
     end
   end
 
-  # A headless session's tool call takes its `now` rows as an interactive one's does: the
-  # hook's post is the evidence that its turn runs.
+  # A headless session's tool call takes its `now` rows as an interactive one's does, once they are
+  # in the fold of the turn that runs, whose result answers them (F-950). The deadline is `Intake`'s
+  # default: `Shell` may take 1.5 s past a run's timeout, so 2 s leave `Stream`'s read no time.
+  @tag tool_deadline: 5_000
   test "a headless target's `now` row goes with its session's tool call", ctx do
     {:ok, agents} = Agents.open(ctx.db)
 
@@ -386,6 +424,12 @@ defmodule CodingAgentFramework.MailboxNowTest do
       })
 
     :ok = Agents.update(agents, id, status: "running", pid: 4_242)
+    {:ok, _} = Stream.follow(ctx.stream, "hs", "h1", "/none")
+    init = JSON.encode!(%{type: "system", subtype: "init", session_id: "hs"}) <> "\n"
+    # The second init begins a turn: before its first message a session reads idle.
+    File.write!(Stream.log(ctx.dir, "hs"), init <> init, [:append])
+    # `Mailbox` writes a message to an idle session as a line at once, so the turn is read first.
+    SessionsSetup.stream_until(ctx, "hs", &(not &1.idle))
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "main", "h1", "Turn.", mode: :now)
     %{uuid: uuid} = Table.get(ctx.mtable, one)
 
@@ -393,6 +437,8 @@ defmodule CodingAgentFramework.MailboxNowTest do
              "From main (message): Turn.\n\n[delivery #{uuid}]"
 
     assert {:ok, %{via: "tool_context", at: 4_242}} = until(ctx, one, &(&1.status == "delivered"))
+    {:ok, %{rows: [%{messages: messages}]}} = Stream.rows(ctx.stream)
+    assert %{hook: true} = messages[uuid]
   end
 
   # ToolContextPlugGone, then MarkerSettle: the plug ended before it said the answer was written, so

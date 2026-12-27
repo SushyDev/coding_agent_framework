@@ -6,6 +6,7 @@ defmodule CodingAgentFramework.MailboxCopyTest do
   """
   use ExUnit.Case, async: true
 
+  import CodingAgentFramework.TestHost, only: [await: 1, scaled: 1, state_of: 1]
   alias CodingAgentFramework.{Grants, Mailbox, SessionsSetup, Stream}
   alias CodingAgentFramework.Mailbox.Table
 
@@ -66,6 +67,78 @@ defmodule CodingAgentFramework.MailboxCopyTest do
     {:ok, {:queued, r2}} = Mailbox.answered(m, "d1", u2, {:reply, "Both green."}, head: "a1")
     assert %{status: "queued", head: "a1"} = Table.get(ctx.mtable, r1)
     assert %{status: "carried", replaced_by: ^r1} = Table.get(ctx.mtable, r2)
+  end
+
+  # F-950: a headless delegate's report names the messages its turn answered. Another turn's reply
+  # with the same text is not the report, whose parent would then never hear that it came.
+  test "a report that names its turn is carried by a reply of that turn alone", ctx do
+    m = ctx.mailbox
+    {:ok, {:queued, q}} = Mailbox.message(m, "main", "d1", "Green?")
+    :ok = Table.update(ctx.mtable, q, status: "delivered")
+    %{uuid: u} = Table.get(ctx.mtable, q)
+    {:ok, {:queued, r}} = Mailbox.answered(m, "d1", u, {:reply, "Done."})
+    again = Stream.uuid()
+
+    report = fn key, turn ->
+      {:ok, {:queued, id}} =
+        Mailbox.report(m, "d1", "main", key, {:reply, "Done.", %{turn: turn}})
+
+      Table.get(ctx.mtable, id)
+    end
+
+    assert %{status: "queued", replaced_by: nil} = report.(ctx.brief, [])
+    assert Table.carrier(ctx.mtable, "d1", "main", "Done.", 0, [u]) == r
+    assert Table.carrier(ctx.mtable, "d1", "main", "Done.", 0, [again]) == nil
+    assert Table.carrier(ctx.mtable, "d1", "other", "Done.", 0, [u]) == nil
+    assert Table.twin(ctx.mtable, [again, u], "main", " Done.") == r
+    assert Table.twin(ctx.mtable, [u], "other", "Done.") == nil
+    assert Table.twin(ctx.mtable, [u], "main", "Not done.") == nil
+  end
+
+  # F-950: the call takes the row that carries the report, so it neither waits to its deadline nor
+  # leaves its caller the same text a second time.
+  test "a call that waits for a carried report takes the row that carries it", ctx do
+    m = ctx.mailbox
+    {:ok, {:queued, said}} = Mailbox.message(m, "d1", "main", "Built.")
+    wait = Task.async(fn -> Mailbox.await(m, "main", ctx.brief, scaled(10_000)) end)
+    {:ok, _} = await(fn -> waiting(m, ctx.brief) end)
+    {:ok, {:queued, id}} = Mailbox.report(m, "d1", "main", ctx.brief, {:reply, "Built.", %{}})
+
+    assert {:ok, %{id: ^said, kind: "reply", text: "Built."}} =
+             Task.await(wait, scaled(15_000))
+
+    assert %{status: "carried", replaced_by: ^said} = Table.get(ctx.mtable, id)
+  end
+
+  test "a call that waits for a report its caller has already is refused", ctx do
+    m = ctx.mailbox
+    {:ok, {:queued, said}} = Mailbox.message(m, "d1", "main", "Built.")
+    :ok = Table.update(ctx.mtable, said, status: "delivered")
+    wait = Task.async(fn -> Mailbox.await(m, "main", ctx.brief, scaled(10_000)) end)
+    {:ok, _} = await(fn -> waiting(m, ctx.brief) end)
+    {:ok, {:queued, _}} = Mailbox.report(m, "d1", "main", ctx.brief, {:reply, "Built.", %{}})
+    %{uuid: uuid} = Table.get(ctx.mtable, said)
+    carried = {:refused, {:carried, %{id: said, uuid: uuid, status: "delivered"}}}
+    assert Task.await(wait, scaled(15_000)) == carried
+    assert Mailbox.await(m, "main", ctx.brief, 0) == carried
+  end
+
+  defp waiting(mailbox, key) do
+    {:ok, keys} = Mailbox.awaited(mailbox, "main")
+    if key in keys, do: {:ok, key}
+  end
+
+  # F-965, today's code: nothing takes a carried row up again when its carrier ends
+  # undelivered, so neither row reaches the parent.
+  test "F-965 today: a row whose carrier ends undelivered stays carried", ctx do
+    m = ctx.mailbox
+    {:ok, {:queued, said}} = Mailbox.message(m, "d1", "main", "Built.")
+    {:ok, {:queued, id}} = Mailbox.report(m, "d1", "main", ctx.brief, {:reply, "Built.", %{}})
+    :ok = Table.update(ctx.mtable, said, status: "undelivered")
+    Mailbox.cue(m, %{topic: "sessions:test", ids: []})
+    state_of(m)
+    assert %{status: "carried", replaced_by: ^said} = Table.get(ctx.mtable, id)
+    assert {:ok, %{id: ^said, status: "undelivered"}} = Mailbox.answer_to(m, ctx.brief)
   end
 
   test "a reply naming a newer head supersedes the earlier ones not yet delivered", ctx do

@@ -51,7 +51,9 @@ defmodule CodingAgentFramework.MCP do
     reason: :timeout}}`, the report then due for another transport. When the delegate has
     replied to its brief and work of it is still open, that answer holds `last_reply`,
     cut at 2,000 characters with `rest`, how to read the whole of it, and `open`, the names of
-    the work (F-943). A start that waits at a
+    the work (F-943). A report whose text another message from the delegate holds, which the
+    parent has or gets, is refused `{:carried, said}`: `said.next` says so, and `delivery` is
+    that message's mark (F-950). A start that waits at a
     usage limit answers `%{delegate: name, waiting: until}` at once, as `start_delegate` does,
     since no report comes before the reset; it comes later as a message (F-203). A report it
     took is `sending` by the call in `Mailbox` until the answer is written, then `told/3`
@@ -3424,8 +3426,23 @@ defmodule CodingAgentFramework.MCP do
     case answer do
       {:ok, r} -> {:taken, r.id, {:ok, %{delegate: name, status: status(r), report: r.text}}}
       {:unknown, reason} -> {:unknown, %{delegate: name, reason: reason}}
+      {:refused, {:carried, m}} -> {:refused, {:carried, carried(name, m)}}
       refused -> refused
     end
+  end
+
+  # F-950: the delegate said its report's text in a message before, and the caller has that one or
+  # gets it. The mark is named without its brackets, which would read as a delivery of it.
+  defp carried(name, %{id: id, uuid: uuid, status: status}) do
+    said =
+      case status do
+        "delivered" -> "reached you already in another message from it"
+        "sending" -> "is on its way to you in another message from it"
+        _ -> "stands in another message from it, which reads #{status}"
+      end
+
+    next = "#{name} has reported, and its report #{said}. Do not start the work again."
+    %{delegate: name, message: id, delivery: uuid, status: status, next: next}
   end
 
   # F-943: a wait that ran out while work of the delegate is open answers its last reply, never a

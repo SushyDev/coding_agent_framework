@@ -533,10 +533,15 @@ defmodule CodingAgentFramework.Mailbox.Transport.ToolContext do
   10 s timeout, and `grace` ms more for the line to reach the transcript: a turn that works for
   hours still gets the row (`Delivery.tla`'s MarkerSettle).
 
+  A headless agent's row is due again only once it is out of its session's fold (`in_fold: true`
+  while it may be there): its next line goes in under the same uuid (MarkerOut, F-950).
+
       iex> alias CodingAgentFramework.Mailbox.Transport.ToolContext
       iex> ended = %{seen: %{ended: true, seen: :none}}
       iex> ToolContext.settle(%{status: "unknown", sent_at: 0}, ended)
       :again
+      iex> ToolContext.settle(%{status: "unknown", sent_at: 0}, put_in(ended.seen[:in_fold], true))
+      :keep
       iex> past = %{now: 20_000, bound: 10_000, seen: nil}
       iex> ToolContext.settle(%{status: "sending", sent_at: 0}, past)
       :unknown
@@ -579,6 +584,7 @@ defmodule CodingAgentFramework.Mailbox.Transport.ToolContext do
       do: if(now >= at + bound, do: :unknown, else: :keep)
 
   def settle(%{status: "unknown"}, %{seen: %{seen: :taken}}), do: :delivered
+  def settle(%{status: "unknown"}, %{seen: %{in_fold: true}}), do: :keep
   def settle(%{status: "unknown"}, %{seen: %{seen: :none, ended: true}}), do: :again
 
   def settle(%{status: "unknown", sent_at: at}, %{seen: %{seen: :none}} = evidence)

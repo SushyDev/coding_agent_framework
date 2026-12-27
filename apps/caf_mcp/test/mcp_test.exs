@@ -55,6 +55,7 @@ defmodule CodingAgentFramework.MCPTest do
         branch == "unit/limited" -> {:ok, Map.put(answer, :waiting, 1_800_000_000)}
         # F-943: no report comes of `unit/open`, whose work stays open.
         branch == "unit/open" -> {:ok, %{answer | brief_uuid: "open"}}
+        branch == "unit/carried" -> {:ok, %{answer | brief_uuid: "carried"}}
         true -> {:ok, answer}
       end
     end
@@ -98,6 +99,9 @@ defmodule CodingAgentFramework.MCPTest do
     end
 
     def await(_test, _to, "open", _left), do: {:unknown, :timeout}
+
+    def await(_test, _to, "carried", _left),
+      do: {:refused, {:carried, %{id: 3, uuid: "u3", status: "delivered"}}}
 
     def await(test, _to, key, left) do
       send(test, {:await, key, left})
@@ -679,6 +683,16 @@ defmodule CodingAgentFramework.MCPTest do
                 last_reply: String.duplicate("a", 2_000) <> "…[+100 chars]",
                 rest: "transcript with agent: app-unit-open and raw: true"
               }}
+  end
+
+  # F-950: the parent read the text before, as a message. It is told so, or it starts the work again.
+  test "run_delegate says that a report reached its caller in another message", %{mcp: mcp} do
+    args = Map.put(run_delegate(1_000), "branch", "unit/carried")
+    assert {:refused, {:carried, said}} = MCP.call(mcp, "app-main", "run_delegate", args)
+    assert %{delegate: "app-unit-carried", message: 3, delivery: "u3", status: "delivered"} = said
+    assert said.next =~ "its report reached you already in another message from it."
+    assert said.next =~ "Do not start the work again."
+    refute_received {:told, _, _}
   end
 
   test "run_delegate's timeout stays under the tool timeout less the margin", %{mcp: mcp} do
