@@ -910,6 +910,18 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert text =~ "Green: it landed."
   end
 
+  # A held wait's end is told as a message, not a notice, and it is an end all the same.
+  test "a report waits for a held wait, and is the reply to its end", ctx do
+    {ctx, w} = framework_turn(ctx, %{ends: ["wait:7"]})
+    held(ctx, w, ["wait 7"])
+    m = told(ctx, w, "wait:test:7", "Wait 7 on main landed", :msg)
+    work(w, %{ends: []})
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    held(ctx, w, ["wait 7"])
+    taken_in(ctx, w, m, :idle, [reply("m2", "It landed: done."), turn_end()])
+    assert %{taken_by: "turn_end", text: "It landed: done."} = reported(ctx, w)
+  end
+
   # `Delegate.tla`'s WaitUncounted: a held wait may last for days, so its time counts.
   test "a held wait holds the report to the bound, which names it", ctx do
     {ctx, w} = framework_turn(ctx, %{ends: ["wait:7"]})
@@ -1015,8 +1027,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   end
 
   # The framework's notice, handed to the delegate's waiter.
-  defp told(ctx, w, key, text) do
-    {:ok, {:queued, id}} = Mailbox.notify(ctx.mailbox, w.name, text, key: key, kind: :notice)
+  defp told(ctx, w, key, text, kind \\ :notice) do
+    {:ok, {:queued, id}} = Mailbox.notify(ctx.mailbox, w.name, text, key: key, kind: kind)
     Mailbox.cue(ctx.mailbox, %{topic: "transcripts:test:work", ids: []})
     assert_receive {:waiter, handed}, scaled(10_000)
     %{id: id, text: handed}
@@ -2463,7 +2475,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     ctx = restart_with(ctx, Keyword.merge(ctx.dopts, stall_bound: 60_000, mailbox: standin))
     {id, name, _u, _path} = open_turn(ctx)
     %{session_id: sid} = Agents.get(ctx.agents, name)
-    shell!(ctx, sid)
+    shell!(ctx, sid, "busy")
     hook!(ctx, sid)
     stall_seen(ctx, id, :none)
     Agent.update(ctx.clock, &(&1 + 60_000))

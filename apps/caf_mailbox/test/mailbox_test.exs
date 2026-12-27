@@ -270,7 +270,7 @@ defmodule CodingAgentFramework.MailboxTest do
 
     {:ok, {:queued, one}} = Mailbox.notify(m, "d1", "One.", key: "run:b:ended", wake: false)
     {:ok, {:queued, _}} = Mailbox.notify(m, "d2", "Other.", key: "run:c:ended", wake: false)
-    {:ok, {:queued, _}} = Mailbox.notify(m, "d1", "Two.", key: "run:d:ended", wake: false)
+    {:ok, {:queued, _}} = Mailbox.notify(m, "d1", "Two.", key: "run:d:ended", kind: :notice)
     %{uuid: first} = Table.get(ctx.mtable, one)
 
     assert {:ok, [%{key: "run:b:ended", later: true}, %{key: "run:d:ended", later: true}]} =

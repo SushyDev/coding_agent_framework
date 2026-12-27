@@ -140,7 +140,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   CREATE INDEX IF NOT EXISTS messages_brief ON messages (to_agent) WHERE kind = 'brief';
   CREATE INDEX IF NOT EXISTS messages_pair ON messages (from_agent, to_agent, created_at);
   CREATE INDEX IF NOT EXISTS messages_word ON messages (to_agent) WHERE word_due = 1;
-  CREATE INDEX IF NOT EXISTS messages_notice ON messages (to_agent, id) WHERE kind = 'notice';
+  CREATE INDEX IF NOT EXISTS messages_told ON messages (to_agent, id) WHERE from_agent = 'framework';
   """
 
   @type db :: Store.db()
@@ -524,13 +524,13 @@ defmodule CodingAgentFramework.Mailbox.Table do
   end
 
   @doc """
-  The notices to `to` stored after the row `uuid` names, oldest first (F-960). None when no row
-  has that uuid.
+  The framework's rows to `to` stored after the row `uuid` names, oldest first (F-960), of any
+  kind: a held wait's end is a `msg`, a run's a `notice`. None when no row has that uuid.
   """
   @spec notices(db, String.t(), String.t()) :: [map]
   def notices(db, to, uuid) do
     where =
-      "kind = 'notice' AND to_agent = ?1 AND " <>
+      "from_agent = 'framework' AND to_agent = ?1 AND " <>
         "id > (SELECT id FROM messages WHERE uuid = ?2) ORDER BY id"
 
     select(db, where, [to, uuid])

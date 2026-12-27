@@ -963,7 +963,8 @@ defmodule CodingAgentFramework.Mailbox do
   def due(mailbox, names, keys, opts \\ []), do: call(mailbox, {:due, names, keys}, opts)
 
   @doc """
-  The notices to `to` that were stored after the row `uuid` names, oldest first (F-960):
+  The framework's words to `to` stored after the row `uuid` names, whatever their kind, oldest
+  first (F-960):
   `{:ok, [%{key, status, marks, later}]}`. `key` is the one `notify/4` was given, or nil. `marks`
   are the uuids by which a turn may carry it: its own, and that of the row it rode in on. `later`
   says whether it was stored after the row of `after:` too, a uuid (`uuid` itself by default).
