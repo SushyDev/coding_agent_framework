@@ -468,7 +468,6 @@ NamesKeep(p) == Break = "OldNames" \/ ~Differ \/ ~Rewrote(src[p])
 Keep(p) ==
     /\ stage[p] = "done"
     /\ src[p] # None
-    /\ early[New(p)].there
     /\ ~chg[src[p]]
     /\ listed[p] = src[p] \/ Break = "ByPath"
     /\ NamesKeep(p)
