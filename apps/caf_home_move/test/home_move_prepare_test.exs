@@ -87,7 +87,7 @@ defmodule CodingAgentFramework.HomeMovePrepareTest do
 
     assert {:ok, [{old, :rename}, {account, {:prepared, counts}}]} = Prepare.run(c.move)
     assert {old, account} == {c.old, c.account}
-    assert %{digested: 2, held: 2, made: 3} = counts
+    assert %{digested: 2, held: 2, made: 3, listing: :whole} = counts
 
     # The home moves by a rename: it has no early tree.
     refute File.exists?(Prepare.early(c.new))
@@ -181,5 +181,96 @@ defmodule CodingAgentFramework.HomeMovePrepareTest do
 
     assert Prepare.run(%{c.move | ctime_filesystems: []}) ==
              {:refused, {:unproven_filesystem, c.account, type}}
+  end
+
+  test "F-912: a parent of the early tree that cannot be written refuses by name before the stamp",
+       c do
+    parent = Path.dirname(c.early)
+    File.chmod!(parent, 0o555)
+    answer = Prepare.run(c.move)
+    File.chmod!(parent, 0o755)
+
+    assert {:refused, {:parent, ^parent, {:mkdir, _, _}}} = answer
+    refute File.exists?(Prepare.stamp(c.account))
+  end
+
+  test "F-912: an early tree whose removal was cut short, with its mark and half a tree, starts anew",
+       c do
+    assert {:ok, _} = Prepare.run(c.move)
+    File.rm!(Path.join(c.early, "record"))
+    File.rm_rf!(Path.join(c.early, "tree/projects"))
+
+    assert {:ok, [_, {_, {:prepared, %{digested: 2}}}]} = Prepare.run(c.move)
+    assert File.read!(Path.join(c.early, "tree/projects/y.txt")) == "y\n"
+  end
+
+  test "F-912: a folder without write permission is cloned writable, so a rerun empties it", c do
+    projects = Path.join(c.account, "projects")
+    File.chmod!(projects, 0o555)
+    first = Prepare.run(c.move)
+    second = Prepare.run(c.move)
+    File.chmod!(projects, 0o755)
+
+    assert {:ok, [_, {_, {:prepared, %{digested: 2}}}]} = first
+    assert {:ok, [_, {_, {:prepared, %{digested: 2}}}]} = second
+    assert %{type: :directory, mode: 0o555} = entry(c, "projects")
+  end
+
+  test "F-912: an entry removed after the listing is passed over by the probe and cloned under the hold",
+       c do
+    gone = fn
+      %{step: "prepare 1 clone", phase: :begin} ->
+        File.rm!(Path.join(c.account, "x.txt"))
+        File.rm!(Path.join(c.account, "projects/y.txt"))
+
+      _ ->
+        :ok
+    end
+
+    assert {:ok, [_, {_, {:prepared, %{again: 2}}}]} = Prepare.run(c.move, progress: gone)
+    assert %{stage: :again} = entry(c, "x.txt")
+  end
+
+  test "F-912: a source that cannot be read is not cloned, and is counted apart", c do
+    y = Path.join(c.account, "projects/y.txt")
+    File.chmod!(y, 0o000)
+    answer = Prepare.run(c.move)
+    File.chmod!(y, 0o640)
+
+    assert {:ok, [_, {_, {:prepared, %{not_cloned: 1, digested: 1}}}]} = answer
+    assert %{stage: :not_cloned} = entry(c, "projects/y.txt")
+  end
+
+  test "F-912: a clone that is there and cannot be read, of an unchanged source, is unknown", c do
+    clone = Path.join(c.early, "tree/projects/y.txt")
+
+    unread = fn
+      %{step: "prepare 1 digest", phase: :begin} -> File.chmod!(clone, 0o000)
+      _ -> :ok
+    end
+
+    assert Prepare.run(c.move, progress: unread) == {:unknown, {:unread, clone}}
+    File.chmod!(clone, 0o640)
+  end
+
+  test "F-912: a folder the listing cannot read makes the answer say the listing is incomplete",
+       c do
+    projects = Path.join(c.account, "projects")
+    File.chmod!(projects, 0o000)
+    answer = Prepare.run(c.move)
+    File.chmod!(projects, 0o755)
+
+    assert {:ok, [_, {_, {:prepared, %{listing: :incomplete}}}]} = answer
+    refute entry(c, "projects/y.txt")
+  end
+
+  test "F-912: the priority is read from a program the VM starts", c do
+    ps = Path.join(c.root, "ps")
+    File.write!(ps, "#!#{program!(:sh)}\n[ \"$*\" = \"-o nice= -p $$\" ] && echo ' 19'\n")
+    File.chmod!(ps, 0o755)
+    assert Prepare.niceness(program!(:sh), ps) == {:ok, 19}
+
+    assert {:ok, nice} = Prepare.niceness(program!(:sh), program!(:ps))
+    assert nice in -20..19
   end
 end

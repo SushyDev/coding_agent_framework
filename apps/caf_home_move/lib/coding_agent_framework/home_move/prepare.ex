@@ -8,10 +8,19 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
   what may have changed since T0. A tree the move renames needs nothing, and is answered with
   its way, `:rename`.
 
+  **Who runs it.** It runs as root, as the move does, or as a user who may write beside both
+  places: beside the old place for the stamp, and beside the new place for the early tree. A
+  folder above the early tree that is missing is made, owned by whoever runs the prepare, with
+  the default mode; the hold gives it to the move's user, as it does the new place. A parent
+  that cannot be made or written is refused by name, `{:parent, parent, reason}`, before the
+  stamp is made.
+
   **The early tree** is `<new>.caf-move-early` (`early/1`), made `0700` by `mkdir -m 700`, so
   no other user can read a clone at any moment. It holds `mark` (this move's old and new place,
   T0 and the boot), `tree` (the clones) and, once the prepare is whole, `record`. Nothing in the
-  old tree is written.
+  old tree is written. A cloned folder keeps the mode it was made with: the record holds its
+  mode and time, and the hold sets them. So a folder without write permission at the old place
+  does not keep its early clone from being emptied.
 
   **T0** is the ctime of a stamp the prepare makes beside the old place (`stamp/1`), on the
   same filesystem: a ctime comes from the kernel's coarse clock, which may lag the program's.
@@ -21,21 +30,28 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
 
     1. An early tree there with this move's mark is removed, and the prepare starts anew; one
        without it is refused, `{:early_unmarked, early}`. An old record's marks were taken
-       against an old T0, so the prepare never goes on with one.
+       against an old T0, so the prepare never goes on with one. The removal takes the record
+       and the clones first and the mark last, so a removal cut short is still marked.
     2. The old place's filesystem must be one the ctime proof holds on (`Listing`), else
-       `{:unproven_filesystem, old, type}`. The stamp, then T0.
+       `{:unproven_filesystem, old, type}`. The early tree, then the stamp and T0, then the mark.
     3. The listing: one `find` pass, each entry's inode, ctime, time, size, type, mode and link
-       target. It runs while agents write, so an entry that vanishes during it is passed over:
-       an entry not listed is cloned under the hold. Then one `sync -f` of the old filesystem,
-       so a page written through a mapping before it moves the ctime at its next write.
-    4. The clone of each folder, link and file, by `Files.clone_probe/3`'s way, as `copy/5`
-       makes it: each path on its own, so two names of one file become two files. A SQLite
-       file and its `-wal`, `-shm` and `-journal` are left for the hold (`database?/1`).
+       target. It runs while agents write, so an entry that vanishes during it is passed over,
+       and `find` ends with status 1. A folder it cannot read ends it so too. An entry not
+       listed is cloned under the hold; the answer says `listing: :incomplete`. Then one
+       `sync -f` of the old filesystem, so a page written through a mapping before it moves the
+       ctime at its next write.
+    4. The clone of each folder, link and file, as `Files.copy/5` makes it: by clone when a
+       listed file clones (the probe passes over one that is gone), else by bytes; each path on
+       its own, so two names of one file become two files. A SQLite file and its `-wal`, `-shm`
+       and `-journal` are left for the hold (`database?/1`).
     5. The digest of each clone, then of its source, and only then one `find` pass for the
        sources' inodes and ctimes. A clone equal to its source is `:digested`. One that differs
        from a source changed since T0 is `:again`, cloned under the hold. One that differs from
        an unchanged source is a bad clone: `{:refused, {:bad_clone, path}}`, with the old tree
-       and the early tree left as they are, so a person can look.
+       and the early tree left as they are, so a person can look. A clone never made, or a
+       source that is there and cannot be read, is `:not_cloned`, cloned under the hold too and
+       counted apart, so that a full disk shows. A clone that is there and cannot be read, of an
+       unchanged source, is `{:unknown, {:unread, clone}}`.
     6. The record, written to `record` and synced.
   """
 
@@ -47,7 +63,7 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
   @sides ["-wal", "-shm", "-journal"]
 
   @typedoc "Where an entry stands in the record."
-  @type stage :: :made | :digested | :again | :held
+  @type stage :: :made | :digested | :again | :not_cloned | :held
 
   @doc """
   The early tree of the new place `new`.
@@ -91,10 +107,25 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
   end
 
   @doc """
+  The priority the programs this VM starts run at: a child shell at `sh` replaced by `ps` at
+  `ps`, which reads its own. A `renice` of the VM's pid changes one of its threads, not the
+  programs it starts, so the operator starts the prepare under `nice -n 19`, and the task reads
+  this. Answers `{:ok, niceness}` or `{:unknown, {:ps, status, output}}`.
+  """
+  @spec niceness(String.t(), String.t()) :: {:ok, integer} | {:unknown, term}
+  def niceness(sh, ps) do
+    case System.cmd(sh, ["-c", ~s(exec "$0" -o nice= -p $$), ps], stderr_to_stdout: true) do
+      {out, 0} -> {:ok, String.to_integer(String.trim(out))}
+      {out, status} -> {:unknown, {:ps, status, out}}
+    end
+  end
+
+  @doc """
   Prepares each tree of `move` to copy (see the module doc). Options: `progress`, a function a
   `Progress` meter calls with each phase's counts. Answers `{:ok, [{old, answer}]}`, where
   `answer` is `{:prepared, counts}` or the tree's way (`:rename`, `:done`), or the first
-  tree's `{:refused, reason}` or `{:unknown, reason}`. A move whose journal is there has begun,
+  tree's `{:refused, reason}` or `{:unknown, reason}`. `counts` holds the number of entries at
+  each stage and `listing`, `:whole` or `:incomplete`. A move whose journal is there has begun,
   and is refused, `{:move_started, journal}`.
   """
   @spec run(HomeMove.t(), keyword) :: {:ok, list} | {:refused, term} | {:unknown, term}
@@ -134,34 +165,38 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
 
     with :ok <- start_anew(early, {old, new}, p.find),
          :ok <- proven(move, old),
-         {:ok, t0} <- stamped(old, p.find),
          :ok <- made(early, mkdir),
-         :ok <- File.write(Path.join(early, "mark"), mark(old, new, t0)),
-         {:ok, entries} <- listed(old, p.find, Drain.lock_files(old), phase(meter, "list")),
+         {:ok, t0} <- stamped(old, p.find),
+         :ok <- ok(File.write(Path.join(early, "mark"), mark(old, new, t0)), {:mark, early}),
+         {:ok, entries, listing} <-
+           listed(old, p.find, Drain.lock_files(old), phase(meter, "list")),
          :ok <- Files.sync_filesystems(p.sync, [old]),
-         :ok <- File.mkdir(clones),
-         entries = cloned(entries, {old, clones}, p.cp, phase(meter, "clone")),
+         :ok <- ok(File.mkdir(clones), {:mkdir, clones}),
+         entries = cloned(entries, {old, early}, p.cp, phase(meter, "clone")),
          {:ok, entries} <- digested(entries, {old, clones}, {t0, p.find}, phase(meter, "digest")),
          :ok <- record(early, %{t0: t0, entries: entries}, p.sync) do
-      {:ok, Enum.frequencies_by(entries, & &1.stage)}
+      {:ok, Map.put(Enum.frequencies_by(entries, & &1.stage), :listing, listing)}
     end
   end
 
   defp phase({meter, step}, name), do: Progress.begin(meter, "#{step} #{name}", [:entries])
+
+  defp ok(:ok, _what), do: :ok
+  defp ok({:error, reason}, what), do: {:unknown, Tuple.insert_at(what, tuple_size(what), reason)}
 
   # An empty early tree is one a cut left between its folder and its mark: nothing to keep.
   defp start_anew(early, {old, new}, find) do
     case File.read(Path.join(early, "mark")) do
       {:ok, text} ->
         case JSON.decode(text) do
-          {:ok, %{"old" => ^old, "new" => ^new}} -> Files.remove(early, find)
+          {:ok, %{"old" => ^old, "new" => ^new}} -> removed(early, find)
           _ -> {:refused, {:early_unmarked, early}}
         end
 
       {:error, :enoent} ->
         cond do
           not Files.exists?(early) -> :ok
-          File.ls(early) == {:ok, []} -> File.rmdir(early)
+          File.ls(early) == {:ok, []} -> ok(File.rmdir(early), {:remove, early})
           true -> {:refused, {:early_unmarked, early}}
         end
 
@@ -170,11 +205,38 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
     end
   end
 
+  # The mark goes last: a removal cut short leaves an early tree this move still knows.
+  defp removed(early, find) do
+    gone = fn path -> if Files.exists?(path), do: Files.remove(path, find), else: :ok end
+
+    with :ok <- gone.(Path.join(early, "record")),
+         :ok <- gone.(Path.join(early, "record.partial")),
+         :ok <- gone.(Path.join(early, "probe")),
+         :ok <- gone.(Path.join(early, "tree")),
+         :ok <- gone.(Path.join(early, "mark")),
+         do: ok(File.rmdir(early), {:remove, early})
+  end
+
   defp proven(move, old) do
     with {:ok, type} <- Listing.filesystem(old, move.programs.stat) do
       if type in move.ctime_filesystems,
         do: :ok,
         else: {:refused, {:unproven_filesystem, old, type}}
+    end
+  end
+
+  defp made(early, mkdir) do
+    parent = Path.dirname(early)
+
+    case File.mkdir_p(parent) do
+      :ok ->
+        case System.cmd(mkdir, ["-m", "700", "--", early], stderr_to_stdout: true) do
+          {_, 0} -> :ok
+          {out, status} -> {:refused, {:parent, parent, {:mkdir, status, String.trim(out)}}}
+        end
+
+      {:error, reason} ->
+        {:refused, {:parent, parent, reason}}
     end
   end
 
@@ -187,17 +249,11 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
     with true <- on.(Path.dirname(old)) == on.(old) || {:refused, {:stamp_device, old}},
          :ok <- File.rm(stamp) |> then(&if(&1 == {:error, :enoent}, do: :ok, else: &1)),
          :ok <- File.write(stamp, ""),
-         {:ok, out} <- found([stamp, "-maxdepth", "0", "-printf", "%C@"], find) do
+         {:ok, out, 0} <- found([stamp, "-maxdepth", "0", "-printf", "%C@"], find) do
       {:ok, ns(out)}
-    end
-  end
-
-  defp made(early, mkdir) do
-    File.mkdir_p!(Path.dirname(early))
-
-    case System.cmd(mkdir, ["-m", "700", "--", early], stderr_to_stdout: true) do
-      {_, 0} -> :ok
-      {out, status} -> {:unknown, {:mkdir, status, out}}
+    else
+      {:error, reason} -> {:refused, {:stamp, stamp, reason}}
+      other -> other
     end
   end
 
@@ -213,10 +269,11 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
 
   @format "%D %i %C@ %T@ %s %y %m %P\\0%l\\0"
 
-  # `find` exits 1 when an entry vanishes under it, as a live tree's do: what it could not list
-  # is cloned under the hold. Any other status is unknown.
+  # `find` exits 1 when an entry vanishes under it, as a live tree's do, or when a folder
+  # cannot be read: what it could not list is cloned under the hold. Any other status is
+  # unknown.
   defp listed(old, find, locks, meter) do
-    with {:ok, out} <- found([old, "-xdev", "-printf", @format], find, [0, 1]) do
+    with {:ok, out, status} <- found([old, "-xdev", "-printf", @format], find, [0, 1]) do
       [root | _] = all = out |> String.split(<<0>>) |> Enum.chunk_every(2, 2, :discard)
       device = root |> hd() |> String.split(" ", parts: 2) |> hd()
       locks = MapSet.new(locks, &Path.relative_to(&1, old))
@@ -231,7 +288,7 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
 
       Progress.add(meter, :entries, length(entries))
       Progress.finish(meter)
-      {:ok, entries}
+      {:ok, entries, if(status == 0, do: :whole, else: :incomplete)}
     end
   end
 
@@ -270,7 +327,7 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
 
       {^port, {:exit_status, status}} ->
         if status in ok,
-          do: {:ok, IO.iodata_to_binary(acc)},
+          do: {:ok, IO.iodata_to_binary(acc), status},
           else: {:unknown, {:find, status}}
     after
       quiet_ms ->
@@ -281,9 +338,9 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
 
   # Folders and links first, in `find`'s order, parents before children; then the files, a
   # folder's in one `cp` by clone. A file whose clone is not there afterwards, as one that
-  # vanished, is judged by the digest step.
-  defp cloned(entries, {old, clones}, cp, meter) do
-    way = Files.clone_probe(old, clones, cp)
+  # vanished, is judged by the digest step. A folder keeps the mode it was made with.
+  defp cloned(entries, {old, early}, cp, meter) do
+    clones = Path.join(early, "tree")
 
     entries =
       Enum.map(entries, fn e ->
@@ -298,24 +355,47 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
         end
       end)
 
-    entries
-    |> Enum.filter(&(&1.stage == :copy))
+    files = Enum.filter(entries, &(&1.stage == :copy))
+    way = way(files, old, Path.join(early, "probe"), cp)
+
+    files
     |> Enum.chunk_by(&Path.dirname(&1.path))
     |> Enum.each(fn files ->
       copied(way, files, {old, clones}, cp)
       Progress.add(meter, :entries, length(files))
     end)
 
-    # A folder's time is set after its entries, whose making moved it.
-    for e <- Enum.reverse(entries), e.stage in [:copy, :made], e.type != :symlink do
+    # The time is set after the mode, as `Files.copy/5` does.
+    for e <- files do
       target = Path.join(clones, e.path)
-
-      with :ok <- File.chmod(target, e.mode &&& 0o777),
-           do: File.touch(target, e.mtime)
+      with :ok <- File.chmod(target, e.mode &&& 0o777), do: File.touch(target, e.mtime)
     end
 
     Progress.finish(meter)
     Enum.map(entries, &if(&1.stage == :copy, do: %{&1 | stage: :cloned}, else: &1))
+  end
+
+  # `Files.clone_probe/3` reads the live tree, which may raise; this takes its files from the
+  # listing and passes over one that is gone or cannot be read, so one such file does not
+  # send the whole tree by bytes.
+  defp way(files, old, probe, cp) do
+    Enum.find_value(files, :bytes, fn e ->
+      source = Path.join(old, e.path)
+      _ = File.rm(probe)
+
+      {_, status} =
+        System.cmd(cp, ["--reflink=always", "--preserve=timestamps", "--", source, probe],
+          stderr_to_stdout: true
+        )
+
+      _ = File.rm(probe)
+
+      cond do
+        status == 0 -> :clone
+        match?({:ok, _}, File.open(source, [:read], &IO.binread(&1, 1))) -> :bytes
+        true -> nil
+      end
+    end)
   end
 
   defp copied(:clone, files, {old, clones}, cp) do
@@ -347,7 +427,7 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
         {path, {sha(Path.join(clones, path)), sha(Path.join(old, path))}}
       end
 
-    with {:ok, out} <- found([old, "-xdev", "-printf", "%i %C@ %P\\0"], find, [0, 1]) do
+    with {:ok, out, _status} <- found([old, "-xdev", "-printf", "%i %C@ %P\\0"], find, [0, 1]) do
       now =
         for line <- String.split(out, <<0>>, trim: true), into: %{} do
           [ino, ctime, path] = String.split(line, " ", parts: 3)
@@ -355,17 +435,19 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
         end
 
       Progress.finish(meter)
-      judged(entries, sums, now, t0, old)
+      judged(entries, sums, now, t0, {old, clones})
     end
   end
 
-  defp judged(entries, sums, now, t0, old) do
+  defp judged(entries, sums, now, t0, {old, clones}) do
     Enum.reduce_while(entries, {:ok, []}, fn e, {:ok, acc} ->
       unchanged =
         case now[e.path] do
           {ino, ctime} -> ino == e.ino and not since_t0?(ctime, t0)
           nil -> false
         end
+
+      there = now[e.path] != nil
 
       case {e.stage, sums[e.path]} do
         {:cloned, {{:ok, sum}, {:ok, sum}}} ->
@@ -374,8 +456,14 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
         {:cloned, {{:ok, _}, {:ok, _}}} when unchanged ->
           {:halt, {:refused, {:bad_clone, Path.join(old, e.path)}}}
 
-        {:cloned, _} when unchanged ->
-          {:halt, {:unknown, {:unread, Path.join(old, e.path)}}}
+        {:cloned, {{:error, :enoent}, _}} when there ->
+          {:cont, {:ok, [%{e | stage: :not_cloned} | acc]}}
+
+        {:cloned, {_, {:error, _}}} when there ->
+          {:cont, {:ok, [%{e | stage: :not_cloned} | acc]}}
+
+        {:cloned, {{:error, _}, {:ok, _}}} when unchanged ->
+          {:halt, {:unknown, {:unread, Path.join(clones, e.path)}}}
 
         {:cloned, _} ->
           {:cont, {:ok, [%{e | stage: :again} | acc]}}
@@ -409,9 +497,9 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
   defp record(early, record, sync) do
     partial = Path.join(early, "record.partial")
 
-    with :ok <- File.write(partial, :erlang.term_to_binary(record)),
+    with :ok <- ok(File.write(partial, :erlang.term_to_binary(record)), {:record, partial}),
          :ok <- Files.sync_filesystems(sync, [early]),
-         :ok <- File.rename(partial, Path.join(early, "record")),
+         :ok <- ok(File.rename(partial, Path.join(early, "record")), {:record, partial}),
          do: Files.sync_filesystems(sync, [early])
   end
 end

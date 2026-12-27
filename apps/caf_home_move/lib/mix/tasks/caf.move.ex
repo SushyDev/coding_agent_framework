@@ -11,7 +11,7 @@ defmodule Mix.Tasks.Caf.Move do
       mix caf.move --old-home /home/me/agents --new-home /var/lib/caf/agents \\
         --tree /home/me/.claude-a=/var/lib/caf/accounts/a --rename checkouts=projects \\
         --user caf --group caf
-      mix caf.move --config move.json --prepare
+      nice -n 19 mix caf.move --config move.json --prepare
       mix caf.move --config move.json --apply
       mix caf.move --config move.json --apply --after --remove-old
 
@@ -33,11 +33,12 @@ defmodule Mix.Tasks.Caf.Move do
       "new": …, "group_read": false}], "renames": [{"from": "checkouts", "to": "projects"}], "user": "caf",
       "group": "caf", "left_out": ["/data/a/mnt"], "first": ["/var/lib/caf/accounts/a/settings.json"]}`;
       a flag given too is refused;
-    * `--prepare`: while agents run, as the user, before `--apply`: clone each tree to copy
-      into an early tree beside its new place, and record each file
-      (`CodingAgentFramework.HomeMove.Prepare`). It runs at the lowest priority (`renice`),
-      prints a progress line every 10 s, and can be stopped at any moment: it writes nothing
-      in the old trees. Run again, it starts anew;
+    * `--prepare`: while agents run, before `--apply`, as root or as a user who may write
+      beside both places: clone each tree to copy into an early tree beside its new place, and
+      record each file (`CodingAgentFramework.HomeMove.Prepare`). Start it under `nice -n 19`:
+      it refuses to run at any other priority, `{:not_nice, n}`. It prints a progress line
+      every 10 s, and can be stopped at any moment: it writes nothing in the old trees. Run
+      again, it starts anew;
     * `--apply`: run the steps through `seal` under the hold; refused unless run as root. Then
       the app may start at the new home;
     * `--after`: with `--apply`, the second call, while agents run: the `verify`, refused unless
@@ -52,7 +53,7 @@ defmodule Mix.Tasks.Caf.Move do
   walks go on: the step, its counts and the seconds since it began.
 
   `git`, `id`, `ps`, `chown`, `sync`, `cp`, `find`, `stat` and `mkdir` are found on
-  `PATH`, and `renice` with `--prepare`. The task compiles nothing: compile the project as
+  `PATH`, and `sh` with `--prepare`. The task compiles nothing: compile the project as
   its own user first, so the build stays that user's.
   """
 
@@ -184,18 +185,26 @@ defmodule Mix.Tasks.Caf.Move do
     end
   end
 
-  # The prepare runs beside the agents: the VM, and each program it starts, at the lowest
-  # priority.
+  # The prepare runs beside the agents, at the lowest priority. A `renice` of the VM's pid
+  # would change one thread, not the programs it starts, so the operator starts it under
+  # `nice -n 19`, and the task reads the priority of a program it starts.
   defp prepare(move) do
-    with renice when is_binary(renice) <-
-           System.find_executable("renice") || {:refused, {:no_program, :renice}},
-         {_, 0} <- System.cmd(renice, ["-n", "19", "-p", System.pid()], stderr_to_stdout: true),
+    with sh when is_binary(sh) <- System.find_executable("sh") || {:refused, {:no_program, :sh}},
+         {:ok, 19} <- Prepare.niceness(sh, move.programs.ps),
          {:ok, trees} <- Prepare.run(move, progress: &progress/1) do
       Enum.each(trees, fn {old, answer} ->
         Mix.shell().info("prepare #{old}: #{inspect(answer)}")
       end)
     else
-      other -> Mix.raise("caf.move: #{inspect(other)}")
+      {:ok, nice} when is_integer(nice) ->
+        Mix.raise(
+          "caf.move: {:refused, {:not_nice, #{nice}}}: start the prepare as " <>
+            "`nice -n 19 mix caf.move --prepare …`, so it and every program it starts run " <>
+            "at the lowest priority"
+        )
+
+      other ->
+        Mix.raise("caf.move: #{inspect(other)}")
     end
   end
 
