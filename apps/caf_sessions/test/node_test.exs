@@ -89,17 +89,19 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     end
 
     test "is told with the command's name once the bound is over", ctx do
-      clock = start_supervised!({Agent, fn -> 0 end}, id: :held_clock)
+      # `Sessions` reads the real clock for the start's deadline.
+      at = System.os_time(:millisecond)
+      clock = start_supervised!({Agent, fn -> at end}, id: :held_clock)
       opts = [clock: fn -> Agent.get(clock, & &1) end, open_bound: 3_600_000]
       node = start_node(ctx, opts)
       order(ctx, 1, "start", ctx.brief)
       held_until(ctx, node, ctx.uuid)
 
-      Agent.update(clock, fn _ -> 3_599_999 end)
+      Agent.update(clock, fn _ -> at + 3_599_999 end)
       settled(node)
       assert told_turns(ctx) == []
 
-      Agent.update(clock, fn _ -> 3_600_000 end)
+      Agent.update(clock, fn _ -> at + 3_600_000 end)
       settled(node)
       assert [%{"report" => report, "open" => [_]}] = told_turns(ctx)
       assert report == "done #{ctx.uuid}"

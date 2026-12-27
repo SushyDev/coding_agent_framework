@@ -6273,7 +6273,11 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   `PassedOver.tla`, `Sessions.Hosts`). Three tables that only the link's transaction writes.
   `host_agents` has the agent's state, from its node's `agent` facts alone. The outcomes of its
   last start and its last end stand beside that. `host_turns` has each turn with its report, also
-  one of an older fence, which is not the agent's any more. `host_messages` has the link's last word
+  one of an older fence, which is not the agent's any more. The node tells a turn as it ends, but for
+  that of a start's first message, or of a message whose order says `chain`, as one that carries an
+  end does (`HostChain.tla`). Such a turn is told once the commands that it left are over, with the
+  chain's last reply. When the process is gone or 4 hours are over first, `open` names the commands.
+  With `stopped`, `limit` or `logged_out`, it is no report. `host_messages` has the link's last word
   on each message, and why no answer to it is waited for any more (F-931, `HostReply.tla`). When a node comes back with a new store, an agent that may still have a process
   there reads as `lost`, and an end goes out for it. Its last end is `unknown`, `store_lost`, also
   after a give-up, until a start there is done: the node knows nothing of that process, and refuses a
