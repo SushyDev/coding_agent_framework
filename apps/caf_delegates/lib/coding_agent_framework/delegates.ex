@@ -3648,8 +3648,8 @@ defmodule CodingAgentFramework.Delegates do
           headless_report(s, row, state)
       end
     else
-      # With no stamp the next cue asks again, and at the latest its time does.
-      _unread -> keep.(s, %{at: now + @rest, stamp: nil})
+      # Asked again after `again_after:`, not a rest later: at a start the parts come up after this.
+      _unread -> s |> keep.(%{at: now + @rest, stamp: nil}) |> unheard()
     end
   end
 
@@ -4630,8 +4630,8 @@ defmodule CodingAgentFramework.Delegates do
           ended_report(s, row, agent, turn)
       end
     else
-      # With no stamp the next cue asks again, and at the latest its time does.
-      _unread -> keep.(s, %{at: now + @rest, stamp: nil})
+      # Asked again after `again_after:`, not a rest later: at a start the parts come up after this.
+      _unread -> s |> keep.(%{at: now + @rest, stamp: nil}) |> unheard()
     end
   end
 

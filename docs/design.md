@@ -1173,7 +1173,8 @@ too, and its result in the fold is the reply of the turn that took it. One that 
 into a running turn is taken only at that turn's end (`StandsAfterTurns`,
 `Break_Delegate_JoinStands`). When another's message began that turn, the report holds the last
 reply to the brief and that turn's. A command such a turn leaves open holds the report as well.
-While `Mailbox` does not answer, no report is taken, since an end may be in it.
+While `Mailbox` or a part does not answer, no report is taken, since an end may be in it. The
+question is asked again after `again_after:`, for either kind of delegate.
 
 The command's end
 (`task_notification`, and `background_tasks_changed` listing none) starts a turn of Claude

@@ -327,28 +327,32 @@ defmodule CodingAgentFramework.DelegatesTest.HeldClaim do
   end
 end
 
-defmodule CodingAgentFramework.DelegatesTest.NoReportMailbox do
+defmodule CodingAgentFramework.DelegatesTest.UnansweredMailbox do
   @moduledoc false
-  # Plays a `Mailbox` that fails as a report is handed to it: that call has no answer, and every
+  # Plays a `Mailbox` that does not answer one kind of request, which it tells the test of. Every
   # other one goes to the real `Mailbox`.
   use GenServer
 
-  def start_link(mailbox), do: GenServer.start_link(__MODULE__, mailbox)
+  def start_link({mailbox, kind, test}),
+    do: GenServer.start_link(__MODULE__, {mailbox, kind, test})
 
   @impl true
-  def init(mailbox), do: {:ok, mailbox}
+  def init(s), do: {:ok, s}
 
   @impl true
-  def handle_call({:report, _row, _drops}, _from, mailbox),
-    do: {:reply, {:unknown, :stand_in}, mailbox}
+  def handle_call(request, _from, {_mailbox, kind, test} = s)
+      when is_tuple(request) and elem(request, 0) == kind do
+    send(test, {:unanswered, kind})
+    {:reply, {:unknown, :stand_in}, s}
+  end
 
-  def handle_call(request, _from, mailbox),
-    do: {:reply, GenServer.call(mailbox, request, 30_000), mailbox}
+  def handle_call(request, _from, {mailbox, _kind, _test} = s),
+    do: {:reply, GenServer.call(mailbox, request, 30_000), s}
 
   @impl true
-  def handle_cast(request, mailbox) do
+  def handle_cast(request, {mailbox, _kind, _test} = s) do
     GenServer.cast(mailbox, request)
-    {:noreply, mailbox}
+    {:noreply, s}
   end
 end
 
@@ -5379,7 +5383,8 @@ defmodule CodingAgentFramework.DelegatesTest do
   # Delegate.tla's Report: handed once, under the brief's key, across restarts of Delegates.
   test "a report Mailbox did not take is handed again, once taken never twice", ctx do
     mailbox = mailbox(ctx)
-    restart(ctx, mailbox: start_supervised!({__MODULE__.NoReportMailbox, mailbox}))
+    standin = {__MODULE__.UnansweredMailbox, {mailbox, :report, self()}}
+    restart(ctx, mailbox: start_supervised!(standin))
     assert {:ok, %{id: id, brief_uuid: u}} = start(ctx, "app", "unit/one")
     {:ok, %{report: "held", text: "done " <> _}} = cue_until(ctx, id, &(&1.status == "finished"))
     restart(ctx)
@@ -5394,17 +5399,57 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   # F-975: with no answer to whether an end is still to come, no report is taken. The result stays
-  # in `Stream`'s stored fold, and the first cue after `Mailbox` is back brings the report.
-  test "a report waits for a Mailbox that is down, and comes at the first cue after", ctx do
-    assert {:ok, %{id: id, brief_uuid: u}} = start(ctx, "app", "unit/one")
-    stream_row(ctx, id, &(&1.idle and &1.messages[u].result != nil))
-    GenServer.stop(ctx.mailbox)
+  # in `Stream`'s stored fold, and is the report once `Mailbox` answers.
+  test "a report waits for a Mailbox that does not say whether an end is due", ctx do
+    standin = {__MODULE__.UnansweredMailbox, {mailbox(ctx), :notices, self()}}
+    restart(ctx, mailbox: start_supervised!(standin))
+    assert {:ok, %{id: id}} = start(ctx, "app", "unit/one")
+
+    {:ok, _} =
+      await(fn ->
+        cue(ctx, current(ctx))
+
+        receive do
+          {:unanswered, :notices} -> {:ok, :asked}
+        after
+          0 -> :not_asked
+        end
+      end)
+
+    # A call after the settle: what it did with no answer is done.
     cue(ctx, current(ctx))
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
-
-    Process.put(:mailbox, start_mailbox(ctx))
     restart(ctx)
     {:ok, %{text: "done " <> _}} = cue_until(ctx, id, &(&1.report == "taken"))
+  end
+
+  # At a start the parts come up after `Delegates`, and an idle delegate brings no cue. So its
+  # first ask has no answer, and the report must not wait a whole rest for the next one.
+  test "a report comes soon after the parts answer, with no cue", ctx do
+    parts = start_supervised!({Agent, fn -> {:unknown, :down} end}, id: :parts)
+    test = self()
+
+    runs = fn _name, _ms ->
+      answer = Agent.get(parts, & &1)
+      send(test, {:asked, answer})
+      answer
+    end
+
+    opts = [runs: runs, run_ends: fn _name, _ms -> {:ok, []} end, again_after: 50]
+    restart(ctx, opts)
+    assert {:ok, %{id: id, brief_uuid: u}} = start(ctx, "app", "unit/one")
+    stream_row(ctx, id, &(&1.idle and &1.messages[u].result != nil))
+    cue(ctx, current(ctx))
+    assert_receive {:asked, {:unknown, :down}}, scaled(5_000)
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+
+    Agent.update(parts, fn _ -> {:ok, %{open: [], ended: nil}} end)
+
+    {:ok, %{taken_by: "result"}} =
+      await(fn ->
+        row = Table.get(ctx.dtable, id)
+        if row.report == "taken", do: {:ok, row}, else: row
+      end)
   end
 
   # A caller as MCP's: one process waits on the report, sends what it took, then says how its
