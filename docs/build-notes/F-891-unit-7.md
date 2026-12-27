@@ -734,6 +734,47 @@ is not shown, an earlier end with the outcome `unknown`, is replaced, since the 
 | it replaces a doubt that is not shown | the same |
 | it keeps a doubt that is shown | the same |
 
+## 7f, second commit. The report's model
+
+`HostReport.tla` says how the report of an agent on a host gets to its parent, before the code. Its header has the
+rules. What it settles:
+
+- **The report is the first of the start's turns that the instance stored**: the brief's, or the one of the resume's
+  word when the first run ended with no turn. A later turn goes to the parent as well, under its own key. Which
+  is the first is read from the stored turns. Read from what the parent has already, a restart between the reply
+  and the cursor would give the parent one turn twice (`KeyByRow`).
+- **A notice never takes the report's key.** After a give-up or a removal the host may still have the report. It gets
+  to the parent whenever it comes, and the notice says that it may.
+- **Whether a start is over is read before its turns**, as in `HostReply.tla`.
+- **A turn that a person passed over is told to the parent.** The first version of the model had no such rule, and a
+  check failed: the agent idles, its start is not over, and its parent waits for ever.
+
+| The case | Where |
+|---|---|
+| a turn's fact that comes after `gone` | `HostReport_Lag` |
+| a resume between the turn and its report | all four, each with a restart of the instance |
+| an end that is asked while the turn is on its way | `HostReport_Ended`, `HostReport_Lag` |
+| a give-up, a removal and a return with a turn still at the node | `HostReport_Away`; a removal in `HostReport_Lag` too |
+| a lost store, and a fact that was passed over | `HostReport_Lost` |
+
+The parent itself has no state in the model. A report goes to a name, and the mail keeps it while that agent is moved
+or ended, as for a delegate here.
+
+| Configuration | Distinct states | Depth | Seconds, on a loaded machine |
+|---|---|---|---|
+| `HostReport_Ended` | 3,209 | 26 | 5 |
+| `HostReport_Away` | 13,531 | 28 | 8 |
+| `HostReport_Lag` | 51,743 | 32 | 23 |
+| `HostReport_Lost` | 140,775 | 33 | 50 |
+
+| Break | Fails |
+|---|---|
+| `CursorFirst`, `OnlyRunning`, `TurnsFirst`, `GoneTells`, `UnsureFinal` | `NoFalseAlarm` |
+| `KeyByRow` | `NoneTwice` |
+| `TakesKey` | `TurnArrives` |
+| `UnsureSilent` | `OverIsHeard` |
+| `SkipSilent` | `ParentHears` |
+
 ## What was checked
 
 `bin/check-model LinkReturn`: 5 of 5. `LinkReturn_Twice` has 138,896 states and takes 2 seconds. Of its breaks,
