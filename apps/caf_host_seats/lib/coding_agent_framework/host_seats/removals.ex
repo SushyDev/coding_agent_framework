@@ -65,17 +65,23 @@ defmodule CodingAgentFramework.HostSeats.Removals do
   `:removed` for a host that is removed already. Then nothing has changed.
 
   All of it is one commit on the host's `link`, which takes no carrier and no order from then on
-  (`Link.remove/2`). The link hands on the cue `host_agents:<host>`. After an `unknown`, `list/1` says whether it
+  (`Link.remove/2`). `calls` is a function of the store and the host that ends the tool calls of its agents in
+  that commit, and answers the cues, as `CodingAgentFramework.MCP.HostCalls.removed/2`. The link hands on
+  those and the cue `host_agents:<host>`. After an `unknown`, `list/1` says whether it
   was done.
 
       {:ok, closes} = Removals.shown(db, link, "box")
       counts = Map.new(closes, fn {kind, items} -> {kind, length(items)} end)
-      {:ok, ^closes} = Removals.remove(link, "box", counts: counts, who: "sam")
+      {:ok, ^closes} = Removals.remove(link, "box", counts: counts, who: "sam", calls: &HostCalls.removed/2)
   """
-  @spec remove(GenServer.server(), String.t(), counts: counts, who: String.t()) ::
+  @spec remove(GenServer.server(), String.t(),
+          counts: counts,
+          who: String.t(),
+          calls: (Store.db(), String.t() -> [map])
+        ) ::
           {:ok, closes} | {:refused, term} | {:unknown, term}
   def remove(link, host, opts) do
-    [counts, who] = for key <- [:counts, :who], do: Keyword.fetch!(opts, key)
+    [counts, who, calls] = for key <- [:counts, :who, :calls], do: Keyword.fetch!(opts, key)
 
     Link.remove(link, fn db, orders ->
       closes = closes(db, host, orders)
@@ -84,7 +90,9 @@ defmodule CodingAgentFramework.HostSeats.Removals do
         row = [host: host, who: who, at: System.os_time(:millisecond), closes: Store.text(closes)]
         # The row of an earlier removal goes. The agents that it noted stay so.
         Store.upsert(db, "host_removals", row)
-        {:ok, closes, HostSeats.removed(db, host, orders)}
+        # An answer is a call's, and no seat knows of it.
+        seats = Enum.reject(orders, &(&1.kind == "answer"))
+        {:ok, closes, HostSeats.removed(db, host, seats) ++ calls.(db, host)}
       else
         {:refused, {:changed, closes}}
       end

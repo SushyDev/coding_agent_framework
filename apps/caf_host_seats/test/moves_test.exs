@@ -773,7 +773,7 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     %{link: link} = Agent.get(c.known, & &1["mac"])
     {:ok, closes} = Removals.shown(c.db, link, "mac")
     counts = Map.new(closes, fn {kind, items} -> {kind, length(items)} end)
-    {:ok, _} = Removals.remove(link, "mac", counts: counts, who: "sam")
+    {:ok, _} = Removals.remove(link, "mac", counts: counts, who: "sam", calls: fn _, _ -> [] end)
   end
 
   test "a removed host is not called, and what is on it stays there", c do

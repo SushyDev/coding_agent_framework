@@ -79,7 +79,10 @@ defmodule CodingAgentFramework.MailboxRemovedTest do
   defp remove(ctx) do
     {:ok, closes} = Removals.shown(ctx.db, ctx.link, "box")
     counts = Map.new(closes, fn {kind, items} -> {kind, length(items)} end)
-    {:ok, _} = Removals.remove(ctx.link, "box", counts: counts, who: "sam")
+
+    {:ok, _} =
+      Removals.remove(ctx.link, "box", counts: counts, who: "sam", calls: fn _, _ -> [] end)
+
     # As the app's tree hands on the link's cue.
     Mailbox.cue(ctx.mailbox, %{topic: "host_agents:box", ids: ["d1"]})
   end

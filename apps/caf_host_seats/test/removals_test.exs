@@ -77,7 +77,14 @@ defmodule CodingAgentFramework.HostSeats.RemovalsTest do
 
   defp remove(c) do
     {:ok, closes} = Removals.shown(c.db, c.link, "mac")
-    assert {:ok, ^closes} = Removals.remove(c.link, "mac", counts: counts(closes), who: "sam")
+
+    assert {:ok, ^closes} =
+             Removals.remove(c.link, "mac",
+               counts: counts(closes),
+               who: "sam",
+               calls: fn _, _ -> [] end
+             )
+
     closes
   end
 
@@ -87,13 +94,36 @@ defmodule CodingAgentFramework.HostSeats.RemovalsTest do
   # The symptoms by the start.
   defp signs(c), do: for(s <- Symptoms.read(c.db), do: {s.evidence.start, s.kind, s.evidence.why})
 
+  test "an answer to a tool call that is open is closed too, and the calls end in the same commit",
+       c do
+    answer = %{agent: "a", kind: "answer", fence: 1, body: %{"call" => "c1", "outcome" => %{}}}
+    {:ok, [1]} = Link.write(c.link, fn _ -> [answer] end)
+    {:ok, closes} = Removals.shown(c.db, c.link, "mac")
+    test = self()
+
+    # The removal is not yet to be seen from outside.
+    calls = fn _db, host ->
+      send(test, {:calls, host, Removals.at(c.db, host)})
+      [%{topic: "host_calls:" <> host}]
+    end
+
+    opts = [counts: counts(closes), who: "sam", calls: calls]
+    assert {:ok, %{orders: [%{kind: "answer"}]}} = Removals.remove(c.link, "mac", opts)
+    assert_received {:calls, "mac", nil}
+    assert_receive {:link, {:cue, %{topic: "host_calls:mac"}}}, scaled(5_000)
+  end
+
   test "the person gives back what they were shown, and is refused when it has changed", c do
     {a, 1} = ordered(c, "a")
     {:ok, old} = Removals.shown(c.db, c.link, "mac")
     b = asked(c, "b")
 
     assert {:refused, {:changed, now}} =
-             Removals.remove(c.link, "mac", counts: counts(old), who: "sam")
+             Removals.remove(c.link, "mac",
+               counts: counts(old),
+               who: "sam",
+               calls: fn _, _ -> [] end
+             )
 
     assert now == %{
              starts: [
@@ -112,7 +142,11 @@ defmodule CodingAgentFramework.HostSeats.RemovalsTest do
     assert_received {:link, {:cue, %{topic: "host_agents:mac", ids: ["a", "b"]}}}
     assert [%{host: "mac", who: "sam", noted: [%{id: ^a, agent: "a"}]}] = Removals.list(c.db)
 
-    assert Removals.remove(c.link, "mac", counts: counts(now), who: "sam") ==
+    assert Removals.remove(c.link, "mac",
+             counts: counts(now),
+             who: "sam",
+             calls: fn _, _ -> [] end
+           ) ==
              {:refused, :removed}
   end
 

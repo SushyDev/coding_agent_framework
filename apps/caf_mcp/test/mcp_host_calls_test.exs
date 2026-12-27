@@ -428,6 +428,78 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
     refute_received {:act, _, _, _}
   end
 
+  # A person removes the host: the link's transaction ends its calls, and it takes nothing from then on.
+  defp remove(c) do
+    assert [%{topic: "host_calls:mac"}] = written(c.link, &HostCalls.removed(&1, "mac"))
+    HostCaller.cue(caller_pid())
+  end
+
+  test "RemovedOwesNothing: a call that began keeps its row in the log, and nobody hears of it",
+       c do
+    link = c.link
+    removed = :atomics.new(1, [])
+
+    write = fn "mac", fun ->
+      if :atomics.get(removed, 1) == 1,
+        do: {:refused, :removed},
+        else: {:ok, written(link, fun)}
+    end
+
+    stop_supervised!(HostCaller)
+    start_caller(%{c | caller_opts: Keyword.put(c.caller_opts, :write, write)})
+
+    tell(c, fact("kb_put"))
+    tell(c, fact("kb_put", id: @other, after: [@id]))
+    assert_receive {:act, pid, "app-fix", _}, scaled(5_000)
+    :atomics.put(removed, 1, 1)
+
+    {_, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        remove(c)
+        send(pid, {:done, {:ok, 7}})
+        idle()
+      end)
+
+    refute log =~ "a call from another host waits"
+    assert {state(c), state(c, @other)} == {"told", "told"}
+    # The one that waited for it was not made.
+    refute_received {:act, _, _, _}
+    refute_received {:mail, _, _, _, _}
+    {_, mcp, _, _} = List.keyfind(Supervisor.which_children(sup()), MCP, 0)
+    assert [%{tool: "kb_put", state: "answered"}] = MCP.calls(mcp)
+
+    # A host that comes back tells the id again: no second call.
+    assert [order] = tell(c, fact("kb_put"))
+    assert outcome(order) == %{"unknown" => "removed"}
+    idle()
+    refute_received {:act, _, _, _}
+  end
+
+  test "RemovedOwesNothing: a call that waits for its commit is not made", c do
+    tell(c, land())
+    looks(false, {:waits, :not_fetched, true})
+    remove(c)
+    idle()
+    assert state(c) == "told"
+    refute_received {:act, _, _, _}
+    refute_received {:order, _}
+  end
+
+  test "RemovedOwesNothing: an outcome that was owed as a message is not sent, nor after a restart",
+       c do
+    tell(c, fact("kb_put"))
+    acts("kb_put", {:ok, 7})
+    order = ordered()
+    stop_supervised!(HostCaller)
+    written(c.link, &HostCalls.settle(&1, "mac", order, "unknown"))
+    assert state(c) == "mail"
+    written(c.link, &HostCalls.removed(&1, "mac"))
+    start_caller(c)
+    idle()
+    assert state(c) == "told"
+    refute_received {:mail, _, _, _, _}
+  end
+
   test "an answer too long for the link keeps its word, and says its size", c do
     tell(c, fact("kb_put"))
     acts("kb_put", {:ok, String.duplicate("a", 1_100_000)})

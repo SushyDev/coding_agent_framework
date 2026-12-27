@@ -12,7 +12,8 @@ defmodule CodingAgentFramework.MCP.HostCaller do
   - `mail`: the outcome is stored as a message to the agent, under the key `mcp-call:<id>`.
 
   The agent's fence is read once more just before the call. One that was given up meanwhile gets
-  `{:refused, {:old_fence, now}}`, unless the call had begun. Its age is read then too.
+  `{:refused, {:old_fence, now}}`, unless the call had begun. Its age is read then too. So is its row: once a
+  person removed the host, a call that waits is not made, and what a call answers is told to nobody.
 
   **A call about a commit** waits until that commit is here, 60 s at most from the time that the call came.
   `commit:` says whether it is, asks for a fetch, and says whether it did. It is asked again at each cue. A
@@ -107,10 +108,8 @@ defmodule CodingAgentFramework.MCP.HostCaller do
   defp id(row), do: {row.host, row.agent, row.call}
 
   defp step(s, row) do
-    case do_step(s, row) do
-      {:ok, _} -> :ok
-      not_done -> exit({:shutdown, {row.call, not_done}})
-    end
+    with not_done when elem(not_done, 0) != :ok <- do_step(s, row),
+         do: if(over?(s, row), do: :ok, else: exit({:shutdown, {row.call, not_done}}))
   rescue
     e in Store.Busy -> exit({:shutdown, {row.call, e}})
   end
@@ -121,7 +120,8 @@ defmodule CodingAgentFramework.MCP.HostCaller do
     given_up = if now != row.fence, do: {:refused, {:old_fence, now}}
     opts = [refusal: given_up || not_here, age: fn -> HostCalls.age(row) end, commit: row.head]
 
-    with {:ok, outcome, early?} <-
+    with false <- over?(s, row) && {:ok, :over},
+         {:ok, outcome, early?} <-
            MCP.call_once(s.mcp, row.agent, row.call, row.tool, row.args, opts),
          do: s.write.(row.host, &HostCalls.answered(&1, row, outcome, early?))
   end
@@ -136,6 +136,9 @@ defmodule CodingAgentFramework.MCP.HostCaller do
     end
   end
 
+  # Its host was removed since the look.
+  defp over?(s, row), do: HostCalls.get(s.db, row).state != row.state
+
   # Why a call about a commit is not made, or nil once that commit is here.
   defp not_here(s, row, asked?) do
     # Each cue that came is answered by this one look, which begins after it.
@@ -144,8 +147,8 @@ defmodule CodingAgentFramework.MCP.HostCaller do
     # A clock that was set back does not say how long the call waited, so it waits no longer.
     left = if here < 0, do: 0, else: s.commit_within - here
 
-    case s.commit.(row.host, row.agent, row.head, asked?) do
-      :here ->
+    case over?(s, row) || s.commit.(row.host, row.agent, row.head, asked?) do
+      word when word in [true, :here] ->
         nil
 
       {:waits, _why, asked?} when left > 0 ->

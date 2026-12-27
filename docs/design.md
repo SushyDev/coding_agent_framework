@@ -6201,6 +6201,8 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   order `answer` are one commit. An answer that was refused, or may not have been read, comes to the
   agent as a message under the key `mcp-call:<id>`. So an outcome may be heard twice, and never not at
   all. An outcome too long for the link keeps its `ok`, `refused` or `unknown` and says its size.
+  When a person removes the host, its calls are over in that commit: one that had not begun is not made,
+  one that began keeps its row in the call log, and nobody is told.
 - **The node's half of such a call** (F-891, `HostCall.tla`, `MCP.NodeCalls`, `MCP.NodeCaller`). The call's
   row and its fact are one commit, and a client that is gone before it gets nothing made. The row is
   `later` before the agent hears that the outcome comes as a message: at the client's bound, or once the
