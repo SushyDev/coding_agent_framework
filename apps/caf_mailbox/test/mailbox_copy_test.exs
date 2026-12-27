@@ -6,6 +6,7 @@ defmodule CodingAgentFramework.MailboxCopyTest do
   """
   use ExUnit.Case, async: true
 
+  import CodingAgentFramework.TestHost, only: [state_of: 1]
   alias CodingAgentFramework.{Grants, Mailbox, SessionsSetup, Stream}
   alias CodingAgentFramework.Mailbox.Table
 
@@ -131,7 +132,7 @@ defmodule CodingAgentFramework.MailboxCopyTest do
     {:ok, {:queued, id}} = Mailbox.report(m, "d1", "main", ctx.brief, {:reply, "Built.", %{}})
     :ok = Table.update(ctx.mtable, said, status: "undelivered")
     Mailbox.cue(m, %{topic: "sessions:test", ids: []})
-    :sys.get_state(m)
+    state_of(m)
     assert %{status: "carried", replaced_by: ^said} = Table.get(ctx.mtable, id)
     assert {:ok, %{id: ^said, status: "undelivered"}} = Mailbox.answer_to(m, ctx.brief)
   end

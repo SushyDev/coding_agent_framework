@@ -1375,7 +1375,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       tick(ctx, 600_000 - 1)
       cue(ctx, current(ctx))
       assert %{status: "running"} = session_row(ctx, name)
-      assert :sys.get_state(current(ctx)).quiet[id].since == since
+      assert state_of(current(ctx)).quiet[id].since == since
       tick(ctx, 1)
       cue(ctx, current(ctx))
       ended(ctx, name)
@@ -1423,7 +1423,7 @@ defmodule CodingAgentFramework.DelegatesTest do
                cue_until(ctx, id, &(&1.report == "taken"))
 
       assert %{status: "carried", replaced_by: ^kept, text: ^text} = answer(ctx, u)
-      assert_receive {:took, {:ok, %{kind: "reply", text: ^text}}}, 10_000
+      assert_receive {:took, {:ok, %{kind: "reply", text: ^text}}}, scaled(10_000)
       assert {:ok, :delivered} = settle(wait, :written)
       cue(ctx, current(ctx))
       {:ok, state} = Delegates.fix_state(current(ctx), "main", name)

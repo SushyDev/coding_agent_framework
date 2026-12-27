@@ -999,7 +999,7 @@ defmodule CodingAgentFramework.MailboxTest do
       assert {:ok, _} = until(ctx, id, &(&1.status == "unknown"))
 
       # Past the bound and the grace, each pass still asks, and leaves the row.
-      state = :sys.get_state(m)
+      state = state_of(m)
       past = Table.get(ctx.mtable, id).sent_at + state.tool_context_bound + state.waiter.bound
       {:ok, _} = await(fn -> if System.os_time(:millisecond) > past, do: {:ok, 1} end)
       cue(ctx)
