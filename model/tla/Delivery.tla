@@ -1123,11 +1123,12 @@ MarkerSettle(i) ==
     /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
 
 \* Intake's holds end, and their plugs with them. A plug handed an answer
-\* with now rows wrote it before it ended, or not (W).
+\* with now rows wrote it before it ended, or not (W, its addressees): one
+\* answer carries every row of its take, so they went in together (F-950).
 HooksEnd ==
-    \E W \in SUBSET {i \in Ids : row[i].hook = "handed" /\ row[i].at = pr[row[i].to]
-                                 /\ ~idle[row[i].to]} :
-        tx' = [a \in Addrs |-> tx[a] \o InIdOrder({i \in W : row[i].to = a})]
+    LET S(a) == {i \in Hooked(a, "handed") : row[i].at = pr[a] /\ ~idle[a]} IN
+    \E W \in SUBSET {a \in Addrs : S(a) # {}} :
+        tx' = [a \in Addrs |-> IF a \in W THEN tx[a] \o InIdOrder(S(a)) ELSE tx[a]]
 
 \* Intake restarts alone. The rows stay sending: Mailbox's bound makes them
 \* unknown.
