@@ -21,7 +21,7 @@ defmodule CodingAgentFramework.Link.Carrier do
   **Events**, by `notify:`: `{:hello, n}` and `{:cut, n, reason, wait}`, `n` the dial's number and
   `wait` the ms until the next one. `CodingAgentFramework.Link.Dial` names the reasons. After `:removed`
   there is no next one, and `wait` is nil: a person removed the host. A start for such a host dials once,
-  and no ssh goes out, since the link is asked first.
+  and no ssh goes out, since the link is asked first. `again/1` says that the host is back.
 
   A stop ends the ssh.
   """
@@ -57,6 +57,13 @@ defmodule CodingAgentFramework.Link.Carrier do
     :exit, {reason, _} -> {:unknown, {:exit, reason}}
   end
 
+  @doc """
+  The host that was removed is back, so it dials at once. For any other host it changes nothing. Answers
+  `:ok` without waiting.
+  """
+  @spec again(GenServer.server()) :: :ok
+  def again(carrier), do: GenServer.cast(carrier, :again)
+
   @doc false
   def quiet(_), do: :ok
 
@@ -71,7 +78,7 @@ defmodule CodingAgentFramework.Link.Carrier do
 
     o = Map.new(o)
     {first, _} = o.again
-    s = %{o: o, dial: :waiting, pid: nil, wait: first, dials: 0, cuts: 0, last: nil}
+    s = %{o: o, dial: :waiting, pid: nil, wait: first, dials: 0, cuts: 0, last: nil, back: false}
     {:ok, s, {:continue, :dial}}
   end
 
@@ -88,6 +95,11 @@ defmodule CodingAgentFramework.Link.Carrier do
     do: {:reply, {:ok, Map.take(s, [:dial, :dials, :cuts, :last])}, s}
 
   @impl true
+  def handle_cast(:again, %{dial: :removed} = s), do: {:noreply, dial(s)}
+  # The end of a dial that the removal let go may still be on its way here.
+  def handle_cast(:again, s), do: {:noreply, %{s | back: true}}
+
+  @impl true
   def handle_info({:dial, n}, %{dial: :waiting, dials: n} = s), do: {:noreply, dial(s)}
 
   def handle_info({:hello, pid}, %{pid: pid} = s) do
@@ -102,13 +114,13 @@ defmodule CodingAgentFramework.Link.Carrier do
     cuts = if s.dial == :joined, do: s.cuts + 1, else: s.cuts
     s = %{s | pid: nil, cuts: cuts, last: reason}
 
-    if reason == :removed do
+    if reason == :removed and not s.back do
       s.o.notify.({:cut, s.dials, reason, nil})
       {:noreply, %{s | dial: :removed}}
     else
       s.o.timer.({:dial, s.dials}, s.wait)
       s.o.notify.({:cut, s.dials, reason, s.wait})
-      {:noreply, %{s | dial: :waiting, wait: min(s.wait * 2, most)}}
+      {:noreply, %{s | dial: :waiting, wait: min(s.wait * 2, most), back: false}}
     end
   end
 

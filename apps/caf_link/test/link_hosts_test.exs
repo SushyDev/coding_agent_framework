@@ -74,6 +74,30 @@ defmodule CodingAgentFramework.LinkHostsTest do
     end)
   end
 
+  test "a host that a person takes back is dialed at once", c do
+    me = self()
+    timer = fn message, _ms -> send(me, {:timer, message}) end
+    ssh = [host: c.ssh, nc: "/nc", socket: "/s", reaper: nil, timer: timer]
+    links = hosts([host(c, "mac", carrier: ssh)])
+    [_, link, carrier] = parts(links, "mac")
+    wait = TestHost.scaled(5_000)
+    assert_receive {:timer, {:dial, _} = dial}, wait
+    {:ok, []} = Link.remove(link, fn _db, orders -> {:ok, orders, []} end)
+    send(carrier, dial)
+
+    removed = fn ->
+      if TestHost.state_of(carrier).dial == :removed, do: {:ok, 1}, else: :not_yet
+    end
+
+    {:ok, 1} = TestHost.await(removed)
+    refute_received {:timer, {:dial, _}}
+
+    instead = %{kind: "end", body: %{}}
+    {:ok, 1} = Link.take_back(link, instead, fn _db, first -> {:ok, [], first, []} end)
+    # It dialed, and waits for the next time.
+    assert_receive {:timer, {:dial, _}}, wait
+  end
+
   test "a host that spends its budget stays down, and no other sees it", c do
     links = hosts([host(c, "mac"), host(c, "linux")])
     up("linux")

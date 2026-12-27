@@ -82,6 +82,10 @@ defmodule CodingAgentFramework.Link.Host do
 
     told = fn event ->
       Heard.event(heard, event)
+      # The carrier starts after this one, and asks the link itself then.
+      if event == :returned,
+        do: for({:carrier, pid} <- :ets.lookup(now, :carrier), do: Carrier.again(pid))
+
       notify.({:link, event})
     end
 
