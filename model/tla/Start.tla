@@ -239,7 +239,18 @@
 (* other configurations as small as they were. Not modeled: the claim's    *)
 (* writes and the one command between Recoveries' read and its signal,     *)
 (* where a person may still type; the stop's own read and signal have such *)
-(* a gap too; and how long an end owed waits for Recoveries' next cue.     *)
+(* a gap too.                                                              *)
+(*                                                                         *)
+(* How an end owed is looked at (F-953, `MaxMissed`): Recoveries claims an *)
+(* end only at a look, and a look comes by a cue (`looks`). Sessions cues  *)
+(* when a row comes to owe an end, a cut end that reads idle again         *)
+(* included, and at its start; a person's clear cues by the Watch. A cue   *)
+(* may be lost, and a look may fail, so Sessions cues again while a row    *)
+(* owes an end (CueRepeats). A look at a state that has its claim does     *)
+(* nothing, so a repeated cue runs no second end (OneEndPerState). Not     *)
+(* modeled: the time between two cues. With MaxMissed = 0 an end owed is   *)
+(* claimed at any time, as before, which keeps the other configurations    *)
+(* as small as they were.                                                  *)
 (*                                                                         *)
 (* A start with its hooks off (F-893, `Bares`): a held process may run     *)
 (* without the hooks its launch configured, or with none of its servers    *)
@@ -321,6 +332,7 @@ CONSTANTS
     Bares,        \* a held process may run with its hooks off (F-893)
     MaxBusy,      \* F-790: times another connection holds the store's write lock past its bound
     LateWrites,   \* a stop's SIGTERM, its answer and its late write are steps of their own (F-951)
+    MaxMissed,    \* F-953: cues of an end owed that are lost, or whose look fails; 0: no cues
     Break        \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -384,14 +396,16 @@ Breaks == {
     "MoveEnded",          \* the settle takes any stop past its deadline for a person's end
     "LateUnread",         \* the settle does not read whether the session is idle
     "CutUnread",          \* Recoveries' end of a cut end does not read it again
-    "WrittenRuns"         \* the settle takes a stop whose end_session was written back to running
+    "WrittenRuns",        \* the settle takes a stop whose end_session was written back to running
+    "NeverRepeats",       \* no one sends the cue of an end owed again
+    "RepeatsOnce"         \* the cue of an end owed is sent again after the first miss only
 }
 
 ASSUME Break \in Breaks
 ASSUME NPids \in Nat /\ MaxStarts \in Nat /\ MaxRestarts \in Nat /\ MaxForeign \in Nat
 ASSUME Worktrees \in BOOLEAN /\ Shared \in BOOLEAN /\ MaxOutside \in Nat /\ MaxHardKills \in Nat
 ASSUME MaxClears \in Nat /\ SplitEnds \in BOOLEAN /\ Sweep \in BOOLEAN /\ Yields \in BOOLEAN
-ASSUME MaxBusy \in Nat /\ Bares \in BOOLEAN /\ LateWrites \in BOOLEAN
+ASSUME MaxBusy \in Nat /\ Bares \in BOOLEAN /\ LateWrites \in BOOLEAN /\ MaxMissed \in Nat
 ASSUME Before \subseteq {"none", "tree", "other"} /\ Before # {}
 
 Pids == 1..NPids
@@ -475,12 +489,15 @@ VARIABLES
     bare,        \* s -> the process of s's last hold runs with its hooks off
     off,         \* table: s -> the current start failed because its hooks are off
     \* F-951: a stop in steps
-    asked        \* s -> of the stop under way or cut: `person`, table: a person asked for the end;
+    asked,       \* s -> of the stop under way or cut: `person`, table: a person asked for the end;
                  \*   `sending`, table (Mailbox): a row marked before the stop may still go in;
                  \*   `over`, table: its deadline has passed; `owed`, in memory: its late write;
                  \*   `cut`, table: a settle found it past its deadline, its late write lost
                  \*   (reason `end_cut`); `written`, table (Stream): its end_session was
                  \*   written, till the process is gone; `termed`, ghost: its SIGTERM went
+    \* F-953: the cues of the ends owed
+    looks        \* `cue`, in memory: s -> a cue brings Recoveries a look at s's end;
+                 \*   `missed`: the cues lost, or whose look failed, so far
 
 trunk == <<remote, fetched, staleBase>>
 trees == <<wt, dirty, ready, branch, setupRuns, outside, trunk>>
@@ -494,9 +511,10 @@ claimVars == <<claims, acting, done, acted, twice, cutOff>>
 endVars == <<clears, claimVars>>
 storeVars == <<storeBusy, busies>>
 bareVars == <<bare, off>>
-before790 == <<up, restarts, row, rowProc, starts, resume, call, past, proc, file, foreign, clock,
+before953 == <<up, restarts, row, rowProc, starts, resume, call, past, proc, file, foreign, clock,
                late, onTime, ends, wrongKills, trees, treeGhosts, socks, records, endVars,
                sweepVars, bareVars, asked>>
+before790 == <<before953, looks>>
 vars == <<before790, storeVars>>
 
 \* F-790: a start's call that keeps an outcome its write could not store:
@@ -603,6 +621,7 @@ Init ==
     /\ storeBusy = FALSE /\ busies = 0
     /\ bare = [s \in S |-> FALSE] /\ off = [s \in S |-> FALSE]
     /\ asked = [s \in S |-> NotAsked]
+    /\ looks = [cue |-> [s \in S |-> FALSE], missed |-> 0]
 
 \* Writes row s's status; entering an ended status counts as its end. No
 \* write lands while the store is busy (F-790).
@@ -1300,17 +1319,39 @@ EndRuns(s) ==
     \/ /\ clears[s] < MaxClears
        /\ UNCHANGED <<proc, foreign, wrongKills, cued, busy, cutTurns, names>>
 
-\* Recoveries claims the end of a row it owes one, in Acts, once per state.
-\* With SplitEnds the end is its own later step (Kill), so a restart may cut
-\* the claim; without, the claim and the end are one step.
+\* Recoveries claims the end of a row it owes one, in Acts, once per state,
+\* at a look, which a cue brings (F-953). With SplitEnds the end is its own
+\* later step (Kill), so a restart may cut the claim; without, the claim and
+\* the end are one step.
 EndClaimed(s) ==
-    /\ up /\ EndOwed(s)
+    /\ up /\ EndOwed(s) /\ (MaxMissed = 0 \/ looks.cue[s])
+    /\ looks' = [looks EXCEPT !.cue[s] = FALSE]
     /\ IF SplitEnds
          THEN /\ RC!Take("recoveries", s, "end")
               /\ UNCHANGED <<proc, foreign, wrongKills, cued, busy, cutTurns, names>>
          ELSE RC!TakeAndAct("recoveries", s, "end") /\ EndRuns(s)
     /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, file, clock,
                    onTime, ends, trees, treeGhosts, sock, hardKills, pidFile, names, clears>>
+
+\* F-953: a cue that is lost, or whose look could not read the ends owed.
+LookMissed(s) ==
+    /\ looks.cue[s] /\ looks.missed < MaxMissed
+    /\ looks' = [looks EXCEPT !.cue[s] = FALSE, !.missed = @ + 1]
+    /\ UNCHANGED <<before953, storeVars>>
+
+\* A look that finds nothing to claim: no end is owed, or its state has its
+\* claim already, whose end ran or waits for a person.
+LookIdle(s) ==
+    /\ up /\ looks.cue[s] /\ (~EndOwed(s) \/ RC!On(s, EndState(s)) # {})
+    /\ looks' = [looks EXCEPT !.cue[s] = FALSE]
+    /\ UNCHANGED <<before953, storeVars>>
+
+\* Sessions cues again while a row owes an end, whatever Recoveries made of it.
+CueRepeats(s) ==
+    /\ MaxMissed > 0 /\ up /\ ~looks.cue[s] /\ EndOwed(s)
+    /\ Break # "NeverRepeats" /\ (Break = "RepeatsOnce" => looks.missed <= 1)
+    /\ looks' = [looks EXCEPT !.cue[s] = TRUE]
+    /\ UNCHANGED <<before953, storeVars>>
 
 \* With SplitEnds: the end of a claim taken earlier. A claim whose state
 \* passed, or whose row no longer owes an end, is let go.
@@ -1556,26 +1597,38 @@ Before311 ==
          \/ ViewerOpened(s)
          \/ CheckBusy(s) \/ Repay(s) \/ OwedPast(s)
          \/ StopAsked(s) \/ StopTimedOut(s)
-         \/ EndClaimed(s) \/ PersonClears(s)
+         \/ PersonClears(s)
          \/ CueIdle(s)
     \/ \E c \in acting : Kill(c)
     \/ \E c \in claims : EndSettled(c)
 
+\* F-953: what any other step does to the cues. One that makes a row owe an
+\* end cues, as a start of Sessions and a person's clear do. A cue under way
+\* is lost with the framework.
+CueComes(s) ==
+    EndOwed(s)' /\ (~EndOwed(s) \/ up' # up \/ restarts' # restarts \/ clears'[s] # clears[s])
+Cues ==
+    looks' = IF MaxMissed = 0 THEN looks
+             ELSE [looks EXCEPT !.cue = [s \in S |-> up' /\ (looks.cue[s] \/ CueComes(s))]]
+
 \* A step of SetsBare, with the sweep's state as it is, and the store's.
-B(A) == A /\ UNCHANGED <<sweepVars, storeVars, asked>>
+B(A) == A /\ UNCHANGED <<sweepVars, storeVars, asked>> /\ Cues
+\* The claim of an end, which takes its cue.
+E(A) == A /\ UNCHANGED <<sweepVars, storeVars, bareVars, asked>>
 \* Another step of before F-311: what F-893 adds stays as it is too.
-K(A) == A /\ UNCHANGED <<sweepVars, storeVars, bareVars, asked>>
+K(A) == A /\ UNCHANGED <<sweepVars, storeVars, bareVars, asked>> /\ Cues
 \* A step with the store's state (F-790) and what F-893 adds as they are.
-Z(A) == A /\ UNCHANGED <<storeVars, bareVars, asked>>
+Z(A) == A /\ UNCHANGED <<storeVars, bareVars, asked>> /\ Cues
 \* A restart, and a step of a stop, which set what F-951 adds.
-R(A) == A /\ UNCHANGED <<storeVars, bareVars>>
-T(A) == A /\ UNCHANGED <<sweepVars, storeVars, bareVars>>
+R(A) == A /\ UNCHANGED <<storeVars, bareVars>> /\ Cues
+T(A) == A /\ UNCHANGED <<sweepVars, storeVars, bareVars>> /\ Cues
 
 Next ==
     \/ R(FrameworkDies) \/ Z(FrameworkStarts) \/ \E s \in S : R(RestartAgent(s))
     \/ K(Before311) \/ B(SetsBare) \/ T(SetsAsked)
     \/ Z(Sweeps)
     \/ StoreBusy \/ StoreFree
+    \/ \E s \in S : E(EndClaimed(s)) \/ LookMissed(s) \/ LookIdle(s) \/ CueRepeats(s)
 
 Fairness ==
     /\ WF_vars(Z(FrameworkStarts))
@@ -1586,7 +1639,7 @@ Fairness ==
          /\ WF_vars(B(Held(s))) /\ WF_vars(K(ViewerOpened(s)))
          /\ WF_vars(B(StartDecided(s))) /\ WF_vars(B(Adopt(s))) /\ WF_vars(B(ReRead(s)))
          /\ WF_vars(T(StopSettled(s))) /\ WF_vars(B(RunningSettled(s))) /\ WF_vars(K(CueIdle(s)))
-         /\ WF_vars(K(EndClaimed(s)))
+         /\ WF_vars(E(EndClaimed(s))) /\ WF_vars(CueRepeats(s))
          \* F-951: a stop's deadline passes, its caller is told, and its late write lands.
          /\ WF_vars(T(StopOver(s))) /\ WF_vars(T(StopRefused(s))) /\ WF_vars(T(StopLate(s)))
          /\ WF_vars(T(StopTold(s))) /\ WF_vars(T(LateWritten(s)))
@@ -1623,6 +1676,7 @@ TypeOK ==
     /\ asked \in [S -> [person : BOOLEAN, sending : BOOLEAN, over : BOOLEAN, owed : BOOLEAN,
                         cut : BOOLEAN, written : BOOLEAN, termed : BOOLEAN]]
     /\ LateWrites \/ asked = [s \in S |-> NotAsked]
+    /\ looks \in [cue : [S -> BOOLEAN], missed : 0..MaxMissed]
     /\ wt \in [Paths -> {"none", "tree", "other"}]
     /\ dirty \in [Paths -> BOOLEAN] /\ ready \in [Paths -> BOOLEAN]
     /\ branch \in [Paths -> BOOLEAN] /\ setupRuns \in [Paths -> BOOLEAN]
@@ -1835,5 +1889,9 @@ OrphanEnds ==
     \A s \in S : row[s] = "orphan" /\ rowProc[s] # NoProc ~> row[s] \in Ended \/ WaitsForPerson(s)
 LateStopEnds ==
     \A s \in S : row[s] = "stopping" /\ late[s] ~> row[s] # "stopping" \/ WaitsForPerson(s)
+
+\* F-953: every end owed is looked at, however its cues were missed: it ends,
+\* or it waits for a person.
+OwedEnds == \A s \in S : EndOwed(s) ~> ~EndOwed(s) \/ WaitsForPerson(s)
 
 =============================================================================

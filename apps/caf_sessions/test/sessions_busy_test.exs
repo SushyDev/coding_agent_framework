@@ -298,6 +298,52 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     assert alive?(pid)
   end
 
+  # F-953: the store is held between the stop's own row and the write of its refusal.
+  test "a stop whose first read meets the busy store is answered once it is free", ctx do
+    me = self()
+
+    open_to = fn _name, which ->
+      if which == :sending do
+        send(me, {:reads, self()})
+
+        receive do
+          :go -> :ok
+        after
+          scaled(20_000) -> raise "the test never let the read go on"
+        end
+      end
+
+      {:ok, if(which == :sending, do: [7], else: [])}
+    end
+
+    Process.exit(ctx.sessions, :kill)
+    ctx = %{ctx | sessions: own_sessions(ctx, open_to: open_to)}
+    assert {:ok, _} = Sessions.start(ctx.sessions, "main", ctx.account, launch(ctx, :at_start))
+    refresh = fn -> Sessions.stop(ctx.sessions, "main", press: @press, for: :refresh) end
+
+    stop = Task.async(refresh)
+    assert_receive {:reads, sessions}, scaled(20_000)
+    assert %{status: "stopping"} = row(ctx, "main")
+    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, scaled(10_000))
+    send(sessions, :go)
+    assert {:ok, [{:check, "main"}]} = owed(ctx)
+    assert Task.yield(stop, 0) == nil
+    :ok = Store.let_go(held)
+    send(ctx.sessions, :look)
+    assert_receive {:reads, ^sessions}, scaled(20_000)
+    send(sessions, :go)
+    assert {:refused, {:sending, [7]}} = Task.await(stop, scaled(30_000))
+    assert %{status: "running"} = row(ctx, "main")
+
+    # With the store free it reads once, and never waits.
+    stop = Task.async(refresh)
+    assert_receive {:reads, ^sessions}, scaled(20_000)
+    send(sessions, :go)
+    assert {:refused, {:sending, [7]}} = Task.await(stop, scaled(30_000))
+    :sys.get_state(ctx.sessions, scaled(10_000))
+    refute_received {:reads, _}
+  end
+
   test "a cut end whose Registry does not answer stays one, and is not named", ctx do
     {ctx, pid} = cut_end(ctx, "main")
     :ok = stop_supervised(Registry)

@@ -64,9 +64,9 @@ defmodule CodingAgentFramework.Recoveries do
   **The second recovery is an end owed** (F-118, `model/tla/Start.tla`'s `Kill`; act `end`): the
   process of an `orphan` row of `Sessions`, or of a stop whose deadline passed with it alive,
   which `Sessions.ends_owed/2` names with its pid and start time. It is asked again right before
-  each end (F-951): a session whose person began a turn since is no longer named, and a failed
-  read ends nothing, so neither leaves a claim. Its state is keyed by the
-  name, the pid, the start time and the last clear of the agent's ends; its row is claimed
+  each end's claim (F-951): a session whose person began a turn since is no longer named, and a
+  failed read ends nothing, so neither leaves a claim. Its state is keyed by the name, the pid,
+  the start time and the last clear of the agent's ends; its row is claimed
   first, then the process is ended by that record alone (`Holder.Process.end_held/5`: TERM, then
   KILL at `end_grace`, default 5 s), and the row settles `recovered` once the program reads
   dead, or `unknown` with what was read. An end that settled `unknown` waits for a person, as a
@@ -132,11 +132,12 @@ defmodule CodingAgentFramework.Recoveries do
   end
 
   @doc """
-  What `Recoveries` reads, for `Cues`: the samplers' cues, which show a lost viewer, and the
-  `Watch`'s, which show a person's clear.
+  What `Recoveries` reads, for `Cues`: the samplers' cues, which show a lost viewer, the
+  `Watch`'s, which show a person's clear, and `owed:<host>`, by which `Sessions` says that a row
+  owes an end, and says it again for as long as one does (F-953).
   """
   @spec reads() :: %{topics: [String.t()], cue: (pid, map -> :ok)}
-  def reads, do: %{topics: ~w(tmux watch), cue: &cue/2}
+  def reads, do: %{topics: ~w(tmux watch owed), cue: &cue/2}
 
   defp call(recoveries, message, opts) do
     timeout = Keyword.get(opts, :timeout, @timeout)
@@ -308,10 +309,12 @@ defmodule CodingAgentFramework.Recoveries do
              reason: "repeating",
              cleared_at: nil
            ) do
-      ends = end_owed(state)
+      {read, ends} = end_owed(state)
 
       case check_viewers(state, Enum.filter(open, &(&1.act == "reopen")), repeating(waiting)) do
-        {{:ok, done}, state} -> {{:ok, Map.put(done, :ends, ends)}, state}
+        {{:ok, done}, state} when read == :ok -> {{:ok, Map.put(done, :ends, ends)}, state}
+        # An end not read is a check that failed, made again after `again_after:` (F-953).
+        {{:ok, _done}, state} -> {read, state}
         other -> other
       end
     else
@@ -321,7 +324,7 @@ defmodule CodingAgentFramework.Recoveries do
 
   # Each end owed, once per state: recorded, claimed on the list and under the cap, ended by the
   # record alone, then the row settles; an end whose outcome is unknown is asked, never tried
-  # again in its state.
+  # again in its state. Answers how the reads of `ends_owed/2` went, and the acts of the ends.
   defp end_owed(state) do
     case Sessions.ends_owed(state.sessions) do
       {:ok, owed} ->
@@ -330,28 +333,33 @@ defmodule CodingAgentFramework.Recoveries do
               {:ok, rows} <- [
                 Acts.rows(state.acts, actor: state.actor, act: "end", target: o.socket)
               ],
-              still_owed?(state, o),
-              key = end_key(state, o, rows) do
+              key = end_key(state, o, rows),
+              read = if(claimed?(rows, key), do: :ok, else: still_owed(state, o)),
+              read != :passed do
             evidence = %{name: o.name, pid: o.record.pid, start: o.record.start}
             sym = %{kind: "end_owed", target: o.socket, state: key, evidence: evidence}
-            {key, heal(state, sym, "end", &end_one(state, o, key, sym, &1))}
+            act = &end_one(state, o, key, sym, &1)
+            {key, read, if(read == :ok, do: heal(state, sym, "end", act))}
           end
 
         present = %{targets: Enum.map(owed, & &1.socket), states: Enum.map(ends, &elem(&1, 0))}
         Watch.pass(state.watch, {state.actor, "end_owed"}, present)
-        for {_, id} <- ends, is_integer(id), do: id
+        read = Enum.find_value(ends, :ok, fn {_, read, _} -> if read != :ok, do: read end)
+        {read, for({_, _, id} <- ends, is_integer(id), do: id)}
 
-      _unread ->
-        []
+      unread ->
+        {unread, []}
     end
   end
 
-  # `Start.tla`'s CutOwed, read again: the ends before this one may each take seconds.
-  defp still_owed?(state, o) do
-    case Sessions.ends_owed(state.sessions) do
-      {:ok, owed} -> o in owed
-      _unread -> false
-    end
+  # A state claimed before is not ended again, so it costs no second read (F-953).
+  defp claimed?(rows, key), do: Enum.any?(rows, &(&1.state == key and &1.status != "skipped"))
+
+  # `Start.tla`'s CutOwed, read again: the ends before this one may each take seconds. Read before
+  # the symptom is recorded: one recorded and then passed is never acted on again.
+  defp still_owed(state, o) do
+    with {:ok, owed} <- Sessions.ends_owed(state.sessions),
+         do: if(o in owed, do: :ok, else: :passed)
   end
 
   defp end_one(state, o, key, sym, actor) do

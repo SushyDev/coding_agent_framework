@@ -216,7 +216,7 @@ defmodule CodingAgentFramework.Sessions do
 
   use GenServer
 
-  alias CodingAgentFramework.Store.Skip
+  alias CodingAgentFramework.Store.{Queued, Skip}
 
   require Logger
 
@@ -247,6 +247,8 @@ defmodule CodingAgentFramework.Sessions do
   @lsof 30_000
   # F-809: how long a tidy pass put off waits before it tries again, by default.
   @tidy_retry 60_000
+  # F-953: the gap before the first repeat of the cue of an end owed, and the longest one.
+  @end_cue {30_000, 600_000}
   # The held program starts in the session's directory; `$0` is the directory.
   @cd ~S(cd -- "$0" && exec "$@")
   # The actor of an answer the app's `dialog:` callback gives, in `Acts`.
@@ -280,6 +282,8 @@ defmodule CodingAgentFramework.Sessions do
   (the app's callback for a startup dialog, `fn kind, options -> {:answer, label} | :ask end`,
   by default `Sessions.Dialog.ask/2`: ask a person), `look:` (ms between reads of a pane that
   waits on a person, and of each running interactive row's for a menu, default 5 000),
+  `end_cue:` (`{first, most}`, the ms before the first repeat of the cue of an end owed, and the
+  longest gap, to which it doubles; default 30 000 and 600 000, F-953),
   `permission_modes:` (each role's `--permission-mode`, `%{main:, interactive:, headless:}`,
   over the default `auto`, `auto`, `manual`, F-227),
   `nice:` (each kind's CPU niceness, `%{main: n, delegate: n}`, 0 to 19: an agent's program
@@ -356,10 +360,11 @@ defmodule CodingAgentFramework.Sessions do
 
   @doc """
   The topics of the cues it writes, each as its whole shape, `*` for a word it fills in
-  (`CodingAgentFramework.Cues`): `sessions:<host>`.
+  (`CodingAgentFramework.Cues`): `sessions:<host>`, and `owed:<host>` while a row owes an end
+  (`ends_owed/2`).
   """
   @spec writes() :: [String.t()]
-  def writes, do: ~w(sessions:*)
+  def writes, do: ~w(sessions:* owed:*)
 
   @doc """
   Starts session `name` on `account` (from `Accounts.ready/2`). `launch` holds `role:` and
@@ -1223,6 +1228,7 @@ defmodule CodingAgentFramework.Sessions do
   @impl true
   def init(opts) do
     %Programs{host: host} = programs = Keyword.fetch!(opts, :programs)
+    {first, most} = Keyword.get(opts, :end_cue, @end_cue)
 
     with {:ok, holder} <- Holder.new(programs, Keyword.fetch!(opts, :dir)),
          {:ok, procs} <- Holder.Process.new(programs, holder),
@@ -1266,6 +1272,8 @@ defmodule CodingAgentFramework.Sessions do
         press: press,
         look: Keyword.get(opts, :look, 5_000),
         looking: false,
+        # F-953: the repeat of the cue of the ends owed, and the cut ends last read as not idle.
+        end_cue: %{first: first, most: most, gap: nil, ref: nil, timer: nil, held: []},
         # What cues named and a busy store kept from its settle (F-795).
         cued: [],
         # F-790: the messages whose work met the busy store, oldest first, and the one sent again.
@@ -1395,6 +1403,8 @@ defmodule CodingAgentFramework.Sessions do
       Process.send_after(self(), :deadline, max((row.deadline || 0) - state.clock.(), 0))
     end
 
+    # The ends that the last life left owed.
+    send(self(), :end_owed)
     look_later(state)
   end
 
@@ -1613,26 +1623,20 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   defp handle_request(:ends_owed, _from, state) do
-    rows =
-      Table.with_status(state.db, state.host.name, "orphan") ++
-        for(
-          row <- Table.with_status(state.db, state.host.name, "stopping"),
-          not Map.has_key?(state.pending, row.name),
-          row.reason == "no_exit" or (row.reason == "end_cut" and idle?(state, row)),
-          do: row
-        )
+    rows = Enum.reject(owing_ends(state), &Map.has_key?(state.pending, &1.name))
+    {owed, held} = Enum.split_with(rows, &(&1.reason != "end_cut" or idle?(state, &1)))
 
     owed =
-      for %{pid: pid, proc_start: start} = row <- rows, is_integer(pid) and is_binary(start) do
+      for row <- owed do
         %{
           name: row.name,
           socket: row.socket,
           status: row.status,
-          record: %{pid: pid, start: start}
+          record: %{pid: row.pid, start: row.proc_start}
         }
       end
 
-    {:reply, {:ok, owed}, state}
+    {:reply, {:ok, owed}, put_in(state.end_cue.held, Enum.map(held, & &1.name))}
   end
 
   defp handle_request({:declare, name, project}, _from, state) do
@@ -2052,7 +2056,10 @@ defmodule CodingAgentFramework.Sessions do
         ending = if how == :end_main, do: [end_asked: state.clock.()], else: []
         write(state, row, [status: "stopping", reason: nil, deadline: deadline] ++ ending)
         pending = %{kind: :ask, from: from, row: row, deadline: deadline, how: how}
-        {:noreply, ask(state, name, Map.put(pending, :force, force))}
+        # The first read has a message of its own, so a busy store that it meets is owed, not
+        # answered `store_busy` with the row written `stopping` (F-953).
+        send(self(), {:check, name})
+        {:noreply, put_in(state.pending[name], Map.put(pending, :force, force))}
 
       # Dialog.tla's AskEnd and EndPress (F-231): a row on a dialog has no session file to read
       # idle from. Its dialog's exit option is pressed, as a person's answer, checked; a dialog
@@ -2416,6 +2423,11 @@ defmodule CodingAgentFramework.Sessions do
   `Kill`). Answers `{:ok, [%{name: name, socket: socket, status: status, record: %{pid: pid,
   start: start}}]}`. A read; nothing is sent. Option: `:timeout` (ms, default 5 000).
 
+  A row that comes to owe an end is cued on `owed:<host>` (F-953, `Start.tla`'s CueRepeats). The
+  cue is sent again after 30 s, then after twice the gap before, up to 10 minutes, for as long as
+  a row owes an end (`end_cue:`). The gap starts anew with each row that comes to owe one, a cut
+  end that turned idle again included, and at a start of `Sessions`.
+
       Sessions.ends_owed(sessions)
       #=> {:ok, [%{name: "reviewer", socket: "reviewer", status: "orphan",
       #=>          record: %{pid: 4243, start: "Tue Nov 17 09:00:00 2026"}}]}
@@ -2436,6 +2448,21 @@ defmodule CodingAgentFramework.Sessions do
         {:noreply, state}
     end
   end
+
+  # F-953 (`Start.tla`'s Cues): a row came to owe an end, or this process started. One cue for
+  # every such message queued.
+  def handle_info(:end_owed = message, state) do
+    Queued.take(message)
+    {:noreply, owing(state, message, &cue_ends(&1, &1.end_cue.first))}
+  end
+
+  # CueRepeats: a cue may be lost, and the look it brings may fail.
+  def handle_info({:end_owed, ref} = message, %{end_cue: %{ref: ref}} = state) do
+    again = fn %{end_cue: cue} = state -> cue_ends(state, min(cue.gap * 2, cue.most)) end
+    {:noreply, owing(state, message, again)}
+  end
+
+  def handle_info({:end_owed, _stopped}, state), do: {:noreply, state}
 
   # F-790: each message below whose work meets the busy store is owed (`owing/3`): the look
   # sends it again, and a caller is answered at its deadline though it is still owed.
@@ -3814,7 +3841,7 @@ defmodule CodingAgentFramework.Sessions do
       :live when row.reason == "end_cut" ->
         case end_reading(state, row) do
           {:not_idle, turn} when is_binary(turn) -> run_again(state, row, turn)
-          _idle_or_unread -> :ok
+          _idle_or_unread -> idle_again(state, row)
         end
 
       :live when row.reason != "no_exit" ->
@@ -3850,6 +3877,13 @@ defmodule CodingAgentFramework.Sessions do
       _ ->
         :ok
     end
+  end
+
+  # The last cue or look read this cut end as not idle, so it named no end. No row changes when
+  # it turns idle.
+  defp idle_again(state, row) do
+    if row.name in state.end_cue.held and idle?(state, row), do: send(self(), :end_owed)
+    :ok
   end
 
   # A stop past its deadline whose late write a restart lost, no `end_session` of it written.
@@ -5782,6 +5816,10 @@ defmodule CodingAgentFramework.Sessions do
   defp write(state, row, fields) do
     Table.update(state.db, row.id, fields)
     close_viewer(state, row, fields[:status])
+
+    if fields[:status] == "orphan" or fields[:reason] in ["no_exit", "end_cut"],
+      do: send(self(), :end_owed)
+
     announce(state, row)
   end
 
@@ -5795,6 +5833,33 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   defp close_viewer(_state, _row, _status), do: :ok
+
+  # The rows that owe an end to `Recoveries`, a cut end that is not idle included.
+  defp owing_ends(state) do
+    late = Table.with_status(state.db, state.host.name, "stopping")
+    late = Enum.filter(late, &(&1.reason in ["no_exit", "end_cut"]))
+
+    Enum.filter(
+      Table.with_status(state.db, state.host.name, "orphan") ++ late,
+      &(is_integer(&1.pid) and is_binary(&1.proc_start))
+    )
+  end
+
+  # One cue for the ends owed now, sent again in `gap` ms. With none owed no timer runs.
+  defp cue_ends(%{end_cue: cue} = state, gap) do
+    rows = owing_ends(state)
+    if cue.timer, do: Process.cancel_timer(cue.timer)
+
+    if rows == [] do
+      %{state | end_cue: %{cue | gap: nil, ref: nil, timer: nil, held: []}}
+    else
+      state.notify.(%{topic: "owed:#{state.host.name}", ids: Enum.map(rows, & &1.id)})
+      ref = make_ref()
+      timer = Process.send_after(self(), {:end_owed, ref}, gap)
+      held = for %{reason: "end_cut"} = row <- rows, not idle?(state, row), do: row.name
+      %{state | end_cue: %{cue | gap: gap, ref: ref, timer: timer, held: held}}
+    end
+  end
 
   defp announce(state, row), do: state.notify.(%{topic: topic(state), ids: [row.id]})
 
