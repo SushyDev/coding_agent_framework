@@ -56,6 +56,32 @@ defmodule CodingAgentFramework.BoundsGateTest do
     assert found(source) == []
   end
 
+  # F-984: what a script counts to, in one line or more, and whatever its counter's name.
+  test "a script's sleeping loop that counts to a number is named with its line" do
+    lines = fn bound ->
+      """
+      script = \"\"\"
+      i=0; while [ -e "$1" ] && [ $i -lt #{bound} ]; do sleep 0.05; i=$((i+1)); done
+      n=0
+      while [ ! -e "$1" ] && [ $n -le #{bound} ]; do
+        n=$((n + 1)); sleep 1
+      done
+      \"\"\"
+      """
+    end
+
+    found = &BoundsGate.scripts([{"test/a_test.exs", &1}])
+    assert for({:fixed_bound, _, line, :script} <- found.(lines.(600)), do: line) == [2, 4]
+    assert found.(lines.("\#{stand_in_idle() * 20}")) == []
+
+    read = &"IFS= read -r -t #{&1} l"
+    assert [{:fixed_bound, _, 1, :script}] = found.(read.(120))
+    assert found.(read.("\#{stand_in_idle()}") <> "\n" <> read.("0.1")) == []
+
+    # A loop that counts what it writes, with a sleep after it, waits for nothing.
+    assert found.("while [ $i -lt #{3} ]; do echo $i; i=$((i+1)); done; sleep 1") == []
+  end
+
   test "a receive with no bound passes only where the suite's own bound is scaled" do
     assert found("assert_receive :done") == []
 

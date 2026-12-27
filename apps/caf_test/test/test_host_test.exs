@@ -120,6 +120,32 @@ defmodule CodingAgentFramework.TestHostTest do
     assert echo_tail!(test_dir()) =~ "read -r -t #{stand_in_idle()} l"
   end
 
+  # F-984: a stand-in's shell text goes on at the test's word, and by itself only when no test waits.
+  test "a shell wait ends at the test's word, with its directory, or at its bound" do
+    sub = Path.join(test_dir(), "sub")
+    [began, go] = for name <- ~w(began go), do: Path.join(sub, name)
+
+    # Starts `wait`, does `act` once the script is at it, and answers whether `go` was there after.
+    ended = fn wait, act ->
+      File.mkdir_p!(sub)
+      File.rm(began)
+      script = ~s(: > "#{began}"; #{wait}; [ -e "#{go}" ] && echo there || echo absent)
+      run = Task.async(fn -> System.cmd(program!(:sh), ["-c", script]) end)
+      {:ok, _} = await(fn -> if File.exists?(began), do: {:ok, :began} end, scaled(10_000))
+      act.()
+      Task.await(run, scaled(20_000))
+    end
+
+    assert ended.(shell_until_file(go), fn -> File.write!(go, "") end) == {"there\n", 0}
+    assert ended.(shell_while_file(go), fn -> File.rm!(go) end) == {"absent\n", 0}
+    assert ended.(shell_until_file(go), fn -> File.rm_rf!(sub) end) == {"absent\n", 0}
+    assert ended.(shell_until_file(go, 1), fn -> :ok end) == {"absent\n", 0}
+
+    # With no bound given it is the stand-ins' own.
+    for wait <- [shell_until_file(go), shell_while_file(go)],
+        do: assert(wait =~ "-lt #{stand_in_idle() * 20} ]")
+  end
+
   # F-457: a host without `/proc` (BSD `ps`) skips the tests tagged `:linux_proc`; Linux runs them.
   test "the :linux_proc tag is excluded only where the stat file is absent" do
     stat = Path.join(test_dir(), "stat")

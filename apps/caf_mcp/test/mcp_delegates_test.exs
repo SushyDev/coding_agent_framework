@@ -658,6 +658,13 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     end
   end
 
+  # Has `Transcripts` read the file at `path`. A slow disk makes the store busy past a write's
+  # bound, and the read answers so: it is asked again, as any caller would (F-984).
+  defp read_transcript(ctx, sid, path) do
+    read = fn -> Transcripts.read(ctx.transcripts, [{"work", sid, path}]) end
+    assert {:ok, %{failed: []}} = await(read, scaled(10_000))
+  end
+
   # The delegate's agent row, `Sessions`' own.
   defp agent(ctx, name), do: Sessions.Table.get(ctx.table, "test", name)
 
@@ -827,7 +834,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     [one, two] = for p <- ~w(p1 p2), do: ~s({"type":"user","promptId":"#{p}","message":{}}\n)
     File.mkdir_p!(Path.dirname(path))
     File.write!(path, one <> two <> ~s({"type":"us))
-    {:ok, %{failed: []}} = Transcripts.read(ctx.transcripts, [{"work", sid, path}])
+    read_transcript(ctx, sid, path)
 
     {args, size} =
       {%{"agent" => "app-unit-one", "from" => 0, "raw" => true}, byte_size(one <> two)}
@@ -983,7 +990,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     File.mkdir_p!(Path.dirname(path))
     # The last turn's output is long, so its result is cut.
     File.write!(path, claude_lines(sid, 1, 20, &if(&1 == 20, do: 300, else: 20)))
-    {:ok, %{failed: []}} = Transcripts.read(ctx.transcripts, [{"work", sid, path}])
+    read_transcript(ctx, sid, path)
     {:ok, _} = settle(ctx, 1, &is_binary(&1.transcript))
     look = %{"agent" => "app-unit-one"}
 
@@ -1193,7 +1200,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
         ]
 
     File.write!(path, Enum.map_join(lines, &(&1 <> "\n")))
-    {:ok, %{failed: []}} = Transcripts.read(ctx.transcripts, [{"work", sid, path}])
+    read_transcript(ctx, sid, path)
     {:ok, _} = settle(ctx, 1, &is_binary(&1.transcript))
 
     assert %{"ok" => %{"entries" => [delivered, mixed, quoted, shown]}} =

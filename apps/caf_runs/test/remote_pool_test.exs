@@ -310,9 +310,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
 
   # The job prints its copy's directory; on host a it first waits (bounded) for the test's `go`.
   defp waits_on_a(c, word) do
-    wait =
-      "i=0; while [ ! -e '#{c.dir}/go' ] && [ $i -lt 600 ]; do #{program!(:sleep)} 0.05; i=$((i+1)); done"
-
+    wait = shell_until_file("#{c.dir}/go")
     ~s(: #{word}; case "$PWD" in '#{c.dir}/a/'*\) #{wait} ;; esac; echo "on $PWD")
   end
 

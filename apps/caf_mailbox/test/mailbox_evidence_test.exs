@@ -841,7 +841,7 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
   end
 
   # The host's tail, except that a read of a file with a `.hang` file beside it waits while that
-  # is there (at most 60 s), as a file that never answers. Each read that ended leaves a `.read`
+  # is there (bounded), as a file that never answers. Each read that ended leaves a `.read`
   # file beside its file.
   defp hanging_tail(dir) do
     tail = Path.join(dir, "hanging-tail")
@@ -849,8 +849,7 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
     File.write!(tail, """
     #!#{program!(:sh)}
     for a; do p=$a; done
-    i=0
-    while [ -e "$p.hang" ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done
+    #{shell_while_file("$p.hang")}
     #{program!(:tail)} "$@"
     status=$?
     : > "$p.read"
