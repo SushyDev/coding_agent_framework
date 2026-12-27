@@ -2145,6 +2145,43 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert text =~ "done #{w.brief}"
   end
 
+  # The report and the reply to a held wait's end are one text, in whichever order they are stored.
+  # The process stands still until `Mailbox` has made its own pass after the write. So the message
+  # is seen in its turn only later, and only `Stream`'s cue has it marked then.
+  test "a held wait's end tells the parent once too", ctx do
+    w = framework_work(ctx, %{ends: ["wait:7"]})
+    held(ctx, w, ["wait 7"])
+    thaw = frozen(ctx, w.name)
+    opts = [key: "wait:test:7", mode: :now]
+    {:ok, {:queued, e}} = Mailbox.notify(ctx.mailbox, w.name, "Wait 7 on main landed", opts)
+    work(w, %{ends: []})
+
+    {:ok, %{uuid: eu}} =
+      await(fn ->
+        # The row is read first: a `sending` row's write is in `hands` until that pass begins.
+        row = Mailbox.Table.get(ctx.mtable, e)
+        s = state_of(ctx.mailbox)
+        if row.status == "sending" and s.hands == %{} and s.pass == nil, do: {:ok, row}
+      end)
+
+    {:ok, :sent} = thaw.()
+    {:ok, _} = mailed_until(ctx, current(ctx), w.id, &(&1.report == "taken"))
+    assert heard(ctx, eu) == ["done #{eu}"]
+  end
+
+  # What reaches the parent, once the turn of the message `eu` is answered to it. Of the report and
+  # that answer, which have one text, the one stored second is `carried` by the first.
+  defp heard(ctx, eu) do
+    {:ok, _} =
+      await(fn ->
+        mail_cue(ctx)
+        Mailbox.cue(ctx.mailbox, %{topic: "stream:test", ids: []})
+        with %{} = row <- Enum.find(rows(ctx), &(&1.reply_to == eu)), do: {:ok, row}
+      end)
+
+    for r <- rows(ctx), r.to_agent == "main", r.status != "carried", do: r.text
+  end
+
   # A headless delegate whose brief has its result, with `work` of the framework's.
   defp framework_work(ctx, work, more \\ []) do
     work = start_supervised!({Agent, fn -> Map.merge(%{open: [], ends: []}, work) end}, id: :work)
@@ -2171,9 +2208,11 @@ defmodule CodingAgentFramework.DelegatesTest do
     Delegates.fix(current(ctx), "main", name, {:end, :force}, state)
   end
 
-  # As the wiring does it: `Mailbox` tells of each row it writes, and `Delegates` gets that cue.
+  # As the wiring does it: `Stream` tells `Mailbox` of each row it writes, and by that cue a message
+  # is marked in its turn. `Mailbox` tells of its own rows, and `Delegates` gets that cue alone.
   defp mailed_until(ctx, delegates, id, ready?) do
     await(fn ->
+      cued(mailbox(ctx), %{topic: "stream:test", ids: []})
       Delegates.cue(delegates, %{topic: "mailbox", ids: []})
       state_of(delegates)
       row = Table.get(ctx.dtable, id)

@@ -7301,7 +7301,9 @@ StaleNeverDelivered). `Delegates` names on each the head the delegate's worktree
 it over, through the app's `head:`. `Mailbox` stores it `carried` when a message or reply of the
 delegate's to the same agent already holds its text, whitespace aside, since the brief or the
 message it answers went in. A reply carries a headless delegate's report only when it answers a message
-of the report's own turn (F-950). A report or reply naming a head supersedes each earlier one of the
+of the report's own turn (F-950). The reply to a message of the framework's, such as a held wait's end,
+is carried by a report with its text that was stored after that message (F-983). A report or reply
+naming a head supersedes each earlier one of the
 delegate's to that agent, not yet delivered, that names another head. A `carried` or
 `superseded` row is never delivered; its `replaced_by` names the row that holds its word, and a
 report answers as that row (`Mailbox.answer_to/3`), so its stop waits for that row's delivery. A call that
