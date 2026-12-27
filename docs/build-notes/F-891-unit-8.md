@@ -123,6 +123,18 @@ node, of the instance and of the link, and the call is made once. The answer sta
 message follows. Past its `--timeout` it prints the id and exits with `unknown`. `--id` takes the call up
 again.
 
+## A rule that reads the instance
+
+Unit 5 denies a call for which `reads_instance/2` is true, "until unit 8". A stored call does not fit it. A hook
+holds a call for 10 s and a rule has 5 s, and a word that comes later is of no use.
+
+It needs a read: a question on the open connection, stored on neither side. It has an answer within the rule's 5 s,
+or none. No answer is a deny, as `closed: true` has it. The link has no such frame today: it carries rows only.
+Unit 11 needs the same read for transcripts and screens. So I propose it as a part of its own, 8f, which unit 11 then
+uses. Until 8f such a call stays denied. It is not modeled yet.
+
+With the link up, the read-only tools of the table above go as stored calls. They could use 8f's read later.
+
 ## The units
 
 | | What | Lines | Needs |
@@ -132,8 +144,10 @@ again.
 | 8c | The node: its calls, the listener, a token at each start, tools with `place: :node`, `later`, the refusals | 480 | 8a, 8b |
 | 8d | `caf-call` | 250 | 8c |
 | 8e | `place:` is required | 60 | 8a in use at the app |
+| 8f | A read over the link, and `reads_instance/2` asks with it. Its model first | 350 | Nothing of 8a to 8e |
 
-The instance comes before the node: a fact of a kind it does not know would leave its link stuck.
+The lines are guesses. The instance comes before the node: a fact of a kind it does not know would leave its link
+stuck. Unit 5's new-5 says the same of `allow_unknown`, which nothing on the instance applies yet.
 In 8b, `Sessions.Node` leaves an order `answer` to its owner, so it never waits in the agent's line.
 
 **What the others need from it:**
