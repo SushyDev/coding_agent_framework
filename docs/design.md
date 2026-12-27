@@ -485,7 +485,10 @@ permission deny rule in each agent's Claude Code settings, from the app's config
 Code enforces itself and which holds while the framework is down (decided, F-162's new-9);
 hooks keep the soft and helpful work (corrections, context, counts, leases) and fail open. On
 another host's node `PreToolUse` alone fails closed (the operator's decision, F-891 unit 5): a
-call runs only by the rules' stored word, and is refused after 10 s without one. No
+call runs only by the rules' stored word, and is refused after 10 s without one. No hook waits
+for a person on a node, since nobody there can ask one (unit 9c): a denial by the classifier
+stands at once, a `PermissionRequest` goes on without the hook, and a `Stop` at the cap ends the
+turn. The row's actor is `nobody`. No
 supervised session is launched with `--bare`, which skips hooks.
 
 **Intercepted, not added.** Native Claude Code goes on as the agent knows it, with the

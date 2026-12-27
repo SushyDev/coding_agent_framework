@@ -363,7 +363,10 @@ defmodule CodingAgentFramework.Intake do
   there when the process started.
 
   With `closed: true` (F-891, `Intake.tla`'s closed tool hook) a `PreToolUse` runs only by the
-  rules' word; every other hook stays as it is. A pass of the callback is that word, stored as
+  rules' word. No hook waits for a person there, since nobody on a node can ask one: a
+  `PermissionRequest` and a `PermissionDenied` are stored and answered empty at once, never held
+  (`hold` nil, actor `nobody`), and a `Stop` at the cap passes, with that actor. So a denial
+  stands. Every other hook stays as it is. A pass of the callback is that word, stored as
   `{}`. Its deadline, a crash and an answer out of shape are a stored deny that says to repeat the
   call. A session for which `agent:` answers `nil` is denied and the callback is not asked; it is
   read again in the transaction that stores the decision, so it must be a plain read of a store,
@@ -1409,6 +1412,11 @@ defmodule CodingAgentFramework.Intake do
       %{event: "ConfigChange", problem: nil} = row ->
         store(%{row | key: "#{row.key}:#{now()}:#{unique()}"}, account, from, state)
 
+      # F-891: only a person answers these, and nobody on a node can ask one.
+      %{event: event, problem: nil} = row
+      when state.closed and event in ["PermissionRequest", "PermissionDenied"] ->
+        store(Map.merge(row, %{hold: false, actor: "nobody"}), account, from, state)
+
       row ->
         store(row, account, from, state)
     end
@@ -2383,6 +2391,10 @@ defmodule CodingAgentFramework.Intake do
           {:busy, state} -> owe_decision(state, id, step(body, actor, nil, blocks: blocks + 1))
           decided -> decided(state, decided)
         end
+
+      # On a node no person can be asked, so the turn ends as it would at the deadline.
+      {:block, reason} when is_binary(reason) and blocks == cap - 1 and state.closed ->
+        release(state, id, hold, "passed", actor: "nobody")
 
       {:block, reason} when is_binary(reason) and blocks == cap - 1 ->
         case move_now(state, id, "held", "held", nil, prompt: "stop_cap") do
