@@ -104,7 +104,8 @@ defmodule CodingAgentFramework.Hosts do
     cpu: 50.0,
     memory: 10.0,
     level: 4,
-    lost: 3_600_000
+    lost: 3_600_000,
+    whole_after: 1_800_000
   }
 
   # The directory the host module publishes its files in (F-367, F-375).
@@ -242,7 +243,8 @@ defmodule CodingAgentFramework.Hosts do
   one beat's shell run) and `expiry` (ms from a beat to its host's expiry, longer than the
   interval and the timeout together) and `lost` (ms a host stays expired before the
   `Scheduler` releases its leases `host_lost`, one hour by default, longer than any job's
-  timeout should be; F-370) are positive integers; `cpu` and `memory` (Linux's `some
+  timeout should be; F-370) and `whole_after` (ms a whole run waits before a host is kept for
+  it, 30 minutes by default; F-969) are positive integers; `cpu` and `memory` (Linux's `some
   avg60` bounds, percent) are numbers; `level` (macOS's memory pressure level that vetoes) is
   2 or 4.
 
@@ -251,6 +253,8 @@ defmodule CodingAgentFramework.Hosts do
       {15000, 60000, 4}
       iex> CodingAgentFramework.Hosts.pool(%{revision: "abc", interval: 50_000})
       {:refused, {:pool, :expiry}}
+      iex> {pool.whole_after, CodingAgentFramework.Hosts.pool(%{revision: "abc", whole_after: 0})}
+      {1800000, {:refused, {:pool, :whole_after}}}
       iex> CodingAgentFramework.Hosts.pool(%{})
       {:refused, {:pool, :revision}}
       iex> {:ok, pool} = CodingAgentFramework.Hosts.pool(%{revision: ["abc", "def"]})
@@ -269,7 +273,8 @@ defmodule CodingAgentFramework.Hosts do
       not revision?(p[:revision]) ->
         {:refused, {:pool, :revision}}
 
-      (bad = Enum.find([:interval, :timeout, :expiry, :lost], &(not ms?.(p[&1])))) != nil ->
+      (bad = Enum.find([:interval, :timeout, :expiry, :lost, :whole_after], &(not ms?.(p[&1])))) !=
+          nil ->
         {:refused, {:pool, bad}}
 
       p.expiry <= p.interval + p.timeout ->

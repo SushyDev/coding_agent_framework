@@ -132,6 +132,12 @@ defmodule CodingAgentFramework.Scheduler.Pool do
       "host_a lacks os, browser"
       iex> CodingAgentFramework.Scheduler.Pool.line([{"host_b", {:slower, "host_a", at}}])
       "host_b free but slower: waiting for host_a until 07:30Z"
+      iex> CodingAgentFramework.Scheduler.Pool.line([{"host_a", {:full, :kept}}])
+      "host_a full: takes no new run until this one starts"
+      iex> CodingAgentFramework.Scheduler.Pool.line([{"host_a", {:kept, "run:t1"}}])
+      "host_a kept for run:t1, which needs the whole host"
+      iex> CodingAgentFramework.Scheduler.Pool.line([{"host_a", {:full, :kept_landing}}])
+      "host_a full: takes no new run until this one starts, but a landing runs there"
   """
   @spec line([{String.t(), term}]) :: String.t()
   def line(whys), do: Enum.map_join(whys, "; ", fn {name, why} -> name <> " " <> said(why) end)
@@ -158,6 +164,9 @@ defmodule CodingAgentFramework.Scheduler.Pool do
   defp said({:slower, faster, until}),
     do: "free but slower: waiting for #{faster} until " <> clock(until)
 
+  defp said({:full, :kept}), do: "full: takes no new run until this one starts"
+  defp said({:full, :kept_landing}), do: said({:full, :kept}) <> ", but a landing runs there"
+  defp said({:kept, id}), do: "kept for #{id}, which needs the whole host"
   defp said({:held, why}), do: "held: #{why}"
   defp said({:lacks, what}), do: "lacks " <> Enum.map_join(what, ", ", &to_string/1)
   defp said({:vetoed, veto}), do: "vetoed " <> inspect(veto)

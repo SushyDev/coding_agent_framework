@@ -166,7 +166,7 @@ defmodule CodingAgentFramework.Pool.Place do
       `:os`, `:cores`, `:mem` and the labels it does not declare. A member with no beat is
       read for the named host and the labels alone;
     * the member's `out`, which the grant set before (`{:held, why}`, `{:quiet, until_ms}`,
-      `:no_beat`, `:busy`, `:full`, `{:lacks, [:local]}`);
+      `:no_beat`, `:busy`, `:full`, `{:kept, id}`, `{:lacks, [:local]}`);
     * `{:vetoed, veto}` for a veto that names `{:revision, read, expected}`, which no time
       clears, or `{:pressure, veto}` for any other veto;
     * `:full`: no room by its leases or its measure, a whole run's rule, or as many leases as
@@ -213,7 +213,8 @@ defmodule CodingAgentFramework.Pool.Place do
   veto, a hold and a lack. Without one, only what no time clears: a revision veto and a lack.
   Full, busy, pressure and no fresh beat never: room frees, pressure falls, and the next beat,
   the app's start or a `Scheduler` restart may bring a member back. Nor is `{:slower,
-  faster_host, until_ms}` (F-904), a free host the `Scheduler` passes over for a faster one.
+  faster_host, until_ms}` (F-904), a free host the `Scheduler` passes over for a faster one, nor
+  `{:kept, id}` and `{:full, _}` (F-969), a host kept for a whole run until it starts.
 
       iex> alias CodingAgentFramework.Pool.Place
       iex> Place.final?({:quiet, 2_000}, 1_000)

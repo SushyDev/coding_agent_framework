@@ -3096,7 +3096,8 @@ any reply does (new-4).
     check reads the facts afresh, so a cue that was lost costs only the time to the next check,
     and passes only when they differ from the mark (`OwnUnnamed`, `MarkIsLater`) or a time in
     it has come (`EdgeUnnamed`). Such a time is a beat going late, a quiet window's start or
-    end, a request's age or a wait for a faster host, and one timer runs to the first. A check that wrote something itself reads again before its pass (`OldReading`).
+    end, a request's age, a wait for a faster host or a whole run's turn, and one timer runs to
+    the first. A check that wrote something itself reads again before its pass (`OldReading`).
     No mark is kept from a busy store or a read with no answer (`BusyMarks`), nor where the
     answer drifts with the time: a lease past its estimate, or requests ahead of one held back
     for a faster host. Every `heal:` (30 s by default) one check passes whatever it read. What
@@ -3330,7 +3331,25 @@ any reply does (new-4).
     free host's reason is then `{:slower, faster_host, until_ms}`. It is held back at most the
     difference of its two times, from the first pass that held it back, and it holds up no
     other request. The workstation is passed over so too, never waited for: its times are the
-    `Scheduler`'s own leases of the key there, which the ranking reads as well. **Pressure is per host**: a pool grant is vetoed by
+    `Scheduler`'s own leases of the key there, which the ranking reads as well.
+    **A whole run gets its turn** (F-969, `Pool.Turn`). A `whole` run needs a host with no lease,
+    and runs that ask later may overlap on every host for ever. So once it has waited the pool's
+    `whole_after` ms since its first ask (30 minutes by default), one host is kept for it. Every
+    other request finds that host out, `{:kept, request_id}`, and the whole run's own reason
+    there is `{:full, :kept}`. Both waiting lines say so. One host is kept for one request in
+    the whole pool: the oldest past the bound that has a host. Nothing is stored. Each pass and
+    each grant works it out from the queue, the leases and the clock, so it ends with the
+    request. A restart loses it until the caller asks again with its first ask's time, and
+    others may be granted the host until then. The host is one out for its room alone, and of
+    these the one whose newest grant is oldest, its lease released or not. It is not the one
+    expected to end first: estimates move, so the choice could go back and forth while each
+    host is filled again. A kept host gets no newer grant and the others only newer ones, so
+    the choice stays. A host that is held, vetoed, quiet, away or late is passed over. So is one
+    with no lease for 10 minutes that is still full by its measure, as its load is not the
+    pool's. A landing still goes to the kept host. So the wait is at most the bound, the longest run there and the
+    landings granted meanwhile. It has no limit under landings without end, and a host that
+    goes out, or a restart, starts all but the bound again. The workstation is never kept.
+    **Pressure is per host**: a pool grant is vetoed by
     its host's beat (its PSI or memory level, or a revision behind), never by the
     workstation's pressure, which the pressure check reads only for requests on the workstation, as
     before. A lease on a pool host whose beat expired is marked `lost_at` and keeps its room: its
@@ -9413,6 +9432,14 @@ a free choice (`worth`), so the rules hold however wrong they are. Invariants `W
 run past its bound takes the free host), `NoWaitForOut` (none waits for a host out for more than
 its room) and `OthersPass` (a run held back holds up no other); action property
 `FasterIsWaitedFor`. Breaks: `WaitPastBound`, `WaitForOut`, `HeldBackBlocks` and `SlowAtOnce`.
+A whole run's turn (F-969) has three shapes, whose small runs ask again as soon as they end:
+`"turn"` (`Pool_Turn`, one host and a landing), `"turns"` (`Pool_Turns`, two hosts, one of which
+may be held) and `"load"` (`Pool_Load`, two hosts, one with load from outside the pool).
+Invariants `KeptForWaiting` (a host is kept only while a whole run past its bound waits),
+`LandingPasses` and `OneKept`; action property `KeptTakesNone`; liveness `WholeIsServed`, which
+assumes that the holds settle and that one landing comes. Breaks: `NoTurn` (no host is kept),
+`TurnOutlives` (one stays kept when its request is gone) and `LoadHeld` (the loaded host stays
+kept).
 Each host declares labels (`HasOf`: `"postgres"` on a, `"browser"` on b) and each run needs
 some (`NeedHas`), part of `Fits` as `Covers` (F-613). The shape `"labels"` (`Pool_Labels`,
 one lease id; `slow/Pool_Labels`, two) is `"shared"` with run 1 needing the label only a

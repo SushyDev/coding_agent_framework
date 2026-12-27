@@ -108,6 +108,8 @@ defmodule CodingAgentFramework.Scheduler.Table do
   CREATE INDEX IF NOT EXISTS leases_place ON leases (module, class, place) WHERE place IS NOT NULL;
   CREATE INDEX IF NOT EXISTS leases_module ON leases (module, decided_at);
   CREATE INDEX IF NOT EXISTS leases_key ON leases (key, id) WHERE key IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS leases_ended ON leases (host, released_at) WHERE host IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS leases_host ON leases (host, id) WHERE host IS NOT NULL;
   """
   @needs [:os, :host, :whole, :cores, :mem_per_core, :has]
 
@@ -175,6 +177,20 @@ defmodule CodingAgentFramework.Scheduler.Table do
   @doc "Every granted lease not yet released, oldest first."
   @spec unreleased(db) :: [map]
   def unreleased(db), do: select(db, "outcome = 'granted' AND released_at IS NULL", [])
+
+  @doc """
+  The last of `host`'s leases, released or not, for `Pool.Turn` (F-969): `%{id: id, ended: at}`,
+  the newest one's id but a landing's, 0 for none, and when the last was released (ms), or nil.
+  """
+  @spec last_on(db, String.t()) :: %{id: non_neg_integer, ended: integer | nil}
+  def last_on(db, host) do
+    newest =
+      "SELECT id FROM leases WHERE host = ?1 AND class <> 'landing' ORDER BY id DESC LIMIT 1"
+
+    sql = "SELECT COALESCE((#{newest}), 0), MAX(released_at) FROM leases WHERE host = ?1"
+    [[id, at]] = Store.query(db, sql, [host])
+    %{id: id, ended: at}
+  end
 
   @doc "The last `n` granted leases released, newest first: a view's bounded history."
   @spec released(db, pos_integer) :: [map]

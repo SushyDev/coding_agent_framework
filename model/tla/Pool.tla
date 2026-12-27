@@ -259,10 +259,37 @@
 (* CodingAgentFramework.Pool.Faster (the wait) and                         *)
 (* CodingAgentFramework.Pool.Place (`{:slower, host, until}`).             *)
 (*                                                                         *)
+(* A whole run's turn (F-969, the shapes "turn", "turns" and "load"). A    *)
+(* whole run needs a host with no lease at all, and small runs that keep   *)
+(* asking may never leave it one. Once it waited past a bound (`past`),    *)
+(* one host takes no new run until it is granted, refused, canceled or     *)
+(* gone (`Kept`). Nothing of this is stored: each grant works it out from  *)
+(* the waiting requests, the leases and the clock. The host is, among      *)
+(* those the run fits and that are out for their room alone or not at all, *)
+(* the one whose newest grant is oldest, its lease released or not         *)
+(* (`Pick`). A reserved host gets no newer grant, and every other host only*)
+(* newer ones, so between hosts that stay open the choice does not move. A *)
+(* host that is held, vetoed, quiet, away or late is passed over. A landing*)
+(* (run 4) still goes to the reserved host, and does not count in the      *)
+(* choice. Reading unreleased leases alone is not enough: a loaded host    *)
+(* that takes small runs would look oldest again at each end there (shape  *)
+(* "load"). A host with no lease for long that still has no room is        *)
+(* loaded from outside the pool (`idle`), and is passed over as well. The  *)
+(* runs 1 and 3 ask again as soon as they end, for ever, so a lease id is  *)
+(* its run's number here, and `ord` keeps the hosts' last grants. A job     *)
+(* is one step (`Finish`). The model assumes that holds stop changing at   *)
+(* some time (`Settles`), that beats come, and that one landing comes:     *)
+(* landings without end have no bound on the wait. Checked:                *)
+(* `WholeIsServed` (Break NoTurn; Break LoadHeld, which waits for the      *)
+(* loaded host), `KeptForWaiting` (Break TurnOutlives, a reservation that  *)
+(* stays when its request is gone), `KeptTakesNone` and `LandingPasses`.   *)
+(* Models CodingAgentFramework.Pool.Turn (the request and the host) and    *)
+(* CodingAgentFramework.Scheduler (the grant that reads it).               *)
+(*                                                                         *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_Pool_<value>.cfg that TLC must fail.                        *)
 (***************************************************************************)
-EXTENDS Naturals, FiniteSets
+EXTENDS Naturals, FiniteSets, Sequences
 
 CONSTANTS
     Break,     \* "none", or the guard removed (see Breaks)
@@ -275,7 +302,10 @@ CONSTANTS
                \* "ws", with a slot request naming host b (F-623); "member": as "held", with
                \* run 1 needing the label only a declares, and a quiet window (F-635); "runs":
                \* both runs on host a alone, which takes one run at a time (F-820); "faster":
-               \* three runs, one of which may leave the slow host a for the fast b (F-904)
+               \* three runs, one of which may leave the slow host a for the fast b (F-904);
+               \* "turn": a whole run on host a beside small runs that never stop asking (F-969);
+               \* "turns": the same on two hosts, one of which may be held; "load": two hosts, one
+               \* with load from outside the pool
 
 Breaks == {
     "none",
@@ -307,13 +337,16 @@ Breaks == {
     "SlowAtOnce",       \* a run takes the free host though a faster one is worth its wait (F-904)
     "WaitPastBound",    \* a run waits for a faster host with no bound
     "WaitForOut",       \* a run waits for a full host without reading why else it is out
-    "HeldBackBlocks"    \* a run held back also holds up the runs behind it
+    "HeldBackBlocks",   \* a run held back also holds up the runs behind it
+    "NoTurn",           \* no host is kept for a whole run past its bound (F-969)
+    "TurnOutlives",     \* a host stays kept when the whole run's request is gone
+    "LoadHeld"          \* a host with load from outside the pool stays kept
 }
 
 ASSUME Break \in Breaks
 ASSUME MaxGrants \in Nat
 ASSUME Shape \in {"whole", "shared", "copy", "mixed", "held", "labels", "ws", "named", "member",
-                  "runs", "faster"}
+                  "runs", "faster", "turn", "turns", "load"}
 
 \* The shape "held" (F-465): host a may be held by the operator. The shape "member" (F-635)
 \* asks run 1 alone too, and may hold host a.
@@ -337,13 +370,15 @@ WithHistory == IF FasterShape THEN {2} ELSE {}
 \* What keeps the shape small: only run 1's job is sent, a caller does not leave, a host is not said
 \* drained, and one thing at a time (a veto, a hold, a quiet window) bars the fast host. The other
 \* shapes check those steps.
-Sends(r) == FasterShape => r = 1
+\* The shapes "turn", "turns" and "load" send none: a job there is one step (F-969).
+TurnShape == Shape \in {"turn", "turns", "load"}
+Sends(r) == (FasterShape => r = 1) /\ ~TurnShape
 
 \* The remote members, which beat. The workstation is none of them.
 Hosts == IF WsShape THEN {"b"} ELSE {"a", "b"}
 OsOf == [h \in Hosts |-> IF h = "a" THEN "linux" ELSE "macos"]
-CoresOf == [h \in Hosts |-> IF h = "a" THEN 2 ELSE 1]
-MemOf == [h \in Hosts |-> IF h = "a" THEN 4 ELSE 2]
+CoresOf == [h \in Hosts |-> IF h = "a" \/ TurnShape THEN 2 ELSE 1]
+MemOf == [h \in Hosts |-> IF h = "a" \/ TurnShape THEN 4 ELSE 2]
 \* The labels each host declares (F-613): a database on a, a browser on b.
 HasOf == [h \in Hosts |-> IF h = "a" THEN {"postgres"} ELSE {"browser"}]
 \* The hosts whose entry names `runs:` (F-820), and its value: none outside the shape "runs".
@@ -363,7 +398,12 @@ RunsOf == [h \in Limited |-> 1]
 \* "labels" the runs need what they do in "shared", and run 1 also needs the label only host a
 \* declares (F-613): b fits run 1 in every other need, so only the labels keep it off b
 \* (Break_Pool_LabelsIgnored).
-Runs == IF FasterShape THEN 1..3 ELSE 1..2
+\* In the shapes of a whole run's turn (F-969) run 2 is whole, 1 and 3 ask for ever, 4 is a landing.
+Runs == IF FasterShape \/ Shape = "load" THEN 1..3 ELSE IF TurnShape THEN 1..4 ELSE 1..2
+Again == IF TurnShape THEN {1, 3} ELSE {}
+Landing(r) == TurnShape /\ r = 4
+\* The cores of host h that work from outside the pool takes.
+Load(h) == IF Shape = "load" /\ h = "a" THEN 1 ELSE 0
 WholeShape == Shape = "whole"
 CopyOf == [r \in Runs |-> IF Shape \in {"copy", "mixed"} THEN 1 ELSE r]
 IsAlone == [r \in Runs |-> ~(Shape = "mixed" /\ r = 1)]
@@ -373,8 +413,8 @@ NeedOs == [r \in Runs |-> IF r = 2 /\ WholeShape THEN "linux" ELSE "any"]
 NeedHost == [r \in Runs |->
     IF FasterShape THEN (CASE r = 1 -> FastHost [] r = 3 -> SlowHost [] OTHER -> "any")
     ELSE IF r = 2 /\ (WholeShape \/ RunsShape) THEN "a" ELSE "any"]
-Whole == [r \in Runs |-> r = 2 /\ WholeShape]
-NeedCores == [r \in Runs |-> 1]
+Whole == [r \in Runs |-> r = 2 /\ (WholeShape \/ TurnShape)]
+NeedCores == [r \in Runs |-> IF r = 2 /\ TurnShape THEN 2 ELSE 1]
 NeedMemPerCore == [r \in Runs |-> IF r = 1 \/ ~WholeShape THEN 2 ELSE 1]
 NeedMem(r) == NeedCores[r] * NeedMemPerCore[r]
 NeedHas == [r \in Runs |-> IF r = 1 /\ (Shape \in {"labels", "member"} \/ WsShape)
@@ -438,11 +478,14 @@ VARIABLES
     quiet,   \* h -> one of Quiets (F-635)
     said,    \* h -> the Scheduler said the held host h drained (F-716)
     worth,   \* r -> the fast host is expected to end r sooner than the free one, its wait counted
-    past     \* r -> the bound on r's wait for a faster host has passed (F-904)
+    past,    \* r -> the bound on r's wait has passed: for a faster host (F-904), or before a host
+             \* is kept for the whole run r (F-969)
+    idle,    \* h -> it has had no lease for long, and beats came since (F-969)
+    ord      \* the hosts granted a run but a landing, the last granted last (F-969)
 
 vars == <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held, seen, said,
-          wsp, lq, wsveto, quiet, worth, past>>
-fvars == <<worth, past>>
+          wsp, lq, wsveto, quiet, worth, past, idle, ord>>
+fvars == <<worth, past, idle, ord>>
 wsvars == <<wsp, lq, wsveto>>
 
 -----------------------------------------------------------------------------
@@ -518,9 +561,11 @@ WsUsed == Cardinality(wsp) + LocalHeld + Cardinality({l \in leases : l.ws})
 Reserved == IF lq["land"] = "queued" THEN 1 ELSE 0
 
 \* A beat's measure: any free cores up to what the host has, and a veto or none. In the shape
-\* "faster" every core is free and only the fast host is vetoed, which keeps it small.
+\* "faster" every core is free and only the fast host is vetoed, which keeps it small. In a whole
+\* run's turn it is what the leases and the outside load leave, so an end shows at the next beat.
 Measure(h) ==
     \E m \in 0..CoresOf[h], v \in BOOLEAN :
+        /\ TurnShape => m = CoresOf[h] - Load(h) - CoresIn(On(h)) /\ ~v
         /\ FasterShape => m = CoresOf[h] /\ (v => h = FastHost /\ ~seen[h] /\ quiet[h] = "no")
         /\ meas' = [meas EXCEPT ![h] = m]
         /\ veto' = [veto EXCEPT ![h] = v]
@@ -552,6 +597,8 @@ Init ==
     /\ said = [h \in Hosts |-> FALSE]
     /\ worth = [r \in Runs |-> FALSE]
     /\ past = [r \in Runs |-> FALSE]
+    /\ idle = [h \in Hosts |-> FALSE]
+    /\ ord = <<>>
 
 \* A run is asked for with its needs, into the one queue. The shapes "held" and "member" ask
 \* run 1 only. One no member can take before its deadline is refused at once (F-635).
@@ -570,7 +617,7 @@ Ask(r) ==
 \* (A missing beat keeps a run waiting there, F-635.)
 Register(h) ==
     /\ hs[h] \in {"none", "expired", "gone"}
-    /\ MemberShape \/ RunsShape => h = "a"
+    /\ MemberShape \/ RunsShape \/ Shape = "turn" => h = "a"
     /\ hs' = [hs EXCEPT ![h] = "live"]
     /\ age' = [age EXCEPT ![h] = 0]
     /\ Measure(h)
@@ -589,6 +636,7 @@ Beat(h) ==
 Late(h) ==
     /\ hs[h] = "live"
     /\ FasterShape => h = FastHost
+    /\ ~TurnShape
     /\ age[h] = 0
     /\ age' = [age EXCEPT ![h] = 1]
     /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, rq, waits, fence, result, next, leases, hs, meas, veto, away, tried>>
@@ -642,6 +690,37 @@ HeldBack(r, h) ==
 \* A run asked before r is held back, which bars r only under HeldBackBlocks.
 BehindHeld(r) == \E q \in Runs, h \in Hosts : q < r /\ rq[q] = "queued" /\ MayWait(q, h)
 
+\* Host h may be kept for the whole run q: it fits, and is out for its room alone, or not at all.
+\* One with no lease for long and still no room by its measure has load from outside the pool.
+MayKeep(q, h) ==
+    /\ hs[h] = "live" /\ age[h] = 0 /\ ~veto[h] /\ ~away[h] /\ ~seen[h] /\ quiet[h] = "no"
+    /\ Fits(q, h) /\ CopyFree(q, h)
+    /\ On(h) = {} /\ idle[h] /\ Break # "LoadHeld" => MeasuredRoom(q, h)
+
+\* The place in `ord` of host h's newest grant that is not a landing's, 0 with none.
+Newest(h) ==
+    IF \E i \in 1..Len(ord) : ord[i] = h THEN CHOOSE i \in 1..Len(ord) : ord[i] = h ELSE 0
+
+\* The host kept for q: the one whose newest grant is oldest, a before b.
+Pick(q, h) ==
+    /\ MayKeep(q, h)
+    /\ \A g \in Hosts \ {h} : MayKeep(q, g) =>
+         Newest(h) < Newest(g) \/ (Newest(h) = Newest(g) /\ h = "a")
+
+\* Host h is kept for a whole run past its bound that still waits (F-969): the design's rule.
+WaitsPast(q) == TurnShape /\ Whole[q] /\ past[q] /\ rq[q] = "queued"
+Kept(h) == \E q \in Runs : WaitsPast(q) /\ Pick(q, h)
+
+\* The grant's own reading of it.
+KeptFrom(r, h) ==
+    /\ TurnShape /\ ~Whole[r] /\ ~Landing(r)
+    /\ CASE Break = "NoTurn" -> FALSE
+         [] Break = "TurnOutlives" -> \E q \in Runs : Whole[q] /\ past[q] /\ Pick(q, h)
+         [] OTHER -> Kept(h)
+
+\* A lease's id. A run that asks for ever has one lease at a time, so its number serves (F-969).
+Id(r) == IF TurnShape THEN r ELSE next
+
 \* The grant: one step that reads the host's state and last beat, the run's needs, and the
 \* host's leases, and writes the lease with its host and a new fence. Only a fresh beat counts.
 Grant(r, h) ==
@@ -660,16 +739,19 @@ Grant(r, h) ==
     /\ Alone(r, h) \/ Break = "WholeShared"
     /\ CopyFree(r, h) \/ Break = "BesideOwn"
     /\ ~HeldBack(r, h)
+    /\ ~KeptFrom(r, h)
     /\ Break = "HeldBackBlocks" => ~BehindHeld(r)
     \* Under RemoteTakesWs the request carries a workstation unit, which the queue checks too.
     /\ Break = "RemoteTakesWs" => WsUsed + 1 + Reserved <= WsRoom
     /\ rq' = [rq EXCEPT ![r] = "granted"]
-    /\ fence' = [fence EXCEPT ![r] = next]
-    /\ next' = next + 1
-    /\ leases' = leases \cup {[r |-> r, h |-> h, f |-> next, st |-> "granted", lost |-> FALSE,
+    /\ fence' = [fence EXCEPT ![r] = Id(r)]
+    /\ next' = IF TurnShape THEN next ELSE next + 1
+    /\ leases' = leases \cup {[r |-> r, h |-> h, f |-> Id(r), st |-> "granted", lost |-> FALSE,
                                 stop |-> FALSE, ws |-> Break = "RemoteTakesWs"]}
     /\ meas' = [meas EXCEPT ![h] = IF @ < NeedCores[r] THEN 0 ELSE @ - NeedCores[r]]
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, waits, result, hs, age, veto, away, tried>>
+    /\ idle' = [idle EXCEPT ![h] = FALSE]
+    /\ ord' = IF TurnShape /\ ~Landing(r) THEN Append(SelectSeq(ord, LAMBDA g : g # h), h) ELSE ord
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, worth, past, held, seen, said, waits, result, hs, age, veto, away, tried>>
 
 \* The placement on the granted host, sent once the host answers while it is live and its
 \* lease is not marked to end (F-465: Jobs reads the mark just before the start).
@@ -736,13 +818,14 @@ Requeue(r) ==
 \* A queued run's caller reaches its deadline, or goes: refused, holding nothing.
 Deadline(r) ==
     /\ rq[r] = "queued"
+    /\ TurnShape => Whole[r]
     /\ rq' = [rq EXCEPT ![r] = "refused"]
     /\ waits' = [waits EXCEPT ![r] = FALSE]
     /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, fence, result, next, leases, hs, age, meas, veto, away, tried>>
 
 \* The caller of a granted or sent run stops waiting; its run goes on, and is not granted again.
 Leave(r) ==
-    /\ ~FasterShape
+    /\ ~FasterShape /\ ~TurnShape
     /\ rq[r] \in {"granted", "sent"}
     /\ waits[r]
     /\ waits' = [waits EXCEPT ![r] = FALSE]
@@ -752,7 +835,7 @@ Leave(r) ==
 \* `how` "end" also marks to end every lease on the host not yet released (every one `leases`
 \* holds); "keep" changes no lease.
 Hold(h, how) ==
-    /\ (OneRun /\ h = "a") \/ (FasterShape /\ h = FastHost /\ how = "keep" /\ ~veto[h] /\ quiet[h] = "no")
+    /\ (OneRun /\ h = "a") \/ (Shape = "turns" /\ h = "a" /\ how = "keep") \/ (FasterShape /\ h = FastHost /\ how = "keep" /\ ~veto[h] /\ quiet[h] = "no")
     /\ held[h] = "no"
     /\ held' = [held EXCEPT ![h] = how]
     /\ seen' = [seen EXCEPT ![h] = TRUE]
@@ -783,7 +866,7 @@ Restart ==
 \* told once, at the release that left the host no lease, or at the hold when it had none. It
 \* reads the rows in the same step. Under DrainEarly it says so with a lease still open.
 Drained(h) ==
-    /\ ~FasterShape
+    /\ ~FasterShape /\ ~TurnShape
     /\ held[h] # "no"
     /\ ~said[h]
     /\ On(h) = {} \/ Break = "DrainEarly"
@@ -845,19 +928,43 @@ MemberNext ==
 Expect(r) ==
     /\ r \in WithHistory /\ rq[r] = "queued"
     /\ worth' = [worth EXCEPT ![r] = ~@]
-    /\ UNCHANGED <<past, quiet>>
+    /\ UNCHANGED <<past, idle, ord, quiet>>
     /\ UNCHANGED <<wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto,
                    away, tried, held, seen, said>>
 
 \* The bound on run r's wait passes.
 PastBound(r) ==
-    /\ r \in WithHistory /\ rq[r] = "queued" /\ ~past[r]
+    /\ r \in WithHistory \/ (TurnShape /\ Whole[r])
+    /\ rq[r] = "queued" /\ ~past[r]
     /\ past' = [past EXCEPT ![r] = TRUE]
-    /\ UNCHANGED <<worth, quiet>>
+    /\ UNCHANGED <<worth, idle, ord, quiet>>
     /\ UNCHANGED <<wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto,
                    away, tried, held, seen, said>>
 
 FasterNext == \E r \in Runs : Expect(r) \/ PastBound(r)
+
+-----------------------------------------------------------------------------
+\* A whole run's turn (F-969).
+
+\* A run ends and its lease is released. One that asks for ever is in the queue again.
+Finish(l) ==
+    /\ TurnShape /\ l \in leases
+    /\ leases' = leases \ {l}
+    /\ rq' = [rq EXCEPT ![l.r] = IF l.r \in Again THEN "queued" ELSE "done"]
+    /\ UNCHANGED fvars /\ UNCHANGED quiet
+    /\ UNCHANGED <<wsp, lq, wsveto, waits, fence, result, next, hs, age, meas, veto, away, tried,
+                   held, seen, said>>
+
+\* Host h has had no lease for long: longer than a beat's period, so its measure shows its last end.
+IdleLong(h) ==
+    /\ TurnShape /\ hs[h] = "live" /\ On(h) = {} /\ ~idle[h]
+    /\ meas[h] = CoresOf[h] - Load(h)
+    /\ idle' = [idle EXCEPT ![h] = TRUE]
+    /\ UNCHANGED <<worth, past, ord, quiet>>
+    /\ UNCHANGED <<wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto,
+                   away, tried, held, seen, said>>
+
+TurnNext == (\E l \in leases : Finish(l)) \/ (\E h \in Hosts : IdleLong(h))
 
 -----------------------------------------------------------------------------
 \* The workstation as a member (F-619).
@@ -970,6 +1077,7 @@ Next ==
     \/ WsNext
     \/ MemberNext
     \/ FasterNext
+    \/ TurnNext
 
 Spec ==
     /\ Init /\ [][Next]_vars
@@ -981,6 +1089,14 @@ Spec ==
 MemberSpec ==
     /\ Init /\ [][Next]_vars
     /\ \A r \in Runs : WF_vars(\E h \in Hosts : Grant(r, h)) /\ WF_vars(NoMember(r))
+
+\* A whole run's turn (F-969): hosts register and are beaten, runs end, the bound passes. No
+\* deadline is fair, as a refusal is not the turn the whole run waits for.
+TurnSpec ==
+    /\ Init /\ [][Next]_vars
+    /\ \A r \in Runs : WF_vars(\E h \in Hosts : Grant(r, h)) /\ WF_vars(PastBound(r))
+    /\ \A r \in Runs : WF_vars(\E l \in leases : l.r = r /\ Finish(l))
+    /\ \A h \in Hosts : WF_vars(Register(h)) /\ WF_vars(Beat(h)) /\ WF_vars(IdleLong(h))
 
 -----------------------------------------------------------------------------
 
@@ -1006,6 +1122,8 @@ TypeOK ==
     /\ said \in [Hosts -> BOOLEAN]
     /\ worth \in [Runs -> BOOLEAN]
     /\ past \in [Runs -> BOOLEAN]
+    /\ idle \in [Hosts -> BOOLEAN]
+    /\ Len(ord) <= Cardinality(Hosts) /\ \A i \in 1..Len(ord) : ord[i] \in Hosts
 
 \* A result written is the run's current grant's: a lost host's late result never overwrites
 \* a newer one.
@@ -1058,6 +1176,20 @@ NoWaitForOut ==
 \* A run with no history to go by takes the free host at once, whoever is held back before it.
 OthersPass ==
     \A r \in Runs \ WithHistory, h \in Hosts : Free(r, h) => ENABLED Grant(r, h)
+
+\* A host is kept from a run only while a whole run past its bound still waits (F-969).
+KeptForWaiting ==
+    \A r \in Runs, h \in Hosts :
+        TurnShape /\ ~Whole[r] /\ Free(r, h) /\ ~(\E q \in Runs : WaitsPast(q)) =>
+            ENABLED Grant(r, h)
+
+\* A landing goes to a kept host too, and a whole run is not kept off by its own turn.
+LandingPasses ==
+    \A r \in Runs, h \in Hosts :
+        (Landing(r) \/ Whole[r]) /\ Free(r, h) => ENABLED Grant(r, h)
+
+\* One host at a time is kept in the whole pool.
+OneKept == Cardinality({h \in Hosts : Kept(h)}) <= 1
 
 \* A run has at most one lease it still counts as its grant.
 NoDoubleGrant ==
@@ -1155,5 +1287,15 @@ NoSilentWait == \A r \in Runs : []<>~(rq[r] = "queued" /\ NoneInTime(r))
 \* A run is refused `no_member` only when no member can take it before its deadline (F-635).
 NoMemberOnlyNoneInTime ==
     [][\A r \in Runs : rq[r] # "nomember" /\ rq'[r] = "nomember" => NoneInTime(r)]_vars
+
+\* A kept host takes no new run but a landing and the whole run itself (F-969).
+KeptTakesNone == [][\A l \in New : Kept(l.h) => Whole[l.r] \/ Landing(l.r)]_vars
+
+\* From some time on host a is held for good, or free for good.
+Settles == <>[](held["a"] = "no") \/ <>[](held["a"] # "no")
+
+\* A whole run that fits a host is served, while others never stop asking (F-969).
+WholeIsServed ==
+    Settles => \A r \in Runs : Whole[r] /\ rq[r] = "queued" ~> rq[r] # "queued"
 
 =============================================================================
