@@ -30,8 +30,23 @@ defmodule CodingAgentFramework.Merge do
      empty message, so nothing edited after the check reaches the commit. GitHub refuses a head
      that moved (409, `:head_moved`) and a pull request it cannot merge (405, `:not_mergeable`);
      either frees the row's head (`free: true`), since nothing merged;
-  8. merged, it deletes the branch (`ref_path/1`), and settles the row `verified` with the
-     branch's fate in its detail as `ref`.
+  8. merged, it settles the row `verified` at once, with `branch: "owed"` in its detail;
+  9. it finishes the branch, as below.
+
+  **The branch** (`model/tla/MergeBranch.tla`, `CodingAgentFramework.Merge.Branch`). GitHub
+  closes every open pull request whose base is a branch that is deleted. So each of them is
+  pointed at the merged one's own base first, and the branch is deleted only when none is left.
+  The answer says what became of it: `branch` is `"deleted"`, `"gone"`, `"unsafe_name"` or
+  `"kept"`, and `moved` names the pull requests on a new base. A kept branch has `why`, and up
+  to 20 requests still on it as `left`, of `left_count`. The merge is told as merged all the
+  same.
+
+  This work has a row of its own in `Acts`, act `merge_branch`, state `branch:<sha>`:
+  `verified` once done, `not_verified` with the branch kept. All its calls together take at
+  most `branch_timeout`; then the branch is kept with `{:unknown, :branch_timeout}`. A later
+  `merge/4` of the same pull request finishes a branch that was kept, or whose work a restart
+  cut. While another call works on it, that later call is refused `{:claimed, by}`. A merge
+  that a build without this row settled `verified` counts as done.
 
   **A known limit.** GitHub's merge takes no base as a precondition. A person who retargets the
   pull request between the second read and GitHub's merge gets it merged into the new base.
@@ -46,7 +61,7 @@ defmodule CodingAgentFramework.Merge do
   `{:ok, %{sha: sha, pr: n}}` when a merge row of its own on that pull request is unsettled
   (`acted` or `interrupted`) or settled `unknown`, and writes that reading as a settled row.
   Such a row's request may be the one that merged it, and its caller never heard: the retry
-  answers what the first call would have. With no such row it answers `{:ok, :already_merged}`.
+  answers what the first call would have, and finishes the branch. With no such row it answers `{:ok, :already_merged}`.
 
   **gh** runs on the programs' host as `env`, with the home's tool environment (`env:`,
   `CodingAgentFramework.ToolHome.env/2`), so its login is the home's own: no `GH_TOKEN` or
@@ -58,28 +73,34 @@ defmodule CodingAgentFramework.Merge do
         projects: %{"app" => %{origin: "git@github.com:owner/app.git", trunk: "main"}},
         check: &App.merge_check/1)
       Merge.merge(merge, "app-main", "app", 12)
-      #=> {:ok, %{sha: "5d1c…", pr: 12}}
+      #=> {:ok, %{sha: "5d1c…", pr: 12, branch: "deleted", moved: [13]}}
   """
 
   alias CodingAgentFramework.{Acts, Programs, Shell}
+  alias CodingAgentFramework.Merge.Branch
 
-  @enforce_keys [:programs, :env, :acts, :projects, :check, :timeout]
+  @enforce_keys [:programs, :env, :acts, :projects, :check, :timeout, :branch_timeout]
   defstruct @enforce_keys
 
   @type t :: %__MODULE__{}
   @type answer ::
-          {:ok, %{sha: String.t(), pr: pos_integer} | :already_merged}
+          {:ok, :already_merged}
+          | {:ok, %{:sha => String.t(), :pr => pos_integer, optional(atom) => term}}
           | {:refused, term}
           | {:unknown, term}
 
   # A gh call's bound: one HTTP request to GitHub.
   @timeout 30_000
+  # The bound of all the calls after a merge, for its branch.
+  @branch_timeout 120_000
   # gh reads these before its own config; the home's login alone must answer.
   @unset ~w(GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_HOST GH_REPO)
   @quiet ["GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "NO_COLOR=1"]
   @github ~r{\A(?:git@github\.com:|ssh://git@github\.com/|https://github\.com/)([\w.-]+)/([\w.-]+?)(?:\.git)?/?\z}
   # An `Acts` row of a merge that may have landed: its answer lost, or a restart cut it.
   @maybe ~w(acted interrupted)
+  # The detail of a merge whose branch has a row of its own, or is still to get one.
+  @owed %{branch: "owed"}
   # GitHub caps a commit title near here; the framework's own cap keeps it one short line.
   @title_max 200
   # A branch name the framework deletes: these characters alone, so its path names one ref.
@@ -108,17 +129,20 @@ defmodule CodingAgentFramework.Merge do
   The merger. Options: `programs` (`CodingAgentFramework.Programs` with `gh` and `env`), `env`
   (the tool environment, `[{name, value}]`), `acts` (the instance's `Acts`), `projects` (project
   name to `%{origin: origin, trunk: branch}`), `check` (the app's check, a function of one map,
-  or nil: every merge is then refused `:no_merge_check`), and `timeout` (ms per gh call,
-  #{@timeout} by default). Refused `{:no_program, names}` or `{:bad, key}`.
+  or nil: every merge is then refused `:no_merge_check`), `timeout` (ms per gh call,
+  #{@timeout} by default), and `branch_timeout` (ms for all the calls that finish a branch,
+  #{@branch_timeout} by default). Refused `{:no_program, names}` or `{:bad, key}`.
   """
   @spec new(keyword) :: {:ok, t} | {:refused, term}
   def new(opts) do
     check = Keyword.get(opts, :check)
     timeout = Keyword.get(opts, :timeout, @timeout)
+    bound = Keyword.get(opts, :branch_timeout, @branch_timeout)
 
     with {:ok, _} <- Programs.take(Keyword.fetch!(opts, :programs), [:gh, :env]),
          true <- is_nil(check) or is_function(check, 1) or {:refused, {:bad, :check}},
-         true <- (is_integer(timeout) and timeout > 0) or {:refused, {:bad, :timeout}} do
+         true <- (is_integer(timeout) and timeout > 0) or {:refused, {:bad, :timeout}},
+         true <- (is_integer(bound) and bound > 0) or {:refused, {:bad, :branch_timeout}} do
       {:ok,
        %__MODULE__{
          programs: Keyword.fetch!(opts, :programs),
@@ -126,7 +150,8 @@ defmodule CodingAgentFramework.Merge do
          acts: Keyword.fetch!(opts, :acts),
          projects: Keyword.fetch!(opts, :projects),
          check: check,
-         timeout: timeout
+         timeout: timeout,
+         branch_timeout: bound
        }}
     end
   end
@@ -212,7 +237,7 @@ defmodule CodingAgentFramework.Merge do
       args = Map.merge(%{caller: caller, project: project, repo: repo, pr: pr}, read(pull))
 
       cond do
-        pull["merged"] == true -> merged(m, caller, target, pull, pr)
+        pull["merged"] == true -> merged(m, args, target, pull)
         pull["state"] != "open" -> {:refused, :not_mergeable}
         args.base != trunk -> {:refused, {:not_trunk, args.base}}
         not same?(args.head_repo, repo) -> {:refused, :fork}
@@ -253,21 +278,82 @@ defmodule CodingAgentFramework.Merge do
 
   # Merged already: ours when a row of ours may have landed it, so a retry after a lost answer
   # answers what the first call would have.
-  defp merged(m, caller, target, pull, pr) do
+  defp merged(m, args, target, pull) do
     sha = pull["merge_commit_sha"]
 
-    with {:ok, rows} <- Acts.rows(m.acts, target: target, act: "merge") do
-      if Enum.any?(rows, &(&1.status in @maybe or &1.outcome == "unknown")) do
-        Acts.record(m.acts, caller, target, :merge, :verified, [answer: sha],
+    with {:ok, rows} <- Acts.rows(m.acts, target: target, act: "merge"),
+         {:ok, branches} <- Acts.rows(m.acts, target: target, act: "merge_branch") do
+      maybe? = Enum.any?(rows, &maybe?/1)
+
+      if maybe? do
+        Acts.record(m.acts, args.caller, target, :merge, :verified, [answer: sha, detail: @owed],
           state: "merged:#{sha}"
         )
+      end
 
-        {:ok, %{sha: sha, pr: pr}}
-      else
-        {:ok, :already_merged}
+      case owed(rows, branches) do
+        nil when maybe? -> {:ok, %{sha: sha, pr: args.pr}}
+        nil -> {:ok, :already_merged}
+        head -> later(m, %{args | sha: head}, target, sha)
       end
     end
   end
+
+  defp maybe?(row), do: row.status in @maybe or row.outcome == "unknown"
+
+  # The head whose branch is still to finish, from the newest row of ours that may have merged
+  # it. Nil: no row is ours, the branch is done, or a build without the branch's own row settled
+  # the merge `verified`.
+  defp owed(rows, branches) do
+    rows = Enum.map(rows, &{&1, JSON.decode!(&1.detail || "{}")})
+    old? = fn {row, detail} -> row.outcome == "verified" and detail["branch"] != "owed" end
+
+    unless Enum.any?(branches, &(&1.outcome == "verified")) or Enum.any?(rows, old?) do
+      heads =
+        for {row, %{"sha" => sha}} <- rows, maybe?(row) or row.outcome == "verified", do: sha
+
+      List.last(heads)
+    end
+  end
+
+  # A head in another repository has no branch here, whatever this one has of its name.
+  defp later(m, args, target, sha) do
+    with true <- same?(args.head_repo, args.repo) or :fork,
+         {:ok, done} <- branch(m, args, target) do
+      {:ok, Map.merge(%{sha: sha, pr: args.pr}, done)}
+    else
+      :fork -> {:ok, %{sha: sha, pr: args.pr, branch: "fork", moved: []}}
+      # Another call finished it since the rows were read.
+      {:refused, {:already_claimed, _}} -> {:ok, %{sha: sha, pr: args.pr}}
+      other -> other
+    end
+  end
+
+  # `MergeBranch.tla`'s Claim to its End. A later call takes over a kept branch and a cut row:
+  # a change made twice is one change, and the delete is held by the head read before it.
+  defp branch(m, args, target) do
+    job = %{repo: args.repo, ref: args.head_ref, sha: args.sha, base: args.base}
+    claim = [detail: job, over: :unverified]
+
+    with {:ok, id} <-
+           Acts.claim(m.acts, args.caller, target, "branch:#{args.sha}", :merge_branch, claim) do
+      ends = now() + m.branch_timeout
+      done = Branch.finish(&within(m, ends, &1, &2, &3), job)
+      outcome = if done.branch == "kept", do: :not_verified, else: :verified
+      fields = [acted: true, reason: done[:why], detail: Map.merge(job, done)]
+      Acts.settle(m.acts, id, outcome, fields)
+      {:ok, done}
+    end
+  end
+
+  defp within(m, ends, method, path, fields) do
+    case ends - now() do
+      left when left > 0 -> api(%{m | timeout: min(m.timeout, left)}, method, path, fields)
+      _ -> {:unknown, :branch_timeout}
+    end
+  end
+
+  defp now, do: System.monotonic_time(:millisecond)
 
   defp checked(m, args, target) do
     detail = Map.take(args, [:repo, :pr, :sha, :base, :head_repo, :head_ref, :title])
@@ -275,7 +361,7 @@ defmodule CodingAgentFramework.Merge do
     with :ok <- check(m.check, args),
          {:ok, id} <-
            Acts.claim(m.acts, args.caller, target, "head:#{args.sha}", :merge, detail: detail) do
-      reread(m, id, args)
+      reread(m, id, args, target)
     end
   end
 
@@ -294,13 +380,13 @@ defmodule CodingAgentFramework.Merge do
   # GitHub's merge has no base precondition: the last read before the request closes all of
   # the window but the time to the request itself (`Merge.tla`'s Reread). Nothing is sent yet,
   # so every refusal here frees the head.
-  defp reread(m, id, args) do
+  defp reread(m, id, args, target) do
     case pull(m, args.repo, args.pr) do
       {:ok, pull} ->
         case read(pull) do
           %{sha: sha} when sha != args.sha -> refuse(m, id, :head_moved)
           %{base: base} when base != args.base -> refuse(m, id, {:not_trunk, base})
-          _ -> put(m, id, args)
+          _ -> put(m, id, args, target)
         end
 
       {_, why} ->
@@ -308,7 +394,7 @@ defmodule CodingAgentFramework.Merge do
     end
   end
 
-  defp put(m, id, %{repo: repo, pr: pr} = args) do
+  defp put(m, id, %{repo: repo, pr: pr} = args, target) do
     fields = [
       merge_method: "squash",
       sha: args.sha,
@@ -318,10 +404,18 @@ defmodule CodingAgentFramework.Merge do
 
     case api(m, "PUT", "repos/#{repo}/pulls/#{pr}/merge", fields) do
       {:ok, 200, %{"sha" => merged}} when is_binary(merged) ->
-        # `acted/4` merges its detail into the claim's; `settle/5` would write over it.
-        Acts.acted(m.acts, id, answer: merged, detail: %{ref: delete_ref(m, repo, args.head_ref)})
+        # `acted/4` merges its detail into the claim's; `settle/5` would write over it. Both
+        # come before the branch's calls, so a call cut there leaves the merge told.
+        Acts.acted(m.acts, id, answer: merged, detail: @owed)
         Acts.settle(m.acts, id, :verified)
-        {:ok, %{sha: merged, pr: pr}}
+
+        done =
+          case branch(m, args, target) do
+            {:ok, done} -> done
+            {_, why} -> %{branch: "kept", why: why, moved: [], left: [], left_count: 0}
+          end
+
+        {:ok, Map.merge(%{sha: merged, pr: pr}, done)}
 
       {:ok, 409, _} ->
         refuse(m, id, :head_moved)
@@ -353,17 +447,6 @@ defmodule CodingAgentFramework.Merge do
   defp lost(m, id, why) do
     Acts.settle(m.acts, id, :unknown, reason: why, acted: true)
     {:unknown, why}
-  end
-
-  defp delete_ref(m, repo, ref) do
-    with {:ok, path} <- ref_path(ref),
-         {:ok, 204, _} <- api(m, "DELETE", "repos/#{repo}/#{path}", []) do
-      "deleted"
-    else
-      :unsafe -> "unsafe_name"
-      {:ok, 422, _} -> "gone"
-      other -> inspect(other)
-    end
   end
 
   defp github(status) when status in 400..499, do: {:refused, {:github, status}}

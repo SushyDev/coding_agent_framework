@@ -26,7 +26,7 @@
 (* merge is the window left open; MergedTrunk names it (`late`).          *)
 (*                                                                         *)
 (* Left abstract: the check's own facts (it passes or refuses, freely);   *)
-(* the branch's deletion after a merge, which changes no state read here. *)
+(* what becomes of the branch after a merge, which is MergeBranch.tla's.  *)
 (*                                                                         *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_Merge_<value>.cfg that TLC must fail.                       *)

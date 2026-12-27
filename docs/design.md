@@ -905,14 +905,25 @@ framework reads the pull request, refuses a base other than the project's trunk 
 head, asks the config's `merge_check` (none refuses every merge `:no_merge_check`, never a
 default allow), claims the head it read in `Acts` (act `merge`, state `head:<sha>`), reads the
 pull request again, and asks GitHub's API for a squash with that head as `sha` and the
-framework's own title and message, with the home's gh login; then it deletes the branch when
-its name is safe. GitHub takes no base precondition, so a retarget during that last request
+framework's own title and message, with the home's gh login; then it finishes the branch (below).
+GitHub takes no base precondition, so a retarget during that last request
 is the one window left. Answers: `{:ok, %{sha, pr}}`, `{:ok, :already_merged}`,
 `{:refused, reason}` (the check's, `{:not_trunk, base}`, `:fork`, `:not_mergeable`,
 `:head_moved`, `:not_main`), or
 `{:unknown, reason}` when GitHub's answer was lost. A lost answer keeps its head claimed, and
 the next call reads the pull request first: merged, it answers ok and sends nothing, so it
 never asks GitHub twice for a head that might merge. Every merge is a row of the acts log.
+
+**A merged branch goes only once no open pull request stands on it** (F-985, `MergeBranch.tla`).
+GitHub closes each open pull request whose base is a branch that is deleted. So `merge` first
+points each of them at the merged one's own base, a fork's too. It deletes the branch when none is
+left, its name is safe, and its head is still the one merged. If a read or a change is refused or
+has no answer, or the list is longer than 5 pages of 100, the branch stays. The merge is still
+told as merged, and the answer names what was left and why (`branch: "kept"`, `why`, `left`,
+`left_count`). This work has its own row in `Acts` (act `merge_branch`), written after the merge's
+is settled, and one bound for all its calls. A later `merge` of the same pull request finishes a
+kept branch, or one whose work a restart cut, and never merges again. The delete takes no
+precondition, so a push or a new pull request between the last reads and the delete is not seen.
 
 **Off the agents' list**, to the app's surface: `answer_startup` (a prompt the app answers),
 `withdraw` (built: since F-176 `MCP.tools/2` lists these operator-only tools to the

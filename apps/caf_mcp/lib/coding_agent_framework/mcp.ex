@@ -283,7 +283,8 @@ defmodule CodingAgentFramework.MCP do
   - `merge(pr)` (F-481, `CodingAgentFramework.Merge`): a main session's alone, on its own
     project (`Grants.main_project/2`); any other caller is refused `:not_main` and sees no
     such tool. The merger's `merge/4` with that project, so no other repository is named:
-    `{:ok, %{sha: sha, pr: n}}`, `{:ok, :already_merged}`, the app's check's refusal,
+    `{:ok, %{sha: sha, pr: n, branch: "deleted", moved: []}}` (F-985: what became of the
+    branch, and the pull requests now on a new base), `{:ok, :already_merged}`, the app's check's refusal,
     `{:not_trunk, base}`, `:fork`, `:not_mergeable`, `:head_moved`, or `{:unknown, reason}`
     when GitHub's answer was lost.
     Without `merge:` it is refused `:no_merge_check`.
@@ -1219,7 +1220,9 @@ defmodule CodingAgentFramework.MCP do
       name: "merge",
       description:
         "Squash-merges pull request `pr` of your project's repository into its trunk once the " <>
-          "app's check passes, then deletes its branch. Main sessions only.",
+          "app's check passes. Then points the open pull requests based on its branch at its own " <>
+          "base, and deletes the branch. `branch: kept` says that it was left, with `why`: " <>
+          "call merge again to finish it. Main sessions only.",
       inputSchema: %{
         type: "object",
         properties: %{pr: %{type: "integer", minimum: 1}},
