@@ -60,3 +60,16 @@ The cost is that a later call may begin before that delegate has started. One th
 refused as for an unknown agent, and the agent sends it again. 8c writes that into the design.
 
 ## Results
+
+All through the queue, on top of 8b.
+
+- `check-model CallOrder`, one worker: 4 of 4 as they should.
+- All tests of `caf_link`, `caf_mcp`, `caf_host_git`, `caf_host_seats` and `caf_surface`: 749 of 751 passed.
+  - One failure was this unit's: the table in `surface_test.exs` of who reads which cue did not have
+    `MCP.HostCaller` for `host_agents`. It has it now.
+  - The other is "holds reads two leases with their jobs" (`surface_test.exs:610`). It failed once and passed in the
+    next run, with nothing changed that it reads. It takes the newest ended lease and the count of held ones, and
+    expects the lease with the highest id. A likely cause is that the two are read one after the other. Not
+    looked into further.
+- `surface_test.exs` and `mcp_host_calls_test.exs` once more after that: 105 passed.
+- Format, both compiles and `caf.deps` pass. Not run: other apps' tests, the other specs, `mix test.real`.
