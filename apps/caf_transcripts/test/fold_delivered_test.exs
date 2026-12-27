@@ -431,4 +431,34 @@ defmodule CodingAgentFramework.FoldDeliveredTest do
     assert Fold.place_version() == 5
     assert {:refused, :other_version} = Fold.place_from_binary(old)
   end
+
+  # F-960 (`Delegate.tla`'s ClosedWithNothingOpen): the chain waits for the turns that take these
+  # ends, and is closed by the last.
+  test "a chain stays open until each end given is in a turn" do
+    end_line = &user("caf-run #{&1}: ended [delivery #{&1}]")
+    done = ~s({"type":"system","subtype":"turn_duration","durationMs":9}\n)
+    brief = user("Go. [delivery b1]") <> reply("r1", "Both run.") <> done
+    first = end_line.("e1") <> reply("r2", "One is green.") <> done
+    ends = [["e1"], ["e2", "carrier"]]
+    mark = "[delivery b1]"
+
+    assert {:ok, %{reply: "Both run.", at: 0, due: []}} = Fold.reply_to(brief, mark)
+    assert {:ok, %{at: nil, due: [["e2", "carrier"]]}} = Fold.reply_to(brief <> first, mark, ends)
+
+    # By its own mark, or by the mark of the row it rode in on.
+    for u <- ["e2", "carrier"] do
+      both = brief <> first <> end_line.(u) <> reply("r3", "Both are green.") <> done
+
+      assert {:ok, %{reply: "Both are green.", outside: nil, at: 2, due: [], uuid: "r3"}} =
+               Fold.reply_to(both, mark, ends)
+    end
+
+    # A message's turn that goes by takes none; one that an end rode into closes the chain.
+    asked = user("Well? [delivery m1]") <> reply("r4", "Wait.") <> done
+    assert {:ok, %{at: nil, due: [["e1"]]}} = Fold.reply_to(brief <> asked, mark, [["e1"]])
+    rode = user("Well? [delivery m1] [delivery e1]") <> reply("r5", "Green.") <> done
+
+    assert {:ok, %{reply: "Both run.", outside: "Green.", at: 2}} =
+             Fold.reply_to(brief <> asked <> rode, mark, [["e1"]])
+  end
 end

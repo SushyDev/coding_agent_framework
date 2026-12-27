@@ -403,7 +403,15 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   - `outside`: the last reply of a turn outside the chain that closes it, or nil. The work the
     chain left open ended in that turn, by its notification queued into it (F-622), so no turn
     of the chain wakes for it, and that turn's end is the chain's (F-943). `reply` is then the
-    chain's own last reply. A turn with no text that closes the chain has its last one too.
+    chain's own last reply. A turn with no text that closes the chain has its last one too;
+  - `due`: of `ends`, those whose mark no line had (F-960), `[]` with none;
+  - `uuid`: the last reply's line uuid in the turn read last, which is the report's turn once
+    `at` is set.
+
+  `ends` are the notices of runs, jobs and waits that ended, each the list of uuids whose mark a
+  line may carry it by. The chain stays open until each is in a turn. A turn that such a notice
+  begins is the chain's. One that goes into another message's turn is absorbed there, as a
+  background command's end is.
 
   A text queued into the running turn (a waiter's `queued_command` attachment) joins it, as
   Claude Code takes it there. So does a compaction's summary (`isCompactSummary`), a user line
@@ -427,7 +435,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       iex> Fold.reply_to(reply, "[delivery b-1]")
       :absent
   """
-  @spec reply_to(binary, String.t()) ::
+  @spec reply_to(binary, String.t(), [[String.t()]]) ::
           :absent
           | {:ok,
              %{
@@ -437,9 +445,11 @@ defmodule CodingAgentFramework.Transcripts.Fold do
                open: [String.t()],
                at: non_neg_integer | nil,
                progress: [%{uuid: String.t() | nil, text: String.t()}],
-               outside: String.t() | nil
+               outside: String.t() | nil,
+               due: [[String.t()]],
+               uuid: String.t() | nil
              }}
-  def reply_to(bytes, mark) do
+  def reply_to(bytes, mark, ends \\ []) do
     lines = bytes |> String.split("\n") |> Enum.drop(-1)
 
     case Enum.split_while(lines, &(not marked?(&1, mark))) do
@@ -454,7 +464,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
           ended: false,
           last: nil,
           done: nil,
-          progress: []
+          progress: [],
+          due: ends -- taken(ends, first)
         }
 
         chain =
@@ -466,11 +477,14 @@ defmodule CodingAgentFramework.Transcripts.Fold do
                 do: {:halt, c},
                 else: {:cont, next_turn(c, l)}
             else
-              {:cont, %{c | fold: line(c.fold, l), ended: turn_end(l, c.ended)}}
+              due = c.due -- taken(c.due, l)
+              {:cont, %{c | fold: line(c.fold, l), ended: turn_end(l, c.ended), due: due}}
             end
           end)
 
-        {:ok, chain_answer(chain)}
+        chain = if chain.done, do: chain, else: turn_over(chain, false)
+        reply = chain.fold.last_reply
+        {:ok, Map.merge(chain_answer(chain), %{due: chain.due, uuid: reply && reply.uuid})}
     end
   end
 
@@ -493,7 +507,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
     cond do
       # A stored place keeps no `last`: it answers only where the chain ended.
-      open != [] -> %{c | last: c.last && %{c.last | open: open}}
+      open != [] or due?(c) -> %{c | last: c.last && %{c.last | open: open}}
       closed or c.ended -> %{c | done: %{turn | at: c.i}}
       true -> %{c | last: turn}
     end
@@ -511,7 +525,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       not (closed or ended) ->
         %{c | last: %{turn | reply: text}}
 
-      open == [] ->
+      open == [] and not due?(c) ->
         %{c | done: %{turn | at: c.i}}
 
       true ->
@@ -535,17 +549,35 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     fold = line(%{c.fold | last_reply: nil}, l)
     texts = line_texts(l)
     own = Enum.any?(texts, &notification/1) and not Enum.any?(texts, &delivery?/1)
-    %{c | fold: fold, i: c.i + 1, in: own, ended: false}
+    # Only a reading for the report has `due`: a stored place (`place/1`) keeps none.
+    due = Map.get(c, :due, [])
+    ends = taken(due, l)
+    c = if due == [], do: c, else: %{c | due: due -- ends}
+    %{c | fold: fold, i: c.i + 1, in: own or only_ends?(texts, ends), ended: false}
   end
+
+  defp due?(c), do: Map.get(c, :due, []) != []
+
+  # The ends whose notice this line carries.
+  defp taken([], _line), do: []
+
+  defp taken(ends, line) do
+    marks = line |> line_texts() |> Enum.flat_map(&marks/1)
+    Enum.filter(ends, &Enum.any?(&1, fn uuid -> uuid in marks end))
+  end
+
+  # A turn that holds another message too is that message's.
+  defp only_ends?(_texts, []), do: false
+
+  defp only_ends?(texts, ends),
+    do: Enum.all?(Enum.flat_map(texts, &marks/1), &(&1 in List.flatten(ends)))
 
   # A framework row's mark, read as `Transport.Waiter.marks/1` reads it for `turns/2`.
   defp delivery?(text) when is_binary(text), do: marks(text) != []
   defp delivery?(_), do: false
 
-  defp chain_answer(c) do
-    c = if c.done, do: c, else: turn_over(c, false)
-    Map.put(c.done || c.last, :progress, c.progress)
-  end
+  # Its last turn is over already: closing it here too would name its progress twice.
+  defp chain_answer(c), do: Map.put(c.done || c.last, :progress, c.progress)
 
   # The background work a fold holds open: its commands and its subagents in the background.
   defp open_work(fold) do
