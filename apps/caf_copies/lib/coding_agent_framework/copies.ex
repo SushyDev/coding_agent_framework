@@ -136,7 +136,7 @@ defmodule CodingAgentFramework.Copies do
 
   alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Host, Programs, Shell}
-  alias CodingAgentFramework.Copies.{GitConfig, Keep, Setup, Table}
+  alias CodingAgentFramework.Copies.{GitConfig, Keep, Pick, Setup, Table}
 
   @call 5_000
   # How soon the rows a restart ended are written after a busy store (F-810).
@@ -635,6 +635,22 @@ defmodule CodingAgentFramework.Copies do
   """
   @spec numbered(GenServer.server(), String.t(), String.t()) :: {:ok, [map]} | {:unknown, term}
   def numbered(copies, host, project), do: call(copies, {:numbered, host, project})
+
+  @doc """
+  What a run from `worktree` picks its numbered copy of `project` on `host` by (F-923): `order`,
+  the names of the copies whose turn is free, the best first (`Copies.Pick.order/4`), and `busy`,
+  the names of the others, as one whose sync was cut and may still run. `:timeout` (ms) bounds the
+  local git's reads.
+  """
+  @spec nearest(GenServer.server(), String.t(), String.t(), String.t(), keyword) ::
+          {:ok, %{order: [String.t()], busy: [String.t()]}} | {:unknown, term}
+  def nearest(copies, host, project, worktree, opts) do
+    with {:ok, rows} <- numbered(copies, host, project),
+         {:ok, %{local: local}} <- call(copies, :config) do
+      {free, busy} = Enum.split_with(rows, & &1.free)
+      {:ok, %{order: Pick.order(free, worktree, local, opts), busy: Enum.map(busy, & &1.name)}}
+    end
+  end
 
   @doc """
   Says that a job which did not end by itself (stopped, timed out or lost) ran in the numbered

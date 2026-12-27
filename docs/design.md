@@ -839,11 +839,11 @@ framework's hooks deciding:
     settled nor fetched. A `queued` row nobody asks for any more is refused at its deadline. Steps 2
     to 5 of durable waits (a wakes table and its sweep, a Stop gate, a durable `Scheduler`
     queue, boot reconciliation) build on this row;
-  - **one job per copy** (F-308, `OneJobPerCopy`): the run asks `Jobs` with `alone: true`, so a
-    rerun into a copy whose job is not yet read ended (still running, or being canceled) is
-    refused `copy_busy` before its row and its lease, and the wrapper exits 75. Refused, not
-    queued: the answer is explicit and at once, the check is one step in `Jobs`' process, and
-    the cancel ends the earlier job within a settle, so asking again soon finds the copy free.
+  - **one job per copy** (F-308, `OneJobPerCopy`; F-923, `CopyPick.tla`): the run asks `Jobs` with
+    `numbered: true`. It takes a numbered copy that no other run has, so a rerun while the first
+    job runs goes at once, in a copy of its own. A run keeps its copy, so a second job of the
+    same run finds the first one there. It is refused `copy_busy` before its sync while the
+    first is not yet read ended, and the wrapper exits 75;
   The `run` tool, its late end and `MCP.caller/3` were removed in F-176 (F-171's new-3); the
   operator keeps no
   `run`, since a landing is the app's own `Jobs.run/6`;
@@ -3403,8 +3403,8 @@ any reply does (new-4).
     another job holds its copy** (F-400, F-402): every pool job carries its copy (`copy:`, its
     project and name), written on its lease, and whether it is `alone:`; the grant passes a job
     alone over a host where an unreleased lease of the same copy is, alone or not, as one job
-    per copy refuses only a job alone. The pool is a queue: a second run of one agent goes to
-    another host or waits, with no row there, until the first's lease is released, then runs.
+    per copy refuses only a job alone. A run that takes a numbered copy names none in its ask and
+    is not `alone:` there (F-923), so two runs of one worktree may be granted one host at once.
     The run's check stays beside the copy's, for a run not alone and for a lease written before
     F-400, which names no copy. The placement's own `copy_busy` check stays too: the one case
     the grant does not see is a lease released `host_lost` past the bound while its row is still
@@ -4166,8 +4166,8 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   send starts in a later second than the sync's first step, since a build may compare whole
   seconds, and a sync with nothing to send does not wait. A link that is new or points to another
   file changes no time of the file behind it. So a caller may ask (`clean_on_link`) that the tree
-  then loses all that git does not track, and builds from nothing. No caller asks today: a
-  service may keep its data in its copy, and the runs of its worktree share that copy. So a build
+  then loses all that git does not track, and builds from nothing. Only a numbered copy's sync
+  asks. A service may keep its data in its copy, so in a copy named by a worktree a build
   after such a link may be stale. Two more cases are not covered: a host's clock that goes back,
   and a value that a build reads from its environment. An app reads such a value as it runs.
   A **numbered copy**, `+copy-<n>`, changes worktrees (F-923, `CopyPick.tla`). Its row says for
@@ -4192,7 +4192,15 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   and none of its jobs is open, or `:hold_bound` (30 minutes) after its last job and the last
   process that worked for it. A job that ends by a stop, a timeout or a loss marks its copy before
   its end is written. A fetch from a copy its run no longer holds is refused by how the hold
-  ended. No run takes a numbered copy yet. The
+  ended. A run of `caf-run` on another host takes one (`Jobs.run/6`'s `numbered: true`) once its host is
+  granted: its own if it has one, else the first free one of `Copies.nearest/5`'s order, else a
+  new number. So no run waits for a copy, and the `Scheduler` hears of none. A copy whose turn
+  another holds is not free. A run whose own copy's turn is held waits for that turn (F-746).
+  **Two runs of one worktree may now run on one host at once.** Each has files of its own, but
+  what a test names outside its copy they share: a port, a folder under `/tmp`, a database. A
+  test config that names its database by a fixed name, or by its worktree, lets one run empty
+  the other's tables. So it builds the name from `CAF_DB_PREFIX`, which differs per job. A
+  service, a deploy build and a caller that asks for no numbered copy keep the copy that their `name` names. The
   workstation runs jobs and services in a copy too, under the framework home, so build outputs
   and a service's files stay apart from the agent's edits on every host, by one path of code.
   Two runs on one copy take turns at the sync, so neither starts on half of the other's files;

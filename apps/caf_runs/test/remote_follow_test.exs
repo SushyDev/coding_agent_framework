@@ -784,6 +784,16 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
 
     assert {:ok, %{reruns: 1, job: "run-toolu_f3-2", state: "ended"}} =
              Runs.Follow.row(part(c.tab, :follow), "run-toolu_f3")
+
+    # The rerun is a run of its own in `Jobs`, and its copy is free too (F-923).
+    for run <- ["run-toolu_f3", "run-toolu_f3-2"] do
+      ended = fn ->
+        hold = Jobs.Holds.get(:sys.get_state(jobs).db, run, "box")
+        if hold.state in ~w(done ended), do: {:ok, hold}, else: hold
+      end
+
+      assert {:ok, %{copy: "+copy-" <> _}} = await(ended)
+    end
   end
 
   test "a run of a kind not safe to repeat is never run again: it is lost, its waiter told", c do

@@ -3339,6 +3339,7 @@ defmodule CodingAgentFramework do
             on_end: &wake_starter(fn -> pid.(:mailbox) end, &1),
             scheduler: pid.(:scheduler),
             nice: Config.nices(c),
+            hold_bound: c.hold_bound,
             acts: pid.(:acts)
           ] ++ jobs_pool(w) ++ notify_every}
        end},

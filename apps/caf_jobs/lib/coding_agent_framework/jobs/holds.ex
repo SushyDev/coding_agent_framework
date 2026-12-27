@@ -51,15 +51,17 @@ defmodule CodingAgentFramework.Jobs.Holds do
 
   @doc """
   The copy of `place`'s host for `place`'s run, as `{:ok, copy}`: the one it holds there, else
-  the first of `order` that is free, else the lowest number that is neither held nor in `order`.
-  So no run waits for a copy. A run whose hold there ended is `{:refused, {:hold_ended, state}}`.
+  the first of `order` that is free, else the lowest number that is neither held, nor in `order`,
+  nor in `place`'s `busy`, the copies whose turn is not free. So no run waits for a copy. A run
+  whose hold there ended is `{:refused, {:hold_ended, state}}`.
   """
   @spec take(Store.db(), map, [String.t()]) :: {:ok, String.t()} | {:refused, term}
   def take(db, place, order) do
     case get(db, place.run, place.host) do
       nil ->
         taken = for h <- live(db), h.host == place.host, h.project == place.project, do: h.copy
-        copy = Enum.find(order, &(&1 not in taken)) || next(taken ++ order)
+        busy = Map.get(place, :busy, [])
+        copy = Enum.find(order, &(&1 not in taken)) || next(taken ++ order ++ busy)
         put(db, Map.merge(place, %{copy: copy, state: "held", over: 0, until: nil}))
         {:ok, copy}
 
@@ -159,6 +161,38 @@ defmodule CodingAgentFramework.Jobs.Holds do
   @spec restart(Store.db()) :: :ok
   def restart(db) do
     for %{until: until} = hold when until != nil <- live(db), do: put(db, %{hold | until: nil})
+    :ok
+  end
+
+  @doc """
+  Removes the ended holds of `row`'s host and project but the newest `keep`. A run whose hold is
+  gone may read its copy no more than before: `check/4` answers `:no_hold`.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "sweep.db")
+      iex> alias CodingAgentFramework.Jobs.{Holds, Table}
+      iex> {:ok, db} = Table.open(path)
+      iex> place = %{host: "h", project: "p"}
+      iex> for r <- ~w(r1 r2 r3), do: Holds.take(db, Map.put(place, :run, r), [])
+      iex> for r <- ~w(r2 r3), do: Holds.over(db, r)
+      iex> Holds.settle(db, MapSet.new(), 0, 1)
+      iex> Holds.sweep(db, place, 1)
+      iex> for r <- ~w(r1 r2 r3), hold = Holds.get(db, r, "h"), do: {r, hold.state}
+      [{"r1", "held"}, {"r3", "done"}]
+      iex> Holds.check(db, "r2", "h", "+copy-2")
+      {:refused, :no_hold}
+  """
+  @spec sweep(Store.db(), map, pos_integer) :: :ok
+  def sweep(db, %{host: host, project: project}, keep) do
+    Store.query(
+      db,
+      """
+      DELETE FROM holds WHERE rowid IN (SELECT rowid FROM holds
+        WHERE host = ?1 AND project = ?2 AND state NOT IN ('held', 'lost')
+        ORDER BY rowid DESC LIMIT -1 OFFSET ?3)
+      """,
+      [host, project, keep]
+    )
+
     :ok
   end
 

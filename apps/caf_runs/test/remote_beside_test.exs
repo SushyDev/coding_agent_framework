@@ -108,8 +108,8 @@ defmodule CodingAgentFramework.Runs.RemoteBesideTest do
     Shell.run(host(), program!(:sh), ["-c", sh], timeout: 60_000)
   end
 
-  # The run's group on the host: the agent's copy of project "p".
-  defp group(c, agent), do: Path.join([c.dir, "box", "copies", "p", agent])
+  # The run's group on the host: a numbered copy of project "p".
+  defp group(c, copy), do: Path.join([c.dir, "box", "copies", "p", copy])
 
   test "the wrapper's argument loop takes --beside as a case arm", c do
     assert File.read!(Runs.wrapper(c.runs)) =~ ~r/\n\s+--beside\) /
@@ -125,7 +125,7 @@ defmodule CodingAgentFramework.Runs.RemoteBesideTest do
     assert out =~ "from beta\nfrom gamma\n"
     assert {:ok, %{state: "exited", code: 0}} = Jobs.row(c.jobs, "run-toolu_b1")
     # One turn, the group's, given back; no row per sibling.
-    assert [%{name: "fix-1", state: "free", holder: nil}] = Copies.turns(c.copies)
+    assert [%{name: "+copy-1", state: "free", holder: nil}] = Copies.turns(c.copies)
   end
 
   # F-711: the plug's bounds reach the run's sync. A usual bound of 1 ms cuts any sync, so the
@@ -149,21 +149,25 @@ defmodule CodingAgentFramework.Runs.RemoteBesideTest do
 
     assert {:ok, %{status: 0, output: out}} = wrapped(c, "toolu_b6", command, [a])
     assert out =~ "one\nfrom beta\n"
-    assert File.ls!(group(c, "fix-1")) |> Enum.sort() == ["app_alpha", "lib_beta"]
+    assert File.ls!(group(c, "+copy-1")) |> Enum.sort() == ["app_alpha", "lib_beta"]
   end
 
   test "OneRunPerGroup: two runs of one project get two groups, each with its sibling", c do
     a = checkout(c, "lib_beta", "from beta\n")
     command = ": mix test; #{program!(:cat)} ../lib_beta/lib.txt"
 
-    for {agent, id} <- [{"fix-1", "toolu_b7"}, {"fix-2", "toolu_b8"}] do
-      assert {:ok, %{status: 0, output: out}} = wrapped(c, id, command, [a], agent)
+    # The second run has its copy while the first one runs, so the two never share one.
+    assert {:ok, "+copy-2"} =
+             Jobs.hold(c.jobs, "run-toolu_b8", %{host: "box", project: "p"}, ["+copy-2"])
+
+    for {copy, id} <- [{"+copy-1", "toolu_b7"}, {"+copy-2", "toolu_b8"}] do
+      assert {:ok, %{status: 0, output: out}} = wrapped(c, id, command, [a])
       assert out =~ "from beta\n"
-      assert File.read!(Path.join([group(c, agent), "lib_beta", "lib.txt"])) == "from beta\n"
-      assert File.read!(Path.join([group(c, agent), "app_alpha", "a.txt"])) == "one\n"
+      assert File.read!(Path.join([group(c, copy), "lib_beta", "lib.txt"])) == "from beta\n"
+      assert File.read!(Path.join([group(c, copy), "app_alpha", "a.txt"])) == "one\n"
     end
 
-    assert ["fix-1", "fix-2"] = Copies.turns(c.copies) |> Enum.map(& &1.name) |> Enum.sort()
+    assert ["+copy-1", "+copy-2"] = Copies.turns(c.copies) |> Enum.map(& &1.name) |> Enum.sort()
   end
 
   test "a sibling that is not a checkout refuses the run, named, and nothing ran", c do
@@ -179,7 +183,7 @@ defmodule CodingAgentFramework.Runs.RemoteBesideTest do
     refute File.exists?(marker)
     assert {:ok, %{state: "refused"}} = Jobs.row(c.jobs, "run-toolu_b2")
     # The group's turn went back, so the next run of the worktree is not refused.
-    assert [%{name: "fix-1", state: "free"}] = Copies.turns(c.copies)
+    assert [%{name: "+copy-1", state: "free"}] = Copies.turns(c.copies)
   end
 
   test "StartsSetUp: a sibling's setup step runs before the command, which reads what it made",
@@ -189,8 +193,8 @@ defmodule CodingAgentFramework.Runs.RemoteBesideTest do
 
     assert {:ok, %{status: 0, output: out}} = wrapped(c, "toolu_s1", command, [a])
     assert out =~ "installed\n"
-    assert File.exists?(Path.join([group(c, "fix-1"), ".caf-setup", "lib_delta", "0"]))
-    assert [%{name: "fix-1", state: "free"}] = Copies.turns(c.copies)
+    assert File.exists?(Path.join([group(c, "+copy-1"), ".caf-setup", "lib_delta", "0"]))
+    assert [%{name: "+copy-1", state: "free"}] = Copies.turns(c.copies)
   end
 
   test "a sibling's failing setup step refuses the run, named, and nothing ran", c do
@@ -202,9 +206,9 @@ defmodule CodingAgentFramework.Runs.RemoteBesideTest do
 
     assert out =~ "caf-run: not run (setup:lib_bad:exit_3)\n"
     refute File.exists?(marker)
-    refute File.exists?(Path.join([group(c, "fix-1"), ".caf-setup", "lib_bad", "0"]))
+    refute File.exists?(Path.join([group(c, "+copy-1"), ".caf-setup", "lib_bad", "0"]))
     assert {:ok, %{state: "refused"}} = Jobs.row(c.jobs, "run-toolu_s2")
-    assert [%{name: "fix-1", state: "free"}] = Copies.turns(c.copies)
+    assert [%{name: "+copy-1", state: "free"}] = Copies.turns(c.copies)
   end
 
   test "a sibling named as the own checkout, a relative one or a duplicate is refused before any row",

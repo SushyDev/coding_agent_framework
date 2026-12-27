@@ -439,6 +439,80 @@ defmodule CodingAgentFramework.JobsTest do
       assert cut.("+copy-1")
     end
 
+    test "two runs of one worktree go side by side in two copies, and each keeps its own", c do
+      both = [numbered: true, alone: true]
+      # Run `q` has its copy already, so it takes no other one, though `+copy-1` is free.
+      assert {:ok, "+copy-2"} = Jobs.hold(c.jobs, "q", @box, ["+copy-2"])
+      first = Task.async(fn -> run(c, "r-1", "box", ["wait"], [run: "r"] ++ both) end)
+      pid(c, 1)
+      assert {:ok, %{exit: 0}} = run(c, "s-1", "box", ~w(exit 0), [run: "s"] ++ both)
+      assert {:ok, %{exit: 0}} = run(c, "q-1", "box", ~w(exit 0), [run: "q"] ++ both)
+
+      assert [%{copy: "+copy-1"}, %{copy: "+copy-3"}, %{copy: "+copy-2"}] =
+               for(id <- ~w(r-1 s-1 q-1), do: row(c, id))
+
+      assert {:ok, :asked} = Jobs.cancel(c.jobs, "r-1")
+      Task.await(first, scaled(20_000))
+    end
+
+    test "a run takes the free copy that holds its worktree, and none whose turn is not free",
+         c do
+      other = Path.join(c.dir, "other")
+      File.cp_r!(c.wt, other)
+
+      in_copy = fn id, wt ->
+        assert {:ok, %{exit: 0}} = run(%{c | wt: wt}, id, "box", ~w(exit 0), numbered: true)
+        row(c, id).copy
+      end
+
+      ended = fn id ->
+        :ok = Jobs.release(c.jobs, id)
+        assert {:ok, _} = held_as(c.jobs, id, "done")
+      end
+
+      assert "+copy-1" = in_copy.("r-1", c.wt)
+      assert "+copy-2" = in_copy.("q-1", other)
+      Enum.each(~w(r-1 q-1), ended)
+
+      # Both are free, and the second holds this worktree.
+      assert "+copy-2" = in_copy.("q-2", other)
+      ended.("q-2")
+
+      for name <- ~w(+copy-1 +copy-2) do
+        box = Map.merge(c.opts[:hosts]["box"], %{project: "p", name: name, tree: "app_alpha"})
+        assert {:ok, :taken} = Copies.take(c.opts[:copies], box, "somebody")
+      end
+
+      assert "+copy-3" = in_copy.("q-3", other)
+    end
+
+    test "a run whose hold on the host ended gets no copy there, and nothing is sent", c do
+      assert {:ok, "+copy-1"} = Jobs.hold(c.jobs, "r-1", @box, [])
+      :ok = Jobs.release(c.jobs, "r-1")
+      assert {:ok, _} = held_as(c.jobs, "r-1", "done")
+
+      assert {:refused, {:hold_ended, "done"} = why} =
+               run(c, "r-1", "box", ~w(exit 0), numbered: true)
+
+      assert Jobs.refusal_class(why) == :final
+      assert %{state: "refused", began: nil} = row(c, "r-1")
+      refute File.exists?(Path.join(c.dir, "box/copies/p"))
+    end
+
+    test "the holds that ended go with the job history", c do
+      stop_supervised!(Jobs)
+      c = %{c | jobs: start_supervised!({Jobs, c.opts ++ [history_keep: 1]})}
+
+      for n <- 1..3 do
+        opts = [numbered: true, history: "k"]
+        assert {:ok, %{exit: 0}} = run(c, "r-#{n}", "box", ~w(exit 0), opts)
+        :ok = Jobs.release(c.jobs, "r-#{n}")
+      end
+
+      assert [nil, %{state: "done"}, %{state: "done"}] =
+               for(n <- 1..3, do: held(c.jobs, "r-#{n}"))
+    end
+
     defp bounded(c, bound) do
       stop_supervised!(Jobs)
       start_supervised!({Jobs, c.opts ++ [hold_bound: bound]})

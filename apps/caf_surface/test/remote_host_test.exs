@@ -532,8 +532,8 @@ defmodule CodingAgentFramework.RemoteHostTest do
       assert File.read!(w.err) == "caf-run: started on mac (job run-toolu_g1)\n"
     end
 
-    test "a rerun into the copy while its job runs is refused copy_busy, and never runs beside it",
-         c do
+    # F-923: two runs of one worktree and commit, on a host with two slots.
+    test "a rerun while the first job runs goes at once, in a copy of its own", c do
       gate = Path.join(c.dir, "gate")
       second = Path.join(c.dir, "second")
       {_, 0} = System.cmd(program!(:mkfifo), [gate])
@@ -550,25 +550,16 @@ defmodule CodingAgentFramework.RemoteHostTest do
       begun(first, "toolu_b1")
 
       rerun = wrapped(c, "toolu_b2", "mix test 2>/dev/null; echo ran > '#{second}'", c.repo)
-      assert {75, "", err} = rerun.run.()
-      assert err == "caf-run: not run (copy_busy)\n"
+      assert {0, "", _} = rerun.run.()
+      assert File.read!(second) == "ran\n"
 
-      # Refused before its row and its lease: one row, one lease, and the rerun ran nothing.
-      assert [%{id: "run-toolu_b1", state: "running"}] = Jobs.rows(c.jobs)
-      assert job_lease(c, "run-toolu_b2") == nil
-      refute File.exists?(second)
+      assert [
+               %{id: "run-toolu_b1", state: "running", copy: "+copy-1"},
+               %{id: "run-toolu_b2", state: "exited", copy: "+copy-2"}
+             ] = Enum.sort_by(Jobs.rows(c.jobs), & &1.id)
 
       File.write!(gate, "go\n")
       assert {0, "begun\ngo\n", _} = Task.await(task, 20_000)
-
-      # Its end read, the copy takes the next run.
-      assert {0, "", _} = rerun_after(c, second)
-      assert File.read!(second) == "ran\n"
-      assert [%{state: "exited"}, %{state: "exited"}] = Enum.sort_by(Jobs.rows(c.jobs), & &1.id)
-    end
-
-    defp rerun_after(c, second) do
-      wrapped(c, "toolu_b3", "mix test 2>/dev/null; echo ran > '#{second}'", c.repo).run.()
     end
 
     test "a command with no host runs on the workstation as before", c do

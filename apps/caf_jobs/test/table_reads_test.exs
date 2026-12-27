@@ -260,6 +260,34 @@ defmodule CodingAgentFramework.Jobs.TableReadsTest do
     assert {:ok, :idle} = await(idle, scaled(5_000))
   end
 
+  # F-923's new-6: a write that removed the row in its way would lose a live job with no word.
+  test "a second live row of a key is refused by the store, and the first one stays", c do
+    row = %{host: "h", project: "p", name: "w", key: "k"}
+    :ok = Table.put(c.db, Map.merge(row, %{id: "k1", state: "running", reason: "first"}))
+    second = Map.merge(row, %{id: "k2", state: "asked"})
+
+    assert {:badmatch, {:error, "UNIQUE" <> _}} = catch_error(Table.put(c.db, second))
+    assert %{id: "k1", reason: "first"} = Table.live_key(c.db, "k")
+    assert Table.get(c.db, "k2") == nil
+
+    :ok = Table.put(c.db, Map.merge(row, %{id: "k1", state: "exited"}))
+    assert :ok = Table.put(c.db, second)
+    assert %{state: "exited", reason: nil} = Table.get(c.db, "k1")
+  end
+
+  test "a write names every column, and a row written again is the last one read", c do
+    names =
+      for [name] <- Store.query(c.db, "SELECT name FROM pragma_table_info('jobs')", []), do: name
+
+    row = %{host: "h", project: "p", name: "w", state: "running", run: "last"}
+    for id <- ~w(l1 l2 l3), do: :ok = Table.put(c.db, Map.put(row, :id, id))
+    assert ~w(l1 l2 l3) = for(r <- Table.of_run(c.db, "last"), do: r.id)
+
+    :ok = Table.put(c.db, Map.put(row, :id, "l1"))
+    assert [_, _, %{id: "l1"} = read] = Table.of_run(c.db, "last")
+    assert read |> Map.keys() |> Enum.map(&Atom.to_string/1) |> Enum.sort() == Enum.sort(names)
+  end
+
   test "a file made before the indexes gains them at its next open", c do
     :ok = Table.put(c.db, row("j1", "exited", "told", "/w"))
     :ok = Table.put(c.db, row("j2", "running", nil, "/w"))
