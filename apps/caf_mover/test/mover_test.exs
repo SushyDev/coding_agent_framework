@@ -1754,12 +1754,10 @@ defmodule CodingAgentFramework.MoverTest do
     {:ok, %{"server" => %{record: record}}} = Holder.Process.read(procs, ["server"], wait: 5_000)
     on_exit(fn -> Holder.Process.signal(procs, record, "KILL", group: true) end)
 
+    # `{:ok, []}` is a shell that has not forked yet, and any `{:ok, _}` would end the wait.
     {:ok, [child]} =
       await(fn ->
-        case Groups.read(procs, record) do
-          {:ok, [_]} = one -> one
-          other -> other
-        end
+        with {:ok, groups} when length(groups) != 1 <- Groups.read(procs, record), do: nil
       end)
 
     on_exit(fn -> kill(child.pid, "-KILL") end)
