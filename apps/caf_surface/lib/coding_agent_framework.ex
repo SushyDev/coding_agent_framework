@@ -289,8 +289,8 @@ defmodule CodingAgentFramework do
     end
   end
 
-  # A node (F-891) opens the hooks' listener alone, makes no folder of an instance's parts, and
-  # keeps all it stores in its one file.
+  # A node (F-891) opens the hooks' listener alone, and keeps all it stores in its one file. Of the folders of
+  # an instance's parts it makes one, for the name of its agents' test databases.
   defp start_tree(%Config{role: :node} = c, lock) do
     db = Config.path(c, Places.node_db())
 
@@ -300,7 +300,7 @@ defmodule CodingAgentFramework do
          {:ok, programs} <- programs(c),
          {:ok, c} <- tools(c, programs),
          {:ok, tmux} <- server(c),
-         :ok <- mkdirs(c, ["d"]),
+         :ok <- mkdirs(c, ["d", Places.part(:jobs)]),
          {:ok, accounts} <- Accounts.new(c.home, c.accounts),
          {:ok, holder} <- holder(c, programs),
          {:ok, secrets} <- Intake.secrets(c.secret_file, nil),
@@ -313,9 +313,11 @@ defmodule CodingAgentFramework do
          {:ok, _} <- Sessions.remove_settings(agents, accounts),
          {:ok, runs} <- Runs.new(c.home, programs, c.heavy),
          wrapper = [nice: Config.nices(c), tell: true],
-         :ok <- Runs.prepare(runs, programs, c.ports.intake, secret, wrapper) do
+         :ok <- Runs.prepare(runs, programs, c.ports.intake, secret, wrapper),
+         {:ok, test_dbs} <- test_dbs(c, programs, agents) do
       w = %{c: c, programs: programs, accounts: accounts, start_id: token(), lock: lock, db: db}
       w = Map.merge(w, %{tmux: tmux, holder: holder, agents: agents, runs: runs})
+      w = Map.put(w, :test_dbs, test_dbs)
       check = Intake.Secrets.checker(secrets)
 
       with {:ok, sup} <- Supervisor.start_link(__MODULE__, Map.put(w, :secret_check, check)) do

@@ -137,7 +137,11 @@ defmodule CodingAgentFramework.NodeTest do
 
     # Its one database is its own, and the parts an instance would make are not there.
     assert File.exists?(Path.join(c.home, "node.db"))
-    for none <- ["caf.db", "tmux.sock", "ws", "parts"], do: refute_file(c, none)
+    for none <- ["caf.db", "tmux.sock", "ws"], do: refute_file(c, none)
+
+    assert Path.wildcard(Path.join(c.home, "parts/**")) |> Enum.map(&Path.relative_to(&1, c.home)) ==
+             ["parts/jobs", "parts/jobs/instance"]
+
     assert CodingAgentFramework.home_kind(c) == {:ok, :node}
 
     # Before any agent has a row there, each tool call is denied.
