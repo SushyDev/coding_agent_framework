@@ -9,7 +9,7 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
 
   alias CodingAgentFramework.{Host, HostSeats, Link, Programs, Store, Watch}
   alias CodingAgentFramework.HostGit.Starts
-  alias CodingAgentFramework.HostSeats.{Acts, Moves}
+  alias CodingAgentFramework.HostSeats.{Acts, Moves, Removals}
 
   @brief "The brief that no log may hold."
 
@@ -761,6 +761,50 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     word(c, id)
     pass(moves)
     assert %{ended: ^tip, lost: false, removal: "gone"} = Starts.get(c.db, id)
+  end
+
+  defp removed(c) do
+    %{link: link} = Agent.get(c.known, & &1["mac"])
+    {:ok, closes} = Removals.shown(c.db, link, "mac")
+    counts = Map.new(closes, fn {kind, items} -> {kind, length(items)} end)
+    {:ok, _} = Removals.remove(link, "mac", counts: counts, who: "sam")
+  end
+
+  test "a removed host is not called, and what is on it stays there", c do
+    {id, moves} = runs(c)
+    head(c, commit(c, "two"))
+    ends(c)
+    removed(c)
+    # Each call of the host would be made with this.
+    now(c, "mac", %{projects: %{}})
+    pass(moves)
+    assert %{got: nil, holds: true, removal: nil} = Starts.get(c.db, id)
+    assert HostSeats.get(c.db, id).stuck == nil
+    assert File.exists?(tree(c, "mac", "a"))
+  end
+
+  test "a host that is removed while a worktree is made there gets no order", c do
+    id = asked(c, "a")
+    test = self()
+
+    host = fn name ->
+      if File.exists?(tree(c, name, "a")) and Removals.at(c.db, name) == nil do
+        removed(c)
+        send(test, :removed)
+      end
+
+      Agent.get(c.known, &{:ok, Map.fetch!(&1, name)})
+    end
+
+    moves = moves(c, host: host)
+    assert_receive :removed, scaled(20_000)
+    idle(moves)
+    assert orders(c, "mac") == []
+    assert %{state: "over", reason: "removed"} = HostSeats.get(c.db, id)
+    # It never ran, so its branch goes free with no call.
+    pass(moves)
+    assert %{holds: false, removal: nil} = Starts.get(c.db, id)
+    assert File.exists?(tree(c, "mac", "a"))
   end
 
   test "the tree of a start that was given up goes too, once its end is here", c do

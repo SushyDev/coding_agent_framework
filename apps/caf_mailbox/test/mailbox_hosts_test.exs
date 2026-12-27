@@ -791,6 +791,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     for {name, text} <- [
           gone: "its run on host box is over with no answer told",
           store_lost: "host box lost what it knew of that run",
+          removed: "host box was removed, and may still run it",
           passed: "a person passed over what host box told of that run"
         ] do
       test "once, and a reply that comes later still lands: #{name}", ctx do
@@ -811,6 +812,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
 
     defp ends(ctx, :gone), do: fact(ctx, "gone", %{"exited" => []})
     defp ends(ctx, :store_lost), do: Hosts.lost(ctx.hosts, "box", [])
+    defp ends(ctx, :removed), do: Hosts.removed(ctx.hosts, "box", [])
 
     defp ends(ctx, :passed) do
       fact = %{n: 9, agent: "d1", kind: "turn", fence: 1, body: %{}, order: nil}

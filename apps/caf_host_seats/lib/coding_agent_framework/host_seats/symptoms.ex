@@ -4,7 +4,7 @@ defmodule CodingAgentFramework.HostSeats.Symptoms do
   (F-891, unit 7e). Each is shown only, and nothing acts on it. No process: `HostSeats.Moves` calls `write/2`.
 
   Its target is the agent. Its `evidence` has the start, the agent, the host, the project, the branch, the parent,
-  `why`, and the commits that are known: `base`, where the start began, `told`, its end, and `fetched`, the newest one
+  `why`, whether a person `removed` the host (`HostSeats.Removals`), and the commits that are known: `base`, where the start began, `told`, its end, and `fetched`, the newest one
   that is here. The kinds:
 
   - `host_unsure`: nobody can say whether the process still runs there (`HostSeats.unsure/1`): `store_lost`,
@@ -17,6 +17,9 @@ defmodule CodingAgentFramework.HostSeats.Symptoms do
     commits of a `moved`;
   - `host_tree_gone`: the worktree was gone when the agent was to go on. It was not done, and what it had not
     committed is lost. It passes once a person read it (`Acts.seen/3`), or a later start has its name or its branch.
+
+  Of a removed host a start shows only while it holds its branch: as `host_no_head`, or as `host_work` with
+  `["lost", "removed"]`. It asks for `Acts.give_up/4`, the one act that such a host allows.
 
   A branch that is lost while its agent still runs is no symptom: the agent may have left it for a moment, and
   the fetch after its next turn settles that. A step that failed is none either: it is tried again, and its row says
@@ -102,6 +105,7 @@ defmodule CodingAgentFramework.HostSeats.Symptoms do
         row
         |> Map.take(~w(agent host project branch parent)a)
         |> Map.merge(%{start: row.id, why: plain(why)})
+        |> Map.put(:removed, HostSeats.Removals.at(db, row.host) != nil)
         |> Map.merge(%{base: start.base, told: start.ended, fetched: start.got})
     }
   end

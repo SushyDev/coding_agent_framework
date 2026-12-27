@@ -8,6 +8,8 @@ defmodule CodingAgentFramework.HostSeats.Acts do
   - `seen/3`: a `host_tree_gone` was read;
   - `give_up/4`: `HostSeats.give_up/2` on the host's link.
 
+  The first two are refused `{:removed, host}` for a host that a person removed: nothing asks it any more.
+
   The word on a `host_unsure` or `host_no_head` is `HostSeats.word/2`.
 
   `notify` is a function that takes the cue `host_agents:<host>`, as that of `HostSeats.Moves` does. Its
@@ -17,6 +19,7 @@ defmodule CodingAgentFramework.HostSeats.Acts do
 
   alias CodingAgentFramework.{HostGit, HostSeats, Link, Store}
   alias CodingAgentFramework.HostGit.Starts
+  alias CodingAgentFramework.HostSeats.Removals
 
   @type notify :: (map -> term)
   @typedoc "The commits that a person was shown, and the one of them that they take."
@@ -30,11 +33,16 @@ defmodule CodingAgentFramework.HostSeats.Acts do
   @spec ask_again(Store.db(), pos_integer, notify) :: {:ok, HostSeats.row()} | {:refused, term}
   def ask_again(db, id, notify) do
     act(db, id, notify, fn row ->
-      if waits?(db, row, ~w(lost moved kept)) do
-        {:ok, _} = Starts.ask_again(db, id)
-        {:ok, asked: HostSeats.asked_again(), stuck: nil, stuck_since: nil}
-      else
-        {:refused, :not_stuck}
+      cond do
+        Removals.at(db, row.host) != nil ->
+          {:refused, {:removed, row.host}}
+
+        waits?(db, row, ~w(lost moved kept)) ->
+          {:ok, _} = Starts.ask_again(db, id)
+          {:ok, asked: HostSeats.asked_again(), stuck: nil, stuck_since: nil}
+
+        true ->
+          {:refused, :not_stuck}
       end
     end)
   end
@@ -81,6 +89,8 @@ defmodule CodingAgentFramework.HostSeats.Acts do
 
     cond do
       row == nil -> {:refused, {:no_start, id}}
+      # `HostGit.keep/3` may have to bring a commit from there.
+      Removals.at(db, row.host) != nil -> {:refused, {:removed, row.host}}
       not waits?(db, row, ["moved"]) -> {:refused, :not_stuck}
       true -> with(%{ended: ^told, got: ^fetched} = start <- Starts.get(db, id), do: {:ok, start})
     end

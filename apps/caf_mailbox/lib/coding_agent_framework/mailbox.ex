@@ -3031,6 +3031,10 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   defp unknown_why(m, :given_up), do: "#{m.to_agent} was given up on #{m.host} before it answered"
+
+  defp unknown_why(m, "removed"),
+    do: "host #{m.host} was removed, and may still run #{m.to_agent}"
+
   defp unknown_why(m, nil), do: "host #{m.host} could not tell"
   defp unknown_why(m, why), do: "host #{m.host} could not tell (#{why})"
 

@@ -1,0 +1,227 @@
+defmodule CodingAgentFramework.HostSeats.RemovalsTest do
+  # A person removes a host: `HostSeat.tla`, rule 9, and `HostGit.tla`, rule 12. The link is a real one,
+  # and its host is never heard. `link_removed_test.exs` has what a node on the other side sees of it.
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost
+
+  alias CodingAgentFramework.{HostSeats, Link, Store}
+  alias CodingAgentFramework.HostGit.Starts
+  alias CodingAgentFramework.HostSeats.{Acts, Removals, Symptoms}
+  alias CodingAgentFramework.Sessions.Hosts
+
+  @base String.duplicate("a", 40)
+  @told String.duplicate("b", 40)
+  @other String.duplicate("c", 40)
+
+  setup do
+    path = Path.join(test_dir(), "seats.db")
+    {:ok, db} = HostSeats.open(path)
+    test = self()
+    none = fn _, _ -> {:ok, [], []} end
+    calls = [apply: none, lost: none, passed: none, notify: &send(test, {:link, &1})]
+    opts = [host: "mac", path: path, commit: "c1"] ++ calls
+    link = start_supervised!(%{id: :link, start: {Link, :start_link, [opts]}})
+    %{db: db, link: link}
+  end
+
+  defp ask(c, agent, more \\ []) do
+    work = %{
+      "account" => "work",
+      "model" => "opus",
+      "permission_mode" => "auto",
+      "viewer" => [200, 50],
+      "first" => %{"uuid" => "m-" <> agent, "text" => "The brief."}
+    }
+
+    ask = %{project: "app", agent: agent, branch: "fix/" <> agent, host: "mac", base: @base}
+    ask = Map.merge(Map.merge(ask, %{parent: "main", work: work}), Map.new(more))
+    HostSeats.ask(c.db, ask, cap: 9, taken: fn _, _ -> false end, holding: fn _, _ -> [] end)
+  end
+
+  defp asked(c, agent) do
+    {:ok, row} = ask(c, agent)
+    row.id
+  end
+
+  defp ordered(c, agent) do
+    id = asked(c, agent)
+    at = %{cap: 9, node: "c1", commit: "c1"}
+    {:ok, [n]} = Link.write(c.link, &HostSeats.order(&1, id, at))
+    {id, n}
+  end
+
+  # A start whose order was carried out.
+  defp runs(c, agent) do
+    {id, n} = ordered(c, agent)
+    Store.query(c.db, "UPDATE link_orders SET outcome = 'done' WHERE n = ?1", [n])
+    fact(c, agent, "done", %{"reason" => nil}, %{n: n, agent: agent, kind: "start", fence: 1})
+    {id, n}
+  end
+
+  # A start that is over, with the end that its host told.
+  defp over(c, agent) do
+    {id, n} = runs(c, agent)
+    fact(c, agent, "head", %{"run" => "5f:#{n}:1", "commit" => @told})
+    fact(c, agent, "done", %{"reason" => nil}, %{n: 99, agent: agent, kind: "end", fence: 1})
+    assert %{state: "over"} = HostSeats.get(c.db, id)
+    id
+  end
+
+  defp fact(c, agent, kind, body, order \\ nil) do
+    fact = %{n: 1, agent: agent, kind: kind, fence: 1, body: body, order: order}
+
+    {:ok, [], _} =
+      Store.transaction(c.db, fn -> HostSeats.apply_fact(c.db, "ws", "mac", fact) end)
+  end
+
+  defp remove(c) do
+    {:ok, closes} = Removals.shown(c.db, c.link, "mac")
+    assert {:ok, ^closes} = Removals.remove(c.link, "mac", counts: counts(closes), who: "sam")
+    closes
+  end
+
+  defp counts(closes), do: Map.new(closes, fn {kind, items} -> {kind, length(items)} end)
+  defp noted(c), do: for(%{noted: noted} <- Removals.list(c.db), row <- noted, do: row.agent)
+
+  # The symptoms by the start.
+  defp signs(c), do: for(s <- Symptoms.read(c.db), do: {s.evidence.start, s.kind, s.evidence.why})
+
+  test "the person gives back what they were shown, and is refused when it has changed", c do
+    {a, 1} = ordered(c, "a")
+    {:ok, old} = Removals.shown(c.db, c.link, "mac")
+    b = asked(c, "b")
+
+    assert {:refused, {:changed, now}} =
+             Removals.remove(c.link, "mac", counts: counts(old), who: "sam")
+
+    assert now == %{
+             starts: [
+               %{id: a, agent: "a", state: "ordered"},
+               %{id: b, agent: "b", state: "waiting"}
+             ],
+             seats: ["a"],
+             orders: [%{n: 1, agent: "a", kind: "start"}]
+           }
+
+    assert %{state: "ordered", noted: false} = HostSeats.get(c.db, a)
+    assert {:ok, [%{n: 1}]} = Link.open_orders(c.link)
+    assert Removals.list(c.db) == []
+
+    assert remove(c) == now
+    assert_received {:link, {:cue, %{topic: "host_agents:mac", ids: ["a", "b"]}}}
+    assert [%{host: "mac", who: "sam", noted: [%{id: ^a, agent: "a"}]}] = Removals.list(c.db)
+
+    assert Removals.remove(c.link, "mac", counts: counts(now), who: "sam") ==
+             {:refused, :removed}
+  end
+
+  test "an order with no word from the host may run there: its agent is noted, its branch held",
+       c do
+    {id, _} = ordered(c, "a")
+    remove(c)
+    assert %{state: "over", reason: "removed", seat: false, noted: true} = HostSeats.get(c.db, id)
+    assert [%{word: "unknown", reason: "removed"}] = Hosts.words(c.db, "m-a")
+    assert %{ended: nil, holds: true} = Starts.get(c.db, id)
+    assert signs(c) == [{id, "host_no_head", "no_head"}]
+    assert [%{evidence: %{removed: true}}] = Symptoms.read(c.db)
+    # Nobody can look there for the instance, so a word would wait for a fetch that never comes.
+    assert HostSeats.word(c.db, id) == {:refused, {:removed, "mac"}}
+
+    assert noted(c) == ["a"]
+  end
+
+  test "a start that never ran there loses nothing, and its branch is free", c do
+    unsent = asked(c, "a")
+    sent = asked(c, "b")
+    {:ok, _} = HostSeats.prepare(c.db, sent)
+    remove(c)
+    assert %{state: "over", noted: false} = HostSeats.get(c.db, unsent)
+    assert %{holds: false} = Starts.get(c.db, unsent)
+    # Its worktree may be there, and it began at a commit that is here.
+    assert {:release, %{ended: @base}} = HostSeats.due(c.db, sent)
+    {:ok, _} = Starts.release(c.db, sent)
+    assert HostSeats.due(c.db, sent) == nil
+    assert {signs(c), noted(c)} == {[], []}
+  end
+
+  test "a commit that is only on the removed host holds its branch until a person gives it up",
+       c do
+    id = over(c, "a")
+    assert {:fetch, _, _} = HostSeats.due(c.db, id)
+    remove(c)
+    assert HostSeats.due(c.db, id) == nil
+    assert signs(c) == [{id, "host_work", ["lost", "removed"]}]
+    # A fetch that began before the removal, and fails after it, hides nothing.
+    {:ok, _} = HostSeats.stuck(c.db, id, ["fetch", "unknown", "cut"])
+    assert [%{evidence: %{told: @told}}] = Symptoms.read(c.db)
+    assert {:refused, {:held, _}} = ask(c, "b", host: "box", branch: "fix/a")
+  end
+
+  test "an agent that was lost before stays lost, and is noted too", c do
+    # The word on its start was in the store that was lost.
+    {id, _} = ordered(c, "a")
+    {:ok, _, _} = Store.transaction(c.db, fn -> HostSeats.lost(c.db, "mac", []) end)
+    remove(c)
+    assert %{state: "over", lost: true, noted: true} = HostSeats.get(c.db, id)
+    assert [%{noted: [%{agent: "a", lost: true}]}] = Removals.list(c.db)
+    # It may have run, so its end is not where it began.
+    assert %{ended: nil} = Starts.get(c.db, id)
+  end
+
+  test "an agent given up before is noted, and shows no more than that", c do
+    {id, _} = runs(c, "a")
+    {:ok, [_]} = Link.write(c.link, &HostSeats.give_up(&1, id))
+    assert %{orders: [%{kind: "end"}]} = remove(c)
+    assert %{state: "over", noted: true} = HostSeats.get(c.db, id)
+    assert {signs(c), noted(c)} == {[], ["a"]}
+  end
+
+  test "what only the host could still settle is shown no more", c do
+    # The host refused to remove its worktree.
+    kept = over(c, "a")
+    {:ok, _} = Starts.fetched(c.db, kept, @told, Starts.get(c.db, kept))
+    {:ok, _} = Starts.release(c.db, kept)
+    {:ok, _} = HostSeats.stuck(c.db, kept, {:kept, {:dirty, 1}})
+    # Given up, with no end that anybody will tell.
+    {given, _} = runs(c, "d")
+    {:ok, [_]} = Link.write(c.link, &HostSeats.give_up(&1, given))
+    fact(c, "d", "gone", %{"exited" => []})
+    {:ok, _, _} = Store.transaction(c.db, fn -> HostSeats.lost(c.db, "mac", []) end)
+    # Its last commit was late.
+    {late, n} = runs(c, "b")
+    fact(c, "b", "head", %{"run" => "5f:#{n}:1", "held" => [], "since" => 5})
+
+    before = [{kept, "host_work", ["kept", ["dirty", 1]]}, {given, "host_no_head", "no_head"}]
+    assert before -- signs(c) == []
+    assert [%{id: ^late}] = HostSeats.held(c.db)
+    remove(c)
+    assert signs(c) == [{late, "host_no_head", "no_head"}]
+  end
+
+  test "the host takes no start, and what is noted for it holds no name", c do
+    {id, _} = runs(c, "a")
+    remove(c)
+    assert ask(c, "b") == {:refused, {:removed, "mac"}}
+    assert Link.write(c.link, fn _ -> [] end) == {:refused, :removed}
+    none = fn _ -> :ok end
+    assert Acts.ask_again(c.db, id, none) == {:refused, {:removed, "mac"}}
+    choice = %{told: @told, fetched: @other, take: @other}
+    assert Acts.choose(c.db, %{}, id, choice, notify: none) == {:refused, {:removed, "mac"}}
+
+    assert {:ok, %{fence: 3}} = ask(c, "a", host: "box", branch: "fix/two")
+    # A message to it is not written for the run that is over.
+    assert %{fence: 2} = Hosts.agent(c.db, "mac", "a")
+  end
+
+  test "a person closes the list, and the agents stay noted", c do
+    {id, _} = runs(c, "a")
+    assert Removals.close(c.db, "mac") == {:refused, :not_shown}
+    remove(c)
+    assert Removals.close(c.db, "mac") == :ok
+    assert Removals.list(c.db) == []
+    assert %{noted: true} = HostSeats.get(c.db, id)
+    assert Removals.close(c.db, "mac") == {:refused, :not_shown}
+    assert ask(c, "b") == {:refused, {:removed, "mac"}}
+  end
+end
