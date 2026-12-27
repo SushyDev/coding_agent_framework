@@ -306,7 +306,7 @@ defmodule CodingAgentFramework.RecoveriesEndsTest do
 
     state =
       try do
-        node |> :sys.get_state() |> Map.take([:jobs, :answers, :timer, :due, :ran, :heads])
+        node |> state_of() |> Map.take([:jobs, :answers, :timer, :due, :ran, :heads])
       catch
         :exit, why -> {:exit, why}
       end
