@@ -1,7 +1,7 @@
 # F-891 unit 8: caf's tools and the app's tools for an agent on another host
 
-An agent on a host calls tools through its node. This note holds the shape and the model. No code is
-written yet.
+An agent on a host calls tools through its node. This note holds the shape and the model. Unit 8a is built,
+with a note of its own.
 
 ## The shape
 
@@ -105,13 +105,14 @@ The operator's tools are not offered to an agent, as today.
 |---|---|
 | A tool on the node | Its answer. The link is not used |
 | `agents`, `look`, `transcript`, `screen`, `waits`, `leases`, `cost`, `services`, `service_logs` | Refused, `link_down`, with since when: "This host has no link to caf since `<time>`. Nothing was read. Ask again later." Nothing is stored |
+| A tool of the moment, caf's or the app's | Refused, `link_down`, as above. Nothing is stored |
 | Any other caf tool, and each of the app's with `place: :instance` | Stored, then `later`: "This host has no link to caf since `<time>`. Your call `<id>` is stored and is made once the link is back. Its outcome comes as a message. Do not make it again." |
 | A command that waits | It waits on, up to its own bound |
 | A call that can't be stored | Refused, with the store's reason. Nothing crosses |
 
 caf can't see whether an app's tool only reads, so it is stored as an act is.
 
-`run_delegate` and `service_wait` are stored too. Their time begins when the instance makes the call.
+`run_delegate` is stored too. Its time begins when the instance makes the call.
 
 ## The small command
 
@@ -122,6 +123,77 @@ When its connection breaks, it asks again under that id and joins the call. So i
 node, of the instance and of the link, and the call is made once. The answer stays in the node's row, so no
 message follows. Past its `--timeout` it prints the id and exits with `unknown`. `--id` takes the call up
 again.
+
+## A call of the moment
+
+The link can be down for hours. A stored `interrupt` would then hit a turn that it was not meant for. So each of
+caf's tools is one of two: it may come late, or it is of the moment.
+
+A claim does not help. Each act claims the state that it finds as it acts, not the one that its caller saw.
+
+| Tool | | Why |
+|---|---|---|
+| `message`, `ask` | Late | Their text is what the agent has to say, whenever it is read |
+| `start_delegate`, `run_delegate`, `start_main` | Late | A start is wanted until it is made. The time of `run_delegate` begins then |
+| `cancel_wait`, `withdraw` | Late | Each names its own wait or question by an id that is never used again. A late one finds that or nothing |
+| `interrupt` | Moment | It names an agent only, and hits whatever turn runs |
+| `answer` | Moment | It names the request, so a late one can't answer another. But an allow given hours ago would still let the call run |
+| `stop_background` | Moment | It names the task, so it can't end another. But the agent may have come to need it |
+| `resume` | Moment | It names an agent only, which may have been stopped again on purpose |
+| `end`, `release`, `unit_git remove_worktree` | Moment | They name an agent only. Its name may have been started again, and its new work would be ended or removed |
+| `move` | Moment | The room of an account is what it was then |
+| `merge` | Moment | It names the pull request and no commit, so it would merge what was pushed since |
+| `hold_wait` | Moment | It holds the wait of the turn that asks. That turn is over |
+| `service_stop`, `service_restart`, `service_send`, `service_hand` | Moment | They name a service by a name that another may have by then. What is sent goes to whatever its terminal shows |
+| `service_wait` | Moment | It waits for a line from now on |
+
+An app's tool says `moment: true` beside `place:` (8a). Without it a call may come late.
+
+**What happens to one of the moment:**
+
+- While the link is known to be down it is refused `link_down`, and not stored: "This host has no link to caf since
+  `<time>`. Nothing was done, and nothing will be. Look at how things are before you ask again."
+- At the instance it is refused `{:too_old, ms}` when it is older than 60 s. That is read as the fact is
+  applied, and again just before the act.
+
+**Its age compares no two clocks.** `node_facts` has the time that a fact was stored at. The node reads each row
+as it sends it, and adds `age`: its own clock now, less that time. A row that is sent again after a cut gets a
+new age. The instance adds the time since it received the row, by its own clock, also over a restart. A clock
+that was set back gives a negative age, on either side, and then the call is too old.
+
+The time on the wire is not counted. A line is given up with its connection, at most about 24 s after the last word. So a
+call can act at 84 s at the latest, not at 60 s.
+
+## A call about the caller's branch
+
+A tool that lands or proves reads the caller's branch here. The agent's newest commits are on its host.
+
+**What is there already does not serve.** The `head` fact comes after a run, once no process of it is left. A
+call to land comes in the middle of one. `Moves.look/2` begins a pass, and a pass fetches only after a turn, an
+end or a person's word.
+
+So the call names the commit itself:
+
+1. An app's tool says `commit: true`. caf can't see which tools need it, and a fetch before each call would cost a
+   connection to the host each time.
+2. The node reads what the agent's branch is at when the call comes, and puts the commit into the fact.
+3. The instance stores the call `owed` and asks for a fetch: `asked` of the seat's row says so, as for a
+   person's word, and `Moves.look/2` begins the pass.
+4. The call acts once what was fetched is that very commit. The tool gets it in its arguments, as `commit`, so
+   it acts on that one and not on what the branch is at a moment later.
+5. When 60 s pass without it, the call is refused `{:commit_not_here, commit, why}`. Nothing acted.
+   `why` is what holds the fetch up. When the branch went on meanwhile, it is `{:moved, now}`.
+
+This differs from the proposal to refuse at once and let the agent repeat. The call is stored and has not acted, so
+it can wait here at no risk. An agent that is told to repeat would ask again until the fetch is done. Each
+such call is a turn of the model.
+
+On the workstation the same tool gets `commit` too, read from the caller's worktree. So an app writes one way.
+
+**`merge` needs another rule.** It names a pull request, whose head is at the forge, and its caller may be an agent of
+this machine. The older head is then the one that was pushed. Before it merges, caf looks whether the
+pull request's branch is that of a start on a host. If that start's newest commit is another one, it refuses
+`{:not_pushed, commit}`. That belongs to the unit that pushes from here what was fetched.
 
 ## A rule that reads the instance
 
@@ -139,9 +211,10 @@ With the link up, the read-only tools of the table above go as stored calls. The
 
 | | What | Lines | Needs |
 |---|---|---|---|
-| 8a | `place:` taken and checked; the refusal for an agent on a host | 120 | Nothing |
-| 8b | The instance: `host_calls`, the fact, the call under an id, the order `answer`, the message. The node's side is played by the test | 450 | – |
-| 8c | The node: its calls, the listener, a token at each start, tools with `place: :node`, `later`, the refusals | 480 | 8a, 8b |
+| 8a | `place:` and `moment:` taken and checked. Built | 120 | Nothing |
+| 8b | The instance: `host_calls`, the fact, the call under an id, the order `answer`, the message, the refusal of a tool with no place. The node's side is played by the test | 450 | 8a |
+| 8b2 | The age on the link's rows, `moment`, and `commit: true` with its fetch | 300 | 8b |
+| 8c | The node: its calls, the listener, a token at each start, tools with `place: :node`, `later`, the refusals | 480 | 8b, 8b2 |
 | 8d | `caf-call` | 250 | 8c |
 | 8e | `place:` is required | 60 | 8a in use at the app |
 | 8f | A read over the link, and `reads_instance/2` asks with it. Its model first | 350 | Nothing of 8a to 8e |
@@ -166,13 +239,15 @@ that applies the fact. So it can't say what a restart of the instance does in th
 happens to an answer for a call that is over. `Later.tla` has the act and its message, on one machine.
 `HostCall.tla` is what lies between. It uses both and changes neither.
 
-Checked with one worker, all 14 as they should be:
+Checked with one worker, all 18 as they should be:
 
 | Configuration | States | Distinct | Depth |
 |---|---|---|---|
-| `HostCall_Plain` | 14,862 | 4,829 | 18 |
-| `HostCall_Early` | 14,902 | 4,505 | 16 |
-| `HostCall_Command` | 46,839 | 12,516 | 21 |
+| `HostCall_Plain` | 14,922 | 4,829 | 18 |
+| `HostCall_Early` | 14,962 | 4,505 | 16 |
+| `HostCall_Command` | 47,019 | 12,516 | 21 |
+| `HostCall_Moment`, of the moment and about a commit | 49,650 | 14,217 | 20 |
+| `HostCall_Late`, early and about a commit | 19,536 | 5,921 | 17 |
 
 Each took 1 or 2 s. Each has two restarts on either side, a lost store, a person's pass and a give-up.
 
@@ -180,6 +255,7 @@ Each took 1 or 2 s. Each has two restarts on either side, a lost store, a person
 |---|---|
 | `ActsAgain`, `AskIsNew`, `IdPerStore` | `OnceActed` |
 | `StaleActs` | `NoStaleAct` |
+| `LateActs` (the age is read as the fact is applied, and not again before the act), `OldHead` | `NoLateAct` |
 | `LaterFirst` | `LaterIsStored` |
 | `NoKey` | `OneMessage` |
 | `EarlyMailed` | `OutcomeMailed` |
