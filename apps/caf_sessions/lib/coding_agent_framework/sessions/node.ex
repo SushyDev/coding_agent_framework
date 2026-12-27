@@ -463,7 +463,8 @@ defmodule CodingAgentFramework.Sessions.Node do
 
   defp replied(s, agent, n, job, reply), do: put_in(s.answers[agent], {n, job, reply})
 
-  defp mine(orders), do: Enum.reject(orders, &(&1.kind in ["answer", "decide"]))
+  # An answer to a call, to a permission request and to a run are for other parts of the node.
+  defp mine(orders), do: Enum.reject(orders, &(&1.kind in ["answer", "decide", "run"]))
 
   defp look_all(s) do
     case s.orders.() do

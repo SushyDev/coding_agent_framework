@@ -230,6 +230,7 @@ defmodule CodingAgentFramework.NodeTest do
   # F-891, unit 5: the hook the account's settings name, run as Claude Code runs it.
   test "a node answers its agents' tool calls by the app's rules, and fails closed", ctx do
     rules = [tool_hooks: {Rules, []}, heavy: [%{match: "^make", class: :heavy, pool: true}]]
+    rules = put_in(rules[:heavy], rules[:heavy] ++ [%{match: "^ship", class: :landing}])
     rules = rules ++ [refused_models: ["fable"]]
     %{c: c, sid: sid, parts: parts} = delegate(ctx.dir, "mac", rules)
 
@@ -244,8 +245,14 @@ defmodule CodingAgentFramework.NodeTest do
     assert {"deny", "caf has no row" <> _} = ask(c, "another", "ls")
     # Each of these would run on the workstation, or be let go on.
     assert {"deny", "caf gave no answer in time" <> _} = ask(c, sid, "crash")
-    assert {"deny", "A heavy command" <> _} = ask(c, sid, "make it")
-    assert {"deny", "A heavy command" <> _} = ask(c, sid, "fix")
+
+    # A heavy command goes through this node's wrapper, for this host. One of another class has no lease.
+    wrapper = "'#{c.home}/bin/caf-run' heavy 'toolu_"
+
+    for command <- ["make it", "fix"],
+        do: assert({"allow", %{"command" => ^wrapper <> _}} = ask(c, sid, command))
+
+    assert {"deny", "This command takes no lease" <> _} = ask(c, sid, "ship it")
     assert {"deny", "This rule reads" <> _} = ask(c, sid, "land it")
 
     assert {"deny", "Send exactly this command: exec </dev/null; ls" <> _} =
@@ -434,6 +441,9 @@ defmodule CodingAgentFramework.NodeTest do
       {"", 2} -> {:refused, File.read!(err)}
     end
   end
+
+  defp decision(%{"hookSpecificOutput" => %{"updatedInput" => input} = out}),
+    do: {out["permissionDecision"], input}
 
   defp decision(%{"hookSpecificOutput" => out}),
     do: {out["permissionDecision"], out["permissionDecisionReason"]}
@@ -1407,6 +1417,7 @@ defmodule CodingAgentFramework.NodeTest do
     script = Path.join(c.home, "bin/caf-call")
     assert shown =~ "CAF_CALL=#{script}"
     assert File.exists?(script)
+    assert shown =~ "CAF_RUN=#{Path.join(c.home, "bin/caf-run")}"
 
     # Its end tells the commit that its branch is at, and the branch that it made beside.
     {out, 0} = System.cmd(program!(:git), ["-C", path, "rev-parse", "HEAD"])
@@ -1424,6 +1435,45 @@ defmodule CodingAgentFramework.NodeTest do
     assert {:ok, [5]} = Link.write(pair.link, [web])
     assert %{kind: "refused", body: %{"reason" => reason}} = outcome(pair, 5)
     assert reason =~ "unknown_project" and reason =~ "web"
+  end
+
+  # F-891, unit 10: the hook, the wrapper, the node's port and its link. The test says the instance's part.
+  test "a heavy command of an agent on a node runs there once the instance grants it", ctx do
+    own = Path.join(ctx.dir, "agent")
+    on_exit(fn -> HeadlessStandIn.kill_all(own) end)
+    more = [claude: HeadlessStandIn.write!(own), heavy: [%{match: "^echo", class: :heavy}]]
+    c = node_config(ctx.dir, "mac", nil, more)
+    ws = instance_config(ctx.dir, Path.join(ctx.dir, "ws"))
+    start(ws)
+    me = self()
+
+    hears = fn _db, fact ->
+      send(me, {:fact, fact})
+      {:ok, [], []}
+    end
+
+    pair = pair(ctx.dir, "mac", ws, c, hears)
+    LinkPair.carry_all(pair)
+    made(ctx.dir, c, 7)
+    assert {:ok, [1]} = Link.write(pair.link, [start_order("d1", 7)])
+    assert %{kind: "done"} = outcome(pair, 1)
+
+    {"allow", %{"command" => command}} = ask(c, row(c).session_id, "echo $$")
+    run = Task.async(fn -> System.cmd(program!(:sh), ["-c", "exec " <> command]) end)
+    asked = heard(pair, &(&1.kind == "run"))
+    assert %{agent: "d1", fence: 1, body: %{"command" => "echo $$", "pid" => pid}} = asked
+    body = asked.body |> Map.take(~w(run pid start class)) |> Map.put("line", "granted 7")
+    order = %{agent: "d1", kind: "run", fence: 1, body: body}
+    assert {:ok, [2]} = Link.write(pair.link, [order])
+    assert %{kind: "done"} = outcome(pair, 2)
+    assert Task.await(run, scaled(20_000)) == {pid <> "\n", 0}
+    assert heard(pair, &(&1.kind == "run_over")).body == %{"run" => body["run"]}
+
+    # An order for a run of an agent that this node never had is taken all the same, and by one part.
+    body = %{body | "run" => "toolu_lost"}
+    assert {:ok, [3]} = Link.write(pair.link, [%{order | agent: "d9", body: body}])
+    assert %{kind: "done", agent: "d9"} = outcome(pair, 3)
+    assert heard(pair, &(&1.kind == "run_over")).body == %{"run" => "toolu_lost"}
   end
 
   test "a node runs its project's setup in the worktree, and one that changes files is refused",

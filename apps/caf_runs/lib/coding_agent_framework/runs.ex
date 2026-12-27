@@ -378,9 +378,10 @@ defmodule CodingAgentFramework.Runs do
     set -- --data-urlencode "host=$host" --data-urlencode "pool=$pool" --data-urlencode "cmd=$cmd" \
       --data-urlencode "cwd=$PWD" --data-urlencode "fetch=$fetch" --data-urlencode "beside=$beside" \
       --data-urlencode "data=$data"
-  elif [ "$class" = landing ] || [ "$class" = light ]; then
+  elif [ "$class" = landing ] || [ "$class" = light ] || [ -n "$tell" ]; then
     # F-315: the app's list grants a landing by its command, and a run with no agent takes its
     # project from its folder. F-894: it grants a light run by its name and its command.
+    # F-891: a node's instance reads from the command what the run needs.
     set -- --data-urlencode "cmd=$cmd" --data-urlencode "cwd=$PWD"
   else
     set --
@@ -1243,7 +1244,9 @@ defmodule CodingAgentFramework.Runs do
   missing, a secret out of shape, a niceness out of range (`:bad_nice`), or a bound that is not
   a positive integer (`:bad_unanswered`, `:bad_wait`, `:bad_remote_timeout`), or `{:unknown,
   reason}` when a write fails. Option `:say` (ms, 60 000 by default, rounded up to a second;
-  `:bad_say`): how often a wrapper with no lease says between its asks why it waits (F-874).
+  `:bad_say`): how often a wrapper with no lease says between its asks why it waits (F-874). Option
+  `:tell` (false by default): each ask has its command. A node sets it, whose instance decides by the
+  command what a run needs (F-891).
   """
   @spec prepare(t, Programs.t(), :inet.port_number(), String.t(), keyword) ::
           :ok | {:refused, term} | {:unknown, term}
@@ -1283,6 +1286,7 @@ defmodule CodingAgentFramework.Runs do
           remote: "#{div(remote + @remote_slack + 999, 1000)}",
           slack: "#{div(@remote_slack, 1000)}",
           every: "#{div(say + 999, 1000)}",
+          tell: if(Keyword.get(opts, :tell, false), do: "1", else: ""),
           nice: Map.get(p, :nice, "")
         ]
         |> Kernel.++(Enum.map(@classes, &{:"nice_#{&1}", "#{Map.get(nice, &1, "")}"}))
@@ -1397,19 +1401,30 @@ defmodule CodingAgentFramework.Runs do
     end
   end
 
-  defp rewrite(runs, event, answer) do
+  @doc """
+  The rewrite alone, for a node's rules (F-891): the answer that sends the heavy command of `event` through
+  the wrapper on this host, whatever host its entry names, or nil when it is not rewritten. `answer` is the
+  app's.
+  """
+  @spec here(t, map, term) :: {:allow, keyword} | nil
+  def here(%__MODULE__{} = runs, event, answer),
+    do: rewrite(runs, event, answer, nil, fn _, _, _ -> [] end)
+
+  defp rewrite(runs, event, answer), do: rewrite(runs, event, answer, answer, &on/3)
+
+  defp rewrite(runs, event, answer, as_is, on) do
     with {:ok, input, context} <- runs_as_is(answer, event),
          %{tool_name: "Bash", tool_use_id: id, agent: agent} <- event,
          %{"command" => command} when is_binary(command) <- input,
          true <- is_binary(id) and id =~ @id and is_binary(agent) and agent =~ @agent,
          false <- String.starts_with?(command, sh_quote(wrapper(runs))),
          {:ok, class, host} <- place(runs, command) do
-      on = on(runs, command, host)
+      on = on.(runs, command, host)
       line = Enum.map_join([wrapper(runs)] ++ on ++ [class, id, agent], " ", &sh_quote/1)
       line = line <> " -- "
       {:allow, [updated_input: %{input | "command" => line <> sh_quote(command)}] ++ context}
     else
-      _ -> answer
+      _ -> as_is
     end
   end
 

@@ -232,26 +232,21 @@ defmodule CodingAgentFramework.Runs.Plug do
 
   # `secret:` is the one secret, or the app's own function of a given one (F-878), which the
   # tree makes from the current secret and the one it replaced.
-  defp checker(check) when is_function(check, 1), do: check
+  @doc false
+  def checker(check) when is_function(check, 1), do: check
 
-  defp checker(secret) when is_binary(secret) do
+  def checker(secret) when is_binary(secret) do
     fn given ->
       if Plug.Crypto.secure_compare(given, secret), do: {:ok, :current}, else: :refused
     end
   end
 
+  @doc false
+  def beat, do: @beat
+
   @impl true
   def call(conn, opts) do
-    given = get_req_header(conn, @header)
-    conn = delete_req_header(conn, @header)
-
-    with {:path, ["runs"]} <- {:path, conn.path_info},
-         {:method, "POST"} <- {:method, conn.method},
-         {:from, {127, 0, 0, 1}} <- {:from, conn.remote_ip},
-         {:secret, {:ok, _which}} <- {:secret, check(given, opts.secret)},
-         {:ok, body, conn} <- read_body(conn, length: @max_body) do
-      fields = URI.decode_query(body)
-
+    with {:ok, fields, conn} <- fields(conn, opts.secret) do
       case {fields["cancel"], fields["follow"], Runs.ask(fields)} do
         {run, _, _ask} when run not in [nil, ""] -> cancel(conn, opts, fields)
         {_, run, _ask} when run not in [nil, ""] -> followed(conn, opts, run)
@@ -259,6 +254,22 @@ defmodule CodingAgentFramework.Runs.Plug do
         {_, _, {:ok, ask}} -> lease(conn, opts, ask)
         {_, _, {:refused, {:bad, field}}} -> answer(conn, "refused bad_#{field} -")
       end
+    end
+  end
+
+  # What a wrapper posted, once its request is one of this machine with the secret. Else the answered
+  # conn. A node's plug takes its asks through it too (`Runs.NodePlug`, F-891).
+  @doc false
+  def fields(conn, secret) do
+    given = get_req_header(conn, @header)
+    conn = delete_req_header(conn, @header)
+
+    with {:path, ["runs"]} <- {:path, conn.path_info},
+         {:method, "POST"} <- {:method, conn.method},
+         {:from, {127, 0, 0, 1}} <- {:from, conn.remote_ip},
+         {:secret, {:ok, _which}} <- {:secret, check(given, secret)},
+         {:ok, body, conn} <- read_body(conn, length: @max_body) do
+      {:ok, URI.decode_query(body), conn}
     else
       {:path, _} -> send_resp(conn, 404, "")
       {:method, _} -> send_resp(conn, 405, "")
@@ -550,8 +561,9 @@ defmodule CodingAgentFramework.Runs.Plug do
     end
   end
 
-  defp chunked(%Plug.Conn{state: :chunked} = conn), do: conn
-  defp chunked(conn), do: conn |> put_resp_content_type("text/plain") |> send_chunked(200)
+  @doc false
+  def chunked(%Plug.Conn{state: :chunked} = conn), do: conn
+  def chunked(conn), do: conn |> put_resp_content_type("text/plain") |> send_chunked(200)
 
   defp history_key(%Runs{} = policy, command) when is_binary(command) do
     case Runs.entry(policy, command) do
@@ -761,9 +773,10 @@ defmodule CodingAgentFramework.Runs.Plug do
   end
 
   # A local run after a note (F-304) answers on the chunked response the note began.
-  defp answer(%Plug.Conn{state: :chunked} = conn, line), do: last(conn, line)
+  @doc false
+  def answer(%Plug.Conn{state: :chunked} = conn, line), do: last(conn, line)
 
-  defp answer(conn, line),
+  def answer(conn, line),
     do: conn |> put_resp_content_type("text/plain") |> send_resp(200, line <> "\n")
 
   # An OS time in ms as the wrapper prints it, to the second.

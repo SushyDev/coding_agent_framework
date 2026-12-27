@@ -375,7 +375,8 @@ defmodule CodingAgentFramework do
          {:ok, _} <- Sessions.rebuild_settings(agents, accounts, programs, waiter),
          {:ok, _} <- Sessions.remove_settings(agents, accounts),
          {:ok, runs} <- Runs.new(c.home, programs, c.heavy),
-         :ok <- Runs.prepare(runs, programs, c.ports.intake, secret, nice: Config.nices(c)),
+         wrapper = [nice: Config.nices(c), tell: c.role == :node],
+         :ok <- Runs.prepare(runs, programs, c.ports.intake, secret, wrapper),
          {:ok, test_dbs} <- test_dbs(c, programs, agents) do
       # The supervisor keeps `w`, so it holds the check, never a secret (F-878).
       check = Intake.Secrets.checker(secrets)
@@ -2554,18 +2555,20 @@ defmodule CodingAgentFramework do
   # that tells it are one commit.
   defp node_parts(%{c: c, db: db} = w, %{waiting: waiting, grants: grants}) do
     [
-      # The other two start after it: each is looked up at its event, and reads at its own start.
+      # The others start after it: each is looked up at its event, and reads at its own start.
       {:link,
        fn pid ->
          told = fn
            {:state, state} ->
              if calls = pid.(:calls), do: MCP.NodeCaller.link(calls)
+             if runs = pid.(:node_runs), do: Runs.NodeAsker.link(runs)
              if state == :up, do: heard(c)
              facts = if state == :up, do: pid.(:login_facts)
              if facts, do: Logins.Facts.up(facts), else: :ok
 
            {:took, _n} ->
              if calls = pid.(:calls), do: MCP.NodeCaller.look(calls)
+             if runs = pid.(:node_runs), do: Runs.NodeAsker.look(runs)
              if asks = pid.(:node_prompts), do: Prompts.Node.look(asks)
              if orders = pid.(:orders), do: Sessions.Node.look(orders), else: :ok
 
@@ -2583,6 +2586,17 @@ defmodule CodingAgentFramework do
           write: &Link.Node.write(pid.(:link), &1),
           orders: fn -> Link.Node.orders(pid.(:link), 0) end,
           up?: fn -> link_up?(pid) end}
+       end},
+      # The leases of the heavy commands that the agents here run on this host.
+      {:node_runs,
+       fn pid ->
+         {Runs.NodeAsker,
+          path: db,
+          write: &Link.Node.write(pid.(:link), &1),
+          orders: fn -> Link.Node.orders(pid.(:link), 0) end,
+          up?: fn -> link_up?(pid) end,
+          fence: &node_fence(w, &1),
+          states: &Runs.states(w.runs, &1)}
        end},
       # Before `:orders`, since a start needs its token.
       {:mcp, &node_mcp(c, w, grants, &1)},
@@ -2740,12 +2754,15 @@ defmodule CodingAgentFramework do
          mcp: pid.(:mcp),
          app: Map.new(tools, &{&1.name, &1}),
          caller: fn -> pid.(:calls) end,
-         fence: &Sessions.Orders.fence(Sessions.Agents.get(w.agents, &1)),
+         fence: &node_fence(w, &1),
          commit: &mod.commit(git, &1),
          bound: c.tool_timeout - c.margin
        }}
     end
   end
+
+  # The fence of the start that an agent here runs under, or nil.
+  defp node_fence(w, agent), do: Sessions.Orders.fence(Sessions.Agents.get(w.agents, agent))
 
   # What this host adds to a start that the instance decided. The login is the account's own copy
   # here, and the order names the account alone. A new start of a project that this node's config does
@@ -2757,7 +2774,7 @@ defmodule CodingAgentFramework do
          {:ok, account} <- Accounts.ready(w.accounts, start.account) do
       header = MCP.header(Config.path(c, "mcp"), agent)
       call = [{"CAF_CALL", MCP.Command.path(c.home)}, {"CAF_CALL_HEADER", header}]
-      own = Map.to_list(start.variables) ++ call
+      own = Map.to_list(start.variables) ++ call ++ [{"CAF_RUN", Runs.wrapper(w.runs)}]
       env = Map.update(c.env, :tools, own, &(&1 ++ own))
       {:ok, account, [claude: c.claude, env: env, tool_timeout: c.tool_timeout]}
     end
@@ -2777,9 +2794,12 @@ defmodule CodingAgentFramework do
     {LoginEvents, opts ++ place_every(c)}
   end
 
-  # What the hooks' listener serves: on a node the hooks alone, as no heavy command runs there yet.
-  defp hooks_plug(%{c: %{role: :node}} = w, pid),
-    do: {Intake.Plug, intake: pid.(:intake), secret: w.secret_check}
+  # What the hooks' listener serves: the hooks, and a heavy command's ask for its lease. A node has the
+  # lease from its instance.
+  defp hooks_plug(%{c: %{role: :node}} = w, pid) do
+    runs = [runs: fn -> pid.(:node_runs) end]
+    {Endpoint, intake: pid.(:intake), secret: w.secret_check, node_runs: runs}
+  end
 
   defp hooks_plug(%{c: c} = w, pid) do
     # Its wrappers run on the workstation, so their slot is its (F-292); a command the
