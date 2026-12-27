@@ -209,13 +209,14 @@ defmodule CodingAgentFramework.FeedsTest do
   end
 
   # F-860 (`CueMerge.tla`): the wakes queued behind one are that one read, and it sends the row
-  # written before the last of them. A call trace on the feed counts its reads.
+  # written before the last of them. A call trace on the feed counts its reads. The trace session
+  # is this test's own: a VM-wide trace also reports the functions another test traces meanwhile.
   test "a thousand queued wakes are one read, which sends the last wake's row", ctx do
     {:ok, %{ref: ref}} = Feeds.subscribe(ctx.names, :agents, :all, self())
     feed = ctx.feed
-    :erlang.trace_pattern({Feeds, :read, 1}, true, [:local])
-    on_exit(fn -> :erlang.trace_pattern({Feeds, :read, 1}, false, [:local]) end)
-    1 = :erlang.trace(feed, true, [:call])
+    session = :trace.session_create(:feed_reads, self(), [])
+    1 = :trace.function(session, {Feeds, :read, 1}, true, [:local])
+    1 = :trace.process(session, feed, true, [:call])
 
     :ok = :sys.suspend(feed)
     for _ <- 1..999, do: wake(ctx)
@@ -226,9 +227,9 @@ defmodule CodingAgentFramework.FeedsTest do
     assert_receive {:caf_feed, ^ref, {:changes, batch}}, TestHost.scaled(5_000)
     assert keys(batch.upserts) == [{:agent, "app-one"}]
     _ = TestHost.state_of(feed)
-    :erlang.trace(feed, false, [:call])
-    traced = :erlang.trace_delivered(feed)
+    traced = :trace.delivered(session, feed)
     assert_receive {:trace_delivered, ^feed, ^traced}, TestHost.scaled(5_000)
+    :trace.session_destroy(session)
     assert_received {:trace, ^feed, :call, {Feeds, :read, _}}
     refute_received {:trace, ^feed, :call, _}
   end
