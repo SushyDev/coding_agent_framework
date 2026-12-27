@@ -2558,6 +2558,7 @@ defmodule CodingAgentFramework do
            setup: %{
              project: &c.projects[&1],
              read: &node_git(c, w, pid.(:reaper), :setup, &1, &2),
+             begin: &node_git(c, w, pid.(:reaper), :begin_setup, &1, &2),
              mark: &node_git(c, w, pid.(:reaper), :set_up, &1, &2),
              programs: w.programs,
              reaper: pid.(:reaper)

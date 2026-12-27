@@ -666,11 +666,27 @@ defmodule CodingAgentFramework.HostSeatsTest do
     assert {:ok, %{state: "over"}} = HostSeats.word(db, id)
   end
 
-  # As the node's `left` fact writes it.
-  defp left(db, id) do
-    left = ~s(["left",3,"alive"])
-    Store.update(db, "host_seats", id, doubt: left)
-    left
+  test "an end that its node gave up on, then a process that is gone, frees the seat", %{db: db} do
+    {id, start} = ordered(db)
+    outcome(db, start, "done")
+    {:ok, [ends]} = stop(db, id)
+    outcome(db, ends, "unknown", "deadline")
+    assert left(db, id) == ~s(["left",3,"not_dead"])
+    # Another end has tries of its own, and the node's last word is the one that is shown.
+    assert left(db, id, "read_failed") == ~s(["left",3,"read_failed"])
+    assert %{state: "ordered", seat: true} = HostSeats.get(db, id)
+    gone(db)
+    assert %{state: "over", seat: false} = HostSeats.get(db, id)
+    assert HostSeats.unsure(db) == []
+  end
+
+  # The node's `left` fact, with the body that `Recoveries.Ends` gives it. Answers the row's doubt.
+  defp left(db, id, reason \\ "not_dead") do
+    %{agent: agent, fence: fence} = HostSeats.get(db, id)
+    body = %{"run" => "5f:1:#{fence}", "pid" => 4711, "start" => "Sat Dec 26 09:00:00 2026"}
+    body = Map.merge(body, %{"tries" => 3, "reason" => reason})
+    {:ok, [], _} = fact(db, "left", nil, body, agent: agent, fence: fence)
+    HostSeats.get(db, id).doubt
   end
 
   defp passed(db, fact) do

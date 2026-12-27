@@ -147,10 +147,50 @@ no reaper, so they missed it, and a compile from nothing found it. The test in `
 
 - A group is known by its leader's pid and start time. `ps` counts that time from the clock, so a clock that is set
   while a setup runs can make a living group read as gone.
-- A setup that failed leaves its files, and a removal refuses a tree with files in it. The next commit is for that.
+- A setup that failed leaves its files. The next part has their removal.
 
 **The model:** `bin/check-model HostSeat`, 27 of 27. `HostSeat_Setup` has 1,109,629 states in 27 s,
 `HostSeat_SetupLost` 6,243 in 1 s.
+
+### 7g, last commit. The files of a setup that failed
+
+A removal refuses a worktree with uncommitted files, since they may be an agent's. So a setup that failed and left
+files kept its worktree until a person cleaned it. Now the setup says so itself, in a ref named `setting` beside
+`setup`, with the commit it begins at.
+
+- *`begin_setup/3` writes it only in a worktree as it was made:* no changed file, on its branch, at the commit it was
+  made at. So files that an agent left before a project had a `setup:` are never taken for the setup's. Such a start
+  is refused.
+- *`set_up/3` writes `setup` and deletes `setting`* in one `update-ref --stdin`.
+- *A removal clears the worktree only* where `setting` is, `setup` is not, and the branch is at the commit that
+  `setting` names. A setup that made a commit keeps its files, and is a `host_work` for a person.
+- *`tree/3` answers `{:setting, path}`*, so the node reads it for every start. A resume, and a start whose project has
+  no setup any more, are refused there: `{:setup, :not_done}`.
+- *The removal comes after the setup's processes are gone:* it is asked only for a start that is over, and rule 11 of
+  `HostSeat.tla` tells `refused` or `gone` only then.
+
+**The model:** `HostGit.tla` has rule 13, the constant `Setup` and the property `FilesKept`. The breaks are
+`ClearsUnsaid`, a removal that takes a missing mark for a proof, and `BesideSetting`, an agent that starts while
+`setting` stands. In both an agent's files are deleted, and `FilesKept` fails. `HostGit_Setup` has 50,800 states in
+5 s. All 26 configurations pass; `slow/HostGit_Apart` was not run again, since `Setup` is false there and adds no step.
+
+**Each guard was taken out of the code**, and a test failed for it:
+
+| Taken out | What fails |
+|---|---|
+| the check in `begin_setup/3` | "with no word of a setup…": it begins in a worktree with an agent's file |
+| the delete of `setting` in `set_up/3` | "the end of a setup takes its word away…" |
+| the branch compare in the removal | "a setup that made a commit keeps its files": the file is deleted |
+| `! has setup` in the removal | "files are kept where a setup is done…": the file is deleted |
+| `setting` in the removal, so that a missing `setup` is enough | that same file, an agent's, and one more test |
+| the refusal `{:setup, :not_done}` | "no agent starts where a setup is not done…" |
+
+The first four and the last were out at once, each with a test of its own. No step leaves both refs, so the test of
+`! has setup` writes the second one itself.
+
+**Limit: an older build.** A node that goes back to a build from before this commit does not know `setting`. Its
+`tree/3` says that the worktree is ready, so it starts an agent there. A later removal then takes that agent's
+uncommitted files for the setup's. It cannot happen before 7f, since no agent runs on a node.
 
 ## 7b. A start on the node
 
@@ -415,6 +455,9 @@ After the starts that wait, a pass does the steps of git that others are due (`H
 `every:` at the latest. From 7f on the tables are in use, so a new column needs its own step for a table that is
 there.
 
+**7f's order of deployment:** every build that a node may go back to when 7f goes on must know `setting` ("7g, last
+commit"). So a build with that commit is on every node, and is the one it goes back to, before 7f is.
+
 **For 7h:** one act of a person, "ask the host again", for `kept`, `moved` and a `lost` with a known end. Until then
 nothing asks the host again after those. For a `moved` one the act names the commit that becomes the end. It must be one of the
 two on the row, the one told or the one fetched. There is no default, and any other is refused by name. The panel
@@ -569,3 +612,11 @@ same name is then started on this host, its mail would still go to the old one. 
 of the agents here. What I did: nothing, since nothing starts an agent on a host yet. What the design should
 change: in 7f, a start here of a name that has a row says so in the transaction that writes its own, and
 `home/2` then answers `:here`.
+
+### new-8. A clock that is set makes a living setup read as gone
+
+What happens: a setup's process group is known by its leader's pid and start time, as `ps` prints it. Linux's `ps`
+adds the start to a boot time that a clock step moves. So after a step the time differs, and the group reads as
+replaced, which counts as gone. A start could then be refused, or an agent begin, beside a setup that still runs. Why:
+the row stores the printed time. What I did: nothing; it was found by reading, and not seen. What the design should
+change: store the start in ticks since the boot on Linux, with the boot's id beside it, which the row has already.

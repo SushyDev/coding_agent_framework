@@ -21,6 +21,7 @@ defmodule CodingAgentFramework.HostGit do
   | `refs/caf/starts/<start>/base` | The commit the start begins at, pushed under a name of its own |
   | `refs/caf/starts/<start>/branch` | The branch is this start's. Made and deleted in one step of git with the branch |
   | `refs/caf/starts/<start>/made` | Its worktree is whole, so an agent may have worked in it |
+  | `refs/caf/starts/<start>/setting` | The project's setup began in that worktree at this commit, and is not done. No agent worked there |
   | `refs/caf/starts/<start>/setup` | The project's setup is done in that worktree, so it never runs there again |
   | `refs/caf/starts/<start>/use` | The number of the tree's newest use, once it was taken up again |
   | `refs/caf/starts/<start>/gone` | The start is over there: nothing of it is made again |
@@ -133,23 +134,30 @@ defmodule CodingAgentFramework.HostGit do
   has "$m/gone" && say gone
   has "$m/made" || say not_made
   [ -e "$p/.git" ] || say path
+  has "$m/setting" && say setting
   say tree
   """
-  # $u is `look` or `mark`. No agent has worked in a tree without the mark, so all that is changed
-  # there is the setup's.
+  # $u is `look`, `begin` or `mark`. `setting` is written only in a tree as it was made, so what is
+  # changed there from then on is the setup's.
   @setup ~S"""
   [ -e "$d" ] || say not_made
   has "$m/gone" && say gone
   has "$m/made" || say not_made
   [ -e "$p/.git" ] || say path
   has "$m/setup" && say done
-  [ "$u" = mark ] || say owed
+  [ "$u" != look ] || say owed
+  if [ "$u" = begin ] && has "$m/setting"; then say setting; fi
   c=$(at "$m/made") || say "failed made"
   [ "$(T symbolic-ref -q HEAD)" = "refs/heads/$b" ] || say moved
   [ "$(at "refs/heads/$b")" = "$c" ] || say moved
   x=$(T --no-optional-locks status --porcelain --untracked-files=all) || say "failed status"
   list "$x" 20; [ "$n" = 0 ] || say "dirty $n$o"
-  G update-ref "$m/setup" "$c" >&2 || say "failed setup"
+  if [ "$u" = begin ]; then
+    G update-ref "$m/setting" "$c" >&2 || say "failed setting"
+    say setting
+  fi
+  { printf 'create %s %s\n' "$m/setup" "$c"
+    has "$m/setting" && printf 'delete %s\n' "$m/setting"; } | G update-ref --stdin >&2 || say "failed setup"
   say done
   """
   # The branch's mark is read before its tip and after it: the mark lives exactly as long as the
@@ -193,7 +201,7 @@ defmodule CodingAgentFramework.HostGit do
   over() {
     e=$(G hash-object -w --stdin </dev/null) || say "failed gone"
     { [ -z "$1" ] || printf 'delete %s %s\n' "refs/heads/$b" "$1"
-      for k in base branch made setup use; do has "$m/$k" && printf 'delete %s\n' "$m/$k"; done
+      for k in base branch made setting setup use; do has "$m/$k" && printf 'delete %s\n' "$m/$k"; done
       printf 'create %s %s\n' "$m/gone" "$e"; } | G update-ref --stdin >&2 || say "failed branch"
   }
   has "$m/gone" && say "removed 0"
@@ -204,15 +212,20 @@ defmodule CodingAgentFramework.HostGit do
   elif [ -e "$p/.git" ]; then finish; fi
   t=$(at "refs/heads/$b") || say no_branch
   [ "$t" = "$c" ] || say "moved $t"
-  n=0 o=
+  n=0 o= q=
   if [ -e "$p/.git" ]; then
     h=$(T symbolic-ref -q HEAD) || say detached
     [ "$h" = "refs/heads/$b" ] || say "on ${h#refs/heads/}"
     x=$(T --no-optional-locks status --porcelain --untracked-files=all) || say "failed status"
-    list "$x"; [ "$n" = 0 ] || say "dirty $n$o"
+    list "$x"
+    if [ "$n" != 0 ]; then
+      # A setup's files, by its own word alone: that `setup` is not there proves nothing.
+      if has "$m/setting" && ! has "$m/setup" && [ "$(at "$m/setting")" = "$t" ]; then q=--force
+      else say "dirty $n$o"; fi
+    fi
     x=$(T --no-optional-locks status --porcelain --ignored) || say "failed status"
     list "$x"
-    G worktree remove -- "$p" >&2 || say "failed remove"
+    G worktree remove $q -- "$p" >&2 || say "failed remove"
   elif [ -e "$p" ]; then say path
   else
     # The folder is gone already. git still lists it after a cut in the middle of its removal.
@@ -314,12 +327,15 @@ defmodule CodingAgentFramework.HostGit do
   starts an agent: an older start of the same name had the same folder. It reads `row`'s `id`,
   `agent` and `branch`, and of `at` the `host`, the `dir` and the project's `name`. Refused: `:gone`
   once the start was removed there, `:not_made` when its worktree is not whole, and `{:path, path}`
-  when the folder is no worktree any more.
+  when the folder is no worktree any more. `{:setting, path}` says that the project's setup began there
+  and is not done: it may run there again, and no agent starts there.
   """
-  @spec tree(at | map, Starts.row() | map, keyword) :: {:ok, String.t()} | refused | unknown
+  @spec tree(at | map, Starts.row() | map, keyword) ::
+          {:ok, String.t()} | {:setting, String.t()} | refused | unknown
   def tree(at, row, opts) do
     case run_host(at, [], @tree, row, "", clock(opts)) do
       {:ok, "tree", _} -> {:ok, path(at, row)}
+      {:ok, "setting", _} -> {:setting, path(at, row)}
       {:ok, "gone", _} -> {:refused, :gone}
       {:ok, "not_made", _} -> {:refused, :not_made}
       {:ok, "path", _} -> {:refused, {:path, path(at, row)}}
@@ -341,17 +357,29 @@ defmodule CodingAgentFramework.HostGit do
   end
 
   @doc """
-  Marks the setup as done, once its last command ended well and nothing of it runs. Asked again, it
-  answers `:ok` and looks at nothing. It looks first at what the setup left, and refuses without a mark:
+  Writes, before the setup's first command, that it runs in the worktree of `row`'s start
+  (`HostGit.tla`, rule 13). From then on a removal takes all uncommitted files there for the setup's. So
+  it is refused in a worktree that is not as it was made, with the reasons of `set_up/3`: an agent may have
+  worked there. Asked again, it answers `:ok` and looks at nothing.
+  """
+  @spec begin_setup(at | map, Starts.row() | map, keyword) :: :ok | refused | unknown
+  def begin_setup(at, row, opts), do: set(at, row, opts, "begin")
+
+  @doc """
+  Marks the setup as done, once its last command ended well and nothing of it runs, and takes the word
+  of `begin_setup/3` away in the same step. Asked again, it answers `:ok` and looks at nothing. It looks
+  first at what the setup left, and refuses without a mark:
 
     * `{:dirty, %{count: count, first: names}}`: files that git tracks were changed, or new ones are
-      not ignored. A removal would find them, and take them for an agent's work. `first` has 20 at most;
+      not ignored. A later removal would take them for an agent's work. `first` has 20 at most;
     * `:moved`: the branch has another commit than the start began at, or the worktree left it.
   """
   @spec set_up(at | map, Starts.row() | map, keyword) :: :ok | refused | unknown
-  def set_up(at, row, opts) do
-    case step(at, @setup, row, "", opts, "mark") do
-      {:ok, "done", _} -> :ok
+  def set_up(at, row, opts), do: set(at, row, opts, "mark")
+
+  defp set(at, row, opts, what) do
+    case step(at, @setup, row, "", opts, what) do
+      {:ok, said, _} when said in ["done", "setting"] -> :ok
       {:ok, "dirty", rest} -> {:refused, {:dirty, some(rest)}}
       {:ok, "moved", _} -> {:refused, :moved}
       other -> no_setup(at, row, other)
@@ -465,8 +493,11 @@ defmodule CodingAgentFramework.HostGit do
   commit fetched here. Refused by its row until its end was told and that commit is here
   (`Starts.here/1`). A start that was given up before it was made goes too, and is never made after.
 
-  Uncommitted work is never deleted. Files that git ignores, such as a build's, go with the
-  worktree: `ignored` tells how many entries, a whole folder counting as one, and the first ten.
+  Uncommitted work is never deleted. What a setup that failed left is no work: it goes, if the word of
+  `begin_setup/3` is there and the branch is still at the commit it names, and `ignored` counts it too. A
+  setup that made a commit keeps its files, and a person looks at them. Files that git ignores, such as a
+  build's, go with the worktree: `ignored` tells how many entries, a whole folder counting as one, and the
+  first ten.
   Removed already answers as removed. Refused, with everything left as it is:
 
     * `{:dirty, some}`: changed or untracked files, counted, with the first ten;
