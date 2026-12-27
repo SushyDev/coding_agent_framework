@@ -54,7 +54,9 @@ newest of them, it could begin before the other one.
 What happened: `run_delegate` answers only when its delegate has reported or its time is over. Only `start_delegate`
 and an app's tool with `later` answer early. Why it matters: an agent whose `run_delegate` was told `later` makes a
 second call. That one names the first, and does not begin for as long as the delegate works, up to the tool's timeout.
-What I did: nothing beyond the rule. What the design should change: 8c could leave a `run_delegate` out of `after`, or
-answer it early for an agent on a host.
+What I did: nothing beyond the rule. What the design should change: decided: in 8c the
+node leaves out of `after` each call whose answer waits for another agent's work. Today that is `run_delegate` alone.
+The cost is that a later call may begin before that delegate has started. One that names the delegate can then be
+refused as for an unknown agent, and the agent sends it again. 8c writes that into the design.
 
 ## Results

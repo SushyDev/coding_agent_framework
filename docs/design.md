@@ -2528,7 +2528,7 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 | `stream:<host>` | `Stream` | `Sessions`, `Delegates`, `Mailbox`, `Mover`, `Usage` (a headless session's windows and limit), `Limits` (a headless agent's limit), a node's `Sessions.Node` (F-891) |
 | `logins:<host>` | `Logins`; for another host, the link's transaction (F-891) | `Prompts` (a `login` prompt opened or closed), `Mailbox` (a mark cleared: rows held at a logged-out screen go in, F-582), a node's `Logins.Facts` (a login that changed is told to the instance, F-891) |
 | `links` | the instance's links to other hosts (`HostLinks`, F-891) | `StuckLinks` (F-925, F-958); an app reads `host_links/1` again |
-| `host_agents:<host>` | the link's transaction, for an agent on another host (F-891) | `MCP.HostCaller` |
+| `host_agents:<host>` | the link's transaction, for an agent on another host (F-891) | `Mailbox`, `MCP.HostCaller` |
 | `host_calls:<host>` | the link's transaction, when a call of an agent there came or its answer is over (F-891) | `MCP.HostCaller` |
 | `tmux:<host>:<server>` | `TmuxSampler` | `Sessions`, `Recoveries` |
 | `owed:<host>` | `Sessions`, while a row owes an end (F-953) | `Recoveries` |
