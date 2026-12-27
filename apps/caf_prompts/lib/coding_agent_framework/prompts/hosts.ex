@@ -27,8 +27,10 @@ defmodule CodingAgentFramework.Prompts.Hosts do
   so whose fence is behind, is not shown and takes no answer.
 
   **A row is made once.** Its key is the host, the agent and the request, so a fact that is told again
-  changes nothing, whatever became of the row. A row that is over goes 30 days later, as another one of its
-  host is written.
+  changes nothing, whatever became of the row. So a node must never use the id of a request again, also not
+  after its store was lost: the agent of the second request would wait for ever. A number of the node's store
+  is no such id. `CodingAgentFramework.Prompts.Node` tells the session with Claude Code's own id. A row that is
+  over goes 30 days later, as another one of its host is written. An open row of a given-up agent is closed then.
 
       iex> alias CodingAgentFramework.Prompts.Hosts
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "host_prompts.db")
@@ -141,6 +143,11 @@ defmodule CodingAgentFramework.Prompts.Hosts do
   defp add(db, host, %{agent: agent, fence: fence} = fact, fields) do
     old = "DELETE FROM host_prompts WHERE host = ?1 AND settled_at < ?2"
     Store.query(db, old, [host, now() - @kept_for])
+
+    # Nobody tells the end of such a request, so its row would stay for ever. It is not shown, so no cue.
+    for row <- select(db, "#{@shown} AND host = ?1 AND state = 'open'", [host]),
+        given_up?(db, row),
+        do: move(db, host, row.agent, row.request, "open", "closed")
 
     # No clock is compared with another host's: the age is by the node's own.
     opened_at = now() - max(fact[:age] || 0, 0)

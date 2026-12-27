@@ -1739,6 +1739,8 @@ defmodule CodingAgentFramework.SurfaceTest do
       :sessions,
       # A node carries out the instance's orders by what its rows say (F-891).
       :orders,
+      # And tells it what its agents ask of a person.
+      :node_prompts,
       :delegates,
       :mailbox,
       :mover,

@@ -2056,6 +2056,7 @@ defmodule CodingAgentFramework do
       login_events: LoginEvents.reads(),
       login_facts: Logins.Facts.reads(),
       orders: Sessions.Node.reads(),
+      node_prompts: Prompts.Node.reads(),
       node_ends: Recoveries.Ends.reads(),
       backgrounds: Backgrounds.reads(),
       runs_results: Runs.Results.reads(),
@@ -2565,6 +2566,7 @@ defmodule CodingAgentFramework do
 
            {:took, _n} ->
              if calls = pid.(:calls), do: MCP.NodeCaller.look(calls)
+             if asks = pid.(:node_prompts), do: Prompts.Node.look(asks)
              if orders = pid.(:orders), do: Sessions.Node.look(orders), else: :ok
 
            _event ->
@@ -2634,6 +2636,18 @@ defmodule CodingAgentFramework do
              reaper: pid.(:reaper)
            }
          }
+       end},
+      # What the agents here ask of a person, and the answers.
+      {:node_prompts,
+       fn pid ->
+         {Prompts.Node,
+          db: db,
+          host: c.workstation,
+          agents: w.agents,
+          stream: pid.(:stream),
+          orders: fn -> Link.Node.orders(pid.(:link), 0) end,
+          behind: &Link.Node.behind/2,
+          write: &Link.Node.write(pid.(:link), &1)}
        end},
       {:node_ends,
        fn pid ->

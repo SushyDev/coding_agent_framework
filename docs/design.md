@@ -1636,7 +1636,7 @@ and a crash is healed by its supervisor, deterministically, from the rows.
   run beside the agents, then the parts that hold a row or a decision of the whole instance. An
   instance starts both. A node starts those of the first list it has a use for, then its own:
   its end of the link (`Link.Node`), `Sessions.Node`, which carries out the instance's orders,
-  `Recoveries.Ends`, `Logins.Facts`, and the reader of failed logins (`Config.node_parts/0`). `Registry`,
+  `Prompts.Node`, `Recoveries.Ends`, `Logins.Facts`, and the reader of failed logins (`Config.node_parts/0`). `Registry`,
   `Transcripts`, `Stream` and `Sessions` run there as they do in an instance, for delegates only.
   So its `Sessions` has no `Inlet`, and nothing of the instance's mail, leases, projects or copies:
   it refuses a sweep, `:no_uses`, and runs no tidy pass. A delegate's viewer opens on a tmux server
@@ -1889,6 +1889,15 @@ one of here, and as `unheard` since when the host is not heard. The ids:
   until a person hides them.
 - `denied:host:<row>` says that nobody knows whether a call ran that a person allowed once. It takes no
   answer.
+
+On the node, `Prompts.Node` tells each `can_use_tool` request of a headless agent, once, and its end. It names the
+request by the session and Claude Code's own id. What a node names a request by is never used again, also not after
+its store was lost, since the instance opens no request twice. It takes
+an answer in the transaction that looks whether the request still waits and whether the agent has an end
+`now` that is not carried out. With no such request, or with such an end, it refuses the answer. An end `now`
+that comes later refuses nothing. What the process's own log says is the outcome: it read the answer (`done`),
+something else ended the request (`refused`), or it ended and said nothing (`unknown`). `Stream` answers with the
+whole input that it holds. A node that starts again gives an answer that it took and had not given.
 
 The row's number is never used again. The input is cut at the node, for the eye alone, and an answer
 never sends it back. A request whose input can't be read may only be denied. Only a person allows on
@@ -2583,7 +2592,7 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 | Topic | Sent by | Reaches, beside the `Tracker` (which reads every topic) |
 |---|---|---|
 | `registry:<host>:<account>` | `Registry` | `Sessions`, `Mover` (a move's stop is asked again only on this cue and the stream's) |
-| `stream:<host>` | `Stream` | `Sessions`, `Delegates`, `Mailbox`, `Mover`, `Usage` (a headless session's windows and limit), `Limits` (a headless agent's limit), a node's `Sessions.Node` (F-891) |
+| `stream:<host>` | `Stream` | `Sessions`, `Delegates`, `Mailbox`, `Mover`, `Usage` (a headless session's windows and limit), `Limits` (a headless agent's limit), a node's `Sessions.Node` and `Prompts.Node` (F-891) |
 | `logins:<host>` | `Logins`; for another host, the link's transaction (F-891) | `Prompts` (a `login` prompt opened or closed), `Mailbox` (a mark cleared: rows held at a logged-out screen go in, F-582), a node's `Logins.Facts` (a login that changed is told to the instance, F-891) |
 | `links` | the instance's links to other hosts (`HostLinks`, F-891) | `StuckLinks` (F-925, F-958); an app reads `host_links/1` again |
 | `host_agents:<host>` | the link's transaction, for an agent on another host (F-891) | `Mailbox`, `MCP.HostCaller`, `Prompts` (a give-up closes the agent's request) |
