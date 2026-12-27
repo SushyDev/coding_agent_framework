@@ -5441,6 +5441,9 @@ defmodule CodingAgentFramework.DelegatesTest do
     stream_row(ctx, id, &(&1.idle and &1.messages[u].result != nil))
     cue(ctx, current(ctx))
     assert_receive {:asked, {:unknown, :down}}, scaled(5_000)
+    # No other cue brings the next ask before its time.
+    for _ <- 1..3, do: cue(ctx, current(ctx))
+    refute_received {:asked, _}
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
 
     Agent.update(parts, fn _ -> {:ok, %{open: [], ended: nil}} end)
@@ -5451,6 +5454,25 @@ defmodule CodingAgentFramework.DelegatesTest do
         row = Table.get(ctx.dtable, id)
         if row.report == "taken", do: {:ok, row}, else: row
       end)
+  end
+
+  # An ask that runs out of time holds the settle for as long, so it is not made again soon.
+  test "a part that is slow to give no answer is asked again a rest later", ctx do
+    runs = fn _name, _ms ->
+      tick(ctx, 2_000)
+      {:unknown, {:timeout, 2_000}}
+    end
+
+    restart(ctx, runs: runs, run_ends: fn _name, _ms -> {:ok, []} end)
+    assert {:ok, %{id: id}} = start(ctx, "app", "unit/one")
+
+    {:ok, %{asked: asked, at: at}} =
+      await(fn ->
+        entry = cue(ctx, current(ctx)).open_work[id]
+        if entry && entry.asked, do: {:ok, entry}, else: {:not_yet, entry}
+      end)
+
+    assert at - asked == 60_000
   end
 
   # A caller as MCP's: one process waits on the report, sends what it took, then says how its

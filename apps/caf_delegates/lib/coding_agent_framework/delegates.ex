@@ -3603,7 +3603,7 @@ defmodule CodingAgentFramework.Delegates do
       fold.gone ->
         headless_gone(s, row, r, fold)
 
-      entry.asked && now - entry.asked < @rest && not moved ->
+      resting?(entry, now, moved) ->
         put_in(s.open_work[row.id], entry)
 
       true ->
@@ -3649,8 +3649,7 @@ defmodule CodingAgentFramework.Delegates do
           headless_report(s, row, state)
       end
     else
-      # Asked again after `again_after:`, not a rest later: at a start the parts come up after this.
-      _unread -> keep.(s, %{at: now + s.again_after, stamp: :unread})
+      _unread -> keep.(s, %{at: now + unread_rest(s, now), stamp: :unread})
     end
   end
 
@@ -4578,7 +4577,7 @@ defmodule CodingAgentFramework.Delegates do
     entry = open_entry(s, row, {:ends, at}, now, @rest)
     moved = entry[:stamp] != stamp and turn_ended?(s, agent)
 
-    if entry.asked && now - entry.asked < @rest && not moved,
+    if resting?(entry, now, moved),
       do: put_in(s.open_work[row.id], entry),
       else:
         ask_ends(
@@ -4589,6 +4588,18 @@ defmodule CodingAgentFramework.Delegates do
           Map.merge(entry, %{asked: now, stamp: at_rest(s, agent, stamp)})
         )
   end
+
+  # An ask with no answer rests to its own time, whatever cue comes: a cue of any agent would
+  # else bring one more.
+  defp resting?(%{stamp: :unread, at: at}, now, _moved), do: now < at
+  defp resting?(%{asked: nil}, _now, _moved), do: false
+  defp resting?(%{asked: asked}, now, moved), do: now - asked < @rest and not moved
+
+  # These parts start after `Delegates`, so the first ask after a restart normally has no answer,
+  # and an idle delegate brings no cue for the next. So it comes after `again_after:`, not a rest
+  # later (F-975). An ask that ran out of time held the whole settle, so that one does rest.
+  defp unread_rest(s, asked),
+    do: if(s.clock.() - asked < @least_wake, do: s.again_after, else: @rest)
 
   # Asked while a turn runs, it is asked again at that turn's end, moved or not.
   defp at_rest(s, agent, stamp), do: if(turn_ended?(s, agent), do: stamp, else: :running)
@@ -4631,8 +4642,7 @@ defmodule CodingAgentFramework.Delegates do
           ended_report(s, row, agent, turn)
       end
     else
-      # Asked again after `again_after:`, not a rest later: at a start the parts come up after this.
-      _unread -> keep.(s, %{at: now + s.again_after, stamp: :unread})
+      _unread -> keep.(s, %{at: now + unread_rest(s, now), stamp: :unread})
     end
   end
 
