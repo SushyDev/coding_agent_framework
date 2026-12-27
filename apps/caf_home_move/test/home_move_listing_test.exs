@@ -34,6 +34,17 @@ defmodule CodingAgentFramework.HomeMoveListingTest do
     assert take(c.root) == list
   end
 
+  test "a rename of the root keeps the list, which the seal does (F-911)", c do
+    list = take(c.root)
+    sealed = c.root <> ".caf-moved"
+    File.rename!(c.root, sealed)
+    assert take(sealed) == list
+
+    # A name made in the root still counts.
+    File.write!(Path.join(sealed, "new.txt"), "")
+    assert take(sealed) != list
+  end
+
   test "each change makes another list", c do
     two = Path.join(c.root, "two.txt")
 

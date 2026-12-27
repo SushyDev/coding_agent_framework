@@ -131,6 +131,24 @@
 (* value (a transcript's fold), which makes the next read take the file as *)
 (* rewritten, whatever the lengths.                                        *)
 (*                                                                         *)
+(* The short stop (F-911): the hold ends once what the app reads the       *)
+(* moment it starts is proven, not after the verify and the remove, which  *)
+(* walk every file. The first call proves (`prove`) the framework's        *)
+(* databases, git and the agents' working folders (`unproven`: one of them *)
+(* is wrong in a way no step mends, until the operator mends it: Settle),  *)
+(* then renames each old place a copy left to `<old>.caf-moved` (`seal`,   *)
+(* `sealed`), and ends: it lets go of the hold, and the app may start. A   *)
+(* second call, which takes no hold, verifies and removes while agents     *)
+(* run. Something that still writes an old path after the seal does not    *)
+(* reach the renamed place: it makes the old place again (`remade`). The   *)
+(* seal and the remove each refuse it by name, until the operator deals    *)
+(* with it (Clear). Breaks: LetGoEarly (the hold ends before the seal),    *)
+(* StartUnproven (the seal and the start without a passed prove),          *)
+(* RemoveBeforeVerify (the remove while the verify is under way),          *)
+(* RemadeOld (a second run's seal takes a renamed place as done though the *)
+(* old place was made again) and RemoveRemade (the remove does not look    *)
+(* for a remade old place).                                                *)
+(*                                                                         *)
 (* Fairness: the operator starts the tool again, drains the tree and deals *)
 (* with what the remove refused; each step of a run goes on.               *)
 (*                                                                         *)
@@ -141,7 +159,8 @@ EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
     Break,  \* "none", or the guard removed (see Breaks)
-    LeftOut \* the trees whose entry on another device the plan leaves out (F-939)
+    LeftOut, \* the trees whose entry on another device the plan leaves out (F-939)
+    Unproven \* TRUE: a value the app reads the moment it starts is wrong at first (F-911)
 
 Breaks == {
     "none",
@@ -163,11 +182,18 @@ Breaks == {
     "ListUnsynced",     \* the old place is listed and cloned with no sync between
     "CtimeAnyFs",       \* the removal takes the ctime proof on a filesystem not in the allowed list
     "RemoveApart",      \* the remove deletes an old place with an entry the copy never copied
-    "MoveApart"         \* the check lets a tree through whose entry on another device the plan
+    "MoveApart",        \* the check lets a tree through whose entry on another device the plan
                         \* does not name, so the move leaves it behind
+    "LetGoEarly",       \* the run lets go of the hold after the prove, before the seal
+    "StartUnproven",    \* the prove passes what the app reads at once without reading it
+    "RemoveBeforeVerify", \* the remove runs while the verify is under way
+    "RemadeOld",        \* a run's seal takes a renamed place as done, an old place made again
+                        \* beside it
+    "RemoveRemade"      \* the remove does not look for an old place made again
 }
 
 ASSUME Break \in Breaks
+ASSUME Unproven \in BOOLEAN
 
 Trees == {"t1", "t2"}
 ASSUME LeftOut \subseteq Trees
@@ -180,9 +206,12 @@ Files == {"f1", "f2", "f3"}
 MaxBatch == 2
 
 \* The steps, in order. "check" is not one: it runs at every start and is never journaled,
-\* except under CheckOnce.
-Order == <<"move_t1", "move_t2", "rewrite", "repair", "chown", "verify", "remove">>
+\* except under CheckOnce. The first call does the steps up to "seal" under the hold; a second
+\* call does the rest while agents run.
+Order == <<"move_t1", "move_t2", "rewrite", "repair", "chown", "prove", "seal", "verify",
+           "remove">>
 Steps == {Order[i] : i \in 1..Len(Order)}
+Held == {"move_t1", "move_t2", "rewrite", "repair", "chown", "prove", "seal"}
 MoveOf == [t \in Trees |-> IF t = "t1" THEN "move_t1" ELSE "move_t2"]
 
 Places == {"old", "partial", "both", "new", "lost", "torn"}
@@ -226,13 +255,18 @@ VARIABLES
     apart,    \* t -> t's old place holds an entry on another device (a mount, a btrfs
               \* subvolume), which the copy does not copy
     lostApart, \* the remove deleted such an entry: it was never copied
-    movedApart \* a tree was moved with an entry on another device the plan does not name
+    movedApart,\* a tree was moved with an entry on another device the plan does not name
+    unproven, \* a value the app reads the moment it starts is wrong (F-911)
+    sealed,   \* t -> t's old place, which a copy left, is renamed to `<old>.caf-moved`
+    remade    \* t -> something made t's old place again after the seal
 
 enc == <<opaque, listed, shifted, trusted, bare>>
 
 files == <<at, tmp, firm, batch, phase, swept, begun, synced>>
 
-proofs == <<fstype, listing, stealth, hidden, proof, apart, lostApart, movedApart>>
+\* The removal's proofs, and (F-911) the prove and the seal.
+proofs == <<fstype, listing, stealth, hidden, proof, apart, lostApart, movedApart, unproven,
+            sealed, remade>>
 
 vars == <<fs, loc, rw, fixed, linked, owned, journal, pc, held, live, extra, lostWrite, crashes,
           wakes, writes, enc, files, proofs>>
@@ -269,6 +303,8 @@ Holds(s) ==
     CASE s = "rewrite" -> rw = "yes" /\ \A f \in Files : at[f] = "new" /\ tmp[f] = "none"
       [] s = "repair" -> fixed
       [] s = "chown" -> owned # "no"
+      [] s = "prove" -> (\A t \in Trees : Moved(t)) /\ rw = "yes" /\ fixed /\ ~unproven
+      [] s = "seal" -> \A t \in Trees : loc[t] = "both" => sealed[t]
       [] s = "verify" -> Whole
       [] s = "remove" -> \A t \in Trees : loc[t] = "new" /\ ~extra[t]
       [] OTHER -> \E t \in Trees : s = MoveOf[t] /\ Moved(t)
@@ -288,7 +324,19 @@ Passes(s) ==
       \* A copy's end needs its sync too: the files show a copy whole before it is durable.
       [] \E t \in Trees : s = MoveOf[t] ->
             Holds(s) /\ (synced[CHOOSE t \in Trees : s = MoveOf[t]] \/ Break = "CopyUnsynced")
+      [] s = "prove" ->
+            IF Break = "StartUnproven"
+            THEN (\A t \in Trees : Moved(t)) /\ rw = "yes" /\ fixed
+            ELSE Holds(s)
+      \* An old place made again beside a renamed one refuses the seal by name.
+      [] s = "seal" -> Holds(s) /\ (Break = "RemadeOld" \/ \A t \in Trees : ~remade[t])
       [] OTHER -> Holds(s)
+
+\* A step that reads, finds what it reads wrong, and refuses: the run ends with the journal as it
+\* was. The seal refuses only once its renames are done.
+Refused(s) ==
+    \/ s \in {"prove", "verify"} /\ ~Passes(s)
+    \/ s = "seal" /\ Holds(s) /\ ~Passes(s)
 
 \* The run ends: its process lets go of the locks.
 End == /\ pc' = "idle"
@@ -338,6 +386,9 @@ Init ==
     /\ lostApart = FALSE
     /\ \A t \in LeftOut : apart[t]
     /\ movedApart = FALSE
+    /\ unproven = Unproven
+    /\ sealed = [t \in Trees |-> FALSE]
+    /\ remade = [t \in Trees |-> FALSE]
 
 \* The operator runs `mix caf.move --apply`.
 Start ==
@@ -354,20 +405,26 @@ Start ==
 \* under NoHold, the locks are given back at once; under CheckOpaque, a value it cannot read goes
 \* through; under CheckGitLate, a checkout git cannot read goes through. On a first run, a tree
 \* with an entry on another device the plan does not name refuses it too (MoveApart: through).
+\* Once the journal holds the seal, the call is the second one: it takes no hold, and agents run.
 Check ==
     /\ pc = "check"
-    /\ IF \/ live /\ ~(Break = "CheckOnce" /\ "check" \in journal)
-          \/ opaque /\ Break # "CheckOpaque"
-          \/ bare /\ journal \cap Steps = {} /\ Break # "CheckGitLate"
-          \/ /\ \E t \in Trees : apart[t] /\ t \notin LeftOut
-             /\ journal \cap Steps = {} /\ Break # "MoveApart"
-       THEN /\ End
-            /\ UNCHANGED journal
-       ELSE /\ journal' = IF Break = "CheckOnce" THEN journal \cup {"check"} ELSE journal
-            /\ IF NextStep(journal) = "done"
+    /\ IF "seal" \in journal
+       THEN /\ IF NextStep(journal) = "done"
                THEN End
-               ELSE /\ pc' = NextStep(journal)
-                    /\ held' = (Break # "NoHold")
+               ELSE pc' = NextStep(journal) /\ held' = FALSE
+            /\ UNCHANGED journal
+       ELSE IF \/ live /\ ~(Break = "CheckOnce" /\ "check" \in journal)
+               \/ opaque /\ Break # "CheckOpaque"
+               \/ bare /\ journal \cap Steps = {} /\ Break # "CheckGitLate"
+               \/ /\ \E t \in Trees : apart[t] /\ t \notin LeftOut
+                  /\ journal \cap Steps = {} /\ Break # "MoveApart"
+            THEN /\ End
+                 /\ UNCHANGED journal
+            ELSE /\ journal' = IF Break = "CheckOnce" THEN journal \cup {"check"} ELSE journal
+                 /\ IF NextStep(journal) = "done"
+                    THEN End
+                    ELSE /\ pc' = NextStep(journal)
+                         /\ held' = (Break # "NoHold")
     /\ UNCHANGED files
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, live, extra, lostWrite, crashes, wakes,
                    writes>>
@@ -411,7 +468,7 @@ Move(t) ==
           /\ UNCHANGED <<synced, listing, stealth>>
     /\ movedApart' = (movedApart \/ (apart[t] /\ t \notin LeftOut))
     /\ UNCHANGED <<at, tmp, firm, batch, phase, swept, begun, fstype, hidden, proof, apart,
-                   lostApart>>
+                   lostApart, unproven, sealed, remade>>
     /\ UNCHANGED <<enc, fs, rw, fixed, linked, owned, journal, pc, held, live, extra, lostWrite,
                    crashes, wakes, writes>>
 
@@ -547,6 +604,19 @@ Repair ==
                    writes>>
     /\ UNCHANGED proofs
 
+\* The seal renames a copied tree's old place to `<old>.caf-moved`, on its own filesystem, and
+\* syncs its parent folder. A tree moved by a rename left no old place to rename.
+Seal(t) ==
+    /\ pc = "seal"
+    /\ loc[t] = "both"
+    /\ ~sealed[t]
+    /\ sealed' = [sealed EXCEPT ![t] = TRUE]
+    /\ UNCHANGED files
+    /\ UNCHANGED <<fstype, listing, stealth, hidden, proof, apart, lostApart, movedApart, unproven,
+                   remade>>
+    /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, journal, pc, held, live, extra,
+                   lostWrite, crashes, wakes, writes>>
+
 \* The chown leaves a file another name links to alone.
 Chown ==
     /\ pc = "chown"
@@ -564,13 +634,17 @@ Chown ==
 \* digest any write. A rename left no old place, but a write may make one again. An entry on
 \* another device, which the copy skipped, refuses the remove by name too (RemoveApart: it is
 \* deleted with the rest, never copied); the delete itself never enters another device.
-\* RemoveUnverified: at any step.
+\* An old place made again after the seal refuses the remove by name too (RemoveRemade: the
+\* renamed place is removed though something still writes the old path); the remove leaves it.
+\* RemoveUnverified: at any step; RemoveBeforeVerify: while the verify is under way.
 Remove(t) ==
-    /\ IF Break = "RemoveUnverified" THEN pc \notin {"idle", "check"}
-                                     ELSE pc = "remove"
-    /\ loc[t] \in {"partial", "both"} \/ extra[t]
+    /\ CASE Break = "RemoveUnverified" -> pc \notin {"idle", "check"}
+         [] Break = "RemoveBeforeVerify" -> pc \in {"verify", "remove"}
+         [] OTHER -> pc = "remove"
+    /\ loc[t] \in {"partial", "both"} \/ extra[t] \/ remade[t]
     /\ IF \/ extra[t] /\ Break # "RemoveBlind" /\ (proof[t] = "digest" \/ ~hidden[t])
           \/ apart[t] /\ Break # "RemoveApart"
+          \/ remade[t] /\ Break # "RemoveRemade"
        THEN /\ End
             /\ UNCHANGED files
             /\ UNCHANGED <<enc, loc, extra, lostWrite, hidden, apart, lostApart,
@@ -587,21 +661,23 @@ Remove(t) ==
             /\ UNCHANGED files
             /\ UNCHANGED <<enc, pc, held>>
     /\ UNCHANGED files
-    /\ UNCHANGED <<fstype, listing, stealth, proof>>
+    /\ UNCHANGED <<fstype, listing, stealth, proof, unproven, sealed, remade>>
     /\ UNCHANGED <<enc, fs, rw, fixed, linked, owned, journal, live, crashes, wakes, writes>>
 
 \* A step whose work is done writes its end to the journal, and the run goes on to the next
-\* (JournalFirst: written before the work). The verify that finds the trees not whole is
-\* refused, and the run ends with the journal as it was.
+\* (JournalFirst: written before the work). The prove, the seal and the verify that find what
+\* they read wrong are refused, and the run ends with the journal as it was. The seal is the
+\* first call's last step: the run ends and lets go of the hold (LetGoEarly: it lets go once the
+\* prove passed, before the seal).
 Mark ==
     /\ pc \in Steps
-    /\ IF Passes(pc) \/ (Break = "JournalFirst" /\ pc # "verify")
+    /\ IF Passes(pc) \/ (Break = "JournalFirst" /\ pc \notin {"prove", "verify"})
        THEN /\ journal' = journal \cup {pc}
-            /\ IF NextStep(journal') = "done"
+            /\ IF NextStep(journal') = "done" \/ pc = "seal"
                THEN End
                ELSE /\ pc' = NextStep(journal')
-                    /\ UNCHANGED held
-       ELSE /\ pc = "verify"
+                    /\ held' = (held /\ ~(Break = "LetGoEarly" /\ pc = "prove"))
+       ELSE /\ Refused(pc)
             /\ End
             /\ UNCHANGED journal
     /\ UNCHANGED files
@@ -678,33 +754,53 @@ Drain ==
     /\ UNCHANGED proofs
 
 \* Something is written at a tree's old place after the tree moved. Through a mapping whose page
-\* is dirty, into a file the copy left at the old place, the write does not move ctime.
+\* is dirty, into a file the copy left at the old place, the write does not move ctime. Once the
+\* seal renamed the old place, a write by the old path no longer reaches it: it makes the old
+\* place again.
 WriteOld(t) ==
     /\ Moved(t)
     /\ ~Finished
     /\ writes < MaxWrite
-    /\ extra' = [extra EXCEPT ![t] = TRUE]
-    /\ hidden' = [hidden EXCEPT ![t] = stealth[t] /\ loc[t] = "both"]
+    /\ IF sealed[t]
+       THEN /\ remade' = [remade EXCEPT ![t] = TRUE]
+            /\ UNCHANGED <<extra, hidden>>
+       ELSE /\ extra' = [extra EXCEPT ![t] = TRUE]
+            /\ hidden' = [hidden EXCEPT ![t] = stealth[t] /\ loc[t] = "both"]
+            /\ UNCHANGED remade
     /\ writes' = writes + 1
     /\ UNCHANGED files
-    /\ UNCHANGED <<fstype, listing, stealth, proof, apart, lostApart, movedApart>>
+    /\ UNCHANGED <<fstype, listing, stealth, proof, apart, lostApart, movedApart, unproven, sealed>>
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, journal, pc, held, live, lostWrite,
                    crashes, wakes>>
 
-\* The operator deals with what the remove refused, by hand: moves a write away, or unmounts an
-\* entry on another device or copies it to the new place. An entry that changed never gets its
-\* listed ctime back, so the next run proves this tree by its digest.
+\* The operator deals with what the seal or the remove refused, by hand: moves a write away, or
+\* unmounts an entry on another device or copies it to the new place, or stops what makes an old
+\* place again and moves that place away. An entry that changed never gets its listed ctime
+\* back, so the next run proves this tree by its digest.
 Clear(t) ==
-    /\ extra[t] \/ apart[t]
+    /\ extra[t] \/ apart[t] \/ remade[t]
     /\ pc = "idle"
     /\ extra' = [extra EXCEPT ![t] = FALSE]
     /\ hidden' = [hidden EXCEPT ![t] = FALSE]
     /\ proof' = [proof EXCEPT ![t] = "digest"]
+    /\ remade' = [remade EXCEPT ![t] = FALSE]
     /\ UNCHANGED files
     /\ apart' = [apart EXCEPT ![t] = FALSE]
-    /\ UNCHANGED <<fstype, listing, stealth, lostApart, movedApart>>
+    /\ UNCHANGED <<fstype, listing, stealth, lostApart, movedApart, unproven, sealed>>
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, journal, pc, held, live, lostWrite,
                    crashes, wakes, writes>>
+
+\* The operator mends what the prove refused: a value of the framework's databases, a checkout
+\* git finds prunable, or an agent's working folder that is not there.
+Settle ==
+    /\ pc = "idle"
+    /\ unproven
+    /\ unproven' = FALSE
+    /\ UNCHANGED files
+    /\ UNCHANGED <<fstype, listing, stealth, hidden, proof, apart, lostApart, movedApart, sealed,
+                   remade>>
+    /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, journal, pc, held, live, extra,
+                   lostWrite, crashes, wakes, writes>>
 
 \* The operator gives the files the verify named to caf, by hand.
 OwnByHand ==
@@ -744,20 +840,21 @@ Done ==
 
 Next ==
     \/ Start \/ Check \/ Rewrite \/ Repair \/ Chown \/ Mark \/ Crash \/ Wake \/ Drain \/ Done
-    \/ OwnByHand \/ Declare \/ Mend \/ PowerLoss
-    \/ \E t \in Trees : Move(t) \/ Remove(t) \/ WriteOld(t) \/ Clear(t)
+    \/ OwnByHand \/ Declare \/ Mend \/ Settle \/ PowerLoss
+    \/ \E t \in Trees : Move(t) \/ Seal(t) \/ Remove(t) \/ WriteOld(t) \/ Clear(t)
 
 \* The operator starts the tool again while the move is not finished; a second apply after it
-\* is a no-op, which the spec shows as Start and Check alone. The operator's Clear and
-\* OwnByHand are strong: a run that starts again keeps them from being enabled for good.
+\* is a no-op, which the spec shows as Start and Check alone. The operator's Clear, OwnByHand and
+\* Settle are strong: a run that starts again keeps them from being enabled for good.
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(~Finished /\ Start)
     /\ WF_vars(Check)
     /\ WF_vars(Drain)
     /\ WF_vars(Rewrite) /\ WF_vars(Repair) /\ WF_vars(Chown) /\ WF_vars(Mark)
-    /\ \A t \in Trees : WF_vars(Move(t)) /\ WF_vars(Remove(t)) /\ SF_vars(Clear(t))
-    /\ SF_vars(OwnByHand) /\ SF_vars(Declare) /\ SF_vars(Mend)
+    /\ \A t \in Trees : WF_vars(Move(t)) /\ WF_vars(Seal(t)) /\ WF_vars(Remove(t))
+    /\ \A t \in Trees : SF_vars(Clear(t))
+    /\ SF_vars(OwnByHand) /\ SF_vars(Declare) /\ SF_vars(Mend) /\ SF_vars(Settle)
 
 -----------------------------------------------------------------------------
 
@@ -798,6 +895,9 @@ TypeOK ==
     /\ apart \in [Trees -> BOOLEAN]
     /\ lostApart \in BOOLEAN
     /\ movedApart \in BOOLEAN
+    /\ unproven \in BOOLEAN
+    /\ sealed \in [Trees -> BOOLEAN]
+    /\ remade \in [Trees -> BOOLEAN]
 
 \* A copy across filesystems begins only after the old place was listed and then synced.
 CopiedAfterList ==
@@ -821,8 +921,23 @@ NoTornCopy == \A t \in Trees : loc[t] # "torn"
 \* The journal never holds the end of a step that is not done.
 JournalTrue == \A s \in journal \cap Steps : Holds(s)
 
-\* No step changes a file while an agent, service or job runs under the trees.
-ActsDrained == pc \in Steps => ~live
+\* No step of the first call runs while an agent, service or job runs under the trees. The
+\* second call's verify and remove run while agents do (F-911).
+ActsDrained == pc \in Held => ~live
+
+\* The app runs on the moved trees only once what it reads the moment it starts was proven.
+StartedProven == live /\ "seal" \in journal => ~unproven
+
+\* A copy's old place is removed only once the verify found the new trees whole.
+RemovedWhole == \A t \in Trees : fs[t] = "cross" /\ loc[t] = "new" => Whole
+
+\* The seal is journaled only while no old place stands made again beside a renamed one.
+SealSeesRemade ==
+    [][("seal" \notin journal /\ "seal" \in journal') => \A t \in Trees : ~remade[t]]_vars
+
+\* A renamed old place is removed only while nothing made its old place again.
+RemoveSeesRemade ==
+    [][\A t \in Trees : (loc[t] = "both" /\ loc'[t] = "new") => ~remade[t]]_vars
 
 \* A rename never meets a copy: a tree is copied only across filesystems.
 CopyOnlyAcross == \A t \in Trees : loc[t] \in {"partial", "both"} => fs[t] = "cross"

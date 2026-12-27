@@ -3915,7 +3915,21 @@ rebuilds it. It runs `git worktree repair` in each checkout, and `git repack -a 
 --keep-unreachable` in each checkout whose git objects another name links to (a clone from a local
 path), so each object has one name the chown reaches. It gives the trees to the user with the
 group's read (a tree marked `group_read: false`, such as the agents' database's data directory,
-keeps the owner's bits alone), and verifies: no old prefix left, no prunable worktree, every entry
+keeps the owner's bits alone). Then it proves what an app reads the moment it starts (F-911,
+step `prove`): every value of the framework's own databases reads and holds no old prefix, each
+file the move names with `--first` (an account's settings, whose hook names a program) holds
+none, no worktree is prunable, and each agent row that may run or resume has its `cwd`. Then it
+seals (step `seal`): the old home and each copy's old place are renamed to `<old>.caf-moved` on
+their own filesystem, so anything that still uses an old path fails at once instead of reading or
+writing there unseen. An old place made again since then refuses the seal and the remove by
+name, as something still writes the old path: an app started with the old home, for example. The
+operator stops it, makes its configuration name the new home, moves the made place away and runs
+the move again; an app's configuration names the new home before it is started. The check
+refuses an old place that is a mount point, which no rename moves: on Linux by the kernel's mount
+table, since a btrfs subvolume has its own device and a bind mount does not, and elsewhere by a
+device other than its parent's. A first run's check refuses a `--first` file missing at its old
+path, and a `<old>.caf-moved` already there, by its path. Then it verifies: no old prefix left, no
+prunable worktree, every entry
 the user's and the group's, and the `cwd` of every agent row that may run or resume there when it
 lies inside the trees. A row `ended`, `refused` or `declared`, or `stopped` with no session, is
 never resumed, and its worktree may have been removed on purpose; the dry run names a row that holds
@@ -3923,9 +3937,14 @@ to a folder already gone, so the operator ends that agent first. A file the chow
 name outside the trees links to it, refuses the verify by name until the operator gives it to the
 user by hand. A verify that cannot read `caf.db` or run git is unknown, never a pass. Only with
 `--remove-old` does it remove the old places: it trusts the passed verify its journal holds,
-deletes only what its journal records (a copy's old place while it is as it was copied, and the
-old home's lock files), then
-removes each old place with `rmdir`; anything else there refuses the remove by name and stays. It
+deletes only what its journal records at the sealed places (a copy's old place while it is as it
+was copied, and the old home's lock files), then
+removes each sealed place with `rmdir`; anything else there refuses the remove by name and stays.
+Today the verify and the remove run under the hold, so no app starts before the run ends, after
+the seal included. Before the seal, the old places stand. After the rewrite, a tree moved by a
+rename
+goes back only by a move with the pairs swapped, while a copied tree goes back by renaming its
+sealed place back. Once an app started at the new home, there is no way back: agents wrote. It
 refuses a move whose paths nest, and touches nothing outside its trees: a walk never follows a link
 nor leaves its root's device, the chown leaves a file another name links to alone, and no mode it
 writes keeps a setuid, setgid or sticky bit.
@@ -9284,6 +9303,17 @@ trusted on any filesystem) and `RemoveApart` (an entry on another device, which 
 skipped, deleted with the rest). The design never removes such an entry: the removal refuses
 the old place by its name first, and its delete (`find -xdev -delete`) never enters another
 device.
+
+The short stop (F-911) adds the `prove` and the `seal` before the verify. The `prove` passes
+only when what an app reads at its start is right; a constant `Unproven` starts the model with
+it wrong, which the operator mends. The `seal` renames each old place a copy left; a write at an
+old place after it makes the place again (`remade`). Invariants `StartedProven` (no app starts
+after the seal unless the prove held) and `RemovedWhole` (a copied tree is whole at its new place
+when its old place goes); properties `SealSeesRemade` (the seal is journaled only with no place
+made again) and `RemoveSeesRemade` (the remove deletes no place made again). Breaks: `LetGoEarly`
+(the hold let go at the prove, before the seal), `StartUnproven` (the prove passes whatever it
+reads), `RemoveBeforeVerify` (the remove runs at the verify), `RemadeOld` (the seal does not look
+for a place made again) and `RemoveRemade` (the remove does not).
 
 `Boxes.tla` (F-163) composes the seven boxes by their contracts ("Contracts and one composed
 spec"). Each box is only what it promises and what it assumes: `Sessions`' agent row, its
