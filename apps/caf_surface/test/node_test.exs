@@ -1073,7 +1073,7 @@ defmodule CodingAgentFramework.NodeTest do
 
     # The lease is the host's, and is held for as long as the command runs.
     open = &match?([%{outcome: "granted", released_at: nil}], &1)
-    leases = fn -> Scheduler.leases(parts.scheduler) end
+    leases = fn -> {:ok, Scheduler.leases(parts.scheduler)} end
     {:ok, [%{id: id, module: "d1", class: "heavy", host: "mac"}]} = await(leases, open)
     # A write to a pipe waits for its reader, so the command runs now.
     File.write!(gate, "go\n")
