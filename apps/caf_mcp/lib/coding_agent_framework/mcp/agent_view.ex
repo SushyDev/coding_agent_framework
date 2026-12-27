@@ -192,7 +192,8 @@ defmodule CodingAgentFramework.MCP.AgentView do
   startup dialog's id, `retrying=` its last API request's error,
   `start_errors=` the count of servers and plugins that failed to load, `log_cuts=` how often its
   event log lost its end, with `open` while it can't be read, `row_unreadable=true` when what is
-  stored of it can't be read, `tool=` the call it runs with its age, and `last=` the age of its last act. Lists and paths are in `detail: true`
+  stored of it can't be read, `tool=` the call it runs with its age, and `last=` the age of its
+  last act. Lists and paths are in `detail: true`
   (F-489). A name, kind, state, parent, project or account longer than 64 characters, a tool
   longer than 40 and a dialog longer than 60 are cut and end in `…`.
 

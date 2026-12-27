@@ -636,6 +636,13 @@ defmodule CodingAgentFramework.ServicesTest do
              Services.Table.get(db, "db")
 
     assert {:ok, ^db} = {Services.Table.open(path) |> elem(0), db}
+
+    # F-978: a name this VM never saw, as a later build may store one.
+    {bytes, name} = unseen([{"A", :later}], :later)
+    sql = "UPDATE services SET env = '#{Base.encode64(bytes)}'"
+    :ok = Exqlite.Sqlite3.execute(db, sql)
+    assert %{env: [{"A", value}]} = Services.Table.get(db, "db")
+    assert Atom.to_string(value) == name
   end
 
   defp listens?(port) do
