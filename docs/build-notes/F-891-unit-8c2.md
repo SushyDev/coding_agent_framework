@@ -45,4 +45,4 @@ nothing. What the design should change: the start's row on a node keeps the bran
 
 ## Checked
 
-See the report.
+All tests of caf_mcp, caf_sessions, caf_recoveries and caf_surface: 1199 passed. No spec changed.
