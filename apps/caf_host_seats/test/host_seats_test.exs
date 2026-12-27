@@ -203,6 +203,26 @@ defmodule CodingAgentFramework.HostSeatsTest do
     assert base != nil
   end
 
+  test "an end that the host refuses keeps the seat with its reason, until a person's word",
+       %{db: db} do
+    {id, start} = ordered(db)
+    outcome(db, start, "done")
+    why = ~s(["not_delegate","main"])
+    {:ok, [first]} = stop(db, id, :after_messages)
+    outcome(db, first, "unknown", "deadline")
+    assert HostSeats.unsure(db) == []
+    {:ok, [again]} = stop(db, id)
+    outcome(db, again, "refused", why)
+    assert [{%{id: ^id, seat: true}, doubt}] = HostSeats.unsure(db)
+    assert JSON.decode!(doubt) == ["refused", why]
+
+    # A doubt that is shown stays.
+    outcome(db, again, "refused", "other")
+    assert [{_, ^doubt}] = HostSeats.unsure(db)
+    assert {:ok, %{state: "over", seat: false}} = HostSeats.word(db, id)
+    assert HostSeats.unsure(db) == []
+  end
+
   defp runs(db, more) do
     body = Map.merge(%{"status" => "running", "run" => "5f:1:1"}, Map.new(more))
     {:ok, [], _} = fact(db, "agent", nil, body)
