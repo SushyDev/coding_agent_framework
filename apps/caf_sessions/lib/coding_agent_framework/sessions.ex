@@ -249,6 +249,8 @@ defmodule CodingAgentFramework.Sessions do
   @tidy_retry 60_000
   # F-953: the gap before the first repeat of the cue of an end owed, and the longest one.
   @end_cue {30_000, 600_000}
+  # F-964: the gap before a row past its deadline is read again, and the longest one.
+  @wake {5_000, 60_000}
   # The held program starts in the session's directory; `$0` is the directory.
   @cd ~S(cd -- "$0" && exec "$@")
   # The actor of an answer the app's `dialog:` callback gives, in `Acts`.
@@ -301,7 +303,9 @@ defmodule CodingAgentFramework.Sessions do
   `projects:`, `tidy:`, `tidy_cap:` and `tidy_retry:` (the tidy pass, `tidy/2`: `tidy: :ends`
   runs a pass, not dry, at each sweep asked, after the queue; `:asked`, the default, only when
   called; `tidy_cap:` the trees one pass reads, default 20; and `tidy_retry:` the ms a pass put
-  off by a held heavy lease or a busy store waits, default 60 000, F-809), `launch_env:` (`fn name, project ->
+  off by a held heavy lease or a busy store waits, default 60 000, F-809), `wake:` (`{first,
+  most}`: the ms before a start or a stop past its deadline is read again when a read of it got no
+  answer, doubled up to `most`, default `{5_000, 60_000}`, F-964), `launch_env:` (`fn name, project ->
   [{variable, value}] end`: the variables an agent's start or resume adds to its environment
   after the launch's own, `project` the agent row's or nil; none by default, F-705), and,
   where the app runs `Mailbox` and `Intake`:
@@ -1308,6 +1312,7 @@ defmodule CodingAgentFramework.Sessions do
           timer: nil,
           since: nil
         },
+        wake: %{gaps: Keyword.get(opts, :wake, @wake), rows: %{}, timer: nil},
         cwds: cwd_read(programs),
         pending: %{}
       }
@@ -1394,14 +1399,7 @@ defmodule CodingAgentFramework.Sessions do
         field = Compaction.after_restart(Compaction.field(row)),
         do: write(state, row, compacting: Store.text(field))
 
-    settle(state, :all, true)
-
-    # One wake at each starting row's deadline, when Adopt may decide, and at each stopping
-    # row's, when a stop whose `end_session` was written is late (F-951); not a poll.
-    for status <- ~w(starting stopping),
-        row <- Table.with_status(state.db, state.host.name, status) do
-      Process.send_after(self(), :deadline, max((row.deadline || 0) - state.clock.(), 0))
-    end
+    state = wake_later(state, settle(state, :all, true))
 
     # The ends that the last life left owed.
     send(self(), :end_owed)
@@ -2550,10 +2548,7 @@ defmodule CodingAgentFramework.Sessions do
   def handle_info(:overdue, state), do: {:noreply, state |> overdue() |> look_later()}
 
   def handle_info(:deadline = message, state) do
-    settle = fn state ->
-      settle(state, :all, true)
-      state
-    end
+    settle = &wake_later(&1, settle(&1, :all, true))
 
     {:noreply, state |> owing(message, settle) |> look_later()}
   end
@@ -3705,13 +3700,63 @@ defmodule CodingAgentFramework.Sessions do
 
   # Settles each row of `which` (`:all`, `{:account, name}` or `:delegates`) with no call under
   # way. `read?` reads the Registry or Stream first; on a reader's cue its rows are fresh.
+  # Answers the starts and stops it left undecided, each with why, for `wake_later/2`.
   defp settle(state, which, read?) do
-    for status <- ~w(starting dialog unknown stopping orphan),
-        row <- settling(state, which, status),
-        do: settle_row(state, row, read?)
+    waits =
+      for status <- ~w(starting dialog unknown stopping orphan),
+          row <- settling(state, which, status),
+          {:waits, why} <- [settle_row(state, row, read?)],
+          do: {row, why}
 
     settle_running(state, settling(state, which, "running"))
+    waits
   end
+
+  # Start.tla's WakeAgain (F-964): the one timer for the starts and stops with no call under way
+  # that a settle left undecided. No cue may name such a row again. It fires at the first of
+  # their deadlines, and for a row past its own, after a gap that doubles. Each row keeps its own
+  # gap, so a slow one delays no other. With no such row there is no timer.
+  defp wake_later(%{wake: wake} = state, waits) do
+    if wake.timer, do: Process.cancel_timer(wake.timer)
+    now = System.monotonic_time(:millisecond)
+
+    rows =
+      for {row, why} <- waits, into: %{} do
+        key = {row.name, row.deadline}
+        {key, next_wake(state, row, why, wake.rows[key], now)}
+      end
+
+    at = rows |> Enum.map(fn {_, next} -> next.at end) |> Enum.min(fn -> nil end)
+    timer = at && Process.send_after(self(), :deadline, max(at - now, 0))
+    %{state | wake: %{wake | rows: rows, timer: timer}}
+  end
+
+  defp next_wake(state, row, :early, _last, now),
+    do: %{why: :early, gap: nil, at: now + max((row.deadline || 0) - state.clock.(), 0)}
+
+  # Read between two of its wakes, by another row's: its own stays.
+  defp next_wake(_state, _row, why, %{why: why, at: at} = last, now) when at > now, do: last
+
+  defp next_wake(%{wake: %{gaps: {_, most}}}, _row, why, %{why: why, gap: gap}, now) do
+    gap = min(gap * 2, most)
+    %{why: why, gap: gap, at: now + gap}
+  end
+
+  # The first such read since one that answered: said once.
+  defp next_wake(%{wake: %{gaps: {first, most}}}, row, why, _other, now) do
+    Logger.warning("#{row.name} is #{row.status} past its deadline: #{undecided_text(row, why)}")
+    gap = if why == :socket_live, do: most, else: first
+    %{why: why, gap: gap, at: now + gap}
+  end
+
+  defp undecided_text(_row, :unread), do: "a read of it got no answer, so it is read again"
+
+  defp undecided_text(row, :socket_live),
+    do: "its process is gone, but its socket #{row.socket} still answers, so it is read again"
+
+  # Why a settle left a start or a stop undecided; before its deadline, that it is early.
+  defp waits(state, row, why),
+    do: {:waits, if(state.clock.() >= (row.deadline || 0), do: why, else: :early)}
 
   defp settling(state, which, status) do
     for row <- Table.with_status(state.db, state.host.name, status),
@@ -3782,7 +3827,7 @@ defmodule CodingAgentFramework.Sessions do
         write(state, row, status: "refused", reason: "interrupted", worktree: kept(row))
 
       _unknown_or_early ->
-        :ok
+        waits(state, row, :unread)
     end
   end
 
@@ -3832,10 +3877,20 @@ defmodule CodingAgentFramework.Sessions do
   defp settle_row(state, %{status: "stopping"} = row, _read?) do
     case liveness(state, row) do
       gone when gone in [:gone, :replaced] ->
+        socket = Holder.state(state.holder, row.socket)
+
         cond do
-          not dead?(state, row) -> :ok
-          row.end_asked -> write(state, row, status: "ended", reason: nil, end_asked: nil)
-          true -> write(state, row, status: "stopped")
+          dead?(socket) and row.end_asked ->
+            write(state, row, status: "ended", reason: nil, end_asked: nil)
+
+          dead?(socket) ->
+            write(state, row, status: "stopped")
+
+          row.reason ->
+            :ok
+
+          true ->
+            waits(state, row, if(match?({:ok, _}, socket), do: :socket_live, else: :unread))
         end
 
       :live when row.reason == "end_cut" ->
@@ -3851,10 +3906,13 @@ defmodule CodingAgentFramework.Sessions do
           {:ok, true} when past? -> write(state, row, reason: "no_exit")
           {:ok, false} when past? -> cut_stop(state, row)
           {:ok, false} -> run_again(state, row, :cut)
-          _not_yet_or_unread -> :ok
+          _not_yet_or_unread -> waits(state, row, :unread)
         end
 
-      _late_or_unknown ->
+      _unread when row.reason == nil ->
+        waits(state, row, :unread)
+
+      _late_or_unread ->
         :ok
     end
   end
@@ -3894,7 +3952,9 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   # Whether `Stream` marked an `end_session` of the running process: in the store, before the
-  # line is written, so no restart loses it.
+  # line is written, so no restart loses it. `not_followed` is a no: `Stream` answers from its
+  # stored rows, which it loads before its first answer and no code deletes. So the session was
+  # never followed, and no `end_session` was written (F-964).
   defp end_written(%{stream: stream} = state, %{role: "delegate"} = row) when stream != nil do
     case followed(state, row, false) do
       {:ok, fold} -> {:ok, fold[:ending] == true}
