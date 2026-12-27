@@ -941,6 +941,42 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert %{taken_by: "turn_end", text: "It runs; I'll report."} = reported(ctx, w)
   end
 
+  # Its turn ended with a command open, and a run of its is open too: its parent's end had no
+  # answer for that state, and the whole part went down with the call.
+  for how <- [:end, {:end, :unreported}] do
+    test "an #{inspect(how)} is refused while a command and a run are open", ctx do
+      open = fn _name, _ms -> {:ok, %{open: ["run-1"], ended: nil}} end
+      ctx = restart_with(ctx, ctx.dopts ++ [runs: open])
+      {id, name, u, _path} = open_turn(ctx)
+      {:ok, _} = await(fn -> delivered(ctx, u) end)
+      shell!(ctx, Agents.get(ctx.agents, name).session_id)
+      open_seen(ctx, id)
+      {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+
+      assert {:refused, {:report, "none", %{why: "work", work: ["run run-1"]}}} =
+               Delegates.fix(ctx.delegates, "main", name, unquote(Macro.escape(how)), state)
+
+      assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    end
+  end
+
+  # The end that comes by itself asks only of a delegate whose report is taken, and waits too.
+  test "a reported delegate with a command and a run open does not end by itself", ctx do
+    runs = start_supervised!({Agent, fn -> [] end}, id: :open_runs)
+    open = fn _name, _ms -> {:ok, %{open: Agent.get(runs, & &1), ended: nil}} end
+    w = with_waiter(%{ctx | dopts: ctx.dopts ++ [runs: open, end_bound: 60_000]})
+    Agent.update(runs, fn _ -> ["run-1"] end)
+    shell!(ctx, w.sid)
+
+    for _ <- 1..3 do
+      Agent.update(ctx.clock, &(&1 + 60_000))
+      walk(ctx, w)
+    end
+
+    assert %{status: "running"} = Agents.get(ctx.agents, w.name)
+    assert Process.alive?(w.delegates)
+  end
+
   # An interactive delegate whose brief's turn has ended with no work of its own open, while the
   # framework has `work` of it: `open` runs, and `ends` still to be told.
   defp framework_turn(ctx, work, opts \\ []) do
