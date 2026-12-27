@@ -514,6 +514,46 @@ defmodule CodingAgentFramework.HomeMoveHoldTest do
       end)
     end
 
+    test "a name put in and then removed from the old place is refused, and the way on moves as today",
+         c do
+      moved(c, fn side ->
+        if side == c.a, do: cut(side)
+        notes = Path.join(side.old, "notes.txt")
+        File.rm!(notes)
+
+        if side == c.a do
+          assert HomeMove.run(side.move, until: "rewrite") ==
+                   {:refused, {"move 0", {:copy_differs, notes}}}
+
+          way_on(side)
+        end
+      end)
+    end
+
+    test "a name made at the top of the old place is refused, and the way on moves as today", c do
+      moved(c, fn side ->
+        if side == c.a, do: cut(side)
+        made = Path.join(side.old, "made.txt")
+        File.write!(made, "made after the cut\n")
+
+        if side == c.a do
+          assert HomeMove.run(side.move, until: "rewrite") ==
+                   {:refused, {"move 0", {:copy_differs, made}}}
+
+          way_on(side)
+        end
+      end)
+    end
+
+    test "a socket made at the top of the old place is no change", c do
+      moved(c, fn side ->
+        if side == c.a, do: cut(side)
+        path = Path.join(side.old, "sock")
+        {:ok, socket} = :gen_tcp.listen(0, ifaddr: {:local, String.to_charlist(path)})
+        :ok = :gen_tcp.close(socket)
+      end)
+    end
+
     test "a name put in whose journal entry the cut lost is journaled again", c do
       moved(c, fn side ->
         if side == c.a do
@@ -531,6 +571,34 @@ defmodule CodingAgentFramework.HomeMoveHoldTest do
       notes = Path.join(c.a.new, "notes.txt")
       assert Enum.any?(entries, &match?(%{"kind" => "copied", "new" => ^notes}, &1))
     end
+  end
+
+  test "F-912: a project folder made after move 0, in a move whose home goes by rename, is refused until undone",
+       c do
+    # Only the account's new place is on another filesystem: the home goes by rename, and only
+    # the account is prepared and held.
+    stat = Path.join(Path.dirname(c.a.root), "stat")
+    apart = Path.join(c.a.root, "new/accounts")
+
+    File.write!(stat, """
+    #!#{program!(:sh)}
+    [ "$*" = "-c %d -- #{apart}" ] && { echo 4294967295; exit 0; }
+    exec #{program!(:stat)} "$@"
+    """)
+
+    assert {:ok, [{_, _, :rename}, {_, _, :copy}]} = HomeMove.ways(c.a.move)
+    assert {:ok, _} = Prepare.run(c.a.move)
+    assert {:ok, _} = HomeMove.run(c.a.move, until: "move 0")
+
+    # After move 0 the hold runs no more: the names now differ from the account's hold's.
+    z = Path.join(c.a.new, "checkouts/z")
+    File.mkdir_p!(z)
+    early = Prepare.early(elem(hd(c.a.move.trees), 1))
+    assert HomeMove.run(c.a.move, until: "rewrite") == {:refused, {:names_changed, early}}
+
+    # The way on: the change of the folders undone.
+    File.rmdir!(z)
+    assert {:ok, _} = HomeMove.run(c.a.move, until: "rewrite")
   end
 
   test "F-912: a hold whose find could not read the whole old place changes nothing", c do

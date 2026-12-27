@@ -676,19 +676,21 @@ defmodule CodingAgentFramework.HomeMove do
   end
 
   # Every prepared tree is held first (`Hold`), before anything moves: the hold reads the
-  # project folders' names from the old places, as the prepare read them. A held home's
-  # names then go in from its early tree, each by its early name (`checkouts` as `projects`).
+  # project folders' names from the old places, as the prepare read them. A held home is then
+  # compared whole with its hold's record, once, and its names go in from its early tree, each
+  # by its early name (`checkouts` as `projects`).
   defp step(%__MODULE__{home: {old, new}} = move, "move 0") do
     locks = Drain.lock_files(old)
     names = if File.dir?(old), do: Enum.sort(File.ls!(old)), else: []
     names = Enum.reject(names, &(Path.join(old, &1) in locks))
 
-    with :ok <- holds(move, move.words) do
+    with :ok <- holds(move, move.words),
+         held = held?(move, new),
+         :ok <- if(held, do: as_held(move, {old, new}), else: :ok) do
       for lock <- locks,
           Files.exists?(lock),
           do: Journal.record(journal(move), %{step: "move 0", kind: "lock", old: lock})
 
-      held = held?(move, new)
       stages = Enum.map(move.renames, &Map.new([&1]))
 
       result =
@@ -699,7 +701,7 @@ defmodule CodingAgentFramework.HomeMove do
 
           # A socket, a pipe or a device the hold did not copy: today's move deals with it.
           case if(held and not match?({:ok, %{type: :other}}, File.lstat(elem(places, 0))),
-                 do: placed(move, "move 0", places, early, {old, new}),
+                 do: placed(move, "move 0", places, early, new),
                  else: moved(move, "move 0", places)
                ) do
             {:ok, how} -> {:cont, {:ok, acc ++ [{name, how}]}}
@@ -718,9 +720,12 @@ defmodule CodingAgentFramework.HomeMove do
     {old, new} = Enum.at(move.trees, String.to_integer(i) - 1)
 
     moved =
-      if held?(move, new),
-        do: placed(move, step, {old, new}, Path.join(Prepare.early(new), "tree"), {old, new}),
-        else: moved(move, step, {old, new})
+      if held?(move, new) do
+        with :ok <- as_held(move, {old, new}),
+             do: placed(move, step, {old, new}, Path.join(Prepare.early(new), "tree"), new)
+      else
+        moved(move, step, {old, new})
+      end
 
     with {:ok, how} <- moved,
          :ok <- synced(move, [Path.dirname(old), Path.dirname(new)]),
@@ -1082,19 +1087,21 @@ defmodule CodingAgentFramework.HomeMove do
     all(for({_, new} <- pairs(move), held?(move, new), do: new), &Hold.kept/1)
   end
 
+  # A held tree's old place, whole, against its hold's record (`Hold.as_held/4`), once in each
+  # run before it puts in or passes over its first name: after a cut, agents may have written,
+  # made or removed any name of it, one already in among them (`HomePrepare.tla`'s `Place`).
+  defp as_held(move, {old, new}) do
+    Hold.as_held(Prepare.early(new), old, move.programs.find, Drain.lock_files(old))
+  end
+
   # An entry of a held tree goes in from the early tree by rename, journaled as a copy with
   # the list taken first, as `moved/3` journals one. The tree's `placing` is journaled before its
-  # first rename: from then on no run holds it again. Each name put in, and each an earlier run
-  # put in, is compared with the hold's record first (`Hold.as_held/5`); one put in whose entry a
-  # cut lost is journaled now.
-  defp placed(move, step, {old, new}, early, {root, tree}) do
-    compare = fn ->
-      Hold.as_held(Prepare.early(tree), root, old, move.programs.find, Drain.lock_files(root))
-    end
-
+  # first rename: from then on no run holds it again. One an earlier run put in whose entry a cut
+  # lost is journaled now. The run compared the whole old place first (`as_held/2`).
+  defp placed(move, step, {old, new}, early, tree) do
     case {Files.exists?(early), Files.exists?(new)} do
       {true, false} ->
-        with :ok <- compare.(), {:ok, list} <- list_first(move, old, new) do
+        with {:ok, list} <- list_first(move, old, new) do
           unless placing?(move, tree),
             do: Journal.record(journal(move), %{step: step, kind: "placing", new: tree})
 
@@ -1104,12 +1111,10 @@ defmodule CodingAgentFramework.HomeMove do
         end
 
       {false, true} ->
-        with :ok <- compare.() do
-          unless journaled?(move, %{"kind" => "copied", "new" => new}),
-            do: copied(move, step, {old, new}, nil)
+        unless journaled?(move, %{"kind" => "copied", "new" => new}),
+          do: copied(move, step, {old, new}, nil)
 
-          {:ok, :moved_before}
-        end
+        {:ok, :moved_before}
 
       {true, true} ->
         {:refused, {:target_exists, new}}
@@ -1578,8 +1583,10 @@ defmodule CodingAgentFramework.HomeMove do
   defp unambiguous(move, journal), do: with({:ok, _move} <- worded(move, journal), do: :ok)
 
   # The names, read once in a run that needs them, before anything changes: a first run, and a
-  # run with a prepared tree before the rewrite. The holds take them, and a tree whose placing
-  # began, held no more, compares them with its hold's (`Hold.names/2`).
+  # run with a prepared tree before the rewrite. The holds take them. A held tree this run will
+  # not hold again, as its placing began or `move 0` is done, compares them with its hold's
+  # (`Hold.names/2`): a home that went by rename, or a tree not prepared, may have a project
+  # folder made after the hold.
   defp worded(move, journal) do
     done = if journal, do: journal.done, else: MapSet.new()
     prepared = Enum.any?(pairs(move), fn {_, new} -> Hold.prepared?(new) end)
@@ -1596,9 +1603,11 @@ defmodule CodingAgentFramework.HomeMove do
 
   defp names_held(_move, nil, _words), do: :ok
 
-  defp names_held(move, _journal, words) do
+  defp names_held(move, journal, words) do
+    holds_done = MapSet.member?(journal.done, "move 0")
+
     Enum.find_value(pairs(move), :ok, fn {_, new} ->
-      if placing?(move, new) do
+      if Hold.prepared?(new) and held?(move, new) and (holds_done or placing?(move, new)) do
         with :ok <- Hold.names(new, words), do: nil
       end
     end)

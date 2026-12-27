@@ -27,10 +27,10 @@ defmodule CodingAgentFramework.HomeMove.Hold do
   kept files were rewritten with, and its own (`:held`). A hold run again keeps each `:fresh`
   file whose inode and ctime are those it read, and clones again only what changed after.
 
-  **After the hold**, a run that finds a name of the tree in place, or puts one in, compares the
-  old place with the record (`as_held/5`), and a run after the tree's placing began compares
-  the names with the hold's (`names/2`). Both refusals leave the old place whole: see
-  `as_held/5` for the way on.
+  **After the hold**, each run compares the tree's whole old place with the record once, before
+  its first name goes in or is passed over (`as_held/4`). A run that will not hold the tree
+  again, as its placing began or `move 0` is done, compares the names with the hold's
+  (`names/2`). Each refusal's doc gives the way on.
   """
 
   import Bitwise
@@ -269,29 +269,26 @@ defmodule CodingAgentFramework.HomeMove.Hold do
   end
 
   @doc """
-  Whether `path`, the tree's old place `old` or one of its names, is as the hold of the tree
-  whose early tree is `early` saw it: the same entries, each of the type the record holds, and
-  each file, link or other entry with the same inode and ctime. A folder is compared by its
-  presence and type alone: a folder's ctime may change with nothing in it lost. A run compares
-  each name it puts in, and each it finds in place (`HomePrepare.tla`'s `Place`): after a cut,
-  agents may have written in the old place.
+  Whether the tree's old place `old` is as the hold of the tree whose early tree is `early` saw
+  it: the same entries, each of the type the record holds, and each file and link with the same
+  inode and ctime. A folder is compared by its presence and type alone: a folder's ctime may
+  change with nothing in it lost. A socket, a pipe or a device is left out on both sides: none
+  is copied, and a program may make one again after a cut. A run compares a held tree once,
+  before it puts in or passes over the tree's first name (`HomePrepare.tla`'s `Place`): after a
+  cut, agents may have written, made or removed any name, one already put in among them.
 
   Answers `:ok`, or `{:refused, {:copy_differs, path}}` with the first entry that differs. The
   old place is whole then, as the move copies and never removes before the seal. The way on:
   remove the move's new places that are there, the new home with its journal included, and
   each early tree (`<new>.caf-move-early`), by hand; then move as today, or prepare again first.
   """
-  @spec as_held(String.t(), String.t(), String.t(), String.t(), [String.t()]) ::
+  @spec as_held(String.t(), String.t(), String.t(), [String.t()]) ::
           :ok | {:refused, term} | {:unknown, term}
-  def as_held(early, old, path, find, locks) do
-    name = if path == old, do: "", else: Path.relative_to(path, old)
-    under = fn p -> name == "" or p == name or String.starts_with?(p, name <> "/") end
-    join = fn p -> Enum.join(Enum.reject([name, p], &(&1 == "")), "/") end
-
+  def as_held(early, old, find, locks) do
     with {:ok, record} <- record(early),
-         {:ok, now} <- whole(Prepare.list(path, find, locks, nil), path) do
-      want = for e <- record.entries, under.(e.path), into: MapSet.new(), do: seen(e)
-      have = for e <- now, into: MapSet.new(), do: seen(%{e | path: join.(e.path)})
+         {:ok, now} <- whole(Prepare.list(old, find, locks, nil), old) do
+      want = for e <- record.entries, e.type != :other, into: MapSet.new(), do: seen(e)
+      have = for e <- now, e.type != :other, into: MapSet.new(), do: seen(e)
       differ = MapSet.union(MapSet.difference(want, have), MapSet.difference(have, want))
 
       case Enum.min_by(differ, &elem(&1, 0), fn -> nil end) do
@@ -307,9 +304,10 @@ defmodule CodingAgentFramework.HomeMove.Hold do
   @doc """
   Whether `words`, the names read now, are the ones the hold of the tree at `new` read
   (`HomePrepare.tla`'s `HoldStart`). The files kept as done were rewritten with those: a run after
-  the tree's placing began holds it no more, and refuses `{:names_changed, early}` when a project
-  folder was made or removed since. The old place is whole: the way on is `as_held/5`'s, or
-  to undo the change of the folders.
+  the tree's placing began, or after `move 0`, holds it no more, and refuses
+  `{:names_changed, early}` when a project folder was made or removed since. The way on is to
+  undo the change of the folders and run again. When every old place is still whole, it may
+  also be `as_held/4`'s. A home that went by rename has no whole old place.
   """
   @spec names(String.t(), map) :: :ok | {:refused, term} | {:unknown, term}
   def names(new, words) do
