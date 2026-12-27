@@ -4607,10 +4607,10 @@ defmodule CodingAgentFramework.Delegates do
 
   # F-975 (`Delegate.tla`'s RowMarked): a turn may be over before `Mailbox` marks the row of the end
   # it took. The mark comes as a `mailbox` cue, which picks this row again, and that ask must not
-  # rest. A row that rests `unknown` is on its way nowhere, so it brings none.
+  # rest. Only a row `sending` can be marked so. One still `queued` is in no turn yet, for hours at
+  # a limit, and the turn that takes it moves the stamp. One that rests `unknown` goes nowhere.
   defp mark_stamp(entry, untaken),
-    do:
-      if(Enum.any?(untaken, &(&1.status in ~w(queued sending))), do: :unmarked, else: entry.stamp)
+    do: if(Enum.any?(untaken, &(&1.status == "sending")), do: :unmarked, else: entry.stamp)
 
   # Asked while a turn runs, it is asked again at that turn's end, moved or not.
   defp at_rest(s, agent, stamp), do: if(turn_ended?(s, agent), do: stamp, else: :running)
