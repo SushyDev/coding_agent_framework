@@ -1843,7 +1843,9 @@ defmodule CodingAgentFramework.SurfaceTest do
     # A run on another host takes a message, and its word settles the row (F-929).
     "host_agents" => [:host_caller, :mailbox],
     # A call of an agent there came, or its answer did not reach it (F-891).
-    "host_calls" => [:host_caller]
+    "host_calls" => [:host_caller],
+    # A run of an agent there came, or its process is gone (F-891).
+    "host_runs" => [:host_asker]
   }
 
   test "an app that wires only the parts' declarations hands each part every cue it needs" do

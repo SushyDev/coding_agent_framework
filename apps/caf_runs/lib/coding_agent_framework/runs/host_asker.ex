@@ -1,0 +1,229 @@
+defmodule CodingAgentFramework.Runs.HostAsker do
+  @moduledoc """
+  Asks the `CodingAgentFramework.Scheduler` for the leases of the heavy commands that agents on other hosts
+  run there (F-891, unit 10; `model/tla/HostRun.tla`). It runs on an instance that has a host with a node,
+  and reads `CodingAgentFramework.Runs.HostRuns`.
+
+  It looks at its start and at each cue `host_runs:<host>`. Each open run with no answer has a process of
+  its own, which is the request's caller:
+
+  - It asks the pool for the run's own host alone, under the run's id. The class, what the command needs
+    and its history key are the app's own (`entry:`), never the node's word.
+  - A place in the queue goes to the node once, as an order. The answer is kept with its order.
+  - Once the run is over, or its host was removed, the process ends, and the request goes with it.
+
+  The queue is the `Scheduler`'s memory. When the `Scheduler` ends, or this process does, each run with no
+  answer is asked for again, under its id and with the time of its first ask. A lease that was granted
+  meanwhile is handed back. **A grant for a run that is over** is written to nobody: the `Scheduler` asks
+  `HostRuns.states/2` and releases it.
+
+  **Quiet hours and holds** bar a run that waits as they bar one that asks. At its next look at the queue
+  the `Scheduler` refuses it `no_member`, when its wait ends before the host takes work again. Otherwise it
+  waits on. A command that runs is left alone.
+
+  Rows that are over go `keep:` ms after their end. The first look for them is `sweep:` ms after this
+  process's start, when the `Scheduler` has read the ends.
+
+  Options: `path:`, the instance's store; `hosts:`, the names of the hosts with a node; `scheduler:`, a
+  function that answers the `Scheduler`'s pid or nil; `entry:`, a function of a row that answers `{:ok,
+  %{needs, key, units}}` or a refusal; `write:`, as `CodingAgentFramework.MCP.HostCaller`
+  takes it; `max_wait:`, `CodingAgentFramework.Runs.max_wait/0` by default; `again_after:`, 5,000;
+  `keep:`, 7 days; and `sweep:`, an hour.
+  """
+
+  use GenServer
+
+  require Logger
+
+  alias CodingAgentFramework.{Runs, Scheduler, Store}
+  alias CodingAgentFramework.Runs.HostRuns
+  alias CodingAgentFramework.Store.Queued
+
+  @hour 3_600_000
+
+  @spec start_link(keyword) :: GenServer.on_start()
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+
+  @doc "What it reads, for `Cues`: the runs of agents on other hosts."
+  @spec reads() :: %{topics: [String.t()], cue: (pid, map -> :ok)}
+  def reads, do: %{topics: ~w(host_runs:*), cue: &cue/2}
+
+  @doc "Asks for a look without waiting for it. Answers `:ok` at once."
+  @spec cue(pid, map) :: :ok
+  def cue(asker, _cue \\ %{}) do
+    send(asker, :look)
+    :ok
+  end
+
+  @impl true
+  def init(opts) do
+    # Linked, so no request goes on whose asker is gone. An exit of one is read here, and ends nothing.
+    Process.flag(:trap_exit, true)
+
+    case HostRuns.open(Keyword.fetch!(opts, :path)) do
+      {:ok, db} ->
+        send(self(), :look)
+        s = Map.new(~w(hosts scheduler entry write)a, &{&1, Keyword.fetch!(opts, &1)})
+
+        bounds = [
+          max_wait: Runs.max_wait(),
+          again_after: 5_000,
+          keep: 7 * 24 * @hour,
+          sweep: @hour
+        ]
+
+        s =
+          for {key, by_default} <- bounds, into: s, do: {key, Keyword.get(opts, key, by_default)}
+
+        Process.send_after(self(), :sweep, s.sweep)
+        # `at`: the run that each process is at.
+        {:ok, Map.merge(s, %{db: db, at: %{}, again: nil})}
+
+      {:refused, reason} ->
+        {:stop, reason}
+    end
+  end
+
+  @impl true
+  def handle_info(:look, s) do
+    Queued.take(:look)
+    due = HostRuns.due(s.db, s.hosts)
+    keys = Enum.map(due, &HostRuns.key/1)
+    # A run that is over while it waits: its process ends, and the `Scheduler` drops the request.
+    for {pid, key} <- s.at, key not in keys, do: send(pid, :over)
+    rows = Enum.reject(due, &(HostRuns.key(&1) in Map.values(s.at)))
+    at = for row <- rows, into: s.at, do: {spawn_link(fn -> step(s, row) end), HostRuns.key(row)}
+    {:noreply, %{s | at: at}}
+  rescue
+    e in Store.Busy -> {:noreply, again(s, e)}
+  end
+
+  def handle_info(:sweep, s) do
+    Process.send_after(self(), :sweep, s.sweep)
+    HostRuns.sweep(s.db, s.keep)
+    {:noreply, s}
+  rescue
+    # The next one drops them.
+    Store.Busy -> {:noreply, s}
+  end
+
+  def handle_info({:EXIT, pid, reason}, s) do
+    s = %{s | at: Map.delete(s.at, pid)}
+
+    # A row may have become due while this process was at it.
+    if reason == :normal,
+      do: {:noreply, tap(s, fn _ -> send(self(), :look) end)},
+      else: {:noreply, again(s, reason)}
+  end
+
+  defp again(s, why) do
+    Logger.warning("Runs: a run on another host waits #{s.again_after} ms: #{inspect(why)}")
+    %{s | again: Queued.again({:unknown, why}, s.again, :look, s.again_after)}
+  end
+
+  defp step(s, row) do
+    left = min(row.wait, s.max_wait + 1) - HostRuns.waited(row)
+
+    answer =
+      cond do
+        row.wait > s.max_wait -> {:line, "refused long_wait -"}
+        left <= 0 -> {:line, Runs.Plug.refused(:caller_gone, now())}
+        true -> ask(s, row, left)
+      end
+
+    with {:line, line} <- answer,
+         do: written(s, row, &HostRuns.answered(&1, row, line))
+  rescue
+    e in Store.Busy -> not_done(row, e)
+  end
+
+  defp ask(s, row, left) do
+    with {:ok, app} <- s.entry.(row) do
+      request = %{
+        id: "host_run:" <> HostRuns.key(row),
+        class: :heavy,
+        module: row.agent,
+        account: nil,
+        units: app.units,
+        holder: {"host_run", HostRuns.key(row)},
+        where: :pool,
+        needs: Map.put(app.needs, :host, row.host),
+        key: app.key,
+        place: row.place,
+        wait: left,
+        first: now() - HostRuns.waited(row)
+      }
+
+      case s.scheduler.() do
+        nil -> not_done(row, :no_scheduler)
+        pid -> wait(s, row, pid, request)
+      end
+    else
+      {:refused, why} -> {:line, "refused #{Runs.Plug.word(why)} -"}
+    end
+  end
+
+  defp wait(s, row, scheduler, request) do
+    ref = Process.monitor(scheduler)
+
+    case Scheduler.request(scheduler, request) do
+      {:queued, queued} ->
+        line = "queued (position #{queued.position}#{Runs.Plug.why_queued(queued[:barred])})"
+        written(s, row, fn _db -> HostRuns.queued(row, line) end)
+
+        receive do
+          {:lease, id, answer} when id == request.id -> said(row, answer)
+          :over -> :over
+          {:DOWN, ^ref, :process, _, why} -> not_done(row, {:scheduler, why})
+        after
+          # The `Scheduler` answers at the wait's end. This one is for an answer that does not come.
+          request.wait + s.again_after -> not_done(row, :no_answer)
+        end
+
+      answer ->
+        said(row, answer)
+    end
+  end
+
+  # A lease that this run had, and that is released, was another process's.
+  defp said(_row, {:ok, %{released_at: nil, id: id}}), do: {:line, "granted #{id}"}
+  defp said(_row, {:ok, _released}), do: {:line, "refused used -"}
+  # A stop's drain, or a `Scheduler` that is gone: it is asked for again.
+  defp said(row, {:refused, {:stopping, _}}), do: not_done(row, :stopping)
+  defp said(row, {:refused, :no_scheduler}), do: not_done(row, :no_scheduler)
+  defp said(row, {:unknown, why}), do: not_done(row, why)
+
+  defp said(_row, {:refused, {reason, at, %{place: _, until: _} = kept}}),
+    do: {:line, Runs.Plug.kept(reason, at, kept)}
+
+  # Every other member is out by name. The run's own host says why it takes nothing.
+  defp said(row, {:refused, {:no_member, whys}}) do
+    why = with {_host, why} <- List.keyfind(whys, row.host, 0, :not_a_member), do: why
+    {:line, "refused no_member #{until(why)} #{Runs.Plug.word(why)}#{more(why)}"}
+  end
+
+  defp said(_row, {:refused, {reason, at}}) when is_integer(at),
+    do: {:line, Runs.Plug.refused(reason, at)}
+
+  defp said(_row, {:refused, why}), do: {:line, "refused #{Runs.Plug.word(why)} -"}
+
+  # When the host takes work again, for a quiet window alone.
+  defp until({:quiet, at}) when is_integer(at), do: Runs.Plug.time(at)
+  defp until(_why), do: "-"
+
+  # What a person said of a hold, and which label a host lacks.
+  defp more({:held, why}), do: ": " <> String.replace(why, ~r/\s+/, " ")
+  defp more({:lacks, what}), do: ": " <> inspect(what)
+  defp more(_why), do: ""
+
+  defp written(s, row, fun) do
+    case s.write.(row.host, fun) do
+      {:ok, _} -> :ok
+      not_written -> not_done(row, not_written)
+    end
+  end
+
+  defp not_done(row, why), do: exit({:shutdown, {HostRuns.key(row), why}})
+
+  defp now, do: System.system_time(:millisecond)
+end

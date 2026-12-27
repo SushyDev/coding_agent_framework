@@ -120,7 +120,10 @@ defmodule CodingAgentFramework.Scheduler do
   named by `where: %{host: name}` is refused `{:pool_host, name}`, so no host is counted by
   both. At each check a lease on a pool host whose beat expired is marked `lost_at` and keeps
   its room, and the mark is cleared at the host's next good beat (F-913); its holder's end releases it as any lease, or, once its host has been expired for
-  the pool's `lost` ms, it is released `host_lost`. A host a placement found away
+  the pool's `lost` ms, it is released `host_lost`. A lease whose holder's kind is `"host_run"`, a
+  command that an agent on that host runs itself, is never released so (F-891, `Pool.tla`'s shape
+  "own"): the command has no timeout. A warning names it as it is marked, and `view/2` says which
+  host it waits for. A host a placement found away
   (`away/3`, F-394) is passed over, as a late beat is, until a beat of it written after the
   mark. A pool request may name its `run:` (F-399) and its `copy:` (F-400, the key of the copy
   its job holds; `Pool.tla`'s `NoGrantBesideOwn`), each a non-empty string or nil, else
@@ -724,7 +727,9 @@ defmodule CodingAgentFramework.Scheduler do
     * `leases`, the unreleased rows, oldest first: `fence` (its id), `request`, `run`, `class`,
       `owner` (the request's `module`, the agent a run's wrapper asks for), `holder`, `pid` (a
       run's, from its holder `"<pid> <start>"`), `host`, `units`, `age` (ms since its grant),
-      `lost_at` and `end_asked`. A class a later build wrote is `{:unknown, text}` (F-982);
+      `lost_at`, `end_asked` and `waits_for`: `{:host, name}` for a lease that is marked lost and
+      never released `host_lost` (F-891). Only that host's word, or its removal by a person, frees
+      it. nil for any other. A class a later build wrote is `{:unknown, text}` (F-982);
     * `waiting`, the queued requests by class, then first ask: `id`, `class`, `owner`, `place`
       (its key), `age`, `to` (the hosts it may go to: its own, or each pool member) and `why`,
       `Queue.why_not/6` with the grant's own gates: `{:turn, id}`, `{:full, keys}`, this host's
@@ -772,7 +777,7 @@ defmodule CodingAgentFramework.Scheduler do
   The runs that wait or go on here (F-722, F-918), those of `module:` or all: `{:ok, %{open:
   open, ended: at}}`. `open` has each request of a run (holder kind `"run"` or `"job"`) that the
   queue holds, `state: :queued`, and each lease of one granted and not released, `state: :held`.
-  A lease marked lost is left out. Each has its `id`, `module` and `caller`, the asking wrapper's
+  A lease marked lost is left out, but for a host's own run, which goes on (F-891). Each has its `id`, `module` and `caller`, the asking wrapper's
   `"<pid> <start>"`, nil for a job's. `ended` is the wall-clock ms on the `clock:` at which
   `module:`'s latest such request was refused or its lease released, nil without a `module:`.
   `Runs.Open` asks it: a delegate whose run is open is not stalled.
@@ -1153,12 +1158,13 @@ defmodule CodingAgentFramework.Scheduler do
     queued = for %{req: req} <- s.entries, do: {req.id, req.module, req.holder, :queued}
 
     held =
-      for %{lost_at: nil} = row <- Table.unreleased(s.db),
+      for row <- Table.unreleased(s.db),
+          row.lost_at == nil or Pool.own?(row),
           do: {row.request_id, row.module, row.holder, :held}
 
     open =
       for {id, of, {kind, key}, state} <- queued ++ held,
-          kind in ["run", "job"] and module in [nil, of],
+          kind in ["run", "job", "host_run"] and module in [nil, of],
           do: %{id: id, module: of, state: state, caller: if(kind == "run", do: key)}
 
     ended = if module, do: Table.run_ended(s.db, module)
@@ -2313,7 +2319,11 @@ defmodule CodingAgentFramework.Scheduler do
         {lose, clear, release} = Pool.lost(listed(beats), pool, t, s.pool.lost)
 
         lost = fn l, s ->
-          if Table.lose(s.db, l.id, t) == :lost, do: announce(s, l.id)
+          if Table.lose(s.db, l.id, t) == :lost do
+            announce(s, l.id)
+            if Pool.own?(l), do: waits(l)
+          end
+
           s
         end
 
@@ -2330,6 +2340,14 @@ defmodule CodingAgentFramework.Scheduler do
           end)
         end
     end
+  end
+
+  # F-891: nothing here ends such a lease, so a person is told what does.
+  defp waits(l) do
+    Logger.warning(
+      "caf: the scheduler keeps lease #{l.id} of #{l.module}: its command runs on #{l.host}, " <>
+        "which is silent. That host's word or its removal frees it"
+    )
   end
 
   # A lander row has no deadline and no account's refusal: it ends only by its own steps.
@@ -3001,7 +3019,8 @@ defmodule CodingAgentFramework.Scheduler do
       units: row.units,
       age: t - row.decided_at,
       lost_at: row.lost_at,
-      end_asked: row.end_asked
+      end_asked: row.end_asked,
+      waits_for: if(row.lost_at && Pool.own?(row), do: {:host, row.host})
     }
   end
 
