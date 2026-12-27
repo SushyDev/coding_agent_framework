@@ -77,6 +77,7 @@ defmodule CodingAgentFramework.Records.Extension do
       description: @description,
       schema: schema(),
       later: &then?/1,
+      place: :instance,
       call: fn
         caller, %{"act" => @repo} = args -> repo(part.({:repo_acts, args["repo"]}), caller, args)
         caller, args -> call(part.(:records), caller, args)

@@ -172,6 +172,35 @@ defmodule CodingAgentFramework.UnitGitTest do
     assert {:ok, [_, _]} = Acts.rows(ctx.acts, act: "unit_git_remove_worktree")
   end
 
+  test "an agent's commit is its branch's, a main session's is its checkout's", ctx do
+    commit = commit_in!(ctx, "b.txt")
+    assert UnitGit.commit(ctx.git, "u1") == {:ok, commit}
+
+    # The branch counts, and not what the worktree has checked out.
+    git!(ctx.dir, ["-C", ctx.tree, "checkout", "-q", "--detach", "HEAD~1"])
+    assert head(ctx) != commit
+    assert UnitGit.commit(ctx.git, "u1") == {:ok, commit}
+
+    main = String.trim(git!(ctx.dir, ["-C", ctx.repo, "rev-parse", "main"]))
+    assert UnitGit.commit(ctx.git, "m") == {:ok, main}
+  end
+
+  test "an agent with no commit has none, and a git that fails says so", ctx do
+    plain = Path.join(ctx.dir, "plain")
+    File.mkdir_p!(plain)
+    empty = Path.join(ctx.dir, "empty")
+    git!(ctx.dir, ["init", "-q", "-b", "main", empty])
+
+    at = fn row -> UnitGit.commit(%{ctx.git | row: fn _ -> row end}, "a") end
+    assert at.(nil) == {:ok, nil}
+    assert at.(%{branch: nil, cwd: plain}) == {:ok, nil}
+    assert at.(%{branch: nil, cwd: empty}) == {:ok, nil}
+    assert at.(%{branch: "unit/none", cwd: ctx.tree}) == {:ok, nil}
+
+    assert {:refused, {:git, "rev-parse", 128, _}} =
+             at.(%{branch: nil, cwd: Path.join(ctx.dir, "gone")})
+  end
+
   defp push(ctx, force \\ nil) do
     args = if force, do: %{"op" => "push", "force_with_lease" => true}, else: %{"op" => "push"}
     UnitGit.run(ctx.git, "u1", args)

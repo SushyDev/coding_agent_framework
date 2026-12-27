@@ -14,6 +14,17 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
 
     def move(_test, "app-main", "app-main", to: nil), do: {:ok, %{moved: true}}
 
+    # A `UnitGit`: what each caller's branch is at.
+    def commit(test, caller) do
+      send(test, {:commit, caller})
+
+      case caller do
+        "app-fix" -> {:ok, "c0ffee"}
+        "app-main" -> {:ok, nil}
+        "op" -> {:unknown, {:timeout, 5}}
+      end
+    end
+
     def start_delegate(test, parent, _project, branch, _model, _brief, opts) do
       send(test, {:start, parent, branch, opts[:meta]})
       {:ok, %{id: 9, name: "app-" <> branch, brief_uuid: "b9"}}
@@ -376,6 +387,51 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
       send(test, {:not_stored, opts[:key], self()})
       {:unknown, {:timeout, 5}}
     end
+  end
+
+  test "a tool about the caller's branch gets its commit, and another costs no git", ctx do
+    echo = fn _, args -> {:ok, args} end
+    both = [:main, :delegate]
+    prove = Map.put(tool("ci_prove", both, echo), :commit, true)
+    land = Map.merge(prove, %{name: "ci_land", later: &(&1["caller_commit"] == nil)})
+    ci = %{name: "ci", tools: [prove, land, tool("ci_plain", both, echo)]}
+    own = [dir: Path.join(test_dir(), "ci"), extensions: [ci]]
+
+    start = fn id, more ->
+      opts = Keyword.merge(ctx.opts, own ++ more)
+      start_supervised!(Supervisor.child_spec({MCP, opts}, id: id))
+    end
+
+    mcp = start.(:ci, unit_git: {StandIn, self()})
+
+    # What the agent sends under the argument's name is dropped, and its own `commit` is not.
+    sent = %{"caller_commit" => "f00d", "commit" => "mine"}
+
+    assert MCP.call(mcp, "app-fix", "ci_prove", sent) ==
+             {:ok, %{"caller_commit" => "c0ffee", "commit" => "mine"}}
+
+    # A caller with no commit is not refused: the tool decides.
+    assert MCP.call(mcp, "app-main", "ci_prove", sent) ==
+             {:ok, %{"caller_commit" => nil, "commit" => "mine"}}
+
+    assert MCP.operate(mcp, "ci_prove", sent) ==
+             {:unknown, {:caller_commit, {:timeout, 5}}}
+
+    # A late answer's tool gets it too, and does not see the agent's word when it is asked.
+    assert {:ok, %{call: id}} = MCP.call(mcp, "app-fix", "ci_land", sent)
+    key = "mcp-call:#{id}"
+    assert_receive {:notify, "app-fix", text, ^key}, scaled(5_000)
+    assert text =~ ~s("caller_commit":"c0ffee")
+
+    for who <- ~w(app-fix app-main op app-fix), do: assert_received({:commit, ^who})
+    assert MCP.call(mcp, "app-fix", "ci_plain", sent) == {:ok, sent}
+    refute_received {:commit, _}
+
+    :ok = stop_supervised(:ci)
+    mcp = start.(:bare, [])
+
+    assert MCP.call(mcp, "app-fix", "ci_prove", %{}) ==
+             {:refused, {:caller_commit, :no_unit_git}}
   end
 
   # F-859: an outcome `Mailbox` did not store leaves its row `later`, for the next start, and

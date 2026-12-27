@@ -39,6 +39,23 @@ defmodule CodingAgentFramework.Extension do
   (optional, F-709), a function of the arguments: a call it answers true for answers an agent at
   once with its id, and `call`'s answer comes to that agent as a message (`MCP.Later`).
 
+  **Where a tool runs** (`place:`, F-891) matters for an agent on another host. `:node`: on that host, in
+  the agent's worktree, with none of the instance's parts. `:instance`: in the app, where a path of the
+  agent's worktree means nothing. For an agent on this host both run in the app. A tool may still leave it
+  out; a later release refuses that, and there is no default. `later` is refused with `:node`, since a
+  node has no mail to bring the answer.
+
+  **A call of the moment** (`moment: true`, optional) must not act late: it means what is on now, a prompt
+  or a turn. A call from another host can wait for hours while the link is down, and this one is to be
+  refused then. Without the key a call may come late. It is refused with `:node`, where no call waits
+  for the link. Neither key changes a call yet: no agent on another host can make one.
+
+  **A call about the caller's branch** (`commit: true`, optional) gets the commit that the branch is at when
+  the call is made, as the argument `caller_commit`, on this host too. So a tool that lands or proves acts on
+  that commit, and not on what the branch is at later. It is nil for a caller with no commit: the operator,
+  an agent outside a repository, or one in a repository with none yet. What the agent itself sends under
+  that name is dropped. A schema that names `caller_commit` is refused. With `:node` it means the same.
+
       iex> {:ok, [tool]} = CodingAgentFramework.Extension.check([%{name: "kb", tools: [
       ...>   %{name: "kb_find", description: "Finds.", schema: %{type: "object"},
       ...>     call: fn _caller, _args -> {:ok, []} end}]}], ["message"], 1_000)
@@ -46,6 +63,9 @@ defmodule CodingAgentFramework.Extension do
       {"kb_find", %{roles: [:main, :delegate], projects: :all}}
       iex> CodingAgentFramework.Extension.check([%{name: "kb", skill: "x", tools: []}], [], 1_000)
       {:refused, {:extension, "kb", {:unknown_key, :skill}}}
+      iex> tool = %{name: "kb", description: "Finds.", schema: %{type: "object"}, call: fn _, _ -> {:ok, []} end}
+      iex> CodingAgentFramework.Extension.check([%{name: "kb", tools: [Map.put(tool, :place, :host)]}], [], 1_000)
+      {:refused, {:extension, "kb", {:place, "kb"}}}
   """
 
   @doc """
@@ -58,8 +78,11 @@ defmodule CodingAgentFramework.Extension do
   @callback bundle(opts :: term, part :: (atom -> pid | nil)) :: map
 
   @keys [:name, :scope, :tools]
-  @tool_keys [:name, :description, :schema, :call, :scope, :timeout, :later]
+  @tool_keys ~w(name description schema call scope timeout later place moment commit)a
   @roles [:main, :delegate]
+  @places [:node, :instance]
+  # The argument that a tool with `commit: true` gets.
+  @commit "caller_commit"
   @all %{roles: @roles, projects: :all}
   # How long a killed call's `DOWN` may take: a kill cannot be refused, so it comes at once.
   @down 1_000
@@ -71,7 +94,10 @@ defmodule CodingAgentFramework.Extension do
           call: (String.t(), map -> {:ok, term} | {:refused, term} | {:unknown, term}),
           scope: %{roles: [atom], projects: :all | [String.t()]},
           timeout: pos_integer | nil,
-          later: (map -> boolean) | nil
+          later: (map -> boolean) | nil,
+          place: :node | :instance | nil,
+          moment: boolean,
+          commit: boolean
         }
 
   @doc """
@@ -111,20 +137,29 @@ defmodule CodingAgentFramework.Extension do
 
   defp tool(%{name: name} = t, ext, scope, max) when is_binary(name) do
     timeout = Map.get(t, :timeout)
+    moment = Map.get(t, :moment, false)
+    commit = Map.get(t, :commit, false)
+    here? = t[:place] != :node
 
     with :ok <- form(name, ~r/\A#{ext}(_[a-z0-9_]{1,#{63 - byte_size(ext)}})?\z/, {:tool, name}),
          :ok <- keys(t, @tool_keys),
          true <- (is_binary(t[:description]) and t.description != "") or {:refused, :description},
          true <- object?(t[:schema]) or {:refused, {:schema, name}},
          true <- is_function(t[:call], 2) or {:refused, {:call, name}},
-         true <- t[:later] == nil or is_function(t[:later], 1) or {:refused, {:later, name}},
+         true <- not is_map_key(t, :place) or t.place in @places or {:refused, {:place, name}},
+         true <-
+           t[:later] == nil or (is_function(t[:later], 1) and here?) or {:refused, {:later, name}},
+         true <- moment == false or (moment == true and here?) or {:refused, {:moment, name}},
+         true <- commit in [false, true] or {:refused, {:commit, name}},
+         true <- not (commit and takes?(t.schema, @commit)) or {:refused, {:commit, name}},
          true <-
            timeout == nil or (is_integer(timeout) and timeout in 1..max) or
              {:refused, {:timeout, name}},
          {:ok, scope} <- scope(Map.get(t, :scope, %{}), scope) do
       {:ok,
        %{name: name, description: t.description, schema: t.schema, call: t.call}
-       |> Map.merge(%{scope: scope, timeout: timeout, later: t[:later]})}
+       |> Map.merge(%{scope: scope, timeout: timeout, later: t[:later]})
+       |> Map.merge(%{place: t[:place], moment: moment, commit: commit})}
     end
   end
 
@@ -133,6 +168,12 @@ defmodule CodingAgentFramework.Extension do
   defp object?(%{type: "object"}), do: true
   defp object?(%{"type" => "object"}), do: true
   defp object?(_), do: false
+
+  # A schema's keys may be atoms or strings.
+  defp takes?(schema, argument) do
+    properties = schema[:properties] || schema["properties"]
+    is_map(properties) and Enum.any?(Map.keys(properties), &(to_string(&1) == argument))
+  end
 
   # A tool's scope narrows its bundle's: what both hold.
   defp scope(%{} = given, within) do
