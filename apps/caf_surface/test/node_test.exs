@@ -1315,7 +1315,7 @@ defmodule CodingAgentFramework.NodeTest do
   test "an agent on a node asks a person at the instance, and goes on with the answer", ctx do
     own = Path.join(ctx.dir, "agent")
     on_exit(fn -> HeadlessStandIn.kill_all(own) end)
-    node = node_config(ctx.dir, "mac", nil, claude: HeadlessStandIn.write!(own))
+    node = node_config(ctx.dir, "mac", nil, claude: HeadlessStandIn.write!(own), projects: @app)
     %{c: c, parts: parts} = linked(ctx, node)
     made(ctx.dir, node, 7)
     {:ok, link} = Link.Hosts.part(parts.links, "mac", :link)
