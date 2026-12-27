@@ -24,7 +24,7 @@ defmodule CodingAgentFramework.NodeTest do
 
   alias CodingAgentFramework.{Accounts, Accounts.Declared, Acts, Accounts.LiveKeys, Prompts}
   alias CodingAgentFramework.{Intake, LoginEvents, Sessions, Store, Stream, Tmux, Transcripts}
-  alias CodingAgentFramework.{MCP, Runs, Scheduler, Watch}
+  alias CodingAgentFramework.{MCP, Runs, Scheduler, TestDbs, Watch}
 
   # The project of `start_order/2`, as a node's config names it.
   @app %{"app" => %{setup: [], setup_timeout: 10_000, env: %{}}}
@@ -137,7 +137,11 @@ defmodule CodingAgentFramework.NodeTest do
 
     # Its one database is its own, and the parts an instance would make are not there.
     assert File.exists?(Path.join(c.home, "node.db"))
-    for none <- ["caf.db", "tmux.sock", "ws", "parts"], do: refute_file(c, none)
+    for none <- ["caf.db", "tmux.sock", "ws"], do: refute_file(c, none)
+
+    assert Path.wildcard(Path.join(c.home, "parts/**")) |> Enum.map(&Path.relative_to(&1, c.home)) ==
+             ["parts/jobs", "parts/jobs/instance"]
+
     assert CodingAgentFramework.home_kind(c) == {:ok, :node}
 
     # Before any agent has a row there, each tool call is denied.
@@ -1474,6 +1478,132 @@ defmodule CodingAgentFramework.NodeTest do
     assert %{kind: "refused", body: %{"reason" => reason}} = outcome(pair, 5)
     assert reason =~ "unknown_project" and reason =~ "web"
   end
+
+  # F-891, unit 10c. A stand-in plays the host's `psql`: it logs what it is given, and lists one database.
+  test "an agent on a node resets its own test databases on that host's server", ctx do
+    own = Path.join(ctx.dir, "agent")
+    on_exit(fn -> HeadlessStandIn.kill_all(own) end)
+    psql = Path.join(ctx.dir, "psql")
+
+    File.write!(psql, """
+    #!#{program!(:sh)}
+    for a do last=$a; done
+    printf '%s\\n' "$*" >> '#{ctx.dir}/psql.log'
+    case $last in
+      "SELECT datname"*) p=${last#*= \\'}; p=${p%%\\'*}; printf '%sapp_test|UTF8|C|C\\n' "$p" ;;
+      "SELECT count"*) echo 0 ;;
+    esac
+    """)
+
+    File.chmod!(psql, 0o755)
+    dbs = %{psql: psql, socket: ctx.dir, port: "5432", timeout: scaled(10_000)}
+    app = %{setup: [], setup_timeout: scaled(20_000), env: %{}, test_dbs: dbs}
+    more = [claude: HeadlessStandIn.write!(own), projects: %{"app" => app}]
+    c = node_config(ctx.dir, "mac", nil, more)
+    ws = instance_config(ctx.dir, Path.join(ctx.dir, "ws"))
+    start(ws)
+    me = self()
+
+    hears = fn _db, fact ->
+      send(me, {:fact, fact})
+      {:ok, [], []}
+    end
+
+    pair = pair(ctx.dir, "mac", ws, c, hears)
+    LinkPair.carry_all(pair)
+    made(ctx.dir, c, 7)
+
+    # The instance's word for the prefix is of its own server, so it does not count here.
+    order = start_order("d1", 7)
+    order = put_in(order.body["variables"], %{"CAF_DB_PREFIX" => "caf_other_"})
+    assert {:ok, [1]} = Link.write(pair.link, [order])
+    assert %{kind: "done"} = outcome(pair, 1)
+
+    prefix = TestDbs.prefix(c.home |> Path.join("parts/jobs/instance") |> read_line(), "d1")
+    %{pid: pid, start_order: key} = row(c)
+    {shown, 0} = System.cmd(program!(:ps), ["eww", "-o", "command=", "-p", "#{pid}"])
+    assert shown =~ "CAF_DB_PREFIX=#{prefix}"
+    refute shown =~ "caf_other_"
+
+    {:ok, path} = MCP.issue(pair.parts.mcp, "d1", start: key)
+    name = prefix <> "app_test"
+
+    assert tool_call(path, "test_db_reset", %{"all_own" => true}) ==
+             %{"ok" => %{"prefix" => prefix, "reset" => [name]}}
+
+    log = File.read!(Path.join(ctx.dir, "psql.log"))
+    assert log =~ ~s(-h #{ctx.dir} -p 5432 -d postgres)
+    assert log =~ ~s(DROP DATABASE "#{name}")
+
+    assert %{"refused" => ["not_own", "postgres"]} =
+             tool_call(path, "test_db_reset", %{"name" => "postgres"})
+
+    assert File.read!(Path.join(ctx.dir, "psql.log")) == log
+
+    # The server is checked as an instance's is.
+    bad = put_in(app.test_dbs.port, 5432)
+    fields = c |> Map.from_struct() |> Map.take(kept())
+
+    assert Config.new(Map.put(fields, :projects, %{"app" => bad})) ==
+             {:refused, {:bad, :test_dbs, {"app", :port}}}
+  end
+
+  # A new name would leave the databases of the agents before it with no owner.
+  test "a node that lost its databases' name refuses such a project's starts, and makes no new one",
+       ctx do
+    own = Path.join(ctx.dir, "agent")
+    on_exit(fn -> HeadlessStandIn.kill_all(own) end)
+    plain = %{setup: [], setup_timeout: scaled(20_000), env: %{}}
+    dbs = %{psql: "/bin/psql", socket: ctx.dir, port: "5432", timeout: 1_000}
+    projects = %{"app" => Map.put(plain, :test_dbs, dbs), "web" => plain}
+    more = [claude: HeadlessStandIn.write!(own), projects: projects]
+    c = node_config(ctx.dir, "mac", nil, more)
+    ws = instance_config(ctx.dir, Path.join(ctx.dir, "ws"))
+    start(ws)
+    me = self()
+
+    hears = fn _db, fact ->
+      send(me, {:fact, fact})
+      {:ok, [], []}
+    end
+
+    pair = pair(ctx.dir, "mac", ws, c, hears)
+    LinkPair.carry_all(pair)
+    made(ctx.dir, c, 7)
+    assert {:ok, [1]} = Link.write(pair.link, [start_order("d1", 7)])
+    assert %{kind: "done"} = outcome(pair, 1)
+    file = Path.join(c.home, "parts/jobs/instance")
+    kept = File.read!(file)
+
+    # Each start of an agent is asked of a node that began with the file so.
+    for {text, n, why} <- [{nil, 2, "enoent"}, {"no digits\n", 4, "bad"}, {kept, 6, nil}] do
+      stop(c)
+      stop_supervised!({:link, "mac"})
+      File.rm(file)
+      if text, do: File.write!(file, text)
+      pair = pair(ctx.dir, "mac", ws, c, hears)
+      LinkPair.carry_all(pair)
+      other = put_in(start_order("d3", 9), [:body, "project"], "web")
+      assert {:ok, [^n, _]} = Link.write(pair.link, [start_order("d2", 8), other])
+
+      # The two agents' starts run side by side, so either outcome may be the first.
+      either = &match?(%{order: %{n: told}} when told in [n, n + 1], &1)
+      told = for _ <- 1..2, fact = heard(pair, either), into: %{}, do: {fact.order.n, fact}
+
+      # With its name, the start goes on to the worktree, which nobody made here.
+      assert %{kind: "refused", body: %{"reason" => reason}} = told[n]
+
+      if why,
+        do: assert(reason =~ "test_dbs" and reason =~ why),
+        else: assert(reason == "not_made")
+
+      # A project with no server needs no name.
+      assert %{kind: "refused", body: %{"reason" => "not_made"}} = told[n + 1]
+      assert File.read(file) == if(text, do: {:ok, text}, else: {:error, :enoent})
+    end
+  end
+
+  defp read_line(file), do: file |> File.read!() |> String.trim_trailing("\n")
 
   # F-891, unit 10: the hook, the wrapper, the node's port and its link. The test says the instance's part.
   test "a heavy command of an agent on a node runs there once the instance grants it", ctx do

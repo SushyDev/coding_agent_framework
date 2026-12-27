@@ -7,7 +7,8 @@ defmodule CodingAgentFramework.TestDbs.Projects do
 
   The caller's project is read with the app's `project_of` function at each call, so no
   argument of a call chooses it. A caller with no project, or whose project declares no
-  server, is refused `:no_test_dbs`, and nothing runs.
+  server, is refused `:no_test_dbs`, and nothing runs. A project whose server can't be used has
+  the refusal in its place, `{:refused, reason}`, which `reset/3` and `env/3` answer.
 
       iex> alias CodingAgentFramework.{Host, TestDbs}
       iex> {:ok, app} = TestDbs.new(host: Host.local("laptop", "/bin/kill"), socket: "/run/pg",
@@ -27,7 +28,7 @@ defmodule CodingAgentFramework.TestDbs.Projects do
   defstruct @enforce_keys
 
   @type t :: %__MODULE__{
-          servers: %{String.t() => TestDbs.t()},
+          servers: %{String.t() => TestDbs.t() | {:refused, term}},
           project_of: (String.t() -> String.t() | nil)
         }
 
@@ -35,7 +36,8 @@ defmodule CodingAgentFramework.TestDbs.Projects do
   The servers by project name, and `project_of`, a function of an agent's name that answers
   its project's name or nil.
   """
-  @spec new(%{String.t() => TestDbs.t()}, (String.t() -> String.t() | nil)) :: t
+  @spec new(%{String.t() => TestDbs.t() | {:refused, term}}, (String.t() -> String.t() | nil)) ::
+          t
   def new(servers, project_of) when is_map(servers) and is_function(project_of, 1),
     do: %__MODULE__{servers: servers, project_of: project_of}
 
@@ -43,6 +45,7 @@ defmodule CodingAgentFramework.TestDbs.Projects do
   @spec reset(t, String.t(), TestDbs.target()) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def reset(%__MODULE__{} = t, agent, target) do
     case Map.fetch(t.servers, t.project_of.(agent)) do
+      {:ok, {:refused, _} = refused} -> refused
       {:ok, server} -> TestDbs.reset(server, agent, target)
       :error -> {:refused, :no_test_dbs}
     end
@@ -51,10 +54,16 @@ defmodule CodingAgentFramework.TestDbs.Projects do
   @doc """
   The variables agent `agent` of `project` launches with: `TestDbs.env/2` for a project that
   declares a server, else none.
+
+      iex> no = {:refused, {:bad, :instance}}
+      iex> t = CodingAgentFramework.TestDbs.Projects.new(%{"app" => no}, fn _agent -> "app" end)
+      iex> CodingAgentFramework.TestDbs.Projects.env(t, "app-fix", "app")
+      {:refused, {:bad, :instance}}
   """
-  @spec env(t, String.t(), String.t() | nil) :: [{String.t(), String.t()}]
+  @spec env(t, String.t(), String.t() | nil) :: [{String.t(), String.t()}] | {:refused, term}
   def env(%__MODULE__{} = t, agent, project) do
     case Map.fetch(t.servers, project) do
+      {:ok, {:refused, _} = refused} -> refused
       {:ok, server} -> TestDbs.env(server, agent)
       :error -> []
     end

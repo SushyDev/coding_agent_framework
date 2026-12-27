@@ -639,7 +639,8 @@ defmodule CodingAgentFramework.Config do
     `setup`, `setup_timeout` and `env`, and each must have all three: the commands that run in a new worktree
     there before its first agent. A command sees the project's `env` alone. It must bear being run twice, and
     print no secret, as the end of its output is in the refusal of a start. One out of shape is `{:bad,
-    :projects, {project, why}}`;
+    :projects, {project, why}}`. It reads `test_dbs` too, where a project has it: the server of that host,
+    on which its agents there have their test databases;
 
         iex> node = [role: :node, home: "/srv/caf-node", instance: "a", programs: %{},
         ...>   env: %{path: "/bin"}, user: "caf", accounts: ["work"], claude: "/bin/claude",
@@ -1866,12 +1867,16 @@ defmodule CodingAgentFramework.Config do
   @spec node_parts() :: [atom]
   def node_parts, do: @node_parts
 
-  # What a node reads of a project is its setup.
+  # What a node reads of a project is its setup, and the server of its agents' test databases.
   defp node_projects(c) do
     Enum.reduce_while(c.projects, {:ok, c}, fn {name, data}, {:ok, c} ->
-      case Worktree.setup(data) do
-        {:ok, setup} -> {:cont, {:ok, put_in(c.projects[name], setup)}}
+      with {:ok, setup} <- Worktree.setup(data),
+           nil <- bad_test_dbs(%{name => data}) do
+        kept = Map.merge(setup, Map.take(data, [:test_dbs]))
+        {:cont, {:ok, put_in(c.projects[name], kept)}}
+      else
         {:refused, why} -> {:halt, {:refused, {:bad, :projects, {name, why}}}}
+        bad -> {:halt, {:refused, {:bad, :test_dbs, bad}}}
       end
     end)
   end

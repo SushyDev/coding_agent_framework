@@ -210,11 +210,7 @@ defmodule CodingAgentFramework.Jobs.Database do
   def instance(dir) do
     file = Path.join(dir, "instance")
 
-    case File.read(file) do
-      {:ok, text} ->
-        name = String.trim_trailing(text, "\n")
-        if name =~ ~r/\A[0-9a-f]{8}\z/, do: {:ok, name}, else: {:refused, {:bad, :instance}}
-
+    case kept_instance(dir) do
       {:error, :enoent} ->
         name = Base.encode16(:crypto.strong_rand_bytes(4), case: :lower)
         temp = file <> ".new"
@@ -223,8 +219,18 @@ defmodule CodingAgentFramework.Jobs.Database do
              :ok <- File.rename(temp, file),
              do: {:ok, name}
 
-      {:error, _} = error ->
-        error
+      kept ->
+        kept
+    end
+  end
+
+  @doc "The name that `instance/1` made in `dir`, which is never made here: with no file, `{:error, :enoent}`."
+  @spec kept_instance(String.t()) ::
+          {:ok, String.t()} | {:refused, {:bad, :instance}} | {:error, term}
+  def kept_instance(dir) do
+    with {:ok, text} <- File.read(Path.join(dir, "instance")) do
+      name = String.trim_trailing(text, "\n")
+      if name =~ ~r/\A[0-9a-f]{8}\z/, do: {:ok, name}, else: {:refused, {:bad, :instance}}
     end
   end
 

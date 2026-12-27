@@ -289,8 +289,8 @@ defmodule CodingAgentFramework do
     end
   end
 
-  # A node (F-891) opens the hooks' listener alone, makes no folder of an instance's parts, and
-  # keeps all it stores in its one file.
+  # A node (F-891) opens the hooks' listener alone, and keeps all it stores in its one file. Of the folders of
+  # an instance's parts it makes one, for the name of its agents' test databases.
   defp start_tree(%Config{role: :node} = c, lock) do
     db = Config.path(c, Places.node_db())
 
@@ -300,7 +300,7 @@ defmodule CodingAgentFramework do
          {:ok, programs} <- programs(c),
          {:ok, c} <- tools(c, programs),
          {:ok, tmux} <- server(c),
-         :ok <- mkdirs(c, ["d"]),
+         :ok <- mkdirs(c, ["d", Places.part(:jobs)]),
          {:ok, accounts} <- Accounts.new(c.home, c.accounts),
          {:ok, holder} <- holder(c, programs),
          {:ok, secrets} <- Intake.secrets(c.secret_file, nil),
@@ -313,9 +313,11 @@ defmodule CodingAgentFramework do
          {:ok, _} <- Sessions.remove_settings(agents, accounts),
          {:ok, runs} <- Runs.new(c.home, programs, c.heavy),
          wrapper = [nice: Config.nices(c), tell: true],
-         :ok <- Runs.prepare(runs, programs, c.ports.intake, secret, wrapper) do
+         :ok <- Runs.prepare(runs, programs, c.ports.intake, secret, wrapper),
+         {:ok, test_dbs} <- test_dbs(c, programs, agents) do
       w = %{c: c, programs: programs, accounts: accounts, start_id: token(), lock: lock, db: db}
       w = Map.merge(w, %{tmux: tmux, holder: holder, agents: agents, runs: runs})
+      w = Map.put(w, :test_dbs, test_dbs)
       check = Intake.Secrets.checker(secrets)
 
       with {:ok, sup} <- Supervisor.start_link(__MODULE__, Map.put(w, :secret_check, check)) do
@@ -2732,7 +2734,8 @@ defmodule CodingAgentFramework do
            extensions: extensions,
            deps_bump: deps_bumper(c, w.programs, pid),
            unit_git: git,
-           own: {Own, own}
+           own: {Own, own},
+           test_dbs: w.test_dbs && {TestDbs.Projects, w.test_dbs}
          ]}
     end
   end
@@ -2772,14 +2775,21 @@ defmodule CodingAgentFramework do
     with true <-
            start.resume != nil or is_map_key(c.projects, start.project) or
              {:refused, {:unknown_project, start.project}},
-         {:ok, account} <- Accounts.ready(w.accounts, start.account) do
+         {:ok, account} <- Accounts.ready(w.accounts, start.account),
+         dbs when is_list(dbs) <- node_dbs(w.test_dbs, agent, start.project) do
       header = MCP.header(Config.path(c, "mcp"), agent)
       call = [{"CAF_CALL", MCP.Command.path(c.home)}, {"CAF_CALL_HEADER", header}]
-      own = Map.to_list(start.variables) ++ call ++ [{"CAF_RUN", Runs.wrapper(w.runs)}]
+
+      # The prefix is this host's own, whatever the order says, since `test_db_reset` is made here.
+      given = Map.to_list(Map.merge(start.variables, Map.new(dbs)))
+      own = given ++ call ++ [{"CAF_RUN", Runs.wrapper(w.runs)}]
       env = Map.update(c.env, :tools, own, &(&1 ++ own))
       {:ok, account, [claude: c.claude, env: env, tool_timeout: c.tool_timeout]}
     end
   end
+
+  defp node_dbs(nil, _agent, _project), do: []
+  defp node_dbs(dbs, agent, project), do: TestDbs.Projects.env(dbs, agent, project)
 
   # What a node reads of a start's worktree or branch. The instance makes the worktrees of a node under
   # the node's home (`HostGit`'s `dir`).
@@ -4653,14 +4663,15 @@ defmodule CodingAgentFramework do
   defp waits_ended(agents, names),
     do: {:ok, Enum.filter(names, &Sessions.Agents.ended?(Sessions.Agents.get(agents, &1)))}
 
-  # F-705: each project's `test_dbs` server, on the workstation, under `Jobs`' instance name,
+  # F-705: each project's `test_dbs` server, on this host, under `Jobs`' instance name,
   # whose prefixes are `x`'s where an agent's are `a`'s; nil when no project declares one.
   defp test_dbs(c, programs, agents) do
     declared = for {name, %{test_dbs: %{} = d}} <- c.projects, do: {name, d}
+    # A node makes its name at its first start, with or without a server.
+    instance = if declared != [] or c.role == :node, do: db_instance(c, agents)
 
     with [_ | _] <- declared,
-         {:ok, instance} <- Jobs.Database.instance(Config.path(c, Places.part(:jobs))),
-         {:ok, servers} <- test_db_servers(declared, programs.host, instance) do
+         {:ok, servers} <- test_db_servers(c.role, declared, programs.host, instance) do
       project_of = fn agent ->
         case Sessions.Agents.get(agents, agent) do
           %{project: project} -> project
@@ -4675,6 +4686,25 @@ defmodule CodingAgentFramework do
       refused -> refused
     end
   end
+
+  # A node makes the name only while it has had no agent. A new one later would leave the databases of
+  # the agents before it with no owner.
+  defp db_instance(c, agents) do
+    dir = Config.path(c, Places.part(:jobs))
+
+    if c.role == :node and Sessions.Agents.rows(agents) != [],
+      do: Jobs.Database.kept_instance(dir),
+      else: Jobs.Database.instance(dir)
+  end
+
+  defp test_db_servers(_role, declared, host, {:ok, instance}),
+    do: test_db_servers(declared, host, instance)
+
+  # On a node only the starts of such a project are refused: the others need no name.
+  defp test_db_servers(:node, declared, _host, {_, why}),
+    do: {:ok, Map.new(declared, fn {name, _} -> {name, {:refused, {:test_dbs, name, why}}} end)}
+
+  defp test_db_servers(_role, _declared, _host, no_name), do: no_name
 
   defp test_db_servers(declared, host, instance) do
     Enum.reduce_while(declared, {:ok, %{}}, fn {name, d}, {:ok, acc} ->
