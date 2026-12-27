@@ -49,7 +49,7 @@ Nothing calls `take/5` yet. The listener's path and the script are unit 8d2.
 
 ## Checked
 
-- `bin/check-model HostCall`: 26 of 26 configurations as expected, each in at most 4 s. The largest has 29,711 states.
+- `bin/check-model HostCall`: 26 of 26 configurations as expected, each in at most 8 s. The largest has 29,711 states.
 
 | New break | What fails |
 |---|---|
@@ -58,7 +58,8 @@ Nothing calls `take/5` yet. The listener's path and the script are unit 8d2.
 | `CommandMailed` | `CommandNotMailed` |
 | `OpenIsUnmade` | `UnmadeIsTrue` |
 
-- TESTS_LINE
+- All 215 tests of `caf_mcp` passed. The new tests were not run against the old code, which has no `take/5`. The other
+  apps' tests were not run.
 - `mix format`, the compile in both environments and `mix caf.deps` passed.
 
 ## Findings
