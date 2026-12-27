@@ -150,6 +150,14 @@ defmodule CodingAgentFramework.WaitFasterTest do
     assert {:ok, %{host: "host_c"}} = Scheduler.request(s, run("r3"))
   end
 
+  test "a fast host busy with the run's own copy is not waited for", ctx do
+    set(ctx, vetoes: veto(["host_b"]))
+    s = start(ctx.opts)
+    build = &run(&1, %{run: &1, copy: "p/w", alone: true})
+    assert {:ok, %{host: "host_a"}} = Scheduler.request(s, build.("r1"))
+    assert {:ok, %{host: "host_c"}} = Scheduler.request(s, build.("r2"))
+  end
+
   test "with the fast hosts vetoed it takes the slow one at once", ctx do
     s = start(ctx.opts)
     for id <- ["r1", "r2"], do: assert({:ok, _} = Scheduler.request(s, run(id)))
