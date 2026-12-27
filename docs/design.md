@@ -1180,6 +1180,12 @@ A turn may be over before `Mailbox` marks the row of the end it took as delivere
 waits for that mark, which comes as a `mailbox` cue and brings the next ask at once (`RowMarked`,
 `Break_Delegate_MarkUncued`). Once the process is gone, no mark is waited for.
 
+The operator's forced stop takes no report, but it drops no reply that is held. The last reply
+goes to the parent in a notice that names the open work, as at the bound. The delegate's row keeps
+the notice as `held` before the stop, and the settle hands it over. So the stop waits for no
+`Mailbox`, and a restart in between tells it once. When the reply can't be read, the stop goes on
+and the notice says so.
+
 The command's end
 (`task_notification`, and `background_tasks_changed` listing none) starts a turn of Claude
 Code's own, which opens with a new `system`/`init` and ends with a `result` that names no

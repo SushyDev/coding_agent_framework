@@ -1677,6 +1677,53 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert row.text == "done #{eu}"
   end
 
+  # The operator's forced stop takes no report. The reply that waited goes to the parent all the
+  # same, once. `Mailbox` takes no report here, so the stop is seen not to wait for it, and the
+  # restart comes between the stop and the notice.
+  test "a forced stop hands over the last reply that is held, once, over a restart", ctx do
+    standin = start_supervised!({__MODULE__.UnansweredMailbox, {mailbox(ctx), :report, self()}})
+    w = framework_work(ctx, %{open: ["run-1"]}, mailbox: standin)
+    held(ctx, w, ["run run-1"])
+
+    assert forced_stop(ctx, w.name) == {:ok, {:stopped, :last_reply}}
+    assert %{status: "finished", report: "held"} = Table.get(ctx.dtable, w.id)
+    assert {:refused, :no_answer} = Mailbox.answer_to(ctx.mailbox, w.brief)
+
+    for _ <- 1..2 do
+      restart(ctx)
+      {:ok, _} = cue_until(ctx, w.id, &(&1.report == "taken"))
+    end
+
+    assert [%{kind: "notice", id: id}] = Enum.filter(rows(ctx), &(&1.reply_to == w.brief))
+    assert {:ok, %{id: ^id}} = Mailbox.answer_to(ctx.mailbox, w.brief)
+    text = Table.get(ctx.dtable, w.id).text
+    assert text =~ "the operator ended it while its report waited for open work (run run-1)"
+    assert text =~ "done #{w.brief}"
+  end
+
+  test "a forced stop goes on when the last reply can't be read, and says so", ctx do
+    standin = start_supervised!({__MODULE__.UnansweredMailbox, {mailbox(ctx), :notices, self()}})
+    w = framework_work(ctx, %{open: ["run-1"]}, mailbox: standin)
+    stream_row(ctx, w.id, &(&1.idle and get_in(&1.messages, [w.brief, :result]) != nil))
+
+    assert forced_stop(ctx, w.name) == {:ok, {:stopped, :reply_unread}}
+    {:ok, row} = cue_until(ctx, w.id, &(&1.report == "taken"))
+    assert row.text =~ "its last reply was not read"
+  end
+
+  # F-974's stop of a delegate whose log was cut: its fold still has the reply.
+  test "a forced stop of a delegate whose log was cut hands over its held reply", ctx do
+    w = framework_work(ctx, %{open: ["run-1"]})
+    held(ctx, w, ["run run-1"])
+    cut_log(ctx, w.id)
+
+    assert forced_stop(ctx, w.name) == {:ok, {:stopped, :log_lines_lost}}
+    {:ok, row} = cue_until(ctx, w.id, &(&1.report == "taken"))
+    assert row.reason == "log_lines_lost"
+    assert row.text =~ "(run run-1)"
+    assert row.text =~ "done #{w.brief}"
+  end
+
   # The held result is read from `Stream`'s stored fold, so a restart loses nothing of it.
   test "a held result is the report after a restart, when its run ends with nothing to tell",
        ctx do
@@ -1749,6 +1796,11 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   defp work(w, work), do: Agent.update(w.work, &Map.merge(&1, work))
+
+  defp forced_stop(ctx, name) do
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+    Delegates.fix(current(ctx), "main", name, {:end, :force}, state)
+  end
 
   # As the wiring does it: `Mailbox` tells of each row it writes, and `Delegates` gets that cue.
   defp mailed_until(ctx, delegates, id, ready?) do

@@ -882,7 +882,9 @@ defmodule CodingAgentFramework.MCP do
           "event log lost its end, and only the operator's force: true ends it: " <>
           "ok{stopped, log_lines_lost}. unknown{row_unreadable, session}: what the framework " <>
           "stored of it can't be read, and force: true alone ends it too: " <>
-          "ok{stopped, row_unreadable}. Only the operator ends a main " <>
+          "ok{stopped, row_unreadable}. A forced end whose delegate's report still waited " <>
+          "sends the parent its last reply in a notice: ok{stopped, last_reply}, or " <>
+          "ok{stopped, reply_unread} when it could not be read. Only the operator ends a main " <>
           "session.",
       inputSchema: %{
         type: "object",

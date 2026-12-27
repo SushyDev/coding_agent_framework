@@ -966,6 +966,21 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert row.text == "Green: it landed."
   end
 
+  # As in the headless test: the operator's forced stop takes no report, and the last reply that
+  # waited for the run goes to the parent in a notice.
+  test "a forced stop hands over the last reply that is held", ctx do
+    {ctx, w} = framework_turn(ctx, %{open: ["run-1"]})
+    held(ctx, w, ["run run-1"])
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", w.name)
+
+    assert Delegates.fix(ctx.delegates, "main", w.name, {:end, :force}, state) ==
+             {:ok, {:stopped, :last_reply}}
+
+    row = reported(ctx, w)
+    assert row.text =~ "the operator ended it while its report waited for open work (run run-1)"
+    assert row.text =~ "It runs; I'll report."
+  end
+
   # A held wait's end is told as a message, not a notice, and it is an end all the same.
   test "a report waits for a held wait, and is the reply to its end", ctx do
     {ctx, w} = framework_turn(ctx, %{ends: ["wait:7"]})
