@@ -48,3 +48,4 @@ nothing. What the design should change: the start's row on a node keeps the bran
 ## Checked
 
 All tests of caf_mcp, caf_sessions, caf_recoveries and caf_surface: 1199 passed. No spec changed.
+After the operator's tools were refused at the node: all of caf_mcp and the surface's node_test.exs, 250 passed.

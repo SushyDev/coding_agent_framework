@@ -6213,10 +6213,10 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   its own, whose tables are in the node's one file. An agent's config names that listener and has the token
   of its start. A start that is made twice keeps its token. The node itself makes `reload_tools`,
   `deps_bump`, `kill_own` by pid, and an app's tool with `place: :node`. That tool gets nil for each part
-  that only an instance has. What a host can't do yet is refused by name. The operator's
-  tools are refused before anything is stored, since a login's code is among their arguments. All else goes to the instance.
-  Once the link is down for 15 s, a read of caf's own and a call of the moment are refused, with since
-  when. Any other call is stored, and its outcome comes as a message.
+  that only an instance has. What a host can't do yet is refused by name. The operator's tools
+  are refused before anything is stored, since a login's code is among their arguments. All else goes to
+  the instance. Once the link is down for 15 s, a read of caf's own and a call of the moment are refused,
+  with since when. Any other call is stored, and its outcome comes as a message.
 - **How old such a call is, and what it waits for.** A node says each fact's age as it sends it, by its own
   clock, and this host adds the time that the call is here. A call of the moment (`interrupt`, `merge`, an
   app's tool with `moment: true`) that is older than 60 s is refused `{:too_old, ms}` just before the act. A
