@@ -345,8 +345,13 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     mailbox = start_supervised!(Supervisor.child_spec({Mailbox, opts}, id: :blind))
     {:ok, {:queued, one}} = Mailbox.message(mailbox, "d1", "main", "one")
     {:ok, {:queued, two}} = Mailbox.message(mailbox, "d1", "main", "two")
+    # F-965: carried by `one`, due in its place once the bound gave up on that one, and refused
+    # the same way.
+    reply = {:reply, "one", %{}}
+    {:ok, {:queued, report}} = Mailbox.report(mailbox, "d1", "main", "b1", reply)
+    assert %{status: "carried", replaced_by: ^one} = Table.get(ctx.mtable, report)
 
-    for id <- [one, two] do
+    for id <- [one, two, report] do
       assert {:ok, row} = settled(ctx, mailbox, id)
 
       assert %{status: "undelivered", attempt: attempt, woke_at: woke_at} = row

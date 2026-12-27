@@ -7166,7 +7166,13 @@ of the report's own turn (F-950). A report or reply naming a head supersedes eac
 delegate's to that agent, not yet delivered, that names another head. A `carried` or
 `superseded` row is never delivered; its `replaced_by` names the row that holds its word, and a
 report answers as that row (`Mailbox.answer_to/3`), so its stop waits for that row's delivery. A call that
-waits for the report takes that row, or is refused `{:carried, …}` when its caller has it (F-950). Cues queued while `Delegates` settles
+waits for the report takes that row, or is refused `{:carried, …}` when its caller has it (F-950).
+When the row that carries others ends `undelivered` or `ended`, or is superseded, they are taken up
+in the same transaction (F-965, `Carried.tla`): one that a later row naming another head replaces is
+`superseded`, and the newest of the rest is due and carries the others. With the addressee gone for
+good it ends too. A carrier that rests `unknown` may have arrived, so its rows stay `carried`. When
+another host says later that a carrier was read after all, a row due in its place that did not go yet
+is carried again; one that went is read twice. Cues queued while `Delegates` settles
 are answered by one settle, as `Interventions`' and `HooksSilent`'s queued checks are by one
 check (F-261), `Prompts`' queued cues by one read (F-316) and `Sessions`' by one settle per scope they name (F-795): each reads afresh, so a fix's call never waits behind a backlog of reads.
 Nor does it wait behind one whole settle (F-344, `Team.tla`'s RowWalked and ReadInBound): between
