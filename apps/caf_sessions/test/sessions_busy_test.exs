@@ -1,3 +1,31 @@
+defmodule CodingAgentFramework.SessionsBusyTest.Between do
+  @moduledoc """
+  Stands between `Sessions` and `Stream`, so a test decides whether a read gets its answer. Each
+  read of the rows is told to the test.
+  """
+  use GenServer
+
+  def start_link(opts), do: GenServer.start_link(__MODULE__, Map.new(opts))
+  def answers(between, answers?), do: GenServer.call(between, {:answers, answers?}, 20_000)
+
+  @impl true
+  def init(state), do: {:ok, state}
+
+  @impl true
+  def handle_call({:answers, answers?}, _from, state),
+    do: {:reply, :ok, %{state | answers?: answers?}}
+
+  def handle_call(request, _from, state) do
+    if request in [:read, :rows], do: send(state.test, {:read, state.answers?})
+
+    {:reply,
+     if(state.answers?,
+       do: GenServer.call(state.stream, request, 20_000),
+       else: {:unknown, :silent}
+     ), state}
+  end
+end
+
 defmodule CodingAgentFramework.SessionsBusyTest do
   @moduledoc """
   A busy store never ends `Sessions` (F-790, `Start.tla`'s F-790 section). Another connection
@@ -13,6 +41,8 @@ defmodule CodingAgentFramework.SessionsBusyTest do
   import CodingAgentFramework.SessionsSetup
   import ExUnit.CaptureLog, only: [capture_log: 1]
   import CodingAgentFramework.TestHost
+
+  alias __MODULE__.Between
 
   alias CodingAgentFramework.{
     Acts,
@@ -224,16 +254,99 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     assert {:ok, [%{name: "quiet", record: %{pid: ^pid}}]} = Sessions.ends_owed(ctx.sessions)
   end
 
-  test "a delegate's written end is not late before its deadline, and one wake reads it", ctx do
+  # The wake is sent by hand, so no real time decides this test (F-964).
+  test "a delegate's written end is late at its deadline, not before", ctx do
     {ctx, _pid, held} = delegate_cut(ctx, "quiet", [])
     %{deadline: deadline} = row(ctx, "quiet")
-    Agent.update(ctx.clock, fn _ -> deadline - scaled(2_000) end)
+    Agent.update(ctx.clock, fn _ -> deadline - 600_000 end)
     ctx = restarted(ctx, held)
     assert %{status: "stopping", reason: nil} = row(ctx, "quiet")
 
-    # No cue and no look: the wake `Sessions` set at its start.
+    Agent.update(ctx.clock, fn _ -> deadline end)
+    send(ctx.sessions, :deadline)
+    assert %{wake: %{timer: nil}} = :sys.get_state(ctx.sessions, scaled(20_000))
+    assert %{status: "stopping", reason: "no_exit"} = row(ctx, "quiet")
+  end
+
+  # F-964, `Start.tla`'s WakeAgain: no cue and no look comes in these tests after the restart.
+  test "a wake that comes before the deadline is followed by another", ctx do
+    {ctx, _pid, held} = delegate_cut(ctx, "quiet", [])
+    %{deadline: deadline} = row(ctx, "quiet")
+    Agent.update(ctx.clock, fn _ -> deadline - 100 end)
+    ctx = restarted(ctx, held, between(ctx, true))
+    reads(3, true)
+    assert %{status: "stopping", reason: nil} = row(ctx, "quiet")
+
     Agent.update(ctx.clock, fn _ -> deadline end)
     assert {:ok, _} = row_when(ctx, "quiet", &(&1.reason == "no_exit"))
+    assert %{wake: %{timer: nil}} = :sys.get_state(ctx.sessions, scaled(20_000))
+  end
+
+  test "a written end whose reads get no answer is read again, slower, until one does", ctx do
+    {ctx, _pid, held} = delegate_cut(ctx, "quiet", [])
+    opts = between(ctx, false)
+
+    log =
+      capture_log(fn ->
+        send(self(), {:ctx, restarted(ctx, held, [wake: {50, 200}] ++ opts)})
+        reads(6, false)
+      end)
+
+    assert_received {:ctx, ctx}
+    assert [_, _] = String.split(log, "quiet is stopping past its deadline: a read of it got no")
+    assert %{status: "stopping", reason: nil} = row(ctx, "quiet")
+    assert [%{why: :unread, gap: 200}] = wakes(ctx)
+
+    :ok = Between.answers(opts[:stream], true)
+    assert {:ok, _} = row_when(ctx, "quiet", &(&1.reason == "no_exit"))
+    assert %{wake: %{timer: nil}} = :sys.get_state(ctx.sessions, scaled(20_000))
+  end
+
+  test "a start whose read gets no answer at its deadline is read again", ctx do
+    {ctx, pid, held} = delegate_cut(ctx, "quiet", [])
+    opts = between(ctx, false)
+    ctx = restarted(ctx, held, [wake: {50, 200}] ++ opts)
+    Table.update(ctx.table, row(ctx, "quiet").id, status: "starting")
+    reads(3, false)
+    assert %{status: "starting"} = row(ctx, "quiet")
+
+    :ok = Between.answers(opts[:stream], true)
+    assert {:ok, %{pid: ^pid}} = row_when(ctx, "quiet", &(&1.status == "running"))
+  end
+
+  test "a row that waits long for its next read delays no other row's deadline", ctx do
+    {:ok, _} = Sessions.start(ctx.sessions, "near", ctx.account, launch(ctx, :at_start))
+    {ctx, _pid, held} = delegate_cut(ctx, "quiet", [])
+    opts = [wake: {600_000, 600_000}] ++ between(ctx, false)
+    ctx = restarted(ctx, held, opts)
+    assert [%{why: :unread, at: at}] = wakes(ctx)
+
+    deadline = Agent.get(ctx.clock, & &1) + 100
+    near = [status: "starting", socket: "gone-near", pid: nil, proc_start: nil]
+    Table.update(ctx.table, row(ctx, "near").id, near ++ [deadline: deadline])
+    send(ctx.sessions, :deadline)
+    assert [_, _] = wakes(ctx)
+    assert %{status: "starting"} = row(ctx, "near")
+
+    Agent.update(ctx.clock, fn _ -> deadline end)
+    assert {:ok, _} = row_when(ctx, "near", &(&1.status != "starting"))
+    assert [%{why: :unread, at: ^at}] = wakes(ctx)
+  end
+
+  test "a stop whose process is gone and whose socket still answers names the socket", ctx do
+    {ctx, _pid, held} = delegate_cut(ctx, "quiet", [])
+    # Another process's start time: the row's own process counts as gone.
+    ctx = restarted(ctx, held, [wake: {50, 600_000}] ++ between(ctx, false))
+    %{id: id, socket: socket} = row(ctx, "quiet")
+    Table.update(ctx.table, id, proc_start: "Thu Jan  1 00:00:00 1970")
+
+    log =
+      capture_log(fn ->
+        assert {:ok, _} = await(fn -> resting(ctx) end, scaled(20_000))
+      end)
+
+    assert log =~ "its process is gone, but its socket #{socket} still answers"
+    assert %{status: "stopping", reason: nil} = row(ctx, "quiet")
   end
 
   test "a move's late stop of a delegate, which wrote no end, is running again", ctx do
@@ -533,12 +646,12 @@ defmodule CodingAgentFramework.SessionsBusyTest do
   end
 
   # `Sessions` is killed, the store let go, and a new one looks once.
-  defp restarted(ctx, held) do
+  defp restarted(ctx, held, opts \\ []) do
     ref = Process.monitor(ctx.sessions)
     Process.exit(ctx.sessions, :kill)
     assert_receive {:DOWN, ^ref, _, _, _}, scaled(5_000)
     :ok = Store.let_go(held)
-    ctx = %{ctx | sessions: own_sessions(ctx)}
+    ctx = %{ctx | sessions: own_sessions(ctx, opts)}
     look(ctx)
     ctx
   end
@@ -547,6 +660,23 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     send(ctx.sessions, :look)
     send(ctx.sessions, :deadline)
     :sys.get_state(ctx.sessions, scaled(20_000))
+  end
+
+  defp between(ctx, answers?) do
+    opts = [stream: ctx.opts[:stream], test: self(), answers?: answers?]
+    [stream: start_supervised!({Between, opts})]
+  end
+
+  defp reads(n, answers?),
+    do: for(_ <- 1..n, do: assert_receive({:read, ^answers?}, scaled(5_000)))
+
+  defp wakes(ctx), do: Map.values(:sys.get_state(ctx.sessions, scaled(20_000)).wake.rows)
+
+  defp resting(ctx) do
+    case wakes(ctx) do
+      [%{why: :socket_live, gap: 600_000} = wake] -> {:ok, wake}
+      _ -> nil
+    end
   end
 
   # A person's end cut before its signal, its session idle after the restart.
