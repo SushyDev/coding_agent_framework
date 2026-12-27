@@ -16,10 +16,12 @@ defmodule CodingAgentFramework.MCPNodeCallsTest do
     path = Path.join(test_dir(), "node.db")
     {:ok, db} = NodeCalls.open(path)
     me = self()
-    link = start_supervised!({Agent, fn -> %{db: db, orders: [], down: false, up: true} end})
+    state = %{db: db, orders: [], down: false, up: true, holds: false}
+    link = start_supervised!({Agent, fn -> state end})
 
     write = fn fun ->
-      Agent.get(link, fn
+      link
+      |> Agent.get(fn
         %{down: true} ->
           {:refused, :no_link}
 
@@ -28,6 +30,11 @@ defmodule CodingAgentFramework.MCPNodeCallsTest do
           for fact <- facts, do: send(me, {:fact, fact})
           # It was written, and the word of that came too late.
           if down == :unknown, do: {:unknown, :timeout}, else: {:ok, facts}
+      end)
+      |> tap(fn _said ->
+        # The caller has stored what it wrote, and is kept from its next step.
+        if Agent.get(link, & &1.holds),
+          do: receive(do: (:go_on -> :ok), after: (30_000 -> :ok))
       end)
     end
 
@@ -346,10 +353,28 @@ defmodule CodingAgentFramework.MCPNodeCallsTest do
     test "is open, and not refused, when the node's caller is gone at the bound", c do
       task = takes(c, own(), @subject_wait)
       fact("call")
+      # The fact is told before the caller answers the taker, and the test below has that moment.
+      taken_by(c, 1)
       stop_supervised!(NodeCaller)
       assert Task.await(task, scaled(5_000)) == {:open, @id, nil}
       # Asked now, nobody can say. It is stored, so this is no refusal.
       for call <- [nil, own()], do: assert(take(c, call) == {:unknown, :no_caller})
+    end
+
+    test "is unknown when the node's caller ends before it says that the call is stored", c do
+      # What the start owes is written.
+      state_of(c.caller)
+      Agent.update(c.link, &%{&1 | holds: true})
+      task = takes(c, own())
+      fact("call")
+      stop_supervised!(NodeCaller)
+      assert Task.await(task, scaled(5_000)) == {:unknown, {:exit, :shutdown}}
+
+      # It was stored all the same, so the next caller has it, and tells no second one.
+      Agent.update(c.link, &%{&1 | holds: false})
+      c = %{c | caller: start(c)}
+      assert take(c, own(), 1) == {:open, @id, nil}
+      refute_received {:fact, _}
     end
 
     test "is refused under an id that is not known, not its own, or no uuid", c do

@@ -327,8 +327,7 @@ defmodule CodingAgentFramework.HeavyTurnTest do
       Keyword.merge(ctx.opts,
         resources: %{"slot" => 3},
         pressure: g.pressure,
-        clock: fn -> Agent.get(g.clock, & &1.now) end,
-        max_wait: %{main: 60_000, landing: 60_000, delegate: 60_000, heavy: 2_000}
+        clock: fn -> Agent.get(g.clock, & &1.now) end
       )
 
     s = start_supervised!({Scheduler, opts})
@@ -345,16 +344,21 @@ defmodule CodingAgentFramework.HeavyTurnTest do
     assert share > 0.9
 
     # Half its wait later, by the clock, the cpu is as busy, and the heavy run is granted when
-    # its timer fires.
-    busy_cpu(s, g, 1_000)
+    # its timer fires. The timers run on real time, which this test does not wait for: it sends
+    # the message of each at the time of its own clock.
+    assert Process.read_timer(state_of(s).edge_timer) in 1..30_000
+    busy_cpu(s, g, 30_000)
+    send(s, :edge)
     assert_receive {:lease, "h1", {:ok, _}}, scaled(3_000)
     assert %{level: :high} = Scheduler.pressure(s)
 
     # Free memory under 20% holds the next heavy run, aged or not, and is not a landing's gate.
     free(s, g, 15)
     assert {:queued, _} = Scheduler.request(s, req("h2", :heavy, slot))
-    busy_cpu(s, g, 1_000)
+    busy_cpu(s, g, 30_000)
     assert {:ok, _} = Scheduler.request(s, req("l", :landing, slot))
+    assert %{seq: seq} = Enum.find(state_of(s).entries, &(&1.req.id == "h2"))
+    send(s, {:deadline, seq})
 
     assert_receive {:lease, "h2", {:refused, {{:memory, reading}, _retry_at}}}, scaled(4_000)
     assert %{file: :meminfo, share: 0.15, threshold: 0.2, landing: true} = reading
