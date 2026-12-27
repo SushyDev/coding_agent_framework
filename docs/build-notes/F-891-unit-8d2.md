@@ -40,7 +40,11 @@ unit gives it a command, over the kept calls of unit 8d1.
 
 ## Checked
 
-TESTS_LINE
+- All of `caf_mcp` and the surface's `node_test.exs`: 275 tests passed. The script's tests run the real script against a real
+  listener.
+- All of `caf_sessions` passed one commit earlier. Nothing in that app changed after it.
+- `mix format`, the compile in both environments and `mix caf.deps` passed. No spec changed. The other apps' tests were
+  not run.
 
 ## Findings
 
