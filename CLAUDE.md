@@ -47,6 +47,8 @@ recommendation.
   attribute named `@subject_…`), and `bin/check-model` for the
   fast configurations. A unit that changes a model module also runs `bin/check-model <Spec>`,
   which runs the fast configurations of every spec that uses it (`--list <Spec>` names them).
+  A run by hand may put `--skip-passed` before the name: what passed on this host with the same
+  inputs is not checked again, so a run that was cut goes on. The gates run without it.
 - **After merging or rebasing `main`**, run `mix compile --force` and `MIX_ENV=test mix compile
   --force` before the gates. `_build` can keep a struct's old type, and the warning it gives is
   fatal under `--warnings-as-errors`.
