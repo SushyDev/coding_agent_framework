@@ -21,9 +21,16 @@ defmodule CodingAgentFramework.HomeMove.Hold do
   full rewrite with the hold's names in the move's rewrite step; a stayed file is passed over
   there (`kept/1`).
 
-  **A cut hold goes on.** The record is written whole after the hold, and keeps the names the
-  prepare's rewrite used. A hold run again keeps each `:fresh` file whose inode and ctime are
-  those it read, and clones again only what changed after.
+  **A cut hold goes on.** Before its first removal or clone, the hold writes the record with
+  each entry that does not stay marked `:again`: a cut then leaves no raw or half clone counted
+  as rewritten. Once through, it writes the record whole, with the prepare's names, which the
+  kept files were rewritten with, and its own (`:held`). A hold run again keeps each `:fresh`
+  file whose inode and ctime are those it read, and clones again only what changed after.
+
+  **After the hold**, a run that finds a name of the tree in place, or puts one in, compares the
+  old place with the record (`as_held/5`), and a run after the tree's placing began compares
+  the names with the hold's (`names/2`). Both refusals leave the old place whole: see
+  `as_held/5` for the way on.
   """
 
   import Bitwise
@@ -49,7 +56,8 @@ defmodule CodingAgentFramework.HomeMove.Hold do
       a ctime made now that is not after T0;
     * `{:pair_outside, path}`, a pair whose old path begins with no moved tree's old path.
 
-  Answers `{:ok, held}`, what `run/2` takes.
+  The boot is read from Linux's `/proc`. Elsewhere it is nil in the mark and now, so a reboot
+  between the prepare and the hold is not seen there. Answers `{:ok, held}`, what `run/2` takes.
   """
   @spec check(HomeMove.t(), {String.t(), String.t()}, map) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
@@ -137,8 +145,8 @@ defmodule CodingAgentFramework.HomeMove.Hold do
     tree = Path.join(early, "tree")
     p = move.programs
 
-    with {:ok, now, _listing} <- Prepare.list(old, p.find, Drain.lock_files(old), meter),
-         {:ok, there, _listing} <- Prepare.list(tree, p.find, [], nil) do
+    with {:ok, now} <- whole(Prepare.list(old, p.find, Drain.lock_files(old), meter), old),
+         {:ok, there} <- whole(Prepare.list(tree, p.find, [], nil), tree) do
       stages = stages(held)
       same = Map.take(record, [:names, :pairs]) == Map.take(held.words, [:names, :pairs])
       was = Map.new(record.entries, &{&1.path, &1})
@@ -146,18 +154,83 @@ defmodule CodingAgentFramework.HomeMove.Hold do
       now = Enum.map(now, &%{&1 | at: Prepare.at(&1.path, stages)})
       {kept, again, stay} = split(now, {was, there}, record.t0, same)
       gone = for {at, _} <- there, at != "", at not in stay, do: at
+      staying = MapSet.new(kept, & &1.path)
 
-      removed(gone, tree)
+      marked =
+        for r <- record.entries,
+            do: if(MapSet.member?(staying, r.path), do: r, else: %{r | stage: :again})
 
-      with {:ok, again} <- made(again, {old, early}, p.cp) do
+      with :ok <- Prepare.write_record(early, %{record | entries: marked}, p.sync),
+           :ok <- removed(gone, tree),
+           {:ok, again} <- made(again, {old, early}, p.cp) do
         entries = Enum.sort_by(kept ++ again, &Path.split(&1.path))
         timed(entries, tree)
+        whole = Map.put(%{record | entries: entries}, :held, words(held.words))
 
         with :ok <- Files.sync_filesystems(p.sync, [early]),
-             :ok <- Prepare.write_record(early, %{record | entries: entries}, p.sync) do
+             :ok <- Prepare.write_record(early, whole, p.sync) do
           {:ok, %{kept: length(kept), again: length(again), gone: length(gone)}}
         end
       end
+    end
+  end
+
+  defp words(words), do: Map.take(words, [:names, :pairs])
+
+  # An entry `find` could not read would count as gone, and its good early copy be removed.
+  defp whole({:ok, entries, :whole}, _path), do: {:ok, entries}
+  defp whole({:ok, _entries, :incomplete}, path), do: {:unknown, {:find_incomplete, path}}
+  defp whole(other, _path), do: other
+
+  @doc """
+  Whether `path`, the tree's old place `old` or one of its names, is as the hold of the tree
+  whose early tree is `early` saw it: the same entries, each of the type the record holds, and
+  each file, link or other entry with the same inode and ctime. A folder is compared by its
+  presence and type alone: a folder's ctime may change with nothing in it lost. A run compares
+  each name it puts in, and each it finds in place (`HomePrepare.tla`'s `Place`): after a cut,
+  agents may have written in the old place.
+
+  Answers `:ok`, or `{:refused, {:copy_differs, path}}` with the first entry that differs. The
+  old place is whole then, as the move copies and never removes before the seal. The way on:
+  remove the move's new places that are there, the new home with its journal included, and
+  each early tree (`<new>.caf-move-early`), by hand; then move as today, or prepare again first.
+  """
+  @spec as_held(String.t(), String.t(), String.t(), String.t(), [String.t()]) ::
+          :ok | {:refused, term} | {:unknown, term}
+  def as_held(early, old, path, find, locks) do
+    name = if path == old, do: "", else: Path.relative_to(path, old)
+    under = fn p -> name == "" or p == name or String.starts_with?(p, name <> "/") end
+    join = fn p -> Enum.join(Enum.reject([name, p], &(&1 == "")), "/") end
+
+    with {:ok, record} <- record(early),
+         {:ok, now} <- whole(Prepare.list(path, find, locks, nil), path) do
+      want = for e <- record.entries, under.(e.path), into: MapSet.new(), do: seen(e)
+      have = for e <- now, into: MapSet.new(), do: seen(%{e | path: join.(e.path)})
+      differ = MapSet.union(MapSet.difference(want, have), MapSet.difference(have, want))
+
+      case Enum.min_by(differ, &elem(&1, 0), fn -> nil end) do
+        nil -> :ok
+        {at, _, _, _} -> {:refused, {:copy_differs, Path.join(old, at)}}
+      end
+    end
+  end
+
+  defp seen(%{type: :directory} = e), do: {e.path, :directory, nil, nil}
+  defp seen(e), do: {e.path, e.type, e.ino, e.ctime}
+
+  @doc """
+  Whether `words`, the names read now, are the ones the hold of the tree at `new` read
+  (`HomePrepare.tla`'s `HoldStart`). The files kept as done were rewritten with those: a run after
+  the tree's placing began holds it no more, and refuses `{:names_changed, early}` when a project
+  folder was made or removed since. The old place is whole: the way on is `as_held/5`'s, or
+  to undo the change of the folders.
+  """
+  @spec names(String.t(), map) :: :ok | {:refused, term} | {:unknown, term}
+  def names(new, words) do
+    early = Prepare.early(new)
+
+    with {:ok, record} <- record(early) do
+      if record[:held] == words(words), do: :ok, else: {:refused, {:names_changed, early}}
     end
   end
 
@@ -230,6 +303,11 @@ defmodule CodingAgentFramework.HomeMove.Hold do
         do: File.rm_rf!(path),
         else: _ = File.rm(path)
     end
+
+    case Enum.find(gone, &Files.exists?(Path.join(tree, &1))) do
+      nil -> :ok
+      at -> {:unknown, {:not_removed, Path.join(tree, at)}}
+    end
   end
 
   # Folders and links in `find`'s order, parents first; then the files, cloned and compared
@@ -237,27 +315,44 @@ defmodule CodingAgentFramework.HomeMove.Hold do
   defp made(entries, {old, early}, cp) do
     tree = Path.join(early, "tree")
 
-    entries =
-      Enum.map(entries, fn e ->
-        target = Path.join(tree, e.at)
+    with {:ok, entries} <- all(entries, &make(&1, Path.join(tree, &1.at))) do
+      cloned(entries, {old, early}, cp)
+    end
+  end
 
-        case e.type do
-          :directory ->
-            %{
-              e
-              | stage: if(File.mkdir(target) in [:ok, {:error, :eexist}], do: :made, else: :again)
-            }
+  # A socket, a pipe or a device is not copied, as `Files.copy/5` copies none.
+  defp make(%{type: :directory} = e, target) do
+    case File.mkdir(target) do
+      ok when ok in [:ok, {:error, :eexist}] -> {:ok, %{e | stage: :made}}
+      {:error, reason} -> {:unknown, {:mkdir, target, reason}}
+    end
+  end
 
-          :symlink ->
-            %{e | stage: if(File.ln_s(e.link, target) == :ok, do: :fresh, else: :again)}
+  defp make(%{type: :symlink} = e, target) do
+    case File.ln_s(e.link, target) do
+      :ok -> {:ok, %{e | stage: :fresh}}
+      {:error, reason} -> {:unknown, {:ln_s, target, reason}}
+    end
+  end
 
-          :regular ->
-            %{e | stage: :copy}
+  defp make(%{type: :regular} = e, _target), do: {:ok, %{e | stage: :copy}}
+  defp make(e, _target), do: {:ok, %{e | stage: :again}}
 
-          :other ->
-            %{e | stage: :again}
-        end
-      end)
+  defp all(items, fun) do
+    Enum.reduce_while(items, {:ok, []}, fn item, {:ok, acc} ->
+      case fun.(item) do
+        {:ok, done} -> {:cont, {:ok, [done | acc]}}
+        other -> {:halt, other}
+      end
+    end)
+    |> then(fn
+      {:ok, acc} -> {:ok, Enum.reverse(acc)}
+      other -> other
+    end)
+  end
+
+  defp cloned(entries, {old, early}, cp) do
+    tree = Path.join(early, "tree")
 
     Prepare.clone(Enum.filter(entries, &(&1.stage == :copy)), {old, early}, cp, nil)
 
@@ -290,18 +385,17 @@ defmodule CodingAgentFramework.HomeMove.Hold do
 
   @doc """
   The paths under `new` that a held tree's rewrite passes over: each file and link that stayed
-  as the prepare rewrote it. Read from the record the hold wrote.
+  as the prepare rewrote it. Read from the record the hold wrote, or its refusal.
   """
-  @spec kept(String.t()) :: [String.t()]
+  @spec kept(String.t()) :: {:ok, [String.t()]} | {:refused, term} | {:unknown, term}
   def kept(new) do
-    case record(Prepare.early(new)) do
-      {:ok, record} ->
+    with {:ok, record} <- record(Prepare.early(new)) do
+      kept =
         for %{stage: stage, type: type, at: at} <- record.entries,
             {type, stage} in [{:regular, :done}, {:symlink, :made}],
             do: Path.join(new, at)
 
-      _ ->
-        []
+      {:ok, kept}
     end
   end
 end

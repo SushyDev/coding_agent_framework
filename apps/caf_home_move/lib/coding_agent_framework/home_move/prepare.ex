@@ -183,9 +183,16 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
   encode as one project folder of a moved account and their new places encode apart: the
   move could not tell which the project folder is. A person removes or renames one of them.
   """
-  @spec words(HomeMove.t(), list) :: {:ok, map} | {:unknown, term}
+  @spec words(HomeMove.t(), list) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def words(move, ways) do
-    places = for {old, new, _} <- ways, do: if(Files.exists?(old), do: old, else: new)
+    # A copy leaves its old place whole until the remove. A tree moved by renames may be half
+    # in each place, its names in one or the other.
+    places =
+      for {old, new, how} <- ways,
+          place <- if(how == :copy and Files.exists?(old), do: [old], else: [old, new]),
+          Files.exists?(place),
+          do: place
+
     mapping = HomeMove.mapping(move)
 
     with {:ok, all} <- entries_of(places, move.programs.find) do

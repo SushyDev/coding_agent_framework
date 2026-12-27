@@ -160,6 +160,7 @@ defmodule CodingAgentFramework.HomeMove do
     :programs,
     :meter,
     :mountinfo,
+    :words,
     chown: true,
     private: [],
     left_out: [],
@@ -191,7 +192,8 @@ defmodule CodingAgentFramework.HomeMove do
           left_out: [String.t()],
           first: [String.t()],
           mountinfo: String.t() | nil,
-          meter: Progress.t() | nil
+          meter: Progress.t() | nil,
+          words: map | nil
         }
 
   @doc """
@@ -553,7 +555,7 @@ defmodule CodingAgentFramework.HomeMove do
       holding(move, journal, fn ->
         with :ok <- running(move),
              :ok <- readable(move),
-             :ok <- unambiguous(move, journal),
+             {:ok, move} <- worded(move, journal),
              :ok <- repositories(move, journal),
              :ok <- apart(move, journal),
              {:ok, more} <- begin(move, journal) do
@@ -681,7 +683,7 @@ defmodule CodingAgentFramework.HomeMove do
     names = if File.dir?(old), do: Enum.sort(File.ls!(old)), else: []
     names = Enum.reject(names, &(Path.join(old, &1) in locks))
 
-    with :ok <- holds(move) do
+    with :ok <- holds(move, move.words) do
       for lock <- locks,
           Files.exists?(lock),
           do: Journal.record(journal(move), %{step: "move 0", kind: "lock", old: lock})
@@ -693,9 +695,11 @@ defmodule CodingAgentFramework.HomeMove do
         Enum.reduce_while(names, {:ok, []}, fn name, {:ok, acc} ->
           at = if held, do: Prepare.at(name, stages), else: name
           places = {Path.join(old, name), Path.join(new, at)}
+          early = Path.join([Prepare.early(new), "tree", at])
 
-          case if(held,
-                 do: placed(move, "move 0", places, Path.join([Prepare.early(new), "tree", at])),
+          # A socket, a pipe or a device the hold did not copy: today's move deals with it.
+          case if(held and not match?({:ok, %{type: :other}}, File.lstat(elem(places, 0))),
+                 do: placed(move, "move 0", places, early, {old, new}),
                  else: moved(move, "move 0", places)
                ) do
             {:ok, how} -> {:cont, {:ok, acc ++ [{name, how}]}}
@@ -704,7 +708,7 @@ defmodule CodingAgentFramework.HomeMove do
         end)
 
       with {:ok, _} <- result,
-           :ok <- if(held, do: rest_placed(new), else: :ok),
+           :ok <- if(held, do: left(new), else: :ok),
            :ok <- synced(move, [old, new]),
            do: result
     end
@@ -715,7 +719,7 @@ defmodule CodingAgentFramework.HomeMove do
 
     moved =
       if held?(move, new),
-        do: placed(move, step, {old, new}, Path.join(Prepare.early(new), "tree")),
+        do: placed(move, step, {old, new}, Path.join(Prepare.early(new), "tree"), {old, new}),
         else: moved(move, step, {old, new})
 
     with {:ok, how} <- moved,
@@ -744,62 +748,8 @@ defmodule CodingAgentFramework.HomeMove do
   # The kept logs are journaled before the walk, so a verify after a cut allows them. A run
   # looks for the strays of an earlier one only when the journal says one began (F-896): the
   # record is written, synced, before the first temporary, and a first run walks no more.
-  defp step(%__MODULE__{home: {_, home}} = move, "rewrite") do
-    kept = Stream.logs(home)
-    {:ok, %{entries: entries}} = Journal.read(journal(move))
-    held = for {_, new} <- [move.home | move.trees], held?(move, new), do: Hold.kept(new)
-    begun = Enum.any?(entries, &match?(%{"step" => "rewrite", "kind" => "begun"}, &1))
-
-    for path <- kept,
-        do: Journal.record(journal(move), %{step: "rewrite", kind: "kept", path: path})
-
-    unless begun, do: Journal.record(journal(move), %{step: "rewrite", kind: "begun"})
-
-    # One walk rewrites and reads the binaries (F-896): the kept logs are read for binaries only.
-    syncs = Files.syncs()
-
-    opts = [
-      kept: kept ++ Enum.concat(held),
-      binaries: true,
-      sweep: begun,
-      syncs: syncs,
-      sync: move.programs.sync,
-      progress: move.meter
-    ]
-
-    with {:ok, all} <- Files.rewrite(news(move), mapping(move), skips(move), place(move), opts),
-         {binaries, done} = Enum.split_with(all, &match?({:binary, _, _}, &1)),
-         :ok <- folders_synced(move, syncs, done) do
-      for {:binary, path, n} <- binaries,
-          do: Journal.record(journal(move), %{step: "rewrite", kind: "binary", path: path, n: n})
-
-      foreign = for {:foreign, _, _, _, _} = f <- done, do: f
-
-      for {:foreign, path, table, column, n} <- foreign do
-        entry = %{
-          step: "rewrite",
-          kind: "foreign",
-          path: path,
-          table: table,
-          column: column,
-          n: n
-        }
-
-        Journal.record(journal(move), entry)
-      end
-
-      others = for {:other_host, _, _, _, _, _} = o <- done, do: o
-
-      for {:other_host, path, table, column, host, n} <- others do
-        entry = %{path: path, table: table, column: column, host: host, n: n}
-        Journal.record(journal(move), Map.merge(entry, %{step: "rewrite", kind: "other_host"}))
-      end
-
-      {:ok,
-       summary(done)
-       |> Map.put(:binary_left, binaries)
-       |> Map.merge(%{kept: kept, foreign: foreign, other_host: others})}
-    end
+  defp step(move, "rewrite") do
+    with {:ok, held} <- held_kept(move), do: rewrite(move, Enum.concat(held))
   end
 
   defp step(move, "repair") do
@@ -1022,18 +972,79 @@ defmodule CodingAgentFramework.HomeMove do
     end
   end
 
-  # Each prepared tree not yet held, checked all before the first hold, so a refusal changes
-  # nothing; each hold journaled as it ends.
-  defp holds(move) do
+  # Each held tree's kept files and links, `held`, are passed over (`Hold.kept/1`).
+  defp rewrite(%__MODULE__{home: {_, home}} = move, held) do
+    kept = Stream.logs(home)
+    {:ok, %{entries: entries}} = Journal.read(journal(move))
+    begun = Enum.any?(entries, &match?(%{"step" => "rewrite", "kind" => "begun"}, &1))
+
+    for path <- kept,
+        do: Journal.record(journal(move), %{step: "rewrite", kind: "kept", path: path})
+
+    unless begun, do: Journal.record(journal(move), %{step: "rewrite", kind: "begun"})
+
+    # One walk rewrites and reads the binaries (F-896): the kept logs are read for binaries only.
+    syncs = Files.syncs()
+
+    opts = [
+      kept: kept ++ held,
+      binaries: true,
+      sweep: begun,
+      syncs: syncs,
+      sync: move.programs.sync,
+      progress: move.meter
+    ]
+
+    with {:ok, all} <- Files.rewrite(news(move), mapping(move), skips(move), place(move), opts),
+         {binaries, done} = Enum.split_with(all, &match?({:binary, _, _}, &1)),
+         :ok <- folders_synced(move, syncs, done) do
+      for {:binary, path, n} <- binaries,
+          do: Journal.record(journal(move), %{step: "rewrite", kind: "binary", path: path, n: n})
+
+      foreign = for {:foreign, _, _, _, _} = f <- done, do: f
+
+      for {:foreign, path, table, column, n} <- foreign do
+        entry = %{
+          step: "rewrite",
+          kind: "foreign",
+          path: path,
+          table: table,
+          column: column,
+          n: n
+        }
+
+        Journal.record(journal(move), entry)
+      end
+
+      others = for {:other_host, _, _, _, _, _} = o <- done, do: o
+
+      for {:other_host, path, table, column, host, n} <- others do
+        entry = %{path: path, table: table, column: column, host: host, n: n}
+        Journal.record(journal(move), Map.merge(entry, %{step: "rewrite", kind: "other_host"}))
+      end
+
+      {:ok,
+       summary(done)
+       |> Map.put(:binary_left, binaries)
+       |> Map.merge(%{kept: kept, foreign: foreign, other_host: others})}
+    end
+  end
+
+  # Each prepared tree whose placing has not begun is held again in every run, checked all
+  # before the first hold, so a refusal changes nothing; each hold journaled as it ends
+  # (`HomePrepare.tla`'s `HoldStart`). The names are those the run read once (`worded/2`).
+  defp holds(move, words) do
     with {:ok, ways} <- ways(move) do
       todo =
-        for {old, new, :copy} <- ways, not held?(move, new), Hold.prepared?(new), do: {old, new}
+        for {old, new, :copy} <- ways,
+            not placing?(move, new),
+            Hold.prepared?(new),
+            do: {old, new}
 
       if todo == [] do
         :ok
       else
-        with {:ok, words} <- Prepare.words(move, ways),
-             {:ok, checked} <- all(todo, &Hold.check(move, &1, words)) do
+        with {:ok, checked} <- all(todo, &Hold.check(move, &1, words)) do
           Enum.reduce_while(checked, :ok, fn held, :ok ->
             case Hold.run(held, move.meter) do
               {:ok, counts} ->
@@ -1059,25 +1070,46 @@ defmodule CodingAgentFramework.HomeMove do
     end)
   end
 
-  defp held?(move, new) do
+  defp held?(move, new), do: journaled?(move, %{"kind" => "held", "new" => new})
+  defp placing?(move, new), do: journaled?(move, %{"kind" => "placing", "new" => new})
+
+  defp journaled?(move, fields) do
     {:ok, %{entries: entries}} = Journal.read(journal(move))
-    Enum.any?(entries, &match?(%{"kind" => "held", "new" => ^new}, &1))
+    Enum.any?(entries, &(Map.take(&1, Map.keys(fields)) == fields))
+  end
+
+  defp held_kept(move) do
+    all(for({_, new} <- pairs(move), held?(move, new), do: new), &Hold.kept/1)
   end
 
   # An entry of a held tree goes in from the early tree by rename, journaled as a copy with
-  # the list taken first, as `moved/3` journals one. One an earlier run put in is there.
-  defp placed(move, step, {old, new}, early) do
+  # the list taken first, as `moved/3` journals one. The tree's `placing` is journaled before its
+  # first rename: from then on no run holds it again. Each name put in, and each an earlier run
+  # put in, is compared with the hold's record first (`Hold.as_held/5`); one put in whose entry a
+  # cut lost is journaled now.
+  defp placed(move, step, {old, new}, early, {root, tree}) do
+    compare = fn ->
+      Hold.as_held(Prepare.early(tree), root, old, move.programs.find, Drain.lock_files(root))
+    end
+
     case {Files.exists?(early), Files.exists?(new)} do
       {true, false} ->
-        with {:ok, list} <- list_first(move, old, new) do
+        with :ok <- compare.(), {:ok, list} <- list_first(move, old, new) do
+          unless placing?(move, tree),
+            do: Journal.record(journal(move), %{step: step, kind: "placing", new: tree})
+
           File.rename!(early, new)
-          entry = %{step: step, kind: "copied", old: old, new: new, print: nil, way: "prepared"}
-          Journal.record(journal(move), if(list, do: Map.put(entry, :list, list), else: entry))
+          copied(move, step, {old, new}, list)
           {:ok, {:copied, :prepared}}
         end
 
       {false, true} ->
-        {:ok, :moved_before}
+        with :ok <- compare.() do
+          unless journaled?(move, %{"kind" => "copied", "new" => new}),
+            do: copied(move, step, {old, new}, nil)
+
+          {:ok, :moved_before}
+        end
 
       {true, true} ->
         {:refused, {:target_exists, new}}
@@ -1087,16 +1119,28 @@ defmodule CodingAgentFramework.HomeMove do
     end
   end
 
-  # A name of the early home that no old name gave, as a rename's target inside a folder.
-  defp rest_placed(new) do
+  defp copied(move, step, {old, new}, list) do
+    entry = %{step: step, kind: "copied", old: old, new: new, print: nil, way: "prepared"}
+    Journal.record(journal(move), if(list, do: Map.put(entry, :list, list), else: entry))
+  end
+
+  # Every name of the early home went in by an old name: one left is refused by name.
+  defp left(new) do
     tree = Path.join(Prepare.early(new), "tree")
 
-    for name <- listing(tree),
-        Files.exists?(Path.join(tree, name)),
-        do: File.rename!(Path.join(tree, name), Path.join(new, name))
+    case File.ls(tree) do
+      {:ok, []} ->
+        with {:error, reason} <- File.rmdir(tree), do: {:unknown, {:rmdir, tree, reason}}
 
-    if Files.exists?(tree), do: File.rmdir!(tree)
-    :ok
+      {:ok, names} ->
+        {:refused, {:early_left, Enum.map(Enum.sort(names), &Path.join(tree, &1))}}
+
+      {:error, :enoent} ->
+        :ok
+
+      {:error, reason} ->
+        {:unknown, {:ls, tree, reason}}
+    end
   end
 
   defp list_first(move, old, new) do
@@ -1530,12 +1574,33 @@ defmodule CodingAgentFramework.HomeMove do
   # (`Prepare.words/2`), which refuses two folders that encode as one project folder and map
   # apart, `{:ambiguous_folders, list}`. A held tree's hold reads them again, for a folder made
   # after its prepare.
-  defp unambiguous(move, journal) do
-    if journal != nil and MapSet.size(journal.done) > 0 do
-      :ok
+  defp unambiguous(move, journal), do: with({:ok, _move} <- worded(move, journal), do: :ok)
+
+  # The names, read once in a run that needs them, before anything changes: a first run, and a
+  # run with a prepared tree before the rewrite. The holds take them, and a tree whose placing
+  # began, held no more, compares them with its hold's (`Hold.names/2`).
+  defp worded(move, journal) do
+    done = if journal, do: journal.done, else: MapSet.new()
+    prepared = Enum.any?(pairs(move), fn {_, new} -> Hold.prepared?(new) end)
+
+    if MapSet.size(done) == 0 or (prepared and not MapSet.member?(done, "rewrite")) do
+      with {:ok, ways} <- ways(move),
+           {:ok, words} <- Prepare.words(move, ways),
+           :ok <- names_held(move, journal, words),
+           do: {:ok, %{move | words: words}}
     else
-      with {:ok, ways} <- ways(move), {:ok, _words} <- Prepare.words(move, ways), do: :ok
+      {:ok, move}
     end
+  end
+
+  defp names_held(_move, nil, _words), do: :ok
+
+  defp names_held(move, _journal, words) do
+    Enum.find_value(pairs(move), :ok, fn {_, new} ->
+      if placing?(move, new) do
+        with :ok <- Hold.names(new, words), do: nil
+      end
+    end)
   end
 
   defp unnamed_apart(move) do
