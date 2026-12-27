@@ -55,6 +55,12 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     Map.merge(c, %{known: known, watch: watch})
   end
 
+  defp committed(tree, words) do
+    author = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+    git(tree, author ++ ["commit", "-q", "--allow-empty", "-m", words])
+    git(tree, ["rev-parse", "HEAD"])
+  end
+
   defp host(c, name) do
     dir = Path.join(c.dir, name)
     pids = Path.join(dir, "pids")
@@ -827,26 +833,21 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     pid = moves(c)
     changed("mac", "a")
     tree = tree(c, "mac", "a")
-    author = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
-
-    commits = fn words ->
-      git(tree, author ++ ["commit", "-q", "--allow-empty", "-m", words])
-      git(tree, ["rev-parse", "HEAD"])
-    end
+    commits = &committed(tree, &1)
 
     place = fn host, app -> {:ok, Agent.get(c.known, & &1[host].projects[app])} end
     opts = [place: place, look: &Moves.look(pid, &1), timeout: scaled(20_000)]
     look = &Commits.look(c.db, "mac", "a", &1, &2, opts)
 
     first = commits.("two")
-    assert look.(first, false) == {:waits, :not_fetched}
+    assert look.(first, false) == {:waits, :not_fetched, true}
     changed("mac", "a")
     assert look.(first, true) == :here
 
     # The branch went on. What was fetched is the first one, and then contains it.
     second = commits.("three")
     assert look.(first, false) == :here
-    assert look.(second, false) == {:waits, :not_fetched}
+    assert look.(second, false) == {:waits, :not_fetched, true}
     changed("mac", "a")
     assert {look.(first, true), look.(second, false)} == {:here, :here}
 
@@ -854,21 +855,50 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     away = commits.("four")
     git(tree, ["reset", "-q", "--hard", second])
     now = commits.("five")
-    assert look.(away, false) == {:waits, :not_fetched}
+    assert look.(away, false) == {:waits, :not_fetched, true}
     changed("mac", "a")
     assert look.(away, true) == {:rewritten, now}
 
     # What holds the fetch up is the answer while it does.
     File.write!(Path.join([c.dir, "mac", "off"]), "")
     last = commits.("six")
-    assert {:waits, _} = look.(last, false)
+    assert {:waits, _, true} = look.(last, false)
     changed("mac", "a")
-    assert {:waits, [_ | _]} = look.(last, true)
+    assert {:waits, [_ | _], true} = look.(last, true)
 
     assert %{ended: nil, awaits: false} = Starts.get(c.db, id)
-    assert Commits.look(c.db, "mac", "b", last, false, opts) == {:waits, :no_start}
+    assert Commits.look(c.db, "mac", "b", last, false, opts) == {:waits, :no_start, false}
     none = Keyword.put(opts, :place, fn _, _ -> {:refused, :no_project} end)
-    assert Commits.look(c.db, "mac", "a", last, true, none) == {:waits, {:refused, :no_project}}
+    # No fetch was asked for, and the answer says so, so the next look asks.
+    refused = {:refused, :no_project}
+    assert Commits.look(c.db, "mac", "a", last, false, none) == {:waits, refused, false}
+    assert Commits.look(c.db, "mac", "a", last, true, none) == {:waits, refused, true}
+  end
+
+  test "a first look that can't read git asks for the fetch, and no commit is called rewritten",
+       c do
+    asked(c, "a")
+    pid = moves(c)
+    changed("mac", "a")
+    tree = tree(c, "mac", "a")
+    place = fn host, app -> {:ok, Agent.get(c.known, & &1[host].projects[app])} end
+    opts = [place: place, look: &Moves.look(pid, &1), timeout: scaled(20_000)]
+    commits = &committed(tree, &1)
+
+    # An older commit was fetched before.
+    assert {:waits, _, true} = Commits.look(c.db, "mac", "a", commits.("two"), false, opts)
+    changed("mac", "a")
+
+    no_git = fn host, app ->
+      {:ok, at} = place.(host, app)
+      {:ok, put_in(at.local.paths.git, Path.join(c.dir, "no-git"))}
+    end
+
+    commit = commits.("three")
+    unread = Commits.look(c.db, "mac", "a", commit, false, Keyword.put(opts, :place, no_git))
+    assert {:waits, {:unknown, _}, asked?} = unread
+    changed("mac", "a")
+    assert Commits.look(c.db, "mac", "a", commit, asked?, opts) == :here
   end
 
   test "an order that the store does not take prints no brief, nor puts one on the row", c do

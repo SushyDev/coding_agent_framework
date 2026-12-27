@@ -3570,20 +3570,22 @@ defmodule CodingAgentFramework do
       {StuckLinks, read: fn -> HostLinks.read(links) end, watch: pid.(:watch)}
     end
 
+    # No start on a host has a seat here yet, so nothing is fetched of one.
+    no_seat = fn _host, _agent, _commit, asked? -> {:waits, :no_start, asked?} end
+
     # F-891, unit 8: the calls of agents on those hosts.
     caller = fn pid ->
       links = pid.(:links)
 
       {
         MCP.HostCaller,
-        # No start on a host has a seat here yet, so nothing is fetched of one.
         path: w.db,
         hosts: HostLinks.hosts(c.hosts),
         mcp: pid.(:mcp),
         mailbox: {Mailbox, pid.(:mailbox)},
         write: fn host, fun -> HostLinks.ask(links, host, &Link.write(&1, fun)) end,
         fence: &HostLinks.fence/3,
-        commit: fn _host, _agent, _commit, _asked? -> {:waits, :no_start} end
+        commit: no_seat
       }
     end
 

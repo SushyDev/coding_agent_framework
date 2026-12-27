@@ -13,7 +13,9 @@ order, and the commit it is about. The node's side is 8c, so the tests play the 
 - **`after`.** The fact `call` must name the earlier calls that it comes after, `[]` for none. `HostCalls.due/2` leaves
   a call out while one of them is `owed`, and its row's `waits` has their ids. The outcome's own cue goes on with it.
 - **`commit: true`.** The fact has the commit. `HostCaller` holds the call up to 60 s until that commit is here, and the
-  tool gets it as `caller_commit`. `HostSeats.Commits.look/6` says whether it is, and asks for one fetch for a call.
+  tool gets it as `caller_commit`. `HostSeats.Commits.look/6` says whether it is, and asks for one fetch for a call. It
+  answers whether it asked, and the next look is told so. Without that word a commit could read as rewritten though no
+  fetch began after the call.
   `Starts.wanted/2` counts up `words`, so a fetch that runs already does not count.
 - The refusal is `{:commit_not_here, commit, why}`. `why` is what the seat's row is stuck at, `:not_fetched`, or
   `{:rewritten, now}`. The last comes at once.
@@ -41,9 +43,13 @@ newest of them, it could begin before the other one.
   of a node can't hold a call for ever.
 - **`run_delegate` gives no early answer.** It waits for its delegate, so a later call that names it waits as long.
 
+- **The time that a fact is under way counts in no age.** The node says the age as it sends the row, and the instance
+  adds the time from its arrival. A connection that says nothing is given up after about 24 s. So a call can act up to
+  that much past the 60 s.
+
 ## What is not there yet
 
-- The seats are not wired into the instance (7f). Until then `commit:` answers `{:waits, :no_start}`, so such a call is
+- The seats are not wired into the instance (7f). Until then `commit:` waits with `:no_start`, so such a call is
   refused `commit_not_here` after 60 s. 7f gives `HostSeats.Commits.look/6` with its `place:` and `look:`.
 - The removal of a host, which ends its calls, comes once the removal itself is landed.
 

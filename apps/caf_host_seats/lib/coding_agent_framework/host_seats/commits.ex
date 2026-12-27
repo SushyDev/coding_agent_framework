@@ -10,16 +10,18 @@ defmodule CodingAgentFramework.HostSeats.Commits do
   alias CodingAgentFramework.HostGit.Starts
 
   @typedoc """
-  `:here`: what was fetched is the commit or contains it. `{:waits, why}`: a fetch is to come, or it
-  can't bring the branch; `why` is what the seat's row is stuck at, or `:not_fetched`.
+  `:here`: what was fetched is the commit or contains it. `{:waits, why, asked?}`: a fetch is to come, or
+  none can; `why` is what the seat's row is stuck at, `:not_fetched`, or why nothing could be read.
+  `asked?` says whether a fetch was asked for this call, and the next look gets that word.
   `{:rewritten, now}`: a fetch that began after the call brought `now`, which does not contain it.
   """
-  @type answer :: :here | {:waits, term} | {:rewritten, String.t()}
+  @type answer :: :here | {:waits, term, boolean} | {:rewritten, String.t()}
 
   @doc """
   Looks for `commit` of `agent`'s branch on `host`. A branch that went on still has it.
 
-  With `asked?` false, the first look for a call, a fetch is asked for when the commit is not here yet.
+  With `asked?` false a fetch is asked for, unless the commit is seen to be here. Where there is no start or
+  no `place:`, none can be asked for.
   It begins after this call, so what it brings settles the question.
 
   Options, all required: `place:`, a function of a host and a project's name that answers `{:ok, at}`
@@ -28,11 +30,14 @@ defmodule CodingAgentFramework.HostSeats.Commits do
   """
   @spec look(Store.db(), String.t(), String.t(), String.t(), boolean, keyword) :: answer
   def look(db, host, agent, commit, asked?, opts) do
-    with %{} = row <- HostSeats.newest(db, host, agent) || {:waits, :no_start},
+    with %{} = row <- HostSeats.newest(db, host, agent) || :no_start,
          {:ok, at} <- Keyword.fetch!(opts, :place).(host, row.project) do
       has = &HostGit.has(at, &1, commit, timeout: Keyword.fetch!(opts, :timeout))
 
-      with {:ok, false} <- if(asked?, do: {:ok, false}, else: has.(Starts.get(db, row.id))) do
+      # A git that can't be read now does not say that the commit is here, so a fetch is asked for then too.
+      if not asked? and has.(Starts.get(db, row.id)) == {:ok, true} do
+        :here
+      else
         unless asked? do
           {:ok, _} = Starts.wanted(db, row.id)
           Keyword.fetch!(opts, :look).(host)
@@ -40,10 +45,8 @@ defmodule CodingAgentFramework.HostSeats.Commits do
 
         judge(db, row.id, has)
       end
-      |> said()
     else
-      {:waits, _} = waits -> waits
-      no_place -> {:waits, no_place}
+      why -> {:waits, why, asked?}
     end
   end
 
@@ -53,17 +56,21 @@ defmodule CodingAgentFramework.HostSeats.Commits do
     due = HostSeats.due(db, id)
     start = Starts.get(db, id)
 
-    with {:ok, false} <- has.(start) do
-      if match?({:fetch, _, _}, due) or start.lost or start.got == nil,
-        do: {:waits, why(HostSeats.get(db, id))},
-        else: {:rewritten, start.got}
+    # A fetch was asked for before each of these answers.
+    case has.(start) do
+      {:ok, true} ->
+        :here
+
+      {:ok, false} ->
+        if match?({:fetch, _, _}, due) or start.lost or start.got == nil,
+          do: {:waits, why(HostSeats.get(db, id)), true},
+          else: {:rewritten, start.got}
+
+      unread ->
+        {:waits, unread, true}
     end
   end
 
   defp why(%{stuck: nil}), do: :not_fetched
   defp why(%{stuck: stuck}), do: JSON.decode!(stuck)
-
-  defp said({:ok, true}), do: :here
-  defp said({:unknown, _} = why), do: {:waits, why}
-  defp said(answer), do: answer
 end

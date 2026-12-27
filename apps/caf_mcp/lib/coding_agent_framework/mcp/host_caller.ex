@@ -15,7 +15,7 @@ defmodule CodingAgentFramework.MCP.HostCaller do
   `{:refused, {:old_fence, now}}`, unless the call had begun. Its age is read then too.
 
   **A call about a commit** waits until that commit is here, 60 s at most from the time that the call came.
-  `commit:` says whether it is, and asks for a fetch the first time. It is asked again at each cue. A
+  `commit:` says whether it is, asks for a fetch, and says whether it did. It is asked again at each cue. A
   call that waited in vain is refused `{:commit_not_here, commit, why}`, and one whose branch has the commit
   no more at once, `why` then `{:rewritten, now}`. Nothing acted.
 
@@ -25,8 +25,8 @@ defmodule CodingAgentFramework.MCP.HostCaller do
   Options: `path:`, the instance's store; `hosts:`, the names of the hosts with a node; `mcp:`; `mailbox:`,
   `{module, server}`; `write:`, a function of a host and a function of its store, as
   `CodingAgentFramework.Link.write/2`; `fence:`, a function of the store, a host and an agent that answers
-    the agent's fence; `commit:`, a function of a host, an agent, a commit and whether it was asked for this
-  call before, that answers as `CodingAgentFramework.HostSeats.Commits.look/6`; `commit_within:`, 60,000 by
+  the agent's fence; `commit:`, a function of a host, an agent, a commit and whether a fetch was asked for this
+  call, that answers as `CodingAgentFramework.HostSeats.Commits.look/6`; `commit_within:`, 60,000 by
   default; and `again_after:`, 5,000 by default.
   """
 
@@ -138,6 +138,8 @@ defmodule CodingAgentFramework.MCP.HostCaller do
 
   # Why a call about a commit is not made, or nil once that commit is here.
   defp not_here(s, row, asked?) do
+    # Each cue that came is answered by this one look, which begins after it.
+    Queued.take(:look)
     here = HostCalls.here(row)
     # A clock that was set back does not say how long the call waited, so it waits no longer.
     left = if here < 0, do: 0, else: s.commit_within - here
@@ -146,11 +148,11 @@ defmodule CodingAgentFramework.MCP.HostCaller do
       :here ->
         nil
 
-      {:waits, _why} when left > 0 ->
+      {:waits, _why, asked?} when left > 0 ->
         receive(do: (:look -> :ok), after: (left -> :ok))
-        not_here(s, row, true)
+        not_here(s, row, asked?)
 
-      {:waits, why} ->
+      {:waits, why, _asked?} ->
         {:refused, {:commit_not_here, row.head, why}}
 
       {:rewritten, _now} = why ->

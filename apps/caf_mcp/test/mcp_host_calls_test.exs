@@ -72,7 +72,7 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
 
     commit = fn "mac", "app-fix", commit, asked? ->
       send(me, {:commit, self(), commit, asked?})
-      receive(do: ({:fetched, answer} -> answer), after: (30_000 -> {:waits, :no_word}))
+      receive(do: ({:fetched, answer} -> answer), after: (30_000 -> {:waits, :no_word, asked?}))
     end
 
     caller = [commit: commit, path: path, hosts: ["mac"], mailbox: {StandIn, me}, write: write]
@@ -377,14 +377,17 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
 
   test "a call about a commit waits until it is here, and its tool gets that commit", c do
     tell(c, land())
-    looks(false, {:waits, :not_fetched})
+    # The first look could ask for no fetch, so the next one is told so.
+    looks(false, {:waits, {:unknown, :timeout}, false})
+    HostCaller.cue(caller_pid())
+    looks(false, {:waits, :not_fetched, true})
     refute_received {:act, _, _, _}
     # A cue of another agent's fetch, a restart, and then its own.
     HostCaller.cue(caller_pid())
-    looks(true, {:waits, :not_fetched})
+    looks(true, {:waits, :not_fetched, true})
     stop_supervised!(HostCaller)
     start_caller(c)
-    looks(false, {:waits, :not_fetched})
+    looks(false, {:waits, :not_fetched, true})
     HostCaller.cue(caller_pid())
     looks(true, :here)
     assert_receive {:act, pid, "app-fix", %{"caller_commit" => @commit}}, scaled(5_000)
@@ -421,7 +424,7 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
     tell(c, put_in(land().body["call"], @other))
     # No cue comes: it looks once more as its time is over. On a slow host that is at once.
     waits = %{"refused" => ["commit_not_here", @commit, ["host", "mac"]]}
-    assert outcome(in_vain({:waits, {:host, "mac"}})) == waits
+    assert outcome(in_vain({:waits, {:host, "mac"}, true})) == waits
     refute_received {:act, _, _, _}
   end
 
