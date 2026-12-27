@@ -1440,6 +1440,13 @@ defmodule CodingAgentFramework.DelegatesTest do
       %{uuid: uuid} = hook_in(ctx, "operator", name, "And the docs?")
       File.rm!(Path.join(ctx.dir, "hold"))
       allow(ctx, id, u)
+
+      # The reply is stored first here, as above: it never carries the report to somebody else.
+      stream_row(ctx, id, & &1.idle)
+      cued(mailbox(ctx), %{topic: "stream:test", ids: []})
+      assert Enum.any?(rows(ctx), &(&1.reply_to == uuid))
+      assert %{report: "none"} = Table.get(ctx.dtable, id)
+
       assert {:ok, %{text: text}} = cue_until(ctx, id, &(&1.report == "taken"))
       assert text == "done #{u}"
       assert %{text: ^text, to_agent: "operator", replaced_by: nil} = answer(ctx, uuid)
