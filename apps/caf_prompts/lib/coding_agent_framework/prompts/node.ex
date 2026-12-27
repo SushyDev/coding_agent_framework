@@ -26,6 +26,10 @@ defmodule CodingAgentFramework.Prompts.Node do
   refuses an answer to one that is not `held`. So after a restart an answer whose request is still `held` was never
   given, and is given now.
 
+  **The `request` that is told** is `<session>:<id>`, with the id that Claude Code gave. The instance keeps a row for
+  each request that it was told of, and opens none twice. So what is told is never a number of the node's store, which
+  starts again when that store is lost.
+
   The input crosses as JSON text for the eye, cut at `input_bound:`. `Stream` answers with the whole input that
   the fold holds. An input may hold a secret, so no log line has any of it.
 
@@ -196,9 +200,11 @@ defmodule CodingAgentFramework.Prompts.Node do
     Store.insert(db, "node_asked", row)
     input = JSON.encode!(request[:input])
     text = whole(binary_part(input, 0, min(byte_size(input), bound)))
-    body = %{"request" => id, "tool" => request[:tool_name] || "", "input" => text}
+    body = %{"request" => name(session, id), "tool" => request[:tool_name] || "", "input" => text}
     [Map.merge(run, %{kind: "asked", body: Map.put(body, "cut", text != input)})]
   end
+
+  defp name(session, id), do: session <> ":" <> id
 
   # The longest valid prefix: a cut inside a character drops that character's bytes.
   defp whole(text) do
@@ -213,7 +219,7 @@ defmodule CodingAgentFramework.Prompts.Node do
     settled =
       "UPDATE node_decides SET state = 'over' WHERE session = ?1 AND request = ?2 RETURNING n"
 
-    fact = %{agent: agent, fence: fence, kind: "over", body: %{"request" => id}}
+    fact = %{agent: agent, fence: fence, kind: "over", body: %{"request" => name(session, id)}}
 
     [fact] ++
       for [n] <- Store.query(db, settled, [session, id]),
@@ -255,11 +261,11 @@ defmodule CodingAgentFramework.Prompts.Node do
   # HostPrompt.tla's Mark and Refuse: the looks and the mark are one transaction.
   defp take(order, s) do
     mark = fn db ->
-      session = if label(order.body) && not ending?(s, db, order), do: session(db, order)
-      state = if session, do: "marked", else: "over"
-      row = [n: order.n, session: session, request: order.body["request"], state: state]
-      Store.insert(db, "node_decides", row)
-      if session, do: [], else: [refused(order)]
+      found = if label(order.body) && not ending?(s, db, order), do: waiting(db, order)
+      {session, id} = found || {nil, nil}
+      state = if found, do: "marked", else: "over"
+      Store.insert(db, "node_decides", n: order.n, session: session, request: id, state: state)
+      if found, do: [], else: [refused(order)]
     end
 
     wrote(s, s.write.(mark), "the answer #{order.n} of #{order.agent} is not taken")
@@ -276,9 +282,15 @@ defmodule CodingAgentFramework.Prompts.Node do
     )
   end
 
-  defp session(db, %{agent: agent, fence: fence, body: %{"request" => id}}) do
-    sql = "SELECT session FROM node_asked WHERE agent = ?1 AND fence = ?2 AND request = ?3"
-    with [[session]] <- Store.query(db, sql, [agent, fence, id]), do: session, else: (_ -> nil)
+  # The session and the id of the request that an order names, while it waits.
+  defp waiting(db, %{agent: agent, fence: fence, body: %{"request" => name}}) do
+    sql =
+      "SELECT 1 FROM node_asked WHERE session = ?1 AND request = ?2 AND agent = ?3 AND fence = ?4"
+
+    with [session, id] <- String.split(name, ":", parts: 2),
+         [_] <- Store.query(db, sql, [session, id, agent, fence]),
+         do: {session, id},
+         else: (_ -> nil)
   end
 
   defp label(%{"request" => id, "allow" => true}) when is_binary(id), do: "allow"

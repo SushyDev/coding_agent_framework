@@ -1890,7 +1890,9 @@ one of here, and as `unheard` since when the host is not heard. The ids:
 - `denied:host:<row>` says that nobody knows whether a call ran that a person allowed once. It takes no
   answer.
 
-On the node, `Prompts.Node` tells each `can_use_tool` request of a headless agent, once, and its end. It takes
+On the node, `Prompts.Node` tells each `can_use_tool` request of a headless agent, once, and its end. It names the
+request by the session and Claude Code's own id. What a node names a request by is never used again, also not after
+its store was lost, since the instance opens no request twice. It takes
 an answer in the transaction that looks whether the request still waits and whether the agent has an end
 `now` that is not carried out. With no such request, or with such an end, it refuses the answer. An end `now`
 that comes later refuses nothing. What the process's own log says is the outcome: it read the answer (`done`),

@@ -1,7 +1,7 @@
 defmodule CodingAgentFramework.Prompts.NodeTest do
   @moduledoc """
-  F-891, unit 9 (`HostPrompt.tla`, the node's half). The test writes the folds, holds the orders, and plays the
-  link and `Stream`. `caf_surface`'s `node_test` has the real ones.
+  F-891, unit 9 (`HostPrompt.tla`, the node's half). The test writes the folds, holds the orders, and
+  plays the link and `Stream`. `caf_surface`'s `node_test` has the real ones.
   """
   use ExUnit.Case, async: true
 
@@ -109,11 +109,13 @@ defmodule CodingAgentFramework.Prompts.NodeTest do
   defp told do
     receive do
       {:told, %{agent: "app-fix", fence: 2} = fact} ->
-        [{fact.kind, fact[:about] || fact.body["request"]} | told()]
+        [{fact.kind, fact[:about] || request(fact)} | told()]
     after
       0 -> []
     end
   end
+
+  defp request(%{body: %{"request" => "s1:" <> id}}), do: id
 
   test "a request is told once, cut for the eye, and so is its end", c do
     part = part(c, bound: 14)
@@ -124,7 +126,7 @@ defmodule CodingAgentFramework.Prompts.NodeTest do
     # The bound falls inside the last letter.
     assert_received {:told, %{kind: "asked", agent: "app-fix", fence: 2, body: body}}
     text = ~s({"command":"a)
-    assert body == %{"request" => "r1", "tool" => "Bash", "input" => text, "cut" => true}
+    assert body == %{"request" => "s1:r1", "tool" => "Bash", "input" => text, "cut" => true}
 
     stop_supervised!(Prompts.Node)
     part = part(c)
@@ -133,7 +135,10 @@ defmodule CodingAgentFramework.Prompts.NodeTest do
 
     # A second one of the same turn, whole.
     cue(part, fold(c, %{"r1" => :canceled, "r2" => :held}))
-    assert_received {:told, %{kind: "asked", body: %{"request" => "r2", "cut" => false} = body}}
+
+    assert_received {:told,
+                     %{kind: "asked", body: %{"request" => "s1:r2", "cut" => false} = body}}
+
     assert JSON.decode!(body["input"]) == %{"command" => "ls"}
     assert told() == [{"over", "r1"}]
     cue(part, id)
@@ -142,7 +147,7 @@ defmodule CodingAgentFramework.Prompts.NodeTest do
 
   test "an answer that was marked and not given goes in once, also after a restart", c do
     fold(c, %{"r1" => :held})
-    order(c, 5, "decide", %{"request" => "r1", "allow" => true, "by" => "sam"})
+    order(c, 5, "decide", %{"request" => "s1:r1", "allow" => true, "by" => "sam"})
     # `Stream` does not run, so the node ends between the mark and the act.
     log = capture_log(fn -> part(c) end)
     assert log =~ "the answer 5 of app-fix is not in yet"
@@ -180,7 +185,7 @@ defmodule CodingAgentFramework.Prompts.NodeTest do
         ] do
       id = "r#{n}"
       cue(part, fold(c, %{id => :held}))
-      order(c, n, "decide", %{"request" => id, "deny" => "No.", "by" => "sam"})
+      order(c, n, "decide", %{"request" => "s1:" <> id, "deny" => "No.", "by" => "sam"})
       look(part)
       assert_received {:given, "s1", ^id, {:deny, "No."}}
       cue(part, fold(c, %{id => state}))
@@ -189,7 +194,7 @@ defmodule CodingAgentFramework.Prompts.NodeTest do
 
     # A session that is followed no more says nothing of its request.
     cue(part, fold(c, %{"r4" => :held}))
-    order(c, 4, "decide", %{"request" => "r4", "allow" => true, "by" => "sam"})
+    order(c, 4, "decide", %{"request" => "s1:r4", "allow" => true, "by" => "sam"})
     look(part)
     Store.query(c.db, "DELETE FROM stream_delegates", [])
     stop_supervised!(Prompts.Node)
@@ -201,12 +206,13 @@ defmodule CodingAgentFramework.Prompts.NodeTest do
     part = part(c, stream: stream(c))
     cue(part, fold(c, %{"r1" => :held}))
     assert told() == [{"asked", "r1"}]
-    allow = %{"request" => "r1", "allow" => true, "by" => "sam"}
+    allow = %{"request" => "s1:r1", "allow" => true, "by" => "sam"}
 
-    order(c, 1, "decide", %{allow | "request" => "r0"})
-    order(c, 2, "decide", %{"request" => "r1", "allow" => "yes"})
+    order(c, 1, "decide", %{allow | "request" => "s1:r0"})
+    order(c, 2, "decide", %{"request" => "s1:r1", "allow" => "yes"})
+    order(c, 10, "decide", %{allow | "request" => "r1"})
     look(part)
-    assert told() == [{"refused", 1}, {"refused", 2}]
+    assert told() == [{"refused", 1}, {"refused", 2}, {"refused", 10}]
 
     # Behind it, and ahead of it.
     order(c, 3, "decide", allow)
@@ -236,7 +242,7 @@ defmodule CodingAgentFramework.Prompts.NodeTest do
   test "an answer for another run of the agent is refused", c do
     part = part(c, stream: stream(c))
     cue(part, fold(c, %{"r1" => :held}))
-    order(c, 1, "decide", %{"request" => "r1", "allow" => true, "by" => "sam"}, 3)
+    order(c, 1, "decide", %{"request" => "s1:r1", "allow" => true, "by" => "sam"}, 3)
     look(part)
     assert_received {:told, %{kind: "refused", about: 1, fence: 3}}
     refute_received {:given, _, _, _}

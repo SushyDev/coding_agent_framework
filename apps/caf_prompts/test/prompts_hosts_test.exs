@@ -94,6 +94,13 @@ defmodule CodingAgentFramework.Prompts.HostsTest do
     assert Hosts.shown(c.db) == []
     assert Hosts.decide(c.db, id, :allow, "sam") == []
     assert %{state: "open"} = Hosts.get(c.db, id)
+
+    # The next request of any agent there closes it, and one of the run that goes on stays.
+    now = ask(c, "r2", %{fence: 2})
+    assert %{state: "closed", settled_at: at} = Hosts.get(c.db, id)
+    assert is_integer(at)
+    ask(c, "r3", %{fence: 2})
+    assert %{state: "open"} = Hosts.get(c.db, now)
   end
 
   test "with the node's store lost or the host removed, no request waits and an answer is unknown",

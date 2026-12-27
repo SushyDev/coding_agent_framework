@@ -40,6 +40,13 @@ After these runs only comments changed.
 - **An end that is stored after the mark refuses nothing.** The log says whether the process read the answer first.
 - **`Stream`'s own mark decides whether an answer was given.** It marks the request before it writes the line. A request that
   is still `held` never had its answer, so a restart gives it. No second mark is kept.
+- **A request is named `<session>:<id>`, with Claude Code's own id.** The instance opens no request twice. So a name that comes
+  again, from a node whose store was lost, would show nothing, and its agent would wait for ever. How Claude Code makes
+  its id is not known: no recorded line has one, and its program does not show it. With the session in front the name
+  needs only what `Stream` needs already, that the id is used once in a session. **For 9c:** the id of an `Intake` hold is a
+  number of the node's store, so it must not be the name.
+- **The instance closes the open rows of given-up agents** when another request of that host is written. They were hidden
+  before, and never went.
 - **No log line has an input.** A step that failed is logged with the session, or with the order's number and agent.
 
 ## Which release runs where first
