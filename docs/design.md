@@ -891,8 +891,8 @@ hold regardless is a deny rule in the launch settings, never a hook alone, and a
 on unanswered is a fact the `Watch` counts (F-162's new-9). This holds for an agent on the
 instance's own host. On another host the node answers `PreToolUse`, with `onFailure` at "block":
 a node that is down, hangs or has no row for the agent refuses the call (`Intake.tla`'s closed
-tool hook, F-891 unit 5). The app's rules run there (`NodeRules`). A heavy command, and a call
-that the app says it decides from the instance's state (`reads_instance/2`), are denied there.
+tool hook, F-891 unit 5). The app's rules run there (`NodeRules`). A call that the app says it decides from the instance's state
+(`reads_instance/2`) is denied there. A heavy command goes through its wrapper, as on the instance.
 
 A person's allow of one call is a row there (`Intake.Once`), since a node restarts under its agents.
 The call takes it in the transaction that stores its allow. A node cannot know that its allow arrived.
@@ -1639,7 +1639,8 @@ and a crash is healed by its supervisor, deterministically, from the rows.
   run beside the agents, then the parts that hold a row or a decision of the whole instance. An
   instance starts both. A node starts those of the first list it has a use for, then its own:
   its end of the link (`Link.Node`), `Sessions.Node`, which carries out the instance's orders,
-  `Prompts.Node`, `Recoveries.Ends`, `Logins.Facts`, and the reader of failed logins (`Config.node_parts/0`). `Registry`,
+  `Runs.NodeAsker`, which asks the instance for the leases of heavy commands, `Prompts.Node`,
+  `Recoveries.Ends`, `Logins.Facts`, and the reader of failed logins (`Config.node_parts/0`). `Registry`,
   `Transcripts`, `Stream` and `Sessions` run there as they do in an instance, for delegates only.
   So its `Sessions` has no `Inlet`, and nothing of the instance's mail, leases, projects or copies:
   it refuses a sweep, `:no_uses`, and runs no tidy pass. A delegate's viewer opens on a tmux server
@@ -6296,6 +6297,15 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   `Scheduler` marks such a lease lost, warns, and `Scheduler.view/2` names the host it waits for. The end of
   its agent frees nothing by itself: the node says when the process is gone. A node with a new store gets
   the order of each open run again, with its process. The instance's build comes first, as for any new fact.
+- **The node's half of such a command** (F-891, `HostRun.tla`, `Runs.NodePlug`, `Runs.NodeAsker`,
+  `Runs.NodeRuns`). The wrapper is the same script, and a start on a node names it in `CAF_RUN`. It asks
+  `POST /runs` on the node's own port, with the node's own secret, which lies in a file and in no command
+  line. The row, with the wrapper's process, and the fact `run` are one commit. The same process joins its
+  row when it asks again, and another one is refused `used`. The answer is stored before the wrapper hears
+  it. The node looks at the process every 2 s, and tells `run_over` once it is gone. The end of the
+  connection says nothing, as it ends when the command begins. With the link down the run waits, says so,
+  and is refused `caller_gone` at its own wait's end. An agent runs only heavy commands there, on its own
+  host. `--host`, `--pool` and any other class are refused `not_on_this_host`, with the name.
 - **The node's half of such a call** (F-891, `HostCall.tla`, `MCP.NodeCalls`, `MCP.NodeCaller`). The call's
   row and its fact are one commit, and a client that is gone before it gets nothing made. The row is
   `later` before the agent hears that the outcome comes as a message: at the client's bound, or once the

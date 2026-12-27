@@ -241,7 +241,9 @@ defmodule CodingAgentFramework.MCPOnNodeTest do
       assert {:refused, %{reason: :not_on_this_host, what: ^what, text: text}} =
                call(c.on, tool, args)
 
-      assert text == "caf can't do `#{what}` for an agent on this host yet. Nothing was done."
+      no = "caf can't do `#{what}` for an agent on this host yet. Nothing was done."
+      pid = " Call `kill_own` with the `pid` of the command instead."
+      assert text == if(tool == "kill_own", do: no <> pid, else: no)
     end
 
     assert call(c.on, "app_old") == {:refused, {:no_place, "app_old"}}

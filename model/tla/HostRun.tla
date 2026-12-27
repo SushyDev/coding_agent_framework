@@ -31,7 +31,7 @@
 (* it, and the lease then stays with the command.                          *)
 (*                                                                         *)
 (* Models CodingAgentFramework.Runs.HostRuns and Runs.HostAsker on the     *)
-(* instance, and the node's half that unit 10b builds.                     *)
+(* instance, and Runs.NodeRuns, NodeAsker and NodePlug on the node.        *)
 (*                                                                         *)
 (* What it abstracts. That orders and facts come once and in turn, and may *)
 (* come late, is Link.tla's: a cut is a step that does not come yet. A     *)

@@ -634,8 +634,8 @@ defmodule CodingAgentFramework.Config do
     `env`, `user`, `accounts`, `claude`, `ports`, and `commit`; its
     `workstation` is its own host's name. A key that only an instance reads is refused by name.
     Its `tool_hooks` decide its agents' tool calls there, and a call with no word is refused. A
-    command of its `heavy` list is denied (`CodingAgentFramework.NodeRules`), so the hosts its
-    entries name are not checked, and the app may give the instance's own list. Of its `projects` it reads
+    command of its `heavy` list runs on its own host, under a lease of the instance
+    (`CodingAgentFramework.NodeRules`), so the hosts its entries name are not checked, and the app may give the instance's own list. Of its `projects` it reads
     `setup`, `setup_timeout` and `env`, and each must have all three: the commands that run in a new worktree
     there before its first agent. A command sees the project's `env` alone. It must bear being run twice, and
     print no secret, as the end of its output is in the refusal of a start. One out of shape is `{:bad,
@@ -925,6 +925,7 @@ defmodule CodingAgentFramework.Config do
                   :sessions,
                   :link,
                   :calls,
+                  :node_runs,
                   :mcp,
                   :mcp_http,
                   :orders,
@@ -1852,13 +1853,14 @@ defmodule CodingAgentFramework.Config do
   @doc """
   The parts a node starts (`role: :node`, F-891), by their keys, in the tree's order: what its
   host's logins and its delegates need, the hooks with their listener and drain, its end of the
-  link to the instance, what carries out the instance's orders, what tells it of the agents' permission
-  requests, what ends a run that an `unknown` end left, what tells the instance of the logins, the reader of failed logins, and the reader of
+  link to the instance, what asks it for calls and leases, what carries out its orders, what tells it of the
+  agents' permission requests, what ends a run that an `unknown` end left, what tells the instance of the
+  logins, the reader of failed logins, and the reader of
   how a call ended that took a one-time allow.
 
       iex> CodingAgentFramework.Config.node_parts()
       [:reaper, :names, :cues, :acts, :stream, :logins, :intake, :intake_http, :intake_drain,
-       :registry, :transcripts, :sessions, :link, :calls, :mcp, :mcp_http, :orders, :node_prompts,
+       :registry, :transcripts, :sessions, :link, :calls, :node_runs, :mcp, :mcp_http, :orders, :node_prompts,
        :node_ends, :login_facts, :login_events, :once_ends, :listener]
   """
   @spec node_parts() :: [atom]

@@ -24,7 +24,7 @@ defmodule CodingAgentFramework.NodeTest do
 
   alias CodingAgentFramework.{Accounts, Accounts.Declared, Acts, Accounts.LiveKeys, Prompts}
   alias CodingAgentFramework.{Intake, LoginEvents, Sessions, Store, Stream, Tmux, Transcripts}
-  alias CodingAgentFramework.{MCP, Runs, Watch}
+  alias CodingAgentFramework.{MCP, Runs, Scheduler, Watch}
 
   # The project of `start_order/2`, as a node's config names it.
   @app %{"app" => %{setup: [], setup_timeout: 10_000, env: %{}}}
@@ -230,6 +230,7 @@ defmodule CodingAgentFramework.NodeTest do
   # F-891, unit 5: the hook the account's settings name, run as Claude Code runs it.
   test "a node answers its agents' tool calls by the app's rules, and fails closed", ctx do
     rules = [tool_hooks: {Rules, []}, heavy: [%{match: "^make", class: :heavy, pool: true}]]
+    rules = put_in(rules[:heavy], rules[:heavy] ++ [%{match: "^ship", class: :landing}])
     rules = rules ++ [refused_models: ["fable"]]
     %{c: c, sid: sid, parts: parts} = delegate(ctx.dir, "mac", rules)
 
@@ -244,8 +245,14 @@ defmodule CodingAgentFramework.NodeTest do
     assert {"deny", "caf has no row" <> _} = ask(c, "another", "ls")
     # Each of these would run on the workstation, or be let go on.
     assert {"deny", "caf gave no answer in time" <> _} = ask(c, sid, "crash")
-    assert {"deny", "A heavy command" <> _} = ask(c, sid, "make it")
-    assert {"deny", "A heavy command" <> _} = ask(c, sid, "fix")
+
+    # A heavy command goes through this node's wrapper, for this host. One of another class has no lease.
+    wrapper = "'#{c.home}/bin/caf-run' heavy 'toolu_"
+
+    for command <- ["make it", "fix"],
+        do: assert({"allow", %{"command" => ^wrapper <> _}} = ask(c, sid, command))
+
+    assert {"deny", "This command takes no lease" <> _} = ask(c, sid, "ship it")
     assert {"deny", "This rule reads" <> _} = ask(c, sid, "land it")
 
     assert {"deny", "Send exactly this command: exec </dev/null; ls" <> _} =
@@ -434,6 +441,9 @@ defmodule CodingAgentFramework.NodeTest do
       {"", 2} -> {:refused, File.read!(err)}
     end
   end
+
+  defp decision(%{"hookSpecificOutput" => %{"updatedInput" => input} = out}),
+    do: {out["permissionDecision"], input}
 
   defp decision(%{"hookSpecificOutput" => out}),
     do: {out["permissionDecision"], out["permissionDecisionReason"]}
@@ -871,15 +881,16 @@ defmodule CodingAgentFramework.NodeTest do
 
   # Both homes are here, and only the ssh between them is a stand-in: it runs the real netcat on
   # the socket that the node opened.
-  defp linked(ctx, node \\ nil) do
-    node = node || node_config(ctx.dir, "mac")
+  defp linked(ctx, of_node \\ [], of_instance \\ []) do
+    node = node_config(ctx.dir, "mac", nil, of_node)
     tree = start(node)
     socket = Link.Listener.path(node.home)
     # The command that ssh was given names the same socket.
     line = "case $last in *#{socket}*) exec #{program!(:nc)} -N -U #{socket} ;; esac"
     entry = %{host: ssh(ctx.dir, "mac", line), dir: "/var/lib/caf/fw", pool: true}
     hosts = %{"mac" => Map.put(entry, :node, %{home: node.home})}
-    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), noded(hosts))
+    more = Keyword.merge(noded(hosts), of_instance)
+    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), more)
     parts = CodingAgentFramework.parts(start(c))
     {:ok, %{ref: ref}} = CodingAgentFramework.subscribe(c.instance, ["links", "host_agents"])
     row_when(c, "mac", &up?/1)
@@ -1002,27 +1013,9 @@ defmodule CodingAgentFramework.NodeTest do
 
   test "a tool call of an agent on a node is made by the instance, and its answer comes back",
        ctx do
-    %{node: node, tree: tree, c: c, parts: parts} = linked(ctx)
-
-    # The instance orders a start, so it knows the agent and its fence. The node refuses that one, since it
-    # has no such project, and the test starts the agent under the order's key itself.
-    {:ok, link} = Link.Hosts.part(parts.links, "mac", :link)
-    assert {:ok, [1]} = Link.write(link, &Sessions.Hosts.orders(&1, "mac", [start_order("d1")]))
-    assert_receive {:caf_cue, %{topic: "host_agents:mac", ids: ["d1"]}}, scaled(10_000)
-
-    own = Path.join(ctx.dir, "agent-call")
-    claude = HeadlessStandIn.write!(own)
-    on_exit(fn -> HeadlessStandIn.kill_all(own) end)
+    %{node: node, tree: tree, c: c, parts: parts} = world = linked(ctx)
+    {path, _session} = ordered(ctx, world)
     there = CodingAgentFramework.parts(tree)
-    {:ok, accounts} = Accounts.new(node.home, node.accounts)
-    {:ok, account} = Accounts.ready(accounts, "work")
-    key = Sessions.Orders.key("s", %{n: 1, fence: 1})
-    {:ok, path} = MCP.issue(there.mcp, "d1", start: key)
-
-    launch = [role: :delegate, parent: "main", project: "app", cwd: own, claude: claude]
-    launch = launch ++ [model: "opus", order: key, mcp: path, env: node.env]
-    launch = launch ++ [tool_timeout: 3_600_000, first: %{uuid: Stream.uuid(), text: "begin"}]
-    assert {:ok, _} = Sessions.start(there.sessions, "d1", account, launch)
 
     # Until 7f no agent of a host is in the instance's tree, so that is its answer.
     assert tool_call(path, "agents", %{}) == %{"refused" => ["unknown_agent", "d1"]}
@@ -1041,6 +1034,61 @@ defmodule CodingAgentFramework.NodeTest do
     assert %{"refused" => refused} = tool_call(path, "agents", %{})
     assert %{"reason" => "agent_stopped", "agent" => "d1", "text" => _} = refused
     assert [_] = MCP.calls(parts.mcp)
+  end
+
+  # An agent `d1` on the node, that the instance knows with its fence. The instance orders its start. The node
+  # refuses that one, since it has no such project, and the test starts the agent under the order's key itself.
+  defp ordered(ctx, %{node: node, tree: tree, parts: parts}) do
+    {:ok, link} = Link.Hosts.part(parts.links, "mac", :link)
+    assert {:ok, [1]} = Link.write(link, &Sessions.Hosts.orders(&1, "mac", [start_order("d1")]))
+    assert_receive {:caf_cue, %{topic: "host_agents:mac", ids: ["d1"]}}, scaled(10_000)
+
+    own = Path.join(ctx.dir, "agent-call")
+    claude = HeadlessStandIn.write!(own)
+    on_exit(fn -> HeadlessStandIn.kill_all(own) end)
+    there = CodingAgentFramework.parts(tree)
+    {:ok, accounts} = Accounts.new(node.home, node.accounts)
+    {:ok, account} = Accounts.ready(accounts, "work")
+    key = Sessions.Orders.key("s", %{n: 1, fence: 1})
+    {:ok, path} = MCP.issue(there.mcp, "d1", start: key)
+
+    launch = [role: :delegate, parent: "main", project: "app", cwd: own, claude: claude]
+    launch = launch ++ [model: "opus", order: key, mcp: path, env: node.env]
+    launch = launch ++ [tool_timeout: 3_600_000, first: %{uuid: Stream.uuid(), text: "begin"}]
+    assert {:ok, %{session_id: session}} = Sessions.start(there.sessions, "d1", account, launch)
+    {path, session}
+  end
+
+  # F-891, unit 10: no half is played. Only the host's beat is the test's, since its ssh reaches the link alone.
+  test "an instance's Scheduler grants a node's run, and its lease goes with the command", ctx do
+    heavy = [heavy: [%{match: "^echo", class: :heavy, pool: true}]]
+    # One beat has to last for the whole test.
+    pool = %{revision: "abc", interval: 600_000, expiry: 1_200_000}
+    world = linked(ctx, heavy, [pool: pool] ++ heavy)
+    %{node: node, c: c, parts: parts} = world
+    {_path, session} = ordered(ctx, world)
+
+    beat = %{os: :linux, cores: 8, memory: 64_000_000_000, load: 0.0, free_cores: 8}
+    calm = %{pressure: %{cpu: 0.0, memory: 0.0}, revision: "abc", free_memory: 64_000_000_000}
+    assert {:ok, %{veto: []}} = Hosts.beat(parts.hosts, "mac", Map.merge(beat, calm))
+
+    gate = Path.join(ctx.dir, "gate")
+    {_, 0} = System.cmd(program!(:mkfifo), [gate])
+    line = "echo on; read -r word < '#{gate}'; echo $word; exit 3"
+    {"allow", %{"command" => command}} = ask(node, session, line)
+    run = Task.async(fn -> System.cmd(program!(:sh), ["-c", "exec " <> command]) end)
+
+    # The lease is the host's, and is held for as long as the command runs.
+    open = &match?([%{outcome: "granted", released_at: nil}], &1)
+    leases = fn -> {:ok, Scheduler.leases(parts.scheduler)} end
+    {:ok, [%{id: id, module: "d1", class: "heavy", host: "mac"}]} = await(leases, open)
+    # A write to a pipe waits for its reader, so the command runs now.
+    File.write!(gate, "go\n")
+    assert Task.await(run, scaled(20_000)) == {"on\ngo\n", 3}
+
+    over = &match?([%{id: ^id, released_at: at}] when is_integer(at), &1)
+    assert {:ok, [_only]} = await(leases, over)
+    assert CodingAgentFramework.refused_fact(c.instance, "mac") == {:ok, nil}
   end
 
   # Posts a call as the agent's Claude Code does, by the config that its start was given.
@@ -1328,8 +1376,8 @@ defmodule CodingAgentFramework.NodeTest do
   test "an agent on a node asks a person at the instance, and goes on with the answer", ctx do
     own = Path.join(ctx.dir, "agent")
     on_exit(fn -> HeadlessStandIn.kill_all(own) end)
-    node = node_config(ctx.dir, "mac", nil, claude: HeadlessStandIn.write!(own), projects: @app)
-    %{c: c, parts: parts} = linked(ctx, node)
+    of_node = [claude: HeadlessStandIn.write!(own), projects: @app]
+    %{node: node, c: c, parts: parts} = linked(ctx, of_node)
     made(ctx.dir, node, 7)
     {:ok, link} = Link.Hosts.part(parts.links, "mac", :link)
     order = put_in(start_order("d1").body["first"]["text"], "ask me")
@@ -1407,6 +1455,7 @@ defmodule CodingAgentFramework.NodeTest do
     script = Path.join(c.home, "bin/caf-call")
     assert shown =~ "CAF_CALL=#{script}"
     assert File.exists?(script)
+    assert shown =~ "CAF_RUN=#{Path.join(c.home, "bin/caf-run")}"
 
     # Its end tells the commit that its branch is at, and the branch that it made beside.
     {out, 0} = System.cmd(program!(:git), ["-C", path, "rev-parse", "HEAD"])
@@ -1424,6 +1473,45 @@ defmodule CodingAgentFramework.NodeTest do
     assert {:ok, [5]} = Link.write(pair.link, [web])
     assert %{kind: "refused", body: %{"reason" => reason}} = outcome(pair, 5)
     assert reason =~ "unknown_project" and reason =~ "web"
+  end
+
+  # F-891, unit 10: the hook, the wrapper, the node's port and its link. The test says the instance's part.
+  test "a heavy command of an agent on a node runs there once the instance grants it", ctx do
+    own = Path.join(ctx.dir, "agent")
+    on_exit(fn -> HeadlessStandIn.kill_all(own) end)
+    more = [claude: HeadlessStandIn.write!(own), heavy: [%{match: "^echo", class: :heavy}]]
+    c = node_config(ctx.dir, "mac", nil, [projects: @app] ++ more)
+    ws = instance_config(ctx.dir, Path.join(ctx.dir, "ws"))
+    start(ws)
+    me = self()
+
+    hears = fn _db, fact ->
+      send(me, {:fact, fact})
+      {:ok, [], []}
+    end
+
+    pair = pair(ctx.dir, "mac", ws, c, hears)
+    LinkPair.carry_all(pair)
+    made(ctx.dir, c, 7)
+    assert {:ok, [1]} = Link.write(pair.link, [start_order("d1", 7)])
+    assert %{kind: "done"} = outcome(pair, 1)
+
+    {"allow", %{"command" => command}} = ask(c, row(c).session_id, "echo $$")
+    run = Task.async(fn -> System.cmd(program!(:sh), ["-c", "exec " <> command]) end)
+    asked = heard(pair, &(&1.kind == "run"))
+    assert %{agent: "d1", fence: 1, body: %{"command" => "echo $$", "pid" => pid}} = asked
+    body = asked.body |> Map.take(~w(run pid start class)) |> Map.put("line", "granted 7")
+    order = %{agent: "d1", kind: "run", fence: 1, body: body}
+    assert {:ok, [2]} = Link.write(pair.link, [order])
+    assert %{kind: "done"} = outcome(pair, 2)
+    assert Task.await(run, scaled(20_000)) == {pid <> "\n", 0}
+    assert heard(pair, &(&1.kind == "run_over")).body == %{"run" => body["run"]}
+
+    # An order for a run of an agent that this node never had is taken all the same, and by one part.
+    body = %{body | "run" => "toolu_lost"}
+    assert {:ok, [3]} = Link.write(pair.link, [%{order | agent: "d9", body: body}])
+    assert %{kind: "done", agent: "d9"} = outcome(pair, 3)
+    assert heard(pair, &(&1.kind == "run_over")).body == %{"run" => "toolu_lost"}
   end
 
   test "a node runs its project's setup in the worktree, and one that changes files is refused",

@@ -3,13 +3,14 @@ defmodule CodingAgentFramework.NodeRules do
   What decides a tool call on another host's node (F-891, unit 5): the app's `pre_tool_use`, and
   around it what the framework adds there. A pure module; `Intake` calls it for each call.
 
-  On an instance a heavy command is rewritten to take its lease, and a move's drain may hold a
-  call. A node has no `Scheduler` and no `Mover`, so neither is there. Instead:
+  On an instance a move's drain may hold a call. A node has no `Mover`, so that is not there. Instead:
 
   - a call the app says it decides from the instance's state (`ToolHooks`' `reads_instance/2`) is
     denied before its rule runs, as a node cannot ask the instance in a hook yet;
-  - a heavy command is denied, as it would run without a lease. The one the app corrects the call
-    to is judged too;
+  - a heavy command is rewritten to its wrapper, as on an instance. The wrapper asks this node, and gets
+    its lease from the instance for this host, whatever host the app's list names. One of another
+    class is denied, as it has no lease here yet. So is one that the app would ask a person about. The
+    command that the app corrects the call to is judged too;
   - a background command without its stdin closed is denied, as on an instance
     (`Intake.Background`).
 
@@ -19,8 +20,8 @@ defmodule CodingAgentFramework.NodeRules do
 
   alias CodingAgentFramework.{Intake, Runs, ToolHooks}
 
-  @heavy "A heavy command does not run on this host yet, as it takes no lease here. Do not repeat it. " <>
-           "Tell your main agent what you need to run."
+  @no_lease "This command takes no lease on this host yet, so it does not run here. Do not repeat it. " <>
+              "Tell your main agent what you need to run."
   @instance "This rule reads state that this host does not have, so the call is denied here. " <>
               "Do not repeat it. Tell your main agent what you need."
 
@@ -29,12 +30,18 @@ defmodule CodingAgentFramework.NodeRules do
   its lookup of the live parts, and `runs` the app's heavy commands.
 
       iex> {:ok, runs} = CodingAgentFramework.Runs.new("/srv/caf",
-      ...>   CodingAgentFramework.TestHost.programs(), [%{match: "^make", class: :heavy}])
+      ...>   CodingAgentFramework.TestHost.programs(),
+      ...>   [%{match: "^make", class: :heavy}, %{match: "^land", class: :landing}])
       iex> pre = CodingAgentFramework.NodeRules.pre_tool_use(nil, fn _ -> nil end, runs)
       iex> pre.(%{tool_name: "Bash", tool_input: %{"command" => "ls"}})
       :pass
-      iex> {:deny, "A heavy command" <> _} =
-      ...>   pre.(%{tool_name: "Bash", tool_input: %{"command" => "make it"}})
+      iex> call = %{tool_name: "Bash", tool_use_id: "toolu_1", agent: "app-fix"}
+      iex> {:allow, updated_input: %{"command" => c}} =
+      ...>   pre.(Map.put(call, :tool_input, %{"command" => "make it"}))
+      iex> c
+      "'/srv/caf/bin/caf-run' heavy 'toolu_1' 'app-fix' -- 'make it'"
+      iex> {:deny, "This command takes no lease" <> _} =
+      ...>   pre.(Map.put(call, :tool_input, %{"command" => "land it"}))
       iex> :ok
       :ok
   """
@@ -59,8 +66,8 @@ defmodule CodingAgentFramework.NodeRules do
 
   defp heavy(runs, %{tool_name: "Bash"} = event, answer) do
     with %{"command" => command} when is_binary(command) <- input(event, answer),
-         {:ok, _class, _host} <- Runs.place(runs, command) do
-      {:deny, @heavy}
+         {:ok, class, _host} <- Runs.place(runs, command) do
+      (class == :heavy && Runs.here(runs, event, answer)) || {:deny, @no_lease}
     else
       _ -> answer
     end
