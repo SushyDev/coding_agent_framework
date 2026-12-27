@@ -891,8 +891,13 @@ hold regardless is a deny rule in the launch settings, never a hook alone, and a
 on unanswered is a fact the `Watch` counts (F-162's new-9). This holds for an agent on the
 instance's own host. On another host the node answers `PreToolUse`, with `onFailure` at "block":
 a node that is down, hangs or has no row for the agent refuses the call (`Intake.tla`'s closed
-tool hook, F-891 unit 5). The app's rules run there (`NodeRules`). A call that the app says it decides from the instance's state
-(`reads_instance/2`) is denied there. A heavy command goes through its wrapper, as on the instance.
+tool hook, F-891 unit 5). The app's rules run there (`NodeRules`). A heavy command goes through its
+wrapper, as on the instance. A call that the app says it decides from the instance's state
+(`reads_instance/2`) is asked over the link (`HostRules`, `LinkRead.tla`). The rule runs at the instance, for the run that its
+row names by host and fence. The call runs only on that answer, and any other end denies it. The wait
+is the node's `tool_deadline` less 500 ms, with a cut link in it. The rule may run and its answer be
+lost, so it must only read. **Limit**: a call over 256 KiB can't be asked, so it is always denied where
+such a rule applies to it. Its text tells the agent to write a large file in parts.
 
 A person's allow of one call is a row there (`Intake.Once`), since a node restarts under its agents.
 The call takes it in the transaction that stores its allow. A node cannot know that its allow arrived.

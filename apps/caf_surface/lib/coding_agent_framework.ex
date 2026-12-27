@@ -121,6 +121,7 @@ defmodule CodingAgentFramework do
   alias CodingAgentFramework.{
     Cues,
     DepsBump,
+    HostRules,
     Intake,
     Jobs,
     Mailbox,
@@ -363,7 +364,7 @@ defmodule CodingAgentFramework do
          {:ok, logins} <- Logins.Table.open(db),
          :ok <- Logins.Hosts.keep(logins, HostLinks.hosts(c.hosts)),
          # Its tables, before a host's link writes to them.
-         {:ok, _} <- Sessions.Hosts.open(db),
+         {:ok, host_agents} <- Sessions.Hosts.open(db),
          {:ok, _} <- MCP.HostCalls.open(db),
          {:ok, host_runs} <- Runs.HostRuns.open(db),
          {:ok, _} <- Prompts.Hosts.open(db),
@@ -386,7 +387,7 @@ defmodule CodingAgentFramework do
       w = %{tmux: tmux, accounts: accounts, holder: holder, agents: agents, secret_check: check}
       w = Map.merge(w, %{work: work, seats: seats, allowance: allowance, test_dbs: test_dbs})
       w = Map.merge(w, %{mains_allowance: mains_allowance, pane_agents: pane_agents})
-      w = Map.put(w, :previous, previous(c, secrets, agents))
+      w = Map.merge(w, %{previous: previous(c, secrets, agents), host_agents: host_agents})
       {:ok, Map.merge(w, %{mains_work: mains_work, runs: runs, host_runs: host_runs})}
     end
   end
@@ -2581,6 +2582,8 @@ defmodule CodingAgentFramework do
 
          {Link.Node, path: db, commit: c.commit, notify: told}
        end},
+      # What the node asks the instance: `:intake`'s hooks look it up at each call.
+      {:reads, fn pid -> {Link.Reads, link: pid.(:link), asks: HostRules.asks()} end},
       # The calls that the instance makes for the agents here.
       {:calls,
        fn pid ->
@@ -3005,10 +3008,8 @@ defmodule CodingAgentFramework do
 
          pre =
            if c.role == :node do
-             AgentModel.pre_tool_use(
-               c.refused_models,
-               NodeRules.pre_tool_use(c.tool_hooks, pid, w.runs)
-             )
+             rules = NodeRules.pre_tool_use(c.tool_hooks, pid, w.runs, ask_instance(c, w, pid))
+             AgentModel.pre_tool_use(c.refused_models, rules)
            else
              # Outside `Background`, which turns a raise of the app's callback into a pass.
              heavy = Runs.pre_tool_use(w.runs, hooks[:pre_tool_use])
@@ -3719,6 +3720,17 @@ defmodule CodingAgentFramework do
       ] ++ [reconnects(w, host, every)] ++ links(c, w, notify)
   end
 
+  # F-891, unit 8f: how a node's hook asks the instance. It ends before `Intake` takes the wait as no
+  # word of the rules, so the agent reads why its call was denied.
+  defp ask_instance(c, w, pid) do
+    ms = (c.parts[:intake][:tool_deadline] || Intake.tool_deadline()) - 500
+
+    fn event ->
+      fence = Sessions.Orders.fence(Sessions.Agents.get(w.agents, event.agent))
+      HostRules.ask(pid.(:reads), event, fence, max(ms, 1))
+    end
+  end
+
   # F-891: the links to the hosts with a node, and no part when none has one. Last of all but its
   # detector (F-925) and what makes the calls that came, so its own end restarts no other part. Any
   # other part's restart starts it again, and its rows are in the store. Each host has the config's
@@ -3727,8 +3739,11 @@ defmodule CodingAgentFramework do
     told = fn event -> if cue = HostLinks.cue(event), do: notify.(cue), else: :ok end
 
     links = fn pid ->
-      {Link.Hosts,
-       hosts: HostLinks.options(c, w.db, pid.(:reaper), told), restarts: c.restarts, notify: told}
+      # The app's own rule: a move's drain and a heavy command's lease are not that host's.
+      rule = ToolHooks.callbacks(c.tool_hooks, pid)[:pre_tool_use]
+      answers = &HostRules.answers(rule, fn name -> HostLinks.fence(w.host_agents, &1, name) end)
+      hosts = HostLinks.options(c, w.db, pid.(:reaper), told, answers)
+      {Link.Hosts, hosts: hosts, restarts: c.restarts, notify: told}
     end
 
     stuck = fn pid ->
