@@ -6306,6 +6306,17 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   connection says nothing, as it ends when the command begins. With the link down the run waits, says so,
   and is refused `caller_gone` at its own wait's end. An agent runs only heavy commands there, on its own
   host. `--host`, `--pool` and any other class are refused `not_on_this_host`, with the name.
+- **The tree of a run that goes to another host** (F-891, `RunTree.tla`, `Runs.RunTree`). The agent's host writes the
+  worktree into a commit, and the instance fetches it. **What git does not ignore goes to the other host with a run**, a
+  stray `.env` too, as `Copies` sends it. The commit lies in a bare repository of the run's own, a folder under
+  `<node home>/run-trees` that only the host's user reads. So the agent's repository gets no object and no ref, and nothing
+  is left once the run is over. The run is the tree as it was when the agent asked: a whole snapshot is never made again.
+  A node that lost its store removes the folders that no row names. A run whose tree went so is refused `tree_gone`, and
+  nothing ran. Nothing calls `Runs.RunTree` yet: a run still goes to its agent's host alone.
+- **Where the instance keeps such a tree** (F-891, `RunFolder.tla`; not built yet). Each agent has numbered folders. A run
+  holds the lowest free one by its row until it is over, so none waits for another. The folder's `HEAD` is the agent's own,
+  so `Copies` makes no commit of what is not committed. What the agent staged is unstaged there: `git diff --cached` shows
+  nothing in such a run.
 - **The node's half of such a call** (F-891, `HostCall.tla`, `MCP.NodeCalls`, `MCP.NodeCaller`). The call's
   row and its fact are one commit, and a client that is gone before it gets nothing made. The row is
   `later` before the agent hears that the outcome comes as a message: at the client's bound, or once the
