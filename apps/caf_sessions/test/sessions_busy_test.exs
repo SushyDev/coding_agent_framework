@@ -1,7 +1,7 @@
 defmodule CodingAgentFramework.SessionsBusyTest.Between do
   @moduledoc """
   Stands between `Sessions` and `Stream`, so a test decides whether a read gets its answer. Each
-  read of the rows is told to the test.
+  read is told to the test.
   """
   use GenServer
 

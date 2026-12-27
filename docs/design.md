@@ -5835,7 +5835,13 @@ way whose process exited by itself (a crash, or a kill) is settled stopped, with
 `exited`, once its process is gone by pid and start time and its socket is read as dead, so a
 delegate killed before its last reply can be resumed; a pid another program took does not keep
 it running, a process whose dtach was killed keeps it running, and a read that fails decides
-nothing. `Sessions` settles running and stopping rows with no call under way only at a cue: a
+nothing. A start or a stop with no call under way that a settle could not decide is read again by
+`Sessions`' own wake (F-964, `Start.tla`'s WakeAgain): at its deadline, and past it after 5 s,
+then after twice the gap before, up to a minute, until a read answers. One whose process is gone
+while its socket still answers is read again once a minute. One timer serves every such row, each
+row has its own gap, and with no such row no timer runs. The wake only reads again: it ends
+nothing earlier. The first such read past the deadline is logged as a warning. Else `Sessions`
+settles running and stopping rows with no call under way only at a cue: a
 `Registry` or `Stream` cue, when a process is gone, and the `TmuxSampler`'s cue
 (`tmux:<host>:<server>`, which it sends when its rows change, as when a held socket goes away
 or goes stale), so a settle that met a socket dtach had not removed yet is taken again when the
