@@ -1149,7 +1149,9 @@ full, and it names what is open. So that result is progress, which the parent pu
 `look`. The report is the reply of the first turn that ends with no command of the brief's
 open (`Stream.Fold.chain/2`). A delegate with nothing in the background reports at its result,
 as before. One whose report waits still counts for its parent's cap: it works.
-`run_delegate` at its own limit answers `last_reply` and `open`, not a bare timeout. A row
+`run_delegate` at its own limit answers `last_reply` and `open`, not a bare timeout. When the
+process is gone and no settle has read that yet, it answers `gone` too, and `next`: no report
+comes, the notice follows, and the parent checks what is left and starts it again (F-981). A row
 reported before this rule keeps its report and gets no second one.
 
 A report waits for work of the framework's too (F-960, F-975, `StandsWithNothingDue`): a

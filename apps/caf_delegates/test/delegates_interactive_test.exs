@@ -765,6 +765,12 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     settled!(ctx, name)
     assert {:ok, _} = Sessions.stop(ctx.dopts[:sessions], name, press: @press)
 
+    # F-981: a caller that asks before a settle reads the end is told so too.
+    assert {:ok, %{open: [_ | _], reply: reply, gone: true}} =
+             Delegates.open_work(ctx.delegates, "main", name)
+
+    assert reply =~ "The suite is still running"
+
     assert {:ok, %{taken_by: "open_work", text: text}} =
              cue_until(ctx, id, &(&1.status == "finished" and &1.report == "taken"))
 

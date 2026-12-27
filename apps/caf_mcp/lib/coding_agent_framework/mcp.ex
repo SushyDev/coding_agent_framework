@@ -51,7 +51,8 @@ defmodule CodingAgentFramework.MCP do
     reason: :timeout}}`, the report then due for another transport. When the delegate has
     replied to its brief and work of it is still open, that answer holds `last_reply`,
     cut at 2,000 characters with `rest`, how to read the whole of it, and `open`, the names of
-    the work (F-943). A report whose text another message from the delegate holds, which the
+    the work (F-943). When its process is gone with that work, it holds `gone: true` and `next`
+    too: no report comes, and what the caller does then (F-981). A report whose text another message from the delegate holds, which the
     parent has or gets, is refused `{:carried, said}`: `said.next` says so, and `delivery` is
     that message's mark (F-950). A start that waits at a
     usage limit answers `%{delegate: name, waiting: until}` at once, as `start_delegate` does,
@@ -539,7 +540,11 @@ defmodule CodingAgentFramework.MCP do
     %{
       name: "run_delegate",
       description:
-        "Starts a delegate and answers its report, or its name at the timeout. A start that " <>
+        "Starts a delegate and answers its report, or its name at the timeout, with its " <>
+          "last_reply and the work still open, if any; its report then comes as a message. " <>
+          "When that answer says gone, its process ended with work open and no report comes: " <>
+          "do not wait for one or send it a message. Check what it left, then do the rest or " <>
+          "start a delegate for it. A start that " <>
           "waits for a usage limit's reset answers its name and the reset at once; its " <>
           "report comes later as a message.",
       inputSchema: %{
@@ -3614,10 +3619,11 @@ defmodule CodingAgentFramework.MCP do
     {mod, server} = ctx.delegates
 
     case mod.open_work(server, parent, name) do
-      {:ok, %{open: open, reply: reply}} ->
+      {:ok, %{open: open, reply: reply, gone: gone}} ->
         so_far = %{open: cut(open, @look_cut), last_reply: cut(reply, @page_cut)}
         rest = "transcript with agent: #{name} and raw: true"
         so_far = if so_far.last_reply == reply, do: so_far, else: Map.put(so_far, :rest, rest)
+        so_far = if gone, do: Map.merge(so_far, %{gone: true, next: gone(name)}), else: so_far
         {:unknown, Map.merge(said, so_far)}
 
       {:ok, nil} ->
@@ -3629,6 +3635,15 @@ defmodule CodingAgentFramework.MCP do
   end
 
   defp so_far(answer, _ctx, _parent), do: answer
+
+  # F-981: the settle that follows finishes its row, and a finished delegate with no process is
+  # never resumed: a message to it, or a resume, is refused.
+  defp gone(name) do
+    "The process of #{name} is gone before it reported, so no report comes; a message that says " <>
+      "so follows. Do not wait for a report, resume it or send it a message. Its last reply is " <>
+      "not a report, and the work in open may be cut off. Check its worktree and its " <>
+      "transcript, then do the rest or start a delegate for it."
+  end
 
   # The start's own wait is at most `timeout`. `Delegates` checks the options and the metadata,
   # and calls `claimed` with the row's id and the delegate's name once its row is written.

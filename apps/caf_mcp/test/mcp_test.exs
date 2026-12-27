@@ -61,7 +61,7 @@ defmodule CodingAgentFramework.MCPTest do
     end
 
     def open_work(_test, "app-main", "app-unit-open"),
-      do: {:ok, %{open: ["mix test"], reply: String.duplicate("a", 2_100)}}
+      do: {:ok, %{open: ["mix test"], reply: String.duplicate("a", 2_100), gone: false}}
 
     # A `Mains` whose every end ends, and a `Mailbox` with two rows in flight to its session.
     def end_main(test, name, opts \\ []) do

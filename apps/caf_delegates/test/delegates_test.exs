@@ -1338,12 +1338,32 @@ defmodule CodingAgentFramework.DelegatesTest do
     {%{id: id, name: name, brief_uuid: u}, fifo} = background(ctx)
 
     assert Delegates.open_work(current(ctx), "main", name) ==
-             {:ok, %{open: ["wait"], reply: "done #{u}"}}
+             {:ok, %{open: ["wait"], reply: "done #{u}", gone: false}}
 
     assert {:refused, {:no_delegate, ^name}} = Delegates.open_work(current(ctx), "other", name)
     for line <- ["end\n", "init\n", "end\n"], do: File.write!(fifo, line)
     assert {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
     assert Delegates.open_work(current(ctx), "main", name) == {:ok, nil}
+  end
+
+  # F-981: before a settle reads the end, the caller is told what the settle will tell the parent.
+  for {lines, open} <- [{[], ["wait"]}, {["end\n", "init\n"], []}] do
+    test "open_work says the process is gone, with #{inspect(open)} left, until a settle", ctx do
+      {%{id: id, name: name, brief_uuid: u}, fifo} = background(ctx)
+      for line <- unquote(lines), do: File.write!(fifo, line)
+
+      if unquote(lines) != [],
+        do: stream_row(ctx, id, &(&1.tasks == %{} and &1.waking == nil and not &1.idle))
+
+      kill(session_row(ctx, name).pid)
+      stream_row(ctx, id, & &1.gone)
+
+      assert Delegates.open_work(current(ctx), "main", name) ==
+               {:ok, %{open: unquote(open), reply: "done #{u}", gone: true}}
+
+      assert {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
+      assert Delegates.open_work(current(ctx), "main", name) == {:ok, nil}
+    end
   end
 
   # F-943: a stop is refused while the command runs, forced or not, as it was before, and the
