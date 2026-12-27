@@ -305,13 +305,15 @@ defmodule CodingAgentFramework do
          {:ok, holder} <- holder(c, programs),
          {:ok, secrets} <- Intake.secrets(c.secret_file, nil),
          {:ok, declared} <- declare(c),
-         :ok <- prepare(c, accounts, programs, Intake.Secrets.current(secrets), declared),
+         secret = Intake.Secrets.current(secrets),
+         :ok <- prepare(c, accounts, programs, secret, declared),
          {:ok, agents} <- Sessions.Agents.open(db, c.workstation),
          # No waiter: a node's agents are delegates, and only an interactive session has one.
          {:ok, _} <- Sessions.rebuild_settings(agents, accounts, programs, nil),
          {:ok, _} <- Sessions.remove_settings(agents, accounts),
-         # Read for its list alone: a node writes no wrapper, and denies what the list matches.
-         {:ok, runs} <- Runs.new(c.home, programs, c.heavy) do
+         {:ok, runs} <- Runs.new(c.home, programs, c.heavy),
+         wrapper = [nice: Config.nices(c), tell: true],
+         :ok <- Runs.prepare(runs, programs, c.ports.intake, secret, wrapper) do
       w = %{c: c, programs: programs, accounts: accounts, start_id: token(), lock: lock, db: db}
       w = Map.merge(w, %{tmux: tmux, holder: holder, agents: agents, runs: runs})
       check = Intake.Secrets.checker(secrets)
@@ -375,8 +377,7 @@ defmodule CodingAgentFramework do
          {:ok, _} <- Sessions.rebuild_settings(agents, accounts, programs, waiter),
          {:ok, _} <- Sessions.remove_settings(agents, accounts),
          {:ok, runs} <- Runs.new(c.home, programs, c.heavy),
-         wrapper = [nice: Config.nices(c), tell: c.role == :node],
-         :ok <- Runs.prepare(runs, programs, c.ports.intake, secret, wrapper),
+         :ok <- Runs.prepare(runs, programs, c.ports.intake, secret, nice: Config.nices(c)),
          {:ok, test_dbs} <- test_dbs(c, programs, agents) do
       # The supervisor keeps `w`, so it holds the check, never a secret (F-878).
       check = Intake.Secrets.checker(secrets)
