@@ -1,0 +1,252 @@
+defmodule CodingAgentFramework.MCPNodeCallsTest do
+  # The calls of a node's agents (F-891, unit 8c), named after the invariants of `model/tla/HostCall.tla`
+  # they hold. The test plays the link and the instance: it keeps the facts of a write, and gives the orders.
+  # A process plays each request, and the test says what its connection does.
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost, only: [scaled: 1, state_of: 1, test_dir: 0]
+  import ExUnit.CaptureLog
+
+  alias CodingAgentFramework.MCP.{NodeCaller, NodeCalls}
+  alias CodingAgentFramework.Store
+
+  doctest CodingAgentFramework.MCP.NodeCalls
+
+  setup do
+    path = Path.join(test_dir(), "node.db")
+    {:ok, db} = NodeCalls.open(path)
+    me = self()
+    link = start_supervised!({Agent, fn -> %{db: db, orders: [], down: false} end})
+
+    write = fn fun ->
+      Agent.get(link, fn
+        %{down: true} ->
+          {:refused, :no_link}
+
+        %{db: db} ->
+          facts = Store.transaction(db, fn -> fun.(db) end)
+          for fact <- facts, do: send(me, {:fact, fact})
+          {:ok, facts}
+      end)
+    end
+
+    orders = fn -> {:ok, Agent.get(link, & &1.orders)} end
+
+    c = %{
+      db: db,
+      link: link,
+      opts: [path: path, write: write, orders: orders, up?: fn -> true end]
+    }
+
+    Map.put(c, :caller, start(c))
+  end
+
+  defp start(c, more \\ []), do: start_supervised!({NodeCaller, Keyword.merge(c.opts, more)})
+
+  # A request of the agent. Its connection asks the test before each step.
+  defp request(c, more \\ [], bound \\ 60_000) do
+    me = self()
+    call = %{agent: "app-fix", fence: 2, tool: "message", args: %{"a" => 1}, commit: nil}
+    call = Map.merge(call, Map.new([when_down: :store] ++ more))
+
+    asks = fn what ->
+      send(me, {what, self()})
+      receive(do: ({^what, answer} -> answer), after: (30_000 -> {:unknown, :no_word}))
+    end
+
+    write = fn said ->
+      send(me, {:said, self(), said})
+      asks.(:write)
+    end
+
+    opts = [client: fn -> asks.(:client) end, write: write, bound: bound]
+    spawn(fn -> NodeCaller.call(c.caller, call, opts) end)
+  end
+
+  defp client(pid, answer) do
+    assert_receive {:client, ^pid}, scaled(5_000)
+    send(pid, {:client, answer})
+  end
+
+  defp made(c, more \\ [], bound \\ 60_000) do
+    pid = request(c, more, bound)
+    client(pid, :waiting)
+    {pid, fact("call").body}
+  end
+
+  defp said(pid) do
+    assert_receive {:said, ^pid, said}, scaled(5_000)
+    said
+  end
+
+  defp fact(kind) do
+    assert_receive {:fact, %{kind: ^kind} = fact}, scaled(5_000)
+    fact
+  end
+
+  defp order(n, id) do
+    body = %{"call" => id, "outcome" => %{"ok" => n}}
+    %{n: n, agent: "app-fix", kind: "answer", fence: 2, body: body}
+  end
+
+  # The orders that are there now, told as the link does.
+  defp orders(c, orders) do
+    Agent.update(c.link, &%{&1 | orders: orders})
+    NodeCaller.look(c.caller)
+  end
+
+  defp calls(c), do: Store.query(c.db, "SELECT id, state FROM node_calls ORDER BY rowid", [])
+
+  test "a call is one fact, and its answer is written to the connection that waits", c do
+    {pid, body} = made(c, commit: "c1")
+    assert %{"tool" => "message", "args" => %{"a" => 1}, "after" => [], "commit" => "c1"} = body
+    id = body["call"]
+    assert calls(c) == [[id, "open"]]
+
+    # Another agent's order, of another kind, is not its work.
+    orders(c, [%{order(3, id) | kind: "start"}, order(4, id)])
+    client(pid, :waiting)
+    assert said(pid) == {:outcome, %{"ok" => 4}}
+    # It is marked before it is written.
+    assert Store.query(c.db, "SELECT n, state FROM node_answers", []) == [[4, "writing"]]
+    refute_received {:fact, _}
+    send(pid, {:write, {:ok, :conn}})
+    assert %{about: 4, kind: "done", fence: 2, agent: "app-fix"} = fact("done")
+    assert calls(c) == []
+
+    # The order stays until the instance has its fact. It is not taken again, and its row goes with it.
+    NodeCaller.look(c.caller)
+    state_of(c.caller)
+    refute_received {:fact, _}
+    orders(c, [])
+    state_of(c.caller)
+    assert Store.query(c.db, "SELECT n FROM node_answers", []) == []
+  end
+
+  test "a client that is gone gets nothing made, or its outcome as a message", c do
+    pid = request(c)
+    client(pid, {:gone, :closed})
+    assert said(pid) == {:refused, :caller_gone}
+    assert calls(c) == []
+
+    # It went while the call was made.
+    {pid, %{"call" => id}} = made(c)
+    orders(c, [order(1, id)])
+    client(pid, {:gone, :reset})
+    assert %{about: 1} = fact("refused")
+
+    # The write failed: nobody knows whether it was read.
+    {pid, %{"call" => id}} = made(c)
+    orders(c, [order(2, id)])
+    client(pid, :waiting)
+    said(pid)
+    send(pid, {:write, {:failed, :closed}})
+    assert %{about: 2} = fact("unknown")
+
+    # The request's process ended in the middle of its write, and before any answer.
+    {pid, %{"call" => id}} = made(c)
+    orders(c, [order(3, id)])
+    client(pid, :waiting)
+    said(pid)
+    Process.exit(pid, :kill)
+    assert %{about: 3} = fact("unknown")
+
+    {pid, %{"call" => id}} = made(c)
+    Process.exit(pid, :kill)
+    orders(c, [order(4, id)])
+    assert %{about: 4} = fact("refused")
+    refute_received {:fact, _}
+  end
+
+  # How long an agent waits in the test of that bound.
+  @subject_bound 50
+
+  test "LaterIsStored: past the bound the row is later first, and the answer then finds nobody",
+       c do
+    {pid, %{"call" => id}} = made(c, [], @subject_bound)
+    assert said(pid) == {:later, id, nil}
+    assert calls(c) == [[id, "later"]]
+
+    # The next call comes after it. One whose answer waits for another agent holds up none.
+    {_, %{"call" => run, "after" => [^id]}} = made(c, [tool: "run_delegate"], @subject_bound)
+    assert_receive {:said, _, {:later, ^run, nil}}, scaled(5_000)
+    {_, %{"after" => [^id]}} = made(c)
+    {_, %{"after" => []}} = made(c, agent: "app-other")
+
+    orders(c, [order(1, id)])
+    assert %{about: 1} = fact("refused")
+    {_, %{"after" => []}} = made(c)
+  end
+
+  test "AllHeard: after a restart no call waits, and an answer that was being written is unknown",
+       c do
+    {pid, %{"call" => id}} = made(c)
+    {waits, %{"call" => open}} = made(c, [], @subject_bound)
+    orders(c, [order(1, id)])
+    client(pid, :waiting)
+    said(pid)
+    stop_supervised!(NodeCaller)
+    # Its server is gone, or told it before that.
+    assert said(waits) == {:later, open, nil}
+    c = %{c | caller: start(c)}
+    assert %{about: 1} = fact("unknown")
+    assert calls(c) == [[open, "later"]]
+
+    orders(c, [order(1, id), order(2, open)])
+    assert %{about: 2} = fact("refused")
+    refute_received {:fact, _}
+  end
+
+  # How long the link is down before its calls are told `later`, in the test of that time.
+  @subject_down 50
+
+  test "a link that is down for long tells who waits, and refuses a call of the moment", c do
+    stop_supervised!(NodeCaller)
+    c = %{c | caller: start(c, down_after: @subject_down)}
+    {pid, %{"call" => id}} = made(c)
+    NodeCaller.link(c.caller, :down)
+    assert {:later, ^id, since} = said(pid)
+    assert is_integer(since)
+
+    now = request(c, when_down: :refuse)
+    client(now, :waiting)
+    assert said(now) == {:refused, {:link_down, since}}
+    refute_received {:fact, _}
+
+    # Another is stored, and told so at once.
+    {pid, %{"call" => next, "after" => [^id]}} = made(c)
+    assert said(pid) == {:later, next, since}
+
+    NodeCaller.link(c.caller, :up)
+    {pid, %{"call" => last}} = made(c, when_down: :refuse)
+    orders(c, [order(1, last)])
+    client(pid, :waiting)
+    assert said(pid) == {:outcome, %{"ok" => 1}}
+  end
+
+  test "a call that can't be stored is refused, and a fact that can't be is told once it can",
+       c do
+    stop_supervised!(NodeCaller)
+    c = %{c | caller: start(c, again_after: 10)}
+    {pid, %{"call" => id}} = made(c)
+
+    log =
+      capture_log(fn ->
+        orders(c, [order(1, id)])
+        client(pid, :waiting)
+        said(pid)
+        Agent.update(c.link, &%{&1 | down: true})
+        refused = request(c)
+        client(refused, :waiting)
+        assert said(refused) == {:refused, :no_link}
+        send(pid, {:write, {:ok, :conn}})
+        state_of(c.caller)
+        Agent.update(c.link, &%{&1 | down: false})
+        assert %{about: 1} = fact("done")
+      end)
+
+    assert log =~ "a node's calls wait 10 ms"
+    refute_received {:fact, _}
+    assert calls(c) == []
+  end
+end
