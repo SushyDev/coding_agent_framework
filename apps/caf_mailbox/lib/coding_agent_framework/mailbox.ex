@@ -963,6 +963,24 @@ defmodule CodingAgentFramework.Mailbox do
   def due(mailbox, names, keys, opts \\ []), do: call(mailbox, {:due, names, keys}, opts)
 
   @doc """
+  The notices to `to` that were stored after the row `uuid` names, oldest first (F-960):
+  `{:ok, [%{key, status, marks, later}]}`. `key` is the one `notify/4` was given, or nil. `marks`
+  are the uuids by which a turn may carry it: its own, and that of the row it rode in on. `later`
+  says whether it was stored after the row of `after:` too, a uuid (`uuid` itself by default).
+  `Delegates` reads by it whether the end of a run, a job or a held wait is in a turn yet.
+
+      Mailbox.notices(mailbox, "app-fix", brief_uuid)
+      #=> {:ok, [%{key: "run:run-7:ended", status: "delivered", marks: ["6f0c…"], later: true}]}
+  """
+  @spec notices(GenServer.server(), String.t(), String.t(), keyword) ::
+          {:ok,
+           [%{key: String.t() | nil, status: String.t(), marks: [String.t()], later: boolean}]}
+          | {:refused, term}
+          | {:unknown, term}
+  def notices(mailbox, to, uuid, opts \\ []),
+    do: call(mailbox, {:notices, to, uuid, Keyword.get(opts, :after, uuid)}, opts)
+
+  @doc """
   Settles the word delegate `name` owes its parent for the message stored under `uuid` (F-938,
   `model/tla/Owed.tla`). A waking message from the parent asks for work, and its first reply may not
   be the end of it. So the row notes `word_due`, and once the delegate is at rest `Delegates` calls
@@ -1371,6 +1389,7 @@ defmodule CodingAgentFramework.Mailbox do
     :reply,
     :open_to,
     :due,
+    :notices,
     :stored_after,
     :held,
     :pending,
@@ -2012,6 +2031,19 @@ defmodule CodingAgentFramework.Mailbox do
     answers = for key <- keys, {:ok, row} <- [answer_shown(s, key)], into: %{}, do: {key, row}
     open = Map.new(names, &{&1, Map.get(ids, &1, [])})
     {:reply, {:ok, %{open: open, answers: answers, words: Table.words(s.db, names)}}, s}
+  end
+
+  defp handle_request({:notices, to, uuid, later}, _from, s) do
+    from = with(%{id: id} <- Table.by_uuid(s.db, later), do: id)
+
+    rows =
+      for m <- Table.notices(s.db, to, uuid) do
+        carrier = if m.via == "ride", do: Table.get(s.db, m.at)
+        marks = for %{uuid: mark} <- [m, carrier], is_binary(mark), do: mark
+        %{key: key(m.reply_to), status: m.status, marks: marks, later: from == nil or m.id > from}
+      end
+
+    {:reply, {:ok, rows}, s}
   end
 
   # `Owed.tla`'s Close, Word, Gone and Overdue.

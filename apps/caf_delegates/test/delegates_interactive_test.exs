@@ -845,11 +845,175 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert turn_notices(ctx) == []
   end
 
-  # F-960, today's code: a run of its that is open does not hold the report.
-  test "F-960 today: an interactive report is taken with a run of its open", ctx do
-    runs = fn _name, _ms -> {:ok, %{open: ["run-1"], ended: nil}} end
-    w = with_waiter(%{ctx | dopts: ctx.dopts ++ [runs: runs]})
-    assert %{status: "finished", report: "taken", text: "Done."} = Table.get(ctx.dtable, w.id)
+  # F-960 (`Delegate.tla`'s ClosedWithNothingOpen): a delegate that waits only for a run reports
+  # once, after the run has ended, with what it said about it. An idle notice is not told either.
+  test "a report waits for a run, and is the reply to the run's end", ctx do
+    {ctx, w} = framework_turn(ctx, %{open: ["run-1"]}, idle_bound: 60_000)
+    held(ctx, w, ["run run-1"])
+    Agent.update(ctx.clock, &(&1 + 18_000_000))
+    held(ctx, w, ["run run-1"])
+    assert idle_notices(ctx) == []
+
+    # The stop is refused, and names what the report waits for.
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", w.name)
+
+    assert {:refused, {:report, "none", %{why: "work", work: ["run run-1"]}}} =
+             Delegates.fix(ctx.delegates, "main", w.name, :end, state)
+
+    # Its end is told before its part forgets it, so between the two it is named by its row.
+    m = told(ctx, w, "run:run-1:ended", "caf-run run-1: ended, exit 0")
+    work(w, %{open: []})
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    held(ctx, w, ["run run-1"])
+    taken_in(ctx, w, m, [user(m.text), reply("m2", "Green: it landed."), turn_end()])
+
+    assert %{taken_by: "turn_end", text: "Green: it landed."} = reported(ctx, w)
+    assert idle_notices(ctx) == []
+  end
+
+  # `Delegate.tla`'s LastStands (Break_Delegate_GoneHolds): a waiter of its own read the end, so
+  # no notice comes, and its last reply is the report.
+  test "a run that ends with nothing to tell leaves the last reply as the report", ctx do
+    {ctx, w} = framework_turn(ctx, %{open: ["run-1"]})
+    held(ctx, w, ["run run-1"])
+    work(w, %{open: []})
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    assert %{taken_by: "turn_end", text: "It runs; I'll report."} = reported(ctx, w)
+  end
+
+  # `Delegate.tla`'s RerunCloses: the notice of a rerun begins a turn, and the run goes on.
+  test "a rerun's notice closes nothing", ctx do
+    {ctx, w} = framework_turn(ctx, %{open: ["run-1"]})
+    held(ctx, w, ["run run-1"])
+    m = told(ctx, w, "run:run-1:rerun", "caf-run run-1: rerun, rerun j-2")
+    taken_in(ctx, w, m, [user(m.text), reply("m2", "It runs again."), turn_end()])
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    held(ctx, w, ["run run-1"])
+
+    m = told(ctx, w, "run:run-1:ended", "caf-run run-1: ended, exit 0")
+    work(w, %{open: []})
+    taken_in(ctx, w, m, [user(m.text), reply("m3", "Green."), turn_end()])
+    assert %{text: "Green."} = reported(ctx, w)
+  end
+
+  # F-622's case for a run: its notice goes into a person's turn, whose end is the chain's.
+  test "a run's end told in a person's turn brings the report at that turn's end", ctx do
+    {ctx, w} = framework_turn(ctx, %{open: ["run-1"]})
+    held(ctx, w, ["run run-1"])
+    m = told(ctx, w, "run:run-1:ended", "caf-run run-1: ended, exit 0")
+    work(w, %{open: []})
+    queued = %{"type" => "queued_command", "prompt" => m.text}
+
+    taken_in(ctx, w, m, [
+      user("Is it green?"),
+      %{"type" => "attachment", "attachment" => queued},
+      reply("m2", "Green: it landed."),
+      turn_end()
+    ])
+
+    assert %{text: text} = reported(ctx, w)
+    assert text =~ "It runs; I'll report."
+    assert text =~ "Green: it landed."
+  end
+
+  # `Delegate.tla`'s WaitUncounted: a held wait may last for days, so its time counts.
+  test "a held wait holds the report to the bound, which names it", ctx do
+    {ctx, w} = framework_turn(ctx, %{ends: ["wait:7"]})
+    held(ctx, w, ["wait 7"])
+    Agent.update(ctx.clock, &(&1 + 14_400_000))
+    assert %{taken_by: "open_work", text: text} = reported(ctx, w)
+    assert text =~ "(wait 7)"
+    assert text =~ "It runs; I'll report."
+  end
+
+  # `Delegate.tla`'s RestHolds: a notice's row may rest `unknown` for good. No work is open then,
+  # so at the bound the last reply is the report.
+  test "a notice that rests unknown holds the report to the bound only", ctx do
+    {ctx, w} = framework_turn(ctx, %{open: ["run-1"]})
+    held(ctx, w, ["run run-1"])
+    m = told(ctx, w, "run:run-1:ended", "caf-run run-1: ended, exit 0")
+    {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.dir, "caf.db"))
+    Mailbox.Table.update(mtable, m.id, status: "unknown", attempt: "ended_while_sending")
+    work(w, %{open: []})
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    held(ctx, w, ["run run-1"])
+    Agent.update(ctx.clock, &(&1 + 14_400_000))
+    assert %{taken_by: "turn_end", text: "It runs; I'll report."} = reported(ctx, w)
+  end
+
+  # An interactive delegate whose brief's turn has ended with no work of its own open, while the
+  # framework has `work` of it: `open` runs, and `ends` still to be told.
+  defp framework_turn(ctx, work, opts \\ []) do
+    work = start_supervised!({Agent, fn -> Map.merge(%{open: [], ends: []}, work) end}, id: :work)
+    runs = fn _name, _ms -> {:ok, %{open: Agent.get(work, & &1.open), ended: nil}} end
+    ends = fn _name, _ms -> {:ok, Agent.get(work, & &1.ends)} end
+    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, [runs: runs, run_ends: ends] ++ opts))
+
+    assert {:ok, %{id: id, name: name, brief_uuid: u, session_id: sid}} =
+             Delegates.start_delegate(ctx.delegates, "main", "app", "unit/one", "opus", "Go.",
+               interactive: true
+             )
+
+    text = "Go.\n\n[delivery #{u}]"
+    assert {:ok, [^text]} = await(fn -> nonempty(ScreenStandIn.prompts(ctx.dir)) end)
+    {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
+    {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
+    lines(path, [user(text), reply("m1", "It runs; I'll report."), turn_end()])
+    {:ok, _} = await(fn -> delivered(ctx, u) end)
+    {ctx, %{id: id, name: name, brief: u, path: path, work: work}}
+  end
+
+  defp work(w, work), do: Agent.update(w.work, &Map.merge(&1, work))
+
+  # The report waits, and `look` names what for.
+  defp held(ctx, w, names) do
+    {:ok, _} =
+      await(fn ->
+        cue_read(ctx)
+
+        case Delegates.open_work(ctx.delegates, "main", w.name) do
+          {:ok, %{open: ^names}} = ok -> ok
+          other -> {:not_yet, other}
+        end
+      end)
+
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, w.id)
+  end
+
+  # The framework's notice, typed into the delegate's screen.
+  defp told(ctx, w, key, text) do
+    {:ok, {:queued, id}} = Mailbox.notify(ctx.mailbox, w.name, text, key: key, kind: :notice)
+    {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.dir, "caf.db"))
+    %{uuid: uuid} = Mailbox.Table.get(mtable, id)
+
+    find = fn -> Enum.find(ScreenStandIn.prompts(ctx.dir), &String.contains?(&1, uuid)) end
+
+    {:ok, text} =
+      await(fn ->
+        cue_read(ctx)
+        if text = find.(), do: {:ok, text}
+      end)
+
+    %{id: id, uuid: uuid, text: text}
+  end
+
+  defp taken_in(ctx, w, m, lines) do
+    lines(w.path, lines)
+    {:ok, _} = await(fn -> delivered(ctx, m.uuid) end)
+  end
+
+  defp reported(ctx, w) do
+    taken? = &(&1.status == "finished" and &1.report == "taken")
+    assert {:ok, row} = cue_until(ctx, w.id, taken?)
+    kind = if row.taken_by == "open_work", do: "notice", else: "reply"
+    assert {:ok, %{kind: ^kind}} = Mailbox.answer_to(ctx.mailbox, w.brief)
+    row
+  end
+
+  defp idle_notices(ctx) do
+    {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.dir, "caf.db"))
+    rows = Enum.reject(Enum.map(1..20, &Mailbox.Table.get(mtable, &1)), &is_nil/1)
+    Enum.filter(rows, &(&1.kind == "notice" and &1.text =~ "is idle with no report"))
   end
 
   # F-622, F-943: the brief's turn ended with its work open, then the work ended while a turn
@@ -1960,7 +2124,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       cue_read(ctx)
       own = Map.values(:sys.get_state(ctx.delegates, scaled(600_000)).own)
       keys = Enum.flat_map(own, &Map.keys/1)
-      if Enum.any?(keys, &match?({:turn, _}, &1)), do: {:ok, keys}
+      if Enum.any?(keys, &match?({:turn, _, _}, &1)), do: {:ok, keys}
     end)
   end
 
@@ -2287,8 +2451,14 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     assert {:ok, _} = Scheduler.request(sched, run.("run:other", "other"))
     assert {:queued, %{position: 1}} = Scheduler.request(sched, run.("run:tu-1", name))
-    runs = &Scheduler.open_runs(sched, module: &1, timeout: &2)
-    assert {:ok, %{open: [%{id: "run:tu-1", state: :queued}]}} = runs.(name, 5_000)
+    held = &Scheduler.open_runs(sched, module: &1, timeout: &2)
+    assert {:ok, %{open: [%{id: "run:tu-1", state: :queued}]}} = held.(name, 5_000)
+
+    # As `Runs.Open.agent/3` answers: the runs' ids.
+    runs = fn name, ms ->
+      with {:ok, %{open: open} = read} <- held.(name, ms),
+           do: {:ok, %{read | open: Enum.map(open, & &1.id)}}
+    end
 
     opts = [stall_bound: 60_000, open_bound: 100_000, scheduler: sched, runs: runs]
     opts = ctx.dopts ++ opts
@@ -2310,7 +2480,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     Agent.update(work, &Map.put(&1, "run:other", :ended))
     Scheduler.cue(sched, %{topic: "jobs"})
     assert_receive {:lease, "run:tu-1", {:ok, _}}, scaled(5_000)
-    assert {:ok, %{open: [%{id: "run:tu-1", state: :held}]}} = runs.(name, 5_000)
+    assert {:ok, %{open: [%{id: "run:tu-1", state: :held}]}} = held.(name, 5_000)
 
     # Four hours of its job: the same.
     Agent.update(ctx.clock, &(&1 + 14_400_000))
@@ -3927,11 +4097,14 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   # `Break_Owed_OverRun` and `Break_Owed_OverUntold`: either brings it another turn.
   test "a word waits for an open run, and for the end it is still to be told", ctx do
     none = {:ok, %{open: [], ended: nil}}
-    runs = start_supervised!({__MODULE__.Waits, {self(), {:ok, %{open: ["run-1"], ended: nil}}}})
-    ends = start_supervised!({Agent, fn -> ["run-1"] end}, id: :run_ends)
+    runs = start_supervised!({__MODULE__.Waits, {self(), none}})
+    ends = start_supervised!({Agent, fn -> [] end}, id: :run_ends)
     opts = [runs: &__MODULE__.Waits.agent(runs, &1, &2)]
     opts = opts ++ [run_ends: fn _name, _ms -> {:ok, Agent.get(ends, & &1)} end]
     w = with_waiter(%{ctx | dopts: ctx.dopts ++ opts})
+    # From here on: its report waits for a run as well (F-960).
+    __MODULE__.Waits.set(runs, {:ok, %{open: ["run-1"], ended: nil}})
+    Agent.update(ends, fn _ -> ["run-1"] end)
     went_on(ctx, w)
     assert framework(ctx) == []
 
