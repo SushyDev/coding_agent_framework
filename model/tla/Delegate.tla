@@ -1287,10 +1287,12 @@ EndRests(d) ==
 
 \* A settle looks for what is left to come: the notices in Mailbox, then what the parts know. An
 \* end stored between the two reads is in neither, so the notices are read again (LastStands).
+\* A look with a run or a wait open ends there, so none begins here: the end that comes after it
+\* is untold first, and a look may begin then. Only a delegate of Runs has any of these.
 Looks(d) ==
-    /\ up /\ status[d] = "running" /\ proc[d] = "idle" /\ d \notin shell
+    /\ up /\ status[d] = "running" /\ proc[d] = "idle" /\ d \in Runs \ shell
     /\ reply[d] # "none" /\ reportTurn[d] = "none"
-    /\ \/ /\ look[d] = "no" /\ fwrun[d] \notin {"ended", "rests"}
+    /\ \/ /\ look[d] = "no" /\ fwrun[d] \in Over \cup {"untold"}
           /\ look' = [look EXCEPT ![d] = "rows"]
        \/ /\ look[d] = "rows"
           /\ look' = [look EXCEPT ![d] = IF fwrun[d] \in {"open", "wait", "untold"}
