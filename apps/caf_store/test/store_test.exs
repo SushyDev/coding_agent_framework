@@ -435,4 +435,16 @@ defmodule CodingAgentFramework.StoreTest do
     assert Store.load("not a term", fresh) == {fresh, [:unreadable]}
     assert Store.load(nil, fresh) == {fresh, [:unreadable]}
   end
+
+  # F-978: a release that is gone back to reads what the later one stored.
+  test "a name this VM never saw costs its own field alone, as a key and as a value" do
+    fresh = %{a: 0, b: []}
+    {bytes, name} = TestHost.unseen(%{a: 1, b: [2], later: 3}, :later)
+    assert {%{a: 1, b: [2]}, [{:unknown_fields, [field]}]} = Store.load(bytes, fresh)
+    assert Atom.to_string(field) == name
+
+    {bytes, name} = TestHost.unseen(%{a: 1, b: :later}, :later)
+    assert {%{a: 1, b: value}, []} = Store.load(bytes, fresh)
+    assert Atom.to_string(value) == name
+  end
 end

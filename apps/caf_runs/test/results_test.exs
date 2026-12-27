@@ -5,9 +5,18 @@ defmodule CodingAgentFramework.Runs.ResultsTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.Runs.{Follow, Results}
+  alias CodingAgentFramework.Runs.{Follow, Results, Table}
 
   doctest Results
+
+  # F-978: a release that is gone back to follows a run whose spec has a later build's option.
+  test "a spec with an option this VM never saw is read, its other options too" do
+    {bytes, _name} = unseen(%{opts: [later: 1, fetch: ["out.json"]]}, :later)
+    text = Base.encode64(bytes)
+    assert [{_, 1}, {:fetch, ["out.json"]}] = Table.spec(text).opts
+    row = %{id: "run-7", line: "ended exit 0 fetch done", data: nil, spec: text}
+    assert Results.run(row).fetched == ["out.json"]
+  end
 
   @caller "41 x"
 

@@ -216,6 +216,13 @@ defmodule CodingAgentFramework.Mailbox.Transport.Stream do
       :again
       iex> Stream.settle(%{uuid: "u1", sent_at: 100}, nil, 50)
       :keep
+
+  A state this build does not know settles nothing: a later build stored it, and taking it for
+  delivered or for not would lose the message or write it twice.
+
+      iex> alias CodingAgentFramework.Mailbox.Transport.Stream
+      iex> Stream.settle(%{uuid: "u1"}, %{messages: %{"u1" => %{state: :of_a_later_build}}})
+      :keep
   """
 
   alias CodingAgentFramework.Stream.Fold
@@ -230,7 +237,10 @@ defmodule CodingAgentFramework.Mailbox.Transport.Stream do
       :writing -> :keep
       :none -> if starting?(row, now), do: :keep, else: :again
       :undelivered -> :again
-      _delivered -> :delivered
+      {:result, _} -> :delivered
+      outcome when outcome in [:delivered, :exited] -> :delivered
+      # A later build's state (F-978): this one can't say whether the message went in.
+      _not_known -> :keep
     end
   end
 

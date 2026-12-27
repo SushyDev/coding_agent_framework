@@ -127,6 +127,28 @@ defmodule CodingAgentFramework.StreamTableTest do
     assert later.start_errors == [%{kind: "mcp", name: "tools", reason: "failed"}]
   end
 
+  # F-978: a row of a later build keeps its offset and messages here, whatever it names anew.
+  test "a fold with names this VM never saw keeps its offset, messages and requests", ctx do
+    {bytes, name} = TestHost.unseen(Map.put(ctx.fold, :later, %{later: 1}), :later)
+    rewrite(ctx.db, bytes)
+    assert %{offset: 42, load_problems: [{:unknown_fields, [field]}]} = row(ctx.db)
+    assert Atom.to_string(field) == name
+    assert writers_fold(ctx.db) == ctx.fold
+
+    fold = ctx.fold
+    {bytes, name} = TestHost.unseen(put_in(fold.messages["u1"].state, :later), :later)
+    rewrite(ctx.db, bytes)
+    assert %{offset: 42, load_problems: []} = row(ctx.db)
+    fold = %{writers_fold(ctx.db) | ending: false}
+    state = fold.messages["u1"].state
+    assert Atom.to_string(state) == name
+
+    refused = {:refused, {:message_state, "u1", state}}
+    assert Fold.check(fold, {:message, "u2", "hi"}) == refused
+    assert Fold.check(fold, {:end_session, "e1"}) == refused
+    assert Fold.check(fold, {:message, "u1", "hi"}) == {:refused, :duplicate_uuid}
+  end
+
   # F-974: gone back to, a release from before the field must still know every name in the row.
   test "a fold is stored with its cuts only once a place in the log was lost", ctx do
     stored = fn ->

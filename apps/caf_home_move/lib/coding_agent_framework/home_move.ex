@@ -1205,12 +1205,9 @@ defmodule CodingAgentFramework.HomeMove do
     end
   end
 
-  # `[:safe]` makes no atom, and a VM loads a module only at its first call: the modules whose
-  # findings the list holds are loaded first, so their atoms exist.
-  defp decoded(items) do
-    Enum.each([Files, Encoded], &Code.ensure_loaded!/1)
-    :erlang.binary_to_term(Base.decode64!(items), [:safe])
-  end
+  # Not `:safe`: the journal is the move's own, and a finding's name may be one that no module
+  # loaded yet has.
+  defp decoded(items), do: :erlang.binary_to_term(Base.decode64!(items))
 
   @doc """
   What the app reads the moment it starts (F-911, the step `prove`): every value of the

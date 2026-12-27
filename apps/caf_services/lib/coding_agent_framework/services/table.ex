@@ -134,7 +134,8 @@ defmodule CodingAgentFramework.Services.Table do
   defp encode(nil), do: nil
   defp encode(term), do: term |> :erlang.term_to_binary() |> Base.encode64()
   defp decode(nil), do: nil
-  defp decode(text), do: text |> Base.decode64!() |> :erlang.binary_to_term([:safe])
+  # Not `:safe`: a name of a later build would raise at each start of `Services`.
+  defp decode(text), do: text |> Base.decode64!() |> :erlang.binary_to_term()
 
   defp select(db, where, args) do
     for row <- Store.select(db, "services", @columns, where, args),

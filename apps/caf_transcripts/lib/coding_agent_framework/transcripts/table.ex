@@ -212,6 +212,8 @@ defmodule CodingAgentFramework.Transcripts.Table do
   def load_fold(bytes) when is_binary(bytes) do
     fresh = Fold.new()
 
+    # `:safe` on purpose: a name this build does not know means a later build's fold, and a new
+    # fold loses nothing here, as the file is still there to read.
     case :erlang.binary_to_term(bytes, [:safe]) do
       %{} = fold -> if Map.keys(fold) == Map.keys(fresh), do: fill_files(fold), else: fresh
       _ -> fresh

@@ -275,10 +275,10 @@ defmodule CodingAgentFramework.Delegates.Table do
   key the kept term lacks. A waiting row's has no account; a queued row's names it (F-646). A key the term holds that is not one of these is dropped with one warning naming the
   keys and the row's id, not refused: an older row may hold a key a newer build no longer keeps.
 
-  Kept bytes that do not read as a map (a term that is not one, an atom this build never saw,
-  or none) answer `{:refused, :unreadable}`, not a request of nils, so the caller refuses the
-  row for what it is (F-391) and logs it. This function logs nothing for them: a reader that
-  only shows the row, as `Prompts` does, reads it on every pass.
+  Kept bytes that do not read as a map (a term that is not one, or none) answer `{:refused,
+  :unreadable}`, not a request of nils, so the caller refuses the row for what it is (F-391)
+  and logs it. This function logs nothing for them: a reader that only shows the row, as
+  `Prompts` does, reads it on every pass.
 
       iex> bytes = :erlang.term_to_binary(%{project: "app", brief: "Do it."})
       iex> {:ok, request} = CodingAgentFramework.Delegates.Table.request(%{id: 3, start: bytes})

@@ -2822,13 +2822,12 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   # F-391 (F-390's new-1): a waiting row whose kept bytes do not read as a request is refused
   # `{:request, :unreadable}` at its repick, with one warning naming its id, not
-  # `{:unknown_project, nil}`. Two such rows: a term that is not a map, and a map whose key is
-  # an atom this build never saw (written by hand, so this test never makes the atom).
+  # `{:unknown_project, nil}`. Two such rows: a term that is not a map, and bytes that are no
+  # term. A request with a key only a later build knows is read without that key (F-978).
   test "a waiting start whose kept request does not read is refused for that", ctx do
-    name = "f391_an_atom_this_vm_never_saw_#{System.unique_integer([:positive])}"
-    unseen = <<131, 116, 1::32, 119, byte_size(name), name::binary, 97, 1>>
-    assert {_, [:unreadable]} = CodingAgentFramework.Store.load(unseen, %{})
-    bad = [:erlang.term_to_binary([:not, :a, :map]), unseen]
+    {later, _name} = unseen(%{project: "app", later: 1}, :later)
+    assert {:ok, %{project: "app", brief: nil}} = Table.request(%{id: 3, start: later})
+    bad = [:erlang.term_to_binary([:not, :a, :map]), "not a term"]
 
     {ids, log} =
       ExUnit.CaptureLog.with_log(fn ->
