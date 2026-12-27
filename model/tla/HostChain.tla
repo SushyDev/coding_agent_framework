@@ -30,7 +30,7 @@
 (*    stopped. The parent hears why, and it is no report.                  *)
 (*                                                                         *)
 (* Models CodingAgentFramework.Sessions.Facts on the node, and what        *)
-(* CodingAgentFramework.HostSeats.Reports asks before it takes a report.   *)
+(* CodingAgentFramework.Delegates.HostReports asks before it takes one.    *)
 (*                                                                         *)
 (* What it abstracts. How the reply gets to the parent once, the notice of *)
 (* a start with no turn and a resume are HostReport.tla's: here that       *)

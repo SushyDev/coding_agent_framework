@@ -768,6 +768,38 @@ defmodule CodingAgentFramework.MailboxHostsTest do
       assert notices(ctx) == []
     end
 
+    test "goes once to one agent, when the turn is the delegate's report too", ctx do
+      m = went_in(ctx, "go on")
+      turn(ctx, 1, [m.uuid])
+      assert replied(ctx, 1) == [{m.uuid, "r1"}]
+      answer = Table.answer(ctx.table, m.uuid)
+      result = %{host_turn: last_turn(ctx), turn: [m.uuid]}
+      report = &Mailbox.report(ctx.mailbox, "d1", "main", &1, {:reply, &2, &3}, since: 0)
+      {:ok, {:queued, _}} = report.("brief", "r1", result)
+      assert %{status: "carried", replaced_by: id} = Table.answer(ctx.table, "brief")
+      assert id == answer.id
+      # One that says more is given whole.
+      {:ok, {:queued, _}} = report.("brief-2", "r1\n\nStill open: mix test.", result)
+      assert %{status: "queued"} = Table.answer(ctx.table, "brief-2")
+    end
+
+    test "is carried by the report that came first, and by that of no other turn", ctx do
+      # `Mailbox` reads no turn before the report of it is stored.
+      [one, two] = for text <- ["one", "two"], do: went_in(ctx, text)
+      result = %{host_turn: 1, turn: [one.uuid]}
+      text = "r1\n\nStill open when this was told: mix test."
+
+      {:ok, {:queued, id}} =
+        Mailbox.report(ctx.mailbox, "d1", "main", "brief", {:reply, text, result})
+
+      turn(ctx, 1, [one.uuid])
+      turn(ctx, 2, [two.uuid], body: %{"report" => "r1"})
+      assert length(replied(ctx, 3)) == 3
+      assert last_turn(ctx) == 2
+      assert %{status: "carried", replaced_by: ^id} = Table.answer(ctx.table, one.uuid)
+      assert %{status: "queued"} = Table.answer(ctx.table, two.uuid)
+    end
+
     test "is not held up by a turn that answers nothing here", ctx do
       quiet = send_to(ctx, "by the way", wake: false)
 

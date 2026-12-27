@@ -49,6 +49,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
   agent's `fence` there and the `run` of the agent then, and `hand`, the number of the mark, 0 with
   none. Its `sent_at` is no time: `Transport.Host.held/0` says what it is for. Once delivered, it
   has `owed` 1 while its sender waits for an answer (F-931).
+  A reply that was read from such an agent's turn names the turn in `host_turn`, its id in `host_turns`: the
+  same turn goes to one agent once (`of_host_turn/3`).
 
   `messages_cursor` has, by name, the last id that `Mailbox` read of a table another part writes:
   `host_turns`, the turns told by other hosts. A turn it passed was looked at, not told to anyone:
@@ -75,7 +77,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   @columns ~w(id from_agent to_agent text uuid status session_id attempt reply_to subtype
               is_error kind via at again sent_at from_byte answer created_at updated_at
               delivered_at woke_at ref quiet answered_by mode wake head replaced_by host fence run
-              hand owed word_due)a
+              hand owed word_due host_turn)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS messages (
@@ -123,7 +125,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
     "run TEXT",
     "hand INTEGER NOT NULL DEFAULT 0",
     "owed INTEGER",
-    "word_due INTEGER NOT NULL DEFAULT 0"
+    "word_due INTEGER NOT NULL DEFAULT 0",
+    "host_turn INTEGER"
   ]
   # F-767: a settle pass reads the open rows about ten times, and the rides once per fold.
   # Without these, each such read scans every row the store keeps. F-900: nor does a read of the
@@ -143,6 +146,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   CREATE INDEX IF NOT EXISTS messages_ask ON messages (kind) WHERE kind = 'ask';
   CREATE INDEX IF NOT EXISTS messages_brief ON messages (to_agent) WHERE kind = 'brief';
   CREATE INDEX IF NOT EXISTS messages_pair ON messages (from_agent, to_agent, created_at);
+  CREATE INDEX IF NOT EXISTS messages_host_turn ON messages (host_turn) WHERE host_turn IS NOT NULL;
   CREATE INDEX IF NOT EXISTS messages_word ON messages (to_agent) WHERE word_due = 1;
   CREATE INDEX IF NOT EXISTS messages_told ON messages (to_agent, id) WHERE from_agent = 'framework';
   """
@@ -255,6 +259,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
       head: row[:head],
       replaced_by: row[:replaced_by],
       word_due: if(row[:word_due], do: 1, else: 0),
+      host_turn: row[:host_turn],
       created_at: now,
       updated_at: now
     ]
@@ -525,6 +530,19 @@ defmodule CodingAgentFramework.Mailbox.Table do
            do: m.id,
            else: (_ -> nil)
     end)
+  end
+
+  @doc """
+  The id of the first reply to `to` that was read from the turn `turn` of another host, and that went or may still
+  go. Nil for none (F-891). A report of that turn says at least what an answer of it does.
+  """
+  @spec of_host_turn(db, integer, String.t()) :: integer | nil
+  def of_host_turn(db, turn, to) do
+    where =
+      "host_turn = ?1 AND to_agent = ?2 AND kind = 'reply' AND " <>
+        "status IN ('queued', 'sending', 'delivered') ORDER BY id LIMIT 1"
+
+    with [m] <- select(db, where, [turn, to]), do: m.id, else: (_ -> nil)
   end
 
   @doc """

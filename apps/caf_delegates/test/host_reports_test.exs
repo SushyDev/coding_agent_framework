@@ -1,0 +1,417 @@
+defmodule CodingAgentFramework.Delegates.HostReportsTest do
+  @moduledoc """
+  What the parent of a delegate on another host is told (F-891, unit 7f). Each test is named for the rule or the
+  step of `HostReport.tla` that it checks. The test plays the link: it stores the orders and the facts.
+  """
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost, only: [scaled: 1]
+  import ExUnit.CaptureLog
+
+  alias CodingAgentFramework.{Grants, HostSeats, Link, Mailbox, SessionsSetup, Store}
+  alias CodingAgentFramework.Delegates.HostReports
+  alias CodingAgentFramework.Delegates.HostReports.Rules
+  alias CodingAgentFramework.HostGit.Starts
+  alias CodingAgentFramework.HostSeats.Removals
+  alias CodingAgentFramework.Mailbox.Table
+
+  doctest Rules
+
+  @brief "Fix the login page.\nThen report."
+
+  setup {SessionsSetup, :sessions}
+
+  setup ctx do
+    path = Path.join(ctx.dir, "caf.db")
+    {:ok, db} = HostReports.open(path)
+    {:ok, table} = Table.open(path)
+    test = self()
+
+    tree = [
+      %{name: "main", project: "app", parent: nil},
+      %{name: "a", project: "app", parent: "main"}
+    ]
+
+    opts = [
+      db: path,
+      sessions_db: path,
+      grants: Grants.new(fn -> tree end),
+      stream: ctx.stream,
+      host: "test",
+      notify: &send(test, {:cue, &1})
+    ]
+
+    mailbox = start_supervised!({Mailbox, opts})
+    given = %{path: path, mailbox: mailbox, timeout: scaled(5_000)}
+    {:ok, db: db, table: table, given: given}
+  end
+
+  defp ask(ctx, agent \\ "a", branch \\ nil) do
+    work = %{
+      "account" => "work",
+      "model" => "opus",
+      "permission_mode" => "auto",
+      "viewer" => [200, 50]
+    }
+
+    work = Map.put(work, "first", %{"uuid" => branch || "brief", "text" => @brief})
+
+    ask = %{
+      project: "app",
+      agent: agent,
+      branch: branch || "fix/" <> agent,
+      host: "mac",
+      parent: "main",
+      work: work
+    }
+
+    none = [cap: 9, taken: fn _, _ -> false end, holding: fn _, _ -> [] end]
+    {:ok, %{id: id}} = HostSeats.ask(ctx.db, Map.put(ask, :base, String.duplicate("a", 40)), none)
+    id
+  end
+
+  # As `Link.write/2` runs its function.
+  defp write(ctx, fun), do: Store.transaction(ctx.db, fn -> fun.(ctx.db) end)
+
+  defp order(ctx, id) do
+    at = %{cap: 1, node: "c1", commit: "c1", first: Rules.word(id)}
+    [order] = write(ctx, &HostSeats.order(&1, id, at))
+    order
+  end
+
+  defp fact(ctx, kind, body, order \\ nil, fence \\ 1) do
+    order = order && Map.put(order, :n, 1)
+    fact = %{n: 1, agent: "a", kind: kind, fence: fence, body: body, order: order}
+    {:ok, _, _} = write(ctx, &HostSeats.apply_fact(&1, "ws", "mac", fact))
+  end
+
+  defp runs(ctx) do
+    id = ask(ctx)
+    start = order(ctx, id)
+    fact(ctx, "agent", %{"status" => "running", "run" => "5f:1:1", "session" => "s1"})
+    fact(ctx, "done", %{}, start)
+    id
+  end
+
+  defp turn(ctx, n, messages, more \\ %{}) do
+    body = %{"id" => "t#{n}", "messages" => messages, "turn" => n, "report" => "Report #{n}."}
+    body = Map.merge(body, %{"subtype" => "success", "is_error" => false, "cut" => false})
+    fact(ctx, "turn", Map.merge(body, more))
+  end
+
+  defp gone(ctx), do: fact(ctx, "gone", %{"exited" => []})
+  defp pass(ctx), do: :passed = HostReports.pass(ctx.given)
+
+  # What the parent has, the oldest first.
+  defp told(ctx) do
+    sql = "SELECT id FROM messages WHERE to_agent = 'main' ORDER BY id"
+    for [id] <- Store.query(ctx.table, sql, []), do: Table.get(ctx.table, id)
+  end
+
+  # The same, once there are `count` of them.
+  defp told(ctx, count) do
+    with rows when length(rows) < count <- told(ctx) do
+      assert_receive {:cue, %{topic: "mailbox"}}, scaled(5_000)
+      told(ctx, count)
+    end
+  end
+
+  test "rule 2: the first turn of a first message is the report, a later one is a reply of its own",
+       ctx do
+    id = runs(ctx)
+    turn(ctx, 1, ["brief"])
+    turn(ctx, 2, ["other"])
+    turn(ctx, 3, [Rules.word(id)["uuid"]])
+    pass(ctx)
+    word = Rules.word(id)["uuid"]
+
+    assert [
+             %{kind: "reply", from_agent: "a", reply_to: "brief", text: "Report 1."},
+             %{kind: "reply", reply_to: ^word, text: "Report 3."}
+           ] = told(ctx)
+
+    assert %{report: report, told: nil} = HostReports.kept(ctx.db, id)
+    assert report != nil
+
+    # The run ends, and there is nothing more to say.
+    gone(ctx)
+    gone(ctx)
+    pass(ctx)
+    assert length(told(ctx)) == 2
+  end
+
+  test "a restart between the reply and its row stores nothing twice", ctx do
+    id = runs(ctx)
+    turn(ctx, 1, ["brief"])
+    pass(ctx)
+    Store.query(ctx.db, "DELETE FROM host_reports WHERE id = ?1", [id])
+    pass(ctx)
+    assert [%{text: "Report 1."}] = told(ctx)
+  end
+
+  test "rule 9: a turn that stopped is told with its reason, and the next one is the report",
+       ctx do
+    runs(ctx)
+    limit = %{"stopped" => "limit", "is_error" => true, "report" => "Limit reached, resets 3pm."}
+    turn(ctx, 1, ["brief"], limit)
+    pass(ctx)
+    assert [%{kind: "notice", from_agent: "framework", text: text}] = told(ctx)
+    assert text =~ "Delegate a on host mac has not reported: its turn stopped at a usage limit."
+
+    assert text =~
+             "It said: Limit reached, resets 3pm. Send it a message to go on, once the limit is over."
+
+    turn(ctx, 2, ["another"])
+    turn(ctx, 3, ["one more"], %{"stopped" => "logged_out"})
+    pass(ctx)
+    assert [_, %{kind: "reply", reply_to: "brief", text: "Report 2."}] = told(ctx)
+  end
+
+  test "the parent gets the turn of its own later message once, as the report or as the answer",
+       ctx do
+    id = runs(ctx)
+    now = System.os_time(:millisecond)
+    turn(ctx, 1, ["brief"], %{"stopped" => "limit"})
+    turn(ctx, 2, ["go-on"])
+    [_, %{id: at}] = CodingAgentFramework.Sessions.Hosts.turns(ctx.db, "mac", "a", 0, 9)
+    # `Mailbox` read the turn first, for the message.
+    row = %{
+      from: "a",
+      to: "main",
+      text: "Report 2.",
+      uuid: "r2",
+      kind: "reply",
+      reply_to: "go-on"
+    }
+
+    answer = Table.store(ctx.table, Map.put(row, :host_turn, at))
+    pass(ctx)
+    assert %{status: "carried", replaced_by: ^answer} = Table.answer(ctx.table, "brief")
+    assert HostReports.kept(ctx.db, id).report == at
+    assert HostSeats.get(ctx.db, id).began <= now
+  end
+
+  test "rule 4: a run that ended with no turn is told as certain, and a late turn is the report",
+       ctx do
+    id = runs(ctx)
+    pass(ctx)
+    assert told(ctx) == []
+    # It waits for its one resume.
+    gone(ctx)
+    pass(ctx)
+    assert told(ctx) == []
+    {:ok, %{use: use}} = Starts.again(ctx.db, id)
+    {:ok, _} = Starts.marked(ctx.db, id, {use, :marked})
+    fact(ctx, "done", %{}, order(ctx, id))
+    gone(ctx)
+    pass(ctx)
+    assert [%{kind: "notice", text: text}] = told(ctx)
+
+    assert text =~
+             "its run ended and no report was told. A report that still comes is given to you."
+
+    assert %{told: "certain"} = HostReports.kept(ctx.db, id)
+
+    turn(ctx, 1, ["brief"])
+    pass(ctx)
+    pass(ctx)
+    assert [_, %{kind: "reply", reply_to: "brief"}] = told(ctx)
+  end
+
+  test "a start that the host refused names the brief that no agent got", ctx do
+    id = ask(ctx)
+    fact(ctx, "refused", %{"reason" => ~s(["unknown_project","app"])}, order(ctx, id))
+    pass(ctx)
+    assert [%{kind: "notice", text: text}] = told(ctx)
+    assert text =~ ~s(that host refused its start: ["unknown_project","app"].)
+    assert text =~ "No agent got its brief, which begins: Fix the login page. Then report."
+  end
+
+  test "a start that was stopped or given up before its order names its brief too", ctx do
+    id = ask(ctx)
+    [] = write(ctx, &HostSeats.stop(&1, id, :now))
+    pass(ctx)
+    second = ask(ctx)
+    [] = write(ctx, &HostSeats.give_up(&1, second))
+    pass(ctx)
+    assert [%{text: stopped}, %{text: given_up}] = told(ctx)
+
+    assert stopped =~
+             "it was stopped before that host was asked to run it. No agent got its brief"
+
+    assert given_up =~ "a person gave it up there. No agent got its brief"
+  end
+
+  test "rule 7: a give-up, a person's word and a removal are told as unsure", ctx do
+    id = runs(ctx)
+    write(ctx, &HostSeats.give_up(&1, id))
+    pass(ctx)
+    assert %{told: "unsure"} = HostReports.kept(ctx.db, id)
+    assert [%{text: text}] = told(ctx)
+    assert text =~ "a person gave it up there. A report that still comes is given to you."
+
+    # It says so in the reply's first line.
+    turn(ctx, 1, ["brief"])
+    pass(ctx)
+    assert [_, %{reply_to: "brief", text: "[From a run of a that was given up" <> _}] = told(ctx)
+  end
+
+  test "a removal of a start that waited names its brief", ctx do
+    ask(ctx)
+    remove(ctx)
+    pass(ctx)
+    assert [%{text: text}] = told(ctx)
+    assert text =~ "a person removed that host. No agent got its brief"
+  end
+
+  test "a removal is told, with an order that has no answer yet", ctx do
+    order(ctx, ask(ctx))
+    remove(ctx)
+    pass(ctx)
+    assert [%{text: text}] = told(ctx)
+    assert text =~ "a person removed that host. It is not known whether an agent got its brief."
+  end
+
+  defp remove(ctx) do
+    none = fn _, _ -> {:ok, [], []} end
+    calls = [apply: none, lost: none, passed: none, notify: fn _ -> :ok end]
+    opts = [host: "mac", path: ctx.given.path, commit: "c1"] ++ calls
+    link = start_supervised!(%{id: :link, start: {Link, :start_link, [opts]}})
+    {:ok, closes} = Removals.shown(ctx.db, link, "mac")
+    counts = Map.new(closes, fn {kind, items} -> {kind, length(items)} end)
+    {:ok, _} = Removals.remove(link, "mac", counts: counts, who: "sam", calls: fn _, _ -> [] end)
+  end
+
+  test "rule 8: a turn that was passed over is told, though the agent runs on", ctx do
+    id = runs(ctx)
+    passed = %{n: 1, agent: "a", kind: "turn", fence: 1, body: %{}, order: nil}
+    write(ctx, &HostSeats.passed(&1, "mac", passed))
+    # What the node says of the agent next clears the doubt, and not this.
+    fact(ctx, "agent", %{"status" => "running", "run" => "5f:1:1"})
+    pass(ctx)
+    pass(ctx)
+    assert [%{text: text}] = told(ctx)
+    assert text =~ "a person passed over a turn of it that could not be read"
+    assert %{told: "unsure"} = HostReports.kept(ctx.db, id)
+  end
+
+  test "rule 8: a run that ends after a turn was passed over is told as unsure", ctx do
+    id = runs(ctx)
+
+    write(
+      ctx,
+      &HostSeats.passed(&1, "mac", %{
+        n: 1,
+        agent: "a",
+        kind: "turn",
+        fence: 1,
+        body: %{},
+        order: nil
+      })
+    )
+
+    [ends] = write(ctx, &HostSeats.stop(&1, id, :now))
+    fact(ctx, "done", %{}, ends)
+    pass(ctx)
+    assert %{told: "unsure"} = HostReports.kept(ctx.db, id)
+    assert [_] = told(ctx)
+  end
+
+  test "a turn of an earlier start of the name says nothing of the one that runs now", ctx do
+    first = runs(ctx)
+    [ends] = write(ctx, &HostSeats.give_up(&1, first))
+    fact(ctx, "done", %{}, ends, ends.fence)
+    # On another branch, since the first still holds its own.
+    second = ask(ctx, "a", "fix/two")
+    order(ctx, second)
+    pass(ctx)
+    assert [%{text: text}] = told(ctx)
+    assert text =~ "its run was ended"
+    turn(ctx, 1, ["old"], %{"stopped" => "limit"})
+    pass(ctx)
+    assert [_, %{reply_to: "key:host-stopped:" <> of}] = told(ctx)
+    refute of =~ "#{second}:"
+    assert %{stopped: false, report: nil} = HostReports.kept(ctx.db, second)
+  end
+
+  test "a message of an earlier agent of the name carries no report, and one since the start does",
+       ctx do
+    row = %{from: "a", to: "main", text: "Report 1.", kind: "msg"}
+    old = Table.store(ctx.table, Map.put(row, :uuid, "old"))
+
+    Store.query(
+      ctx.table,
+      "UPDATE messages SET created_at = 1, status = 'delivered' WHERE id = ?1",
+      [old]
+    )
+
+    word = Rules.word(runs(ctx))["uuid"]
+    turn(ctx, 1, ["brief"])
+    pass(ctx)
+    assert %{status: "queued"} = Table.answer(ctx.table, "brief")
+
+    # The agent told its parent the same by itself.
+    said = Table.store(ctx.table, Map.merge(row, %{uuid: "said", text: "Report 2."}))
+    turn(ctx, 2, [word])
+    pass(ctx)
+    assert %{status: "carried", replaced_by: ^said} = Table.answer(ctx.table, word)
+  end
+
+  test "a turn with commands left open, or no text, says so", ctx do
+    runs(ctx)
+    turn(ctx, 1, ["brief"], %{"report" => "", "open" => ["mix test"]})
+    pass(ctx)
+    assert [%{reply_to: "brief", text: text}] = told(ctx)
+    assert text == "It ended its turn with no text.\n\nStill open when this was told: mix test."
+  end
+
+  test "the process tells what is there at its start, and at each look", ctx do
+    runs(ctx)
+    turn(ctx, 1, ["brief"], %{"stopped" => "limit"})
+    opts = [every: 3_600_000] ++ Map.to_list(ctx.given)
+    reports = start_supervised!({HostReports, opts})
+    assert [%{kind: "notice"}] = told(ctx, 1)
+
+    turn(ctx, 2, ["brief"])
+    :ok = HostReports.look(reports)
+    assert [_, %{kind: "reply"}] = told(ctx, 2)
+  end
+
+  test "a look while a pass runs is a pass of its own after it", ctx do
+    first = ask(ctx)
+    [] = write(ctx, &HostSeats.stop(&1, first, :now))
+    # The test plays `Mailbox`, and holds the pass up with its answer.
+    opts = [path: ctx.given.path, timeout: scaled(5_000), every: 3_600_000, mailbox: self()]
+    reports = start_supervised!({HostReports, opts})
+    assert_receive {:"$gen_call", from, _notice}, scaled(5_000)
+    # The pass has read which starts there are.
+    second = ask(ctx, "b")
+    [] = write(ctx, &HostSeats.stop(&1, second, :now))
+    :ok = HostReports.look(reports)
+    :sys.get_status(reports, scaled(5_000))
+    GenServer.reply(from, {:ok, {:queued, 1}})
+    assert_receive {:"$gen_call", from, _notice}, scaled(5_000)
+    GenServer.reply(from, {:ok, {:queued, 2}})
+  end
+
+  test "a start that raises holds up none behind it, and its text is in no log", ctx do
+    first = runs(ctx)
+    turn(ctx, 1, ["brief"])
+    # A row that no reader has a clause for, with the agent's words in it.
+    Store.query(ctx.db, "UPDATE host_turns SET open = ?1", [~s("the agent's words")])
+    second = ask(ctx, "b")
+    [] = write(ctx, &HostSeats.stop(&1, second, :now))
+
+    log =
+      capture_log(fn ->
+        start_supervised!({HostReports, [every: 3_600_000] ++ Map.to_list(ctx.given)})
+        assert [%{text: "Delegate b on host mac" <> _}] = told(ctx, 1)
+      end)
+
+    assert log =~ "start #{first} raised Protocol.UndefinedError"
+    assert log =~ "HostReports.Rules.text/2"
+    refute log =~ "the agent's words"
+    # It is tried again.
+    assert HostReports.kept(ctx.db, first) == Rules.none()
+  end
+end

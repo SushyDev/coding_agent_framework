@@ -6375,6 +6375,16 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   out yet: the mail can send one (F-929, "A message to an agent on another host"), and every agent is
   still here.
 
+- **What the parent of an agent on another host is told** (F-891, `HostReport.tla`, `Delegates.HostReports`).
+  Built and not started yet. One process reads the turns and the starts that the links stored, and stores
+  what follows in `Mailbox`, each under a key of its own, so a restart tells nothing twice. The report is
+  the first turn of the brief, or of the word that a resume begins with. A turn that stopped at a limit or
+  with the login lost is none: the parent hears why and what to do, and the next turn is the report. When
+  the start is over with no report, one notice says why, and names the brief if no agent got it. It is
+  never said that none will come: a report that is told later is given. One turn goes to an agent once,
+  also when it answers that agent's own message too (`host_turn` in `messages`). `host_reports` has what
+  was told of each start.
+
 - **Git between hosts** (F-891, `HostGit.tla`, `CodingAgentFramework.HostGit`). Built and not
   called yet: agents still run on the workstation only. A host has no login to the forge. The
   workstation pushes the commit a start begins at over ssh, and fetches what the agent committed

@@ -3670,7 +3670,7 @@ defmodule CodingAgentFramework.Delegates do
         {{:ok, {:ok, %{open: open} = turn}}, _s} when open != [] or names != [] ->
           # With only the framework's work open, the last reply is the report (`gone/8`).
           gone = open != [] and Agents.free?(agent)
-          {:ok, %{open: open ++ names, reply: chain_reply(turn), gone: gone}}
+          {:ok, %{open: open ++ names, reply: Turn.chain_reply(turn), gone: gone}}
 
         {{:ok, _none}, _s} ->
           {:ok, nil}
@@ -3682,7 +3682,7 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   defp headless_text(%{outside: outside, text: text}),
-    do: chain_reply(%{outside: outside, reply: said(text)})
+    do: Turn.chain_reply(%{outside: outside, reply: said(text)})
 
   defp headless_text(%{text: text}), do: text
 
@@ -4667,7 +4667,7 @@ defmodule CodingAgentFramework.Delegates do
     {turn, s} = if uuid == row.brief_uuid, do: {brief, s}, else: turn_of(s, row, agent, uuid)
 
     with {:ok, brief} <- brief, {:ok, turn} <- turn do
-      reply = with {:ok, %{} = turn} <- turn, do: chain_reply(turn), else: (_ -> nil)
+      reply = with {:ok, %{} = turn} <- turn, do: Turn.chain_reply(turn), else: (_ -> nil)
       open = with {:ok, %{open: [_ | _] = open}} <- turn, do: open, else: (_ -> [])
 
       cond do
@@ -4768,7 +4768,7 @@ defmodule CodingAgentFramework.Delegates do
           keep.(s, %{names: [], since: since, waits: false, at: now + @rest})
 
         # No text to report: its next turn may have one, and a cue brings that.
-        chain_reply(turn) == nil ->
+        Turn.chain_reply(turn) == nil ->
           keep.(s, %{names: [], since: since, waits: false, at: nil})
 
         true ->
@@ -4782,7 +4782,7 @@ defmodule CodingAgentFramework.Delegates do
   # Past the bound with work open its notice is told. With none, only a row whose end nobody knows
   # (`unknown`, or no turn that carries it) held the report, so the last reply is the report.
   defp ends_bound(s, row, agent, %{open: open} = turn, waits) when open != [] or waits != [],
-    do: open_settle(s, row, agent, chain_reply(turn), [], {:ok, turn})
+    do: open_settle(s, row, agent, Turn.chain_reply(turn), [], {:ok, turn})
 
   defp ends_bound(s, row, agent, turn, _waits), do: ended_report(s, row, agent, turn)
 
@@ -4792,7 +4792,7 @@ defmodule CodingAgentFramework.Delegates do
     drops = report_keys(s, turn)
 
     acted(s, agent, how, fn s ->
-      s = finish(s, row, "finished", {:reply, chain_reply(turn), %{}}, "turn_end", drops)
+      s = finish(s, row, "finished", {:reply, Turn.chain_reply(turn), %{}}, "turn_end", drops)
       %{s | open_work: Map.delete(s.open_work, row.id)}
     end)
   end
@@ -4820,7 +4820,7 @@ defmodule CodingAgentFramework.Delegates do
   defp settle_gone(s, row, agent, uuid, {brief, turn}) do
     with {:ok, turn, s} <- gone_chain(s, row, agent, uuid, turn) do
       {reply, open} =
-        with {:ok, turn} <- turn, do: {chain_reply(turn), turn.open}, else: (_ -> {nil, []})
+        with {:ok, turn} <- turn, do: {Turn.chain_reply(turn), turn.open}, else: (_ -> {nil, []})
 
       drops = progress_keys(s, turn)
       acted(s, agent, :unmoved, &gone(&1, row, agent, brief, reply, open, drops))
@@ -4895,19 +4895,6 @@ defmodule CodingAgentFramework.Delegates do
   # is in no turn of it.
   defp taken?(%{status: "delivered"} = r, turn), do: r.marks not in turn.due or not r.later
   defp taken?(_row, _turn), do: false
-
-  # The report's text. A turn another's message began may have closed the chain (F-943), and its
-  # reply may speak to that sender alone, so the chain's own last reply stands before it.
-  defp chain_reply(%{outside: nil, reply: reply}), do: reply
-
-  defp chain_reply(%{outside: outside, reply: reply}) do
-    own =
-      if reply, do: "Its last reply to its brief:\n\n" <> reply, else: "No reply to its brief."
-
-    own <>
-      "\n\nIts work then ended in a turn that another message began. That turn's reply:\n\n" <>
-      outside
-  end
 
   # What an interactive delegate whose process is gone left.
   defp gone(s, row, agent, brief, reply, open, drops) do
@@ -6420,7 +6407,7 @@ defmodule CodingAgentFramework.Delegates do
          {:ok, turn, read} <- gone_chain(read, row, agent, uuid, turn) do
       last =
         with {:ok, turn} <- turn,
-             do: {:ok, chain_reply(turn), turn.open},
+             do: {:ok, Turn.chain_reply(turn), turn.open},
              else: (_ -> {:ok, nil, []})
 
       {last, %{read | shared: s.shared}}

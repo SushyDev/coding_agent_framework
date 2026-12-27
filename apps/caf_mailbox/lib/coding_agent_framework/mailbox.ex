@@ -649,6 +649,10 @@ defmodule CodingAgentFramework.Mailbox do
   `superseded`, its `replaced_by` the new one, and is never delivered. Either answers as stored.
   When the result has a `turn`, the uuids of the messages that its turn answered beside the brief
   (F-950, a headless delegate's), a reply carries the report only when it answers one of them.
+  With `host_turn`, the turn's id in `host_turns`, the report carries the answers of that turn that come after
+  it (F-891).
+
+  Option `:since` (wall-clock ms): when the brief was given, for one that is no row here, as on another host.
 
   Option `:drops` (F-644, `Progress.tla`): the keys of the chain's progress notices, which the
   report replaces. In the step that stores the report, each row from `framework` to `to` under
@@ -669,6 +673,7 @@ defmodule CodingAgentFramework.Mailbox do
         {:reply, text, result} ->
           %{from: from, kind: "reply", text: text, subtype: result[:subtype]}
           |> Map.merge(%{is_error: result[:is_error], head: opts[:head], turn: result[:turn]})
+          |> Map.merge(%{host_turn: result[:host_turn], since: opts[:since]})
 
         {:notice, text} ->
           %{from: @framework, kind: "notice", text: text}
@@ -1672,7 +1677,7 @@ defmodule CodingAgentFramework.Mailbox do
         {:reply, {:refused, {:bad, :message}}, s}
 
       true ->
-        since = with %{created_at: at} <- Table.by_uuid(s.db, row.reply_to), do: at
+        since = row[:since] || with %{created_at: at} <- Table.by_uuid(s.db, row.reply_to), do: at
         id = walk_put(s, row, since || 0)
         replaced(s, row.to, drops, row.reply_to)
         stored(s, id)
@@ -2969,6 +2974,8 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
+  # The turn may be a delegate's report too, which its parent has by then: one turn goes to an agent once.
+  # `report/6` looks the other way round.
   # The replies of one turn and the cursor are one commit. A turn that answers nothing here moves the
   # cursor too, or it would hold up every reply after it: one of the agent's own, one to a quiet row,
   # to a brief (`Delegates`'), to a message that is not here, or to one with no sender.
@@ -2984,7 +2991,10 @@ defmodule CodingAgentFramework.Mailbox do
               m <- [carrier | Table.host_riders(s.db, carrier.id)],
               answers?(m),
               to = sender(s, m) do
-            id = put(s, answer_row(m, to, {:result, reply}))
+            row = Map.put(answer_row(m, to, {:result, reply}), :host_turn, turn.id)
+            twin = Table.of_host_turn(s.db, turn.id, to)
+            row = if twin, do: Map.merge(row, %{status: "carried", replaced_by: twin}), else: row
+            id = put(s, row)
             if m.owed, do: Table.update(s.db, m.id, owed: nil)
             id
           end

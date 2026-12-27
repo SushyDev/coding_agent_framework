@@ -305,4 +305,26 @@ defmodule CodingAgentFramework.Delegates.Turn do
     hex = u |> Integer.to_string(16) |> String.pad_leading(32, "0") |> String.downcase()
     Enum.map_join([0..7, 8..11, 12..15, 16..19, 20..31], "-", &String.slice(hex, &1))
   end
+
+  @doc """
+  The text of a report. A turn that another message began may have closed the chain (F-943), and its reply may
+  speak to that sender alone, so the chain's own last reply stands before it. Nil when there is no text.
+
+      iex> alias CodingAgentFramework.Delegates.Turn
+      iex> Turn.chain_reply(%{outside: nil, reply: "Green."})
+      "Green."
+      iex> Turn.chain_reply(%{outside: "Done.", reply: nil})
+      "No reply to its brief.\\n\\nIts work then ended in a turn that another message began. That turn's reply:\\n\\nDone."
+  """
+  @spec chain_reply(%{outside: String.t() | nil, reply: String.t() | nil}) :: String.t() | nil
+  def chain_reply(%{outside: nil, reply: reply}), do: reply
+
+  def chain_reply(%{outside: outside, reply: reply}) do
+    own =
+      if reply, do: "Its last reply to its brief:\n\n" <> reply, else: "No reply to its brief."
+
+    own <>
+      "\n\nIts work then ended in a turn that another message began. That turn's reply:\n\n" <>
+      outside
+  end
 end
