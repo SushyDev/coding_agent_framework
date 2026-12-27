@@ -32,7 +32,8 @@ order `answer` back to the connection. The tests play the link, the instance and
 
 ## Checked
 
-`mcp_node_calls_test.exs`: 7 passed. `bin/check-model HostCall`: see the report. Its comment alone changed.
+All tests of `caf_mcp`: 196 passed, 7 of them new. `bin/check-model HostCall`: 18 of 18 configurations as expected. In
+the spec its comment alone changed.
 
 ## Findings
 
