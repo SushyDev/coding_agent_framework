@@ -211,6 +211,13 @@ defmodule CodingAgentFramework.Scheduler do
   and the wrapper runs it in its own worktree. An operator's hold on this host (`hold_host/4`,
   F-624) keeps every pool grant off it, as a hold keeps one off a remote member.
 
+  **A whole run there** (F-959, `Pool.tla`'s shape "wswhole") takes every unit of each resource
+  `units` names, the ones kept for landings and short runs too. So it starts only while no lease
+  holds one, and nothing that needs one starts beside it. A lease that takes none, a light
+  run's, neither bars it nor waits for it. A waiting landing goes first, but one asked while the
+  whole run goes waits for its end, at most that run's own timeout. So a whole run takes the
+  workstation only when no remote member can take it now, unless its needs name this host.
+
   **A slot a long run cannot take** (F-438, `model/tla/ShortSlot.tla`). With `short:
   %{resource: "slot", reserve: 1, under: 1_800_000}`, `reserve` units of this host's
   `resource` are kept for short runs. A request may carry its history `key:` (a string; the
@@ -1932,7 +1939,7 @@ defmodule CodingAgentFramework.Scheduler do
           do: m.name
 
     with [_ | _] <- full,
-         [{best, _estimate} | _] <- Place.rank(req.needs, members, history),
+         [{best, _estimate} | _] <- ranked(s, req, members, history),
          free when free != nil <- times[best] do
       beats = Map.new(beats, &{&1.host, &1})
       request = %{needs: req.needs, times: times, hosts: full}
@@ -2072,10 +2079,20 @@ defmodule CodingAgentFramework.Scheduler do
   defp place(s, %{req: req} = e, beats, {leases, holds, histories} = read, t, room) do
     members = members(s, req, beats, {leases, holds}, t, room)
 
-    case Place.rank(req.needs, members, Map.get(histories, req.key, [])) do
+    case ranked(s, req, members, Map.get(histories, req.key, [])) do
       [] -> nil
       [{name, _estimate} | _] -> if !faster(s, e, members, beats, read, t), do: on(s, req, name)
     end
+  end
+
+  # F-959, `Pool.tla`'s WsIsLast: a whole run takes the workstation, however fast, only when no
+  # remote member can take it now, since every landing here waits for its end.
+  defp ranked(s, req, members, history) do
+    ranked = Place.rank(req.needs, members, history)
+
+    if match?(%{whole: true}, req.needs),
+      do: Enum.sort_by(ranked, fn {name, _estimate} -> name == s.host end),
+      else: ranked
   end
 
   defp on(%{host: host} = s, req, host), do: on_member(s, req)
@@ -2143,12 +2160,11 @@ defmodule CodingAgentFramework.Scheduler do
 
       true ->
         placed = on_member(s, req)
-        check = Reserve.check(placed.check, req.class, s.landing_reserve)
 
         veto = if bars?(s, %{req | host: s.host}), do: [barred(s)]
         member = Pool.member(s.host, ws, veto, leases, own)
 
-        if Queue.fits?(check, held, reserved, s.capacity),
+        if Queue.fits?(placed.check, held, reserved, s.capacity),
           do: [member],
           else: [Map.put_new(member, :out, :full)]
     end
@@ -2206,15 +2222,27 @@ defmodule CodingAgentFramework.Scheduler do
   # A grant on this host takes its member's units over the request's own, under the holder the
   # wrapper runs it by. F-747: it is estimated as a local run is (`short_estimated/2`), so its
   # `check` names the long runs' share only when it is long, and its row keeps the estimate.
+  #
+  # F-959, `Pool.tla`'s WsNeeds: a whole run takes every unit of what the member's units name, so
+  # it is alone among the leases that take one. It is checked by those units, not by the share
+  # of a kept resource (`Short`, `Reserve`), which is never all of it.
   defp on_member(%{read: %{times: times}} = s, req) do
+    whole? = match?(%{whole: true}, req.needs)
+    member = s.pool.workstation.units
     # The ask's own `check`, made before a member was known, does not name the member's units.
-    units = Map.merge(req.units, s.pool.workstation.units)
+    units =
+      Map.merge(req.units, if(whole?, do: Map.take(s.capacity, Map.keys(member)), else: member))
+
     rows = Map.get(times, req[:key], [])
     placed = short_estimated(%{Map.delete(req, :check) | units: units}, s, rows)
 
-    %{host: s.host, units: placed.units, holder: req.local}
+    check =
+      if whole?,
+        do: units,
+        else: Reserve.check(Map.get(placed, :check, units), req.class, s.landing_reserve)
+
+    %{host: s.host, units: units, holder: req.local, check: check}
     |> Map.merge(Map.take(placed, [:estimate, :short]))
-    |> Map.put(:check, Map.get(placed, :check, placed.units))
   end
 
   # Each held pool host's name to the why its hold row gives.

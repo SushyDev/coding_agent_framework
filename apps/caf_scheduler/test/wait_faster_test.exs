@@ -123,6 +123,24 @@ defmodule CodingAgentFramework.WaitFasterTest do
     assert_receive {:lease, "r3", {:ok, %{host: "host_a"}}}, scaled(5_000)
   end
 
+  test "a whole run held back for a faster remote host does not take the free workstation", ctx do
+    # The workstation is free and, by its cores, the fastest of all; host_c is free and slow.
+    set(ctx, vetoes: veto(["host_b"]))
+    workstation = %{os: "linux", cores: 64, mem: 64 * @gb, has: [], units: %{"slot" => 1}}
+    s = start(put_in(ctx.opts[:pool][:workstation], workstation).opts)
+    whole = &run(&1, %{needs: %{whole: true}})
+
+    assert {:ok, %{host: "host_a"}} = Scheduler.request(s, whole.("r1"))
+    assert {:queued, %{members: members}} = Scheduler.request(s, whole.("r2"))
+    due = @t0 + 2 * @min
+    assert %{"host_c" => {:slower, "host_a", ^due}, "ws" => {:slower, _, _}} = Map.new(members)
+
+    # r1 outlasts every time of its key: nothing is worth the wait, and host_c takes r2.
+    set(ctx, now: @t0 + 3 * @min)
+    cue(s)
+    assert_receive {:lease, "r2", {:ok, %{host: "host_c"}}}, scaled(5_000)
+  end
+
   test "with one fast host out, the third counts the second ahead of it", ctx do
     set(ctx, vetoes: veto(["host_b"]))
     s = start(ctx.opts)

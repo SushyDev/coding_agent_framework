@@ -187,6 +187,18 @@
 (* units, the app's `pool_units:`) and CodingAgentFramework's              *)
 (* `pool_units/3` (the class's units less its host's room).                *)
 (*                                                                         *)
+(* A whole run is alone on the workstation too (F-959, the shape           *)
+(* "wswhole", with two slots). It takes every slot there (`WsNeeds`): so it*)
+(* is granted only while no lease holds one, a pool run's, a build's or a  *)
+(* landing's, and nothing that needs one joins it (`WsWholeAlone`; Breaks  *)
+(* WsWholeJoins and WsJoinsWhole, one for each direction). A lease that    *)
+(* takes no slot is not in the model: it neither bars a whole run nor waits*)
+(* for one. A waiting landing keeps its slot, so it still goes first. The  *)
+(* workstation is a whole run's last choice (`WsIsLast`; Break WsFirst): it*)
+(* goes there only when no remote member can take it now. Models           *)
+(* CodingAgentFramework.Scheduler (the workstation's units for a whole run,*)
+(* and the choice of its host).                                            *)
+(*                                                                         *)
 (* A slot request that names a pool host (F-623's question, the shape      *)
 (* "named"): a host-ordered entry's run asks for host b's own slot, beside *)
 (* the pool, which grants b by its own room alone. The Scheduler refuses   *)
@@ -299,7 +311,8 @@ CONSTANTS
                \* with run 1 not alone; "held": run 1 only, host a may be held; "labels":
                \* as "shared", with run 1 needing a label only host a declares (F-613);
                \* "ws": the workstation is a member beside host b (F-619); "named": as
-               \* "ws", with a slot request naming host b (F-623); "member": as "held", with
+               \* "ws", with a slot request naming host b (F-623); "wswhole": as "ws",
+               \* with two slots, and run 2 takes its host whole (F-959); "member": as "held", with
                \* run 1 needing the label only a declares, and a quiet window (F-635); "runs":
                \* both runs on host a alone, which takes one run at a time (F-820); "faster":
                \* three runs, one of which may leave the slow host a for the fast b (F-904);
@@ -326,6 +339,9 @@ Breaks == {
     "HoldInMemory",     \* the hold is in the Scheduler's memory only, lost at a restart
     "LabelsIgnored",    \* the grant reads the run's other needs but not its labels (F-613)
     "WsApart",          \* the workstation's pool grants and local leases each count only their own
+    "WsWholeJoins",     \* a whole run is granted the workstation while another lease has a slot
+    "WsJoinsWhole",     \* a whole run on the workstation holds one slot, not every one
+    "WsFirst",          \* a whole run takes the workstation while a remote member could take it
     "LandingRoomTaken", \* a pool grant on the workstation does not read the units a landing holds
     "RemoteTakesWs",    \* a grant on a remote member also takes a workstation unit (F-619's new-2)
     "NamedOnPool",      \* a slot request naming a pool host is granted, by that host's slot alone
@@ -345,8 +361,8 @@ Breaks == {
 
 ASSUME Break \in Breaks
 ASSUME MaxGrants \in Nat
-ASSUME Shape \in {"whole", "shared", "copy", "mixed", "held", "labels", "ws", "named", "member",
-                  "runs", "faster", "turn", "turns", "load"}
+ASSUME Shape \in {"whole", "shared", "copy", "mixed", "held", "labels", "ws", "wswhole", "named",
+                  "member", "runs", "faster", "turn", "turns", "load"}
 
 \* The shape "held" (F-465): host a may be held by the operator. The shape "member" (F-635)
 \* asks run 1 alone too, and may hold host a.
@@ -356,7 +372,9 @@ OneRun == HeldShape \/ MemberShape
 
 \* The shape "ws" (F-619): the workstation is a member, and host b the one remote member.
 \* The shape "named" (F-623) is "ws" with a slot request naming host b.
-WsShape == Shape \in {"ws", "named"}
+\* The shape "wswhole" (F-959) is "ws" with two slots, and run 2 whole.
+WsShape == Shape \in {"ws", "wswhole", "named"}
+WsWholeShape == Shape = "wswhole"
 NamedShape == Shape = "named"
 
 \* The shape "runs" (F-820): host a alone registers, and takes one run at a time.
@@ -413,7 +431,7 @@ NeedOs == [r \in Runs |-> IF r = 2 /\ WholeShape THEN "linux" ELSE "any"]
 NeedHost == [r \in Runs |->
     IF FasterShape THEN (CASE r = 1 -> FastHost [] r = 3 -> SlowHost [] OTHER -> "any")
     ELSE IF r = 2 /\ (WholeShape \/ RunsShape) THEN "a" ELSE "any"]
-Whole == [r \in Runs |-> r = 2 /\ (WholeShape \/ TurnShape)]
+Whole == [r \in Runs |-> r = 2 /\ (WholeShape \/ TurnShape \/ WsWholeShape)]
 NeedCores == [r \in Runs |-> IF r = 2 /\ TurnShape THEN 2 ELSE 1]
 NeedMemPerCore == [r \in Runs |-> IF r = 1 \/ ~WholeShape THEN 2 ELSE 1]
 NeedMem(r) == NeedCores[r] * NeedMemPerCore[r]
@@ -424,7 +442,9 @@ NeedHas == [r \in Runs |-> IF r = 1 /\ (Shape \in {"labels", "member"} \/ WsShap
 \* only to it and run 2 to either. Its local requests: a landing and a heavy run, each one unit.
 \* Beside them, in the shape "named", a slot request naming host b (F-623): one heavy run there,
 \* one core, under b's own slot, which only it leases. They are the requests outside the pool.
-WsRoom == 1
+WsRoom == IF WsWholeShape THEN 2 ELSE 1
+\* What a pool run needs there: one slot, and every slot for a whole one (F-959).
+WsNeeds(r) == IF Whole[r] THEN WsRoom ELSE 1
 WsHas == {"postgres"}
 WsLocals == {"land", "heavy"}
 Locals == WsLocals \cup {"named"}
@@ -555,7 +575,10 @@ Current(r) == {l \in leases : l.r = r /\ l.f = fence[r]}
 \* The workstation's local leases held, and every lease holding one of its units (F-619): its
 \* own pool grants, and a remote member's, which only RemoteTakesWs writes (F-623).
 LocalHeld == Cardinality({n \in WsLocals : lq[n] = "held"})
-WsUsed == Cardinality(wsp) + LocalHeld + Cardinality({l \in leases : l.ws})
+WsHolds(r) == IF Break = "WsJoinsWhole" THEN 1 ELSE WsNeeds(r)
+WsPoolHeld == LET whole == {r \in wsp : Whole[r]}
+              IN Cardinality(wsp \ whole) + Cardinality(whole) * WsHolds(2)
+WsUsed == WsPoolHeld + LocalHeld + Cardinality({l \in leases : l.ws})
 
 \* The units the queue's hold keeps for a class below the landing: one per landing waiting.
 Reserved == IF lq["land"] = "queued" THEN 1 ELSE 0
@@ -969,9 +992,16 @@ TurnNext == (\E l \in leases : Finish(l)) \/ (\E h \in Hosts : IdleLong(h))
 -----------------------------------------------------------------------------
 \* The workstation as a member (F-619).
 
+\* Host h is open to queued run r: every guard of the grant but the measure and the wait for a
+\* faster host, whatever the break.
+Open(r, h) ==
+    /\ rq[r] = "queued" /\ waits[r] /\ next <= MaxGrants
+    /\ hs[h] = "live" /\ age[h] = 0 /\ ~veto[h] /\ ~away[h] /\ ~seen[h] /\ quiet[h] = "no"
+    /\ Fits(r, h) /\ DeclaredRoom(r, h) /\ Alone(r, h) /\ CopyFree(r, h)
+
 \* Under WsApart each grant counts only its own kind: a pool grant the pool's leases there, a
 \* local one the local leases.
-PoolCounts == IF Break = "WsApart" THEN Cardinality(wsp) ELSE WsUsed
+PoolCounts == IF Break = "WsApart" THEN WsPoolHeld ELSE WsUsed
 LocalCounts == IF Break = "WsApart" THEN LocalHeld ELSE WsUsed
 
 \* A local request is asked for on the workstation, into the same queue; in the shape "named",
@@ -1034,7 +1064,10 @@ GrantWs(r) ==
     /\ next <= MaxGrants
     /\ NeedHas[r] \subseteq WsHas \/ Break \in {"NeedsIgnored", "LabelsIgnored"}
     /\ ~wsveto \/ Break = "VetoIgnored"
-    /\ PoolCounts + 1 + (IF Break = "LandingRoomTaken" THEN 0 ELSE Reserved) <= WsRoom
+    \* F-959: a whole run takes a remote member that can take it now before the workstation.
+    /\ Whole[r] /\ Break # "WsFirst" => ~\E h \in Hosts : Open(r, h) /\ MeasuredRoom(r, h)
+    /\ PoolCounts + (IF Break = "WsWholeJoins" THEN 1 ELSE WsNeeds(r))
+         + (IF Break = "LandingRoomTaken" THEN 0 ELSE Reserved) <= WsRoom
     /\ rq' = [rq EXCEPT ![r] = "local"]
     /\ fence' = [fence EXCEPT ![r] = next]
     /\ next' = next + 1
@@ -1149,13 +1182,6 @@ RoomHolds ==
 \* lease not yet released, so every one whose job has not ended or whose end is not yet read.
 RunsHold == \A h \in Limited : Cardinality(On(h)) <= RunsOf[h]
 
-\* Host h is open to queued run r: every guard of the grant but the measure and the wait for a
-\* faster host, whatever the break.
-Open(r, h) ==
-    /\ rq[r] = "queued" /\ waits[r] /\ next <= MaxGrants
-    /\ hs[h] = "live" /\ age[h] = 0 /\ ~veto[h] /\ ~away[h] /\ ~seen[h] /\ quiet[h] = "no"
-    /\ Fits(r, h) /\ DeclaredRoom(r, h) /\ Alone(r, h) /\ CopyFree(r, h)
-
 \* A host that names its most runs takes a run its limit, its declared room and its veto leave
 \* room for, whatever its last beat measured free (F-902).
 MeasureOnlyOrders ==
@@ -1261,7 +1287,14 @@ WsRoomHolds == WsUsed <= WsRoom
 
 \* The workstation's units in use are its local leases and its own pool grants: a grant on a
 \* remote member takes none of them (F-623).
-WsUnitsOwn == WsUsed = LocalHeld + Cardinality(wsp)
+WsUnitsOwn == WsUsed = LocalHeld + WsPoolHeld
+
+\* While a whole run is on the workstation, no other lease has a slot there (F-959).
+WsWholeAlone == \A r \in wsp : Whole[r] => wsp = {r} /\ LocalHeld = 0
+
+\* A whole run goes to the workstation only when no remote member could take it (F-959).
+WsIsLast ==
+    [][\A r \in wsp' \ wsp : Whole[r] => ~\E h \in Hosts : Open(r, h) /\ MeasuredRoom(r, h)]_vars
 
 \* A grant on the workstation goes only to a run whose labels it covers, under no veto.
 WsGrantFits == [][\A r \in wsp' \ wsp : NeedHas[r] \subseteq WsHas /\ ~wsveto]_vars

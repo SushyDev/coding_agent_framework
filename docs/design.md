@@ -3516,6 +3516,17 @@ any reply does (new-4).
     is synced, copied or forwarded, and no ssh is made. The operator's hold of the workstation
     keeps every pool grant off it, as a hold keeps one off a remote member (F-624,
     `RemotePlace.tla`'s `PoolGrantWs`).
+  - **A whole run on the workstation** (F-959, `Pool.tla`'s shape "wswhole", `WsWholeAlone`,
+    `WsIsLast`). It takes every slot, not one, those kept for landings (F-672) and for short
+    runs (F-438) too. So it starts only while no lease holds a slot, a pool run's, a build's or a
+    landing's, and nothing that needs one starts beside it. A lease that takes no slot (a
+    light run, a session) neither bars it nor waits for it, so such work may go on beside it. A
+    landing already waiting goes first. **The price**: a landing asked while the whole run goes
+    waits for its end, at most that run's own timeout. So the workstation is a whole run's last
+    choice: it goes there only when no remote member can take it now, however fast the
+    workstation is, or when its needs name the workstation. While it waits for a faster remote
+    host (F-904) it does not go to the workstation either. When it waits there, it holds no slot
+    from anyone.
   - **Accounts.** Holding several Claude accounts and moving work between them is allowed
     (decided), so the account is a resource with several entries; a start's account is
     chosen when it is admitted, and `Mover` moves a session later.
