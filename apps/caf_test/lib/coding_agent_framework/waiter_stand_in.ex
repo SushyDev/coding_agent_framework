@@ -22,19 +22,19 @@ defmodule CodingAgentFramework.WaiterStandIn do
       #=> {2, "a report is due"}
   """
 
-  import CodingAgentFramework.TestHost, only: [program!: 1, test_dir: 0]
+  import CodingAgentFramework.TestHost, only: [program!: 1, scaled: 1, test_dir: 0]
 
   alias CodingAgentFramework.Shell
 
-  # How long the hook may run: a test's own await bound (`Task.await/2`'s 5 s), so a hook that
-  # never exits is ended, not left running after the test failed.
+  # How long the hook may run, scaled for the host's load, so a hook that never exits is ended, not
+  # left running after the test failed.
   @bound 5_000
 
   @doc """
   Runs the waiter hooks of `settings` (a path) for session `session_id` in a task, and answers
   it. The task answers `{status, text}` once the hook exits, after it wrote `shape`'s lines to
-  `transcript`; `{:no_hook, settings}` when the file names no waiter; `{:timeout, 5_000}` when
-  the hook did not exit within 5 s, after its process group was ended and nothing was written.
+  `transcript`; `{:no_hook, settings}` when the file names no waiter; `{:timeout, ms}` when
+  the hook did not exit within `scaled(5_000)` ms, after its process group was ended and nothing was written.
   A test awaits the task for longer than that, as the ending takes a moment.
   """
   def turn_end(settings, session_id, transcript, shape)
@@ -84,13 +84,15 @@ defmodule CodingAgentFramework.WaiterStandIn do
         args: ["-c", ~S(eval "$1" < "$2" 2> "$3"), "sh", command, in_file, err]
       ])
 
+    bound = scaled(@bound)
+
     result =
       receive do
         {^port, {:exit_status, status}} -> {status, File.read!(err)}
       after
-        @bound ->
+        bound ->
           end_hook(port)
-          {:timeout, @bound}
+          {:timeout, bound}
       end
 
     File.rm_rf!(dir)
