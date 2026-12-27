@@ -189,12 +189,6 @@ defmodule CodingAgentFramework.Link.Side do
   end
 
   @impl true
-  # It needs no store, so a closed side takes it too.
-  def handle_call({_sent, {:reads, reads, kinds}}, _from, s) do
-    s = %{s | reads: reads, kinds: kinds}
-    {:reply, {:ok, now(s)}, s}
-  end
-
   def handle_call({sent, request}, _from, s),
     do: Wire.hushed(fn -> opened(s, sent, &answer(request, &1)) end)
 
@@ -322,6 +316,13 @@ defmodule CodingAgentFramework.Link.Side do
     {:reply, {:ok, fun.(s.side)}, s}
   rescue
     Store.Busy -> {:reply, {:refused, {:sqlite, :busy}}, s}
+  end
+
+  # It needs no store, so a closed side takes it too.
+  defp info({:reads, reads, kinds}, s) do
+    s = %{s | reads: reads, kinds: kinds}
+    tell(s, {:link_now, self(), now(s)})
+    {:noreply, s}
   end
 
   defp info({:link_in, carrier, line}, %{carrier: carrier} = s) when carrier != nil do

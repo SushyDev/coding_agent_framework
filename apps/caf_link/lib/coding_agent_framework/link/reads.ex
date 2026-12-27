@@ -26,7 +26,7 @@ defmodule CodingAgentFramework.Link.Reads do
 
   use GenServer
 
-  alias CodingAgentFramework.Link.{Side, Wire}
+  alias CodingAgentFramework.Link.Wire
   alias CodingAgentFramework.Store.Hushed
 
   # An answer shares its line with the rows, so a long one holds them up.
@@ -86,16 +86,16 @@ defmodule CodingAgentFramework.Link.Reads do
     link = Keyword.fetch!(opts, :link)
     answers = Keyword.get(opts, :answers, %{})
 
-    with {:ok, now} <- Side.call(link, {:reads, self(), Map.keys(answers)}),
-         {:ok, tasks} <- Task.Supervisor.start_link() do
-      s = %{link: link, now: now, asks: Keyword.get(opts, :asks, %{}), answers: answers}
+    {:ok, tasks} = Task.Supervisor.start_link()
 
-      # A name that no process before this one gave: an answer to one of its questions may still come.
-      name = Base.encode16(:crypto.strong_rand_bytes(8))
-      {:ok, Map.merge(s, %{name: name, next: 1, open: %{}, tasks: tasks, work: %{}})}
-    else
-      {_, reason} -> {:stop, reason}
-    end
+    # No call: a side that waits for a busy store would fail this start, and with it the host's.
+    # It answers with its first `:link_now`.
+    send(link, {:reads, self(), Map.keys(answers)})
+    s = %{link: link, now: :down, asks: Keyword.get(opts, :asks, %{}), answers: answers}
+
+    # A name that no process before this one gave: an answer to one of its questions may still come.
+    name = Base.encode16(:crypto.strong_rand_bytes(8))
+    {:ok, Map.merge(s, %{name: name, next: 1, open: %{}, tasks: tasks, work: %{}})}
   end
 
   @impl true

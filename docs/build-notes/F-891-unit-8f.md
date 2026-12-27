@@ -7,6 +7,8 @@ This part builds the question and its answer over the link. Part 2 uses it for t
 
 - **`Link.Reads`**, one for each side of a link. It asks what the other side answers, and answers what this side offers.
   On the instance it is the fourth part of `Link.Host`. The node's own is started in part 2.
+- **Its start waits for nothing.** It sends its kinds to the link as a message, and is `:down` until the link tells it
+  more. So a link that waits for a busy store fails no start of its host.
 - **Two lines**, `q` and `a`, in `Link.Wire`. `Link.Side` only passes them on. It never waits for a read.
 - **The hello names the kinds** that a side answers, in `reads`. The version stays 1.
 
@@ -70,6 +72,9 @@ This part builds the question and its answer over the link. Part 2 uses it for t
 
 The first four were taken out in one run, together with the fifth. `RulesHavePlaces` passed there, so it was too weak. It
 now looks at the rule while the other read is still open. A second run without the fifth guard failed in that test alone.
+
+The review found that `Link.Reads` called the link while it started, and so failed with a link that was held. The test "a
+link that is held fails no start of its host" failed on that code: `failed to start child: :reads`, `{:timeout, 5000}`.
 
 **Not run**: a read between two real hosts, and a real `Link.Host` with a kind to answer. Nothing asks before part 2.
 
