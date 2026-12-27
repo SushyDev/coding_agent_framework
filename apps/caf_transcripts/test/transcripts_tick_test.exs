@@ -28,7 +28,7 @@ defmodule CodingAgentFramework.TranscriptsTickTest do
     File.write!(wc, """
     #!#{program!(:sh)}
     for a; do case "$a" in */subagents/*) ;; *.jsonl) printf '%s\\n' "$a" >> #{sized} ;; esac; done
-    while [ -f #{dir}/hold ]; do #{program!(:sleep)} 0.02; done
+    #{shell_while_file("#{dir}/hold")}
     [ -f #{dir}/fail ] && exit 0
     exec #{program!(:wc)} "$@"
     """)

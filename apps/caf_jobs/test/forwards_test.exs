@@ -146,8 +146,7 @@ defmodule CodingAgentFramework.Jobs.ForwardsTest do
     listen({:unix, local})
     release = Path.join(c.dir, "release")
     forward = %{unix: local, env: [{"SOCK", :path}]}
-    sleep = program!(:sleep)
-    script = ~s(while [ ! -e "#{release}" ]; do #{sleep} 0.1; done)
+    script = shell_until_file(release)
     caller = spawn(fn -> run(c, "fg", script, [forward]) end)
     socket = Path.join(remote_dir(c, "fg", 0), "db.sock")
 

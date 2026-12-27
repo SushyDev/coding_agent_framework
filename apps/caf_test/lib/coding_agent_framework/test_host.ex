@@ -705,7 +705,9 @@ defmodule CodingAgentFramework.TestHost do
   word. It waits no longer than `stand_in_idle/0`: with a fixed 30 s a loaded host's stand-in went
   on, and ended, before its test had acted (F-984). It ends at once when the file's directory is
   gone, as it is after its test. It uses the shell's variable `i`, and the text goes in a script as
-  one command: `\#{shell_until_file(go)}; echo on`.
+  one command: `\#{shell_until_file(go)}; echo on`. A script that must not go on without the file
+  checks for it after. `path` names its directory, as a path or a shell variable (`$d/go`), never
+  the whole path as one variable.
   """
   def shell_until_file(path, seconds \\ stand_in_idle()),
     do: shell_wait(~s([ ! -e "#{path}" ] && [ -d "#{Path.dirname(path)}" ]), seconds)

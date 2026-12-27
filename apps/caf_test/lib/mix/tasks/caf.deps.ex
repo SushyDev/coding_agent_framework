@@ -147,7 +147,7 @@ defmodule Mix.Tasks.Caf.Deps do
 
   defp describe({:fixed_bound, file, line, :script}),
     do:
-      "#{file}:#{line}: a script waits with a fixed bound; use TestHost.shell_until_file/2, " <>
+      "#{file}:#{line}: a script waits with a fixed bound or none; use TestHost.shell_until_file/2, " <>
         "shell_while_file/2 or stand_in_idle/0" <> subject()
 
   defp describe({:fixed_bound, file, line, call}),

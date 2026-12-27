@@ -39,7 +39,7 @@ defmodule CodingAgentFramework.Services.FollowTest do
     # file it waits until that file is gone.
     File.write!(Path.join(dir, "prep"), """
     : > "#{dir}/prepared-$CAF_SERVICE_COMMIT"
-    while [ -e "#{dir}/hold" ]; do #{program!(:sleep)} 0.05; done
+    #{shell_while_file("#{dir}/hold")}
     [ -e fail ] && { echo "build broke at $(#{cat} page.txt)"; exit 3; }
     #{cat} page.txt > built.txt
     """)

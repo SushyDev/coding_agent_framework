@@ -48,7 +48,7 @@ defmodule CodingAgentFramework.JobsTest do
     case $1 in
       wait) exec #{bash} -c 'read -r -t #{stand_in_idle()} l <> "$1"; exit "${l:-9}"' "$0" "#{dir}/fifo" ;;
       child) #{bash} -c ': > "#{dir}/pids/$$"; echo $$ > "#{dir}/child.new"; #{program!(:mv)} "#{dir}/child.new" "#{dir}/child"; read -r -t #{stand_in_idle()} l <> "#{dir}/fifo"' "$0" &
-        wait_for() { [ -e "#{dir}/child" ] || { #{program!(:sleep)} 0.05; wait_for; }; }; wait_for; exit 0 ;;
+        #{shell_until_file("#{dir}/child")}; exit 0 ;;
     esac
     """)
 
@@ -82,7 +82,7 @@ defmodule CodingAgentFramework.JobsTest do
     # it waits, and `cut` that the read's own bound ended it first (F-728).
     case $cmd in *caf-exit*) [ -e "#{dir}/hold" ] && {
       trap ': > "#{dir}/cut"; exit 143' TERM; : > "#{dir}/held"
-      while [ -e "#{dir}/hold" ]; do #{program!(:sleep)} 0.05; done; trap - TERM; } ;;
+      #{shell_while_file("#{dir}/hold")}; trap - TERM; } ;;
     esac
     # A drop cuts a command under way too: its output stops, every process of it ends, as a
     # closed connection ends them, and ssh exits 255. Its tree is walked by parent pid, each

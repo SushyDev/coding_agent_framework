@@ -78,6 +78,13 @@ defmodule CodingAgentFramework.BoundsGateTest do
     assert [{:fixed_bound, _, 1, :script}] = found.(read.(120))
     assert found.(read.("\#{stand_in_idle()}") <> "\n" <> read.("0.1")) == []
 
+    # A loop with no end but the file's coming, by either word; one with a second end passes.
+    until = &(&1 <> ~s( -e "$1" ]; do "$2" 0.05; done))
+    assert [{:fixed_bound, _, 1, :script}] = found.(until.("while [ !"))
+    assert [{:fixed_bound, _, 1, :script}] = found.(until.("until ["))
+    assert found.(until.(~s(while [ -d "$d" ] && [ !))) == []
+    assert found.(until.("while [")) == []
+
     # A loop that counts what it writes, with a sleep after it, waits for nothing.
     assert found.("while [ $i -lt #{3} ]; do echo $i; i=$((i+1)); done; sleep 1") == []
   end
