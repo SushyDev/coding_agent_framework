@@ -60,8 +60,11 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
     fence = :atomics.new(1, [])
     :atomics.put(fence, 1, 2)
 
+    # One process writes, as a host's `Link` does.
+    link = start_supervised!({Agent, fn -> db end})
+
     write = fn "mac", fun ->
-      orders = Store.transaction(db, fn -> fun.(db) end)
+      orders = written(link, fun)
       for order <- orders, do: send(me, {:order, order})
       {:ok, orders}
     end
@@ -69,11 +72,14 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
     caller = [path: path, hosts: ["mac"], mailbox: {StandIn, me}, write: write]
     caller = caller ++ [fence: fn _db, "mac", "app-fix" -> :atomics.get(fence, 1) end]
 
-    c = %{db: db, fence: fence, mcp_opts: mcp, caller_opts: caller}
+    c = %{db: db, link: link, fence: fence, mcp_opts: mcp, caller_opts: caller}
     start_mcp(c)
     start_caller(c)
     c
   end
+
+  defp written(link, fun),
+    do: Agent.get(link, fn db -> Store.transaction(db, fn -> fun.(db) end) end, scaled(5_000))
 
   defp tool(name, act) do
     schema = %{type: "object", properties: %{}}
@@ -104,15 +110,14 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
   defp tell(c, fact) do
     now = :atomics.get(c.fence, 1)
 
-    {:ok, orders, _} =
-      Store.transaction(c.db, fn -> HostCalls.apply_fact(c.db, "mac", now, fact) end)
+    {:ok, orders, _} = written(c.link, &HostCalls.apply_fact(&1, "mac", now, fact))
 
     HostCaller.cue(caller_pid())
     orders
   end
 
   defp settle(c, order, word) do
-    Store.transaction(c.db, fn -> HostCalls.settle(c.db, "mac", order, word) end)
+    written(c.link, &HostCalls.settle(&1, "mac", order, word))
     HostCaller.cue(caller_pid())
   end
 
@@ -268,7 +273,10 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
     start_mcp(c)
     text = ~s(Outcome of your kb_early call #{@id}: {"unknown":"cut"})
     assert mailed() == {"mcp-call:" <> @id, text}
-    Process.exit(act, :kill)
+
+    # The act went on past that restart. What it comes to has the same key, so the mail keeps the first.
+    send(act, {:done, {:ok, 7}})
+    assert {"mcp-call:" <> @id, _} = mailed()
   end
 
   test "a tool with another place or none is refused by name, and git is not read here", c do
