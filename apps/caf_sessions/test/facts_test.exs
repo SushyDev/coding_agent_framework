@@ -132,6 +132,89 @@ defmodule CodingAgentFramework.Sessions.FactsTest do
     end
   end
 
+  # HostChain.tla, rules 1 and 2.
+  describe "the turn of a start's first message" do
+    defp task(fold, id, kind),
+      do: Fold.event(fold, %{"type" => "system", "subtype" => kind, "task_id" => id})
+
+    # The brief's turn ended with a command open.
+    defp runs do
+      Fold.new() |> message("b") |> task("t1", "task_started") |> result("It runs.", ["b"])
+    end
+
+    defp turns(facts), do: for(%{kind: "turn", body: body} <- facts, do: body)
+
+    test "waits for the commands that it left, and has the chain's last reply" do
+      chained = %{"chains" => ["b"]}
+      {facts, told} = due(chained, now(%{}, runs()))
+      assert turns(facts) == []
+      assert Facts.held(told, now(%{}, runs())) == ["b"]
+
+      # Its end starts a turn of the agent's own, told as it ends, and then the brief's.
+      fold = runs() |> task("t1", "task_notification") |> result("All pass.", [], "r1")
+      {facts, told} = due(told, now(%{}, fold))
+      assert [brief, own] = Enum.sort_by(turns(facts), & &1["id"])
+      assert %{"report" => "All pass.", "messages" => ["b"]} = brief
+      assert %{"report" => "All pass.", "messages" => []} = own
+      refute is_map_key(brief, "open") or is_map_key(brief, "stopped")
+      assert told["chains"] == []
+      assert Facts.held(told, now(%{}, fold)) == []
+
+      # Any other message's turn is told at once.
+      assert [%{"report" => "It runs."}] = turns(elem(due(%{}, now(%{}, runs())), 0))
+    end
+
+    test "has the reply of another message's turn that closed it" do
+      fold = message(runs(), "p") |> task("t1", "task_notification") |> result("Hello.", ["p"])
+      {facts, _} = due(%{"chains" => ["b"]}, now(%{}, fold))
+      by_id = Map.new(turns(facts), &{&1["id"], &1})
+      assert %{"b" => %{"report" => "It runs.", "outside" => "Hello."}} = by_id
+      refute is_map_key(by_id["p"], "outside")
+
+      # Two long texts fit in one row of the link.
+      long = String.duplicate("\x01", 200_000)
+      fold = Fold.new() |> message("b") |> task("t1", "task_started") |> result(long, ["b"])
+      fold = message(fold, "p") |> task("t1", "task_notification") |> result(long, ["p"])
+      {facts, _} = due(%{"chains" => ["b"]}, now(%{}, fold))
+      body = Enum.find(turns(facts), &(&1["id"] == "b"))
+      assert %{"cut" => true, "size" => 400_000} = body
+      assert byte_size(JSON.encode!(body)) < 1_000_000
+    end
+
+    test "names what is open when the process is gone, before `gone`, or the bound is over" do
+      chained = %{"chains" => ["b"]}
+      {facts, told} = due(chained, now(%{}, runs(), %{late: ["b"]}))
+      assert [%{"report" => "It runs.", "open" => ["t1"]}] = turns(facts)
+      # The chain closes after that: it is not told twice.
+      fold = runs() |> task("t1", "task_notification") |> result("", [], "r1")
+      assert {facts, _} = due(told, now(%{}, fold))
+      assert for(b <- turns(facts), do: b["messages"]) == [[]]
+
+      over = Fold.exit_seen(runs(), fn _ -> false end)
+      {facts, _} = due(chained, now(%{status: "stopped"}, over))
+      assert kinds(facts) == ["agent", "turn", "gone"]
+      assert [%{"report" => "It runs.", "open" => ["t1"]}] = turns(facts)
+    end
+
+    test "that ended at a usage limit or with no login is told at once, and says so" do
+      for {more, why} <- [
+            {%{"api_error" => "usage_limit_reached"}, "limit"},
+            {%{"error" => "authentication_failed"}, "logged_out"}
+          ] do
+        event = %{"type" => "result", "subtype" => "success", "uuid" => "r0", "result" => "Stop."}
+        event = Map.merge(event, Map.put(more, "user_message_uuids", ["b"]))
+        fold = Fold.new() |> message("b") |> Fold.event(event)
+        fold = update_in(fold.messages["b"].result, &Map.merge(&1, raw(more)))
+        {facts, _} = due(%{"chains" => ["b"]}, now(%{}, fold))
+        assert [%{"stopped" => ^why, "report" => "Stop."}] = turns(facts)
+      end
+    end
+
+    # The login's error is read from the turn's last assistant line, which this log does not have.
+    defp raw(%{"error" => error}), do: %{error: error}
+    defp raw(_more), do: %{}
+  end
+
   # PassedOver.tla, `TellsLate`.
   test "a message that turns up after its outcome is told late, once, before its turn" do
     lost =

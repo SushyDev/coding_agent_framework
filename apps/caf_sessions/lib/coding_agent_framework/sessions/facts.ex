@@ -13,6 +13,12 @@ defmodule CodingAgentFramework.Sessions.Facts do
   - `turn`: one for each turn of the session that ended, with its report. None is told while a tool
     call's hook has a message (`hooked?`): it is not known yet which turn that one went into
     (`model/tla/HostNow.tla`, rule 5);
+  - a `turn` of a start's first message, or of a message whose order says `chain`, waits for the commands
+    that it left (`model/tla/HostChain.tla`). It is told once its chain is closed
+    (`CodingAgentFramework.Stream.Fold.chain/2`), with the chain's last reply, and as `outside` that of the
+    turn of another message that closed it. When the process is gone or the node's bound is over first,
+    `open` names the commands. A turn that ended at a usage limit or with the login lost is told at once,
+    with `stopped`, `limit` or `logged_out`. The agent's own turns are told as they end;
   - `gone`: once for each run, after the report of its last turn. It is due when the process is over
     and its log is read to the end, and each order that was begun has its outcome. A run whose start
     was `refused` has none: that outcome said all, and the instance resumes nothing for it.
@@ -36,7 +42,11 @@ defmodule CodingAgentFramework.Sessions.Facts do
 
   alias CodingAgentFramework.Sessions.Orders
   alias CodingAgentFramework.Store
+  alias CodingAgentFramework.Stream.Fold
 
+  # The most names of open commands that a turn has, and the bytes of each.
+  @names 20
+  @name 200
   # In JSON a byte takes 6 at most, so a report of this size fits in the link's 1 MiB.
   @report 131_072
   @reason 4_096
@@ -51,7 +61,8 @@ defmodule CodingAgentFramework.Sessions.Facts do
   @typedoc """
   What was told of an agent: the last `agent` body, the session whose turns were told with their
   ids, the run (`start_order`) that was told gone, and `unsure`, the messages with another outcome
-  than `done`, which `Sessions.Node` stores with that outcome. JSON, as its row in the node's store.
+  than `done`, which `Sessions.Node` stores with that outcome, and `chains`, the messages whose turn waits
+  for its commands. JSON, as its row in the node's store.
   """
   @type told :: %{optional(String.t()) => term}
 
@@ -139,17 +150,94 @@ defmodule CodingAgentFramework.Sessions.Facts do
   defp turns(told, %{hooked?: true}), do: {[], told}
 
   # A resume keeps the session, so its turns count on. A new session has turns of its own.
-  defp turns(told, %{row: row, fold: fold}) do
+  defp turns(told, %{row: row, fold: fold} = now) do
     ids = if told["session"] == row.session_id, do: told["turns"] || [], else: []
     new = Enum.reject(ended(fold), fn {id, _, _} -> id in ids end)
 
-    facts =
-      for {{id, uuids, result}, i} <- Enum.with_index(new, length(ids) + 1),
-          do: {"turn", turn(i, id, uuids, result, fold)}
+    due =
+      for {id, uuids, result} <- new,
+          chain = chain(told, uuids, result, now),
+          chain != :held,
+          do: {id, uuids, result, chain}
 
-    ids = ids ++ Enum.map(new, &elem(&1, 0))
-    {facts, Map.merge(told, %{"session" => row.session_id, "turns" => ids})}
+    facts =
+      for {{id, uuids, result, chain}, i} <- Enum.with_index(due, length(ids) + 1),
+          do:
+            {"turn", turn(i, id, uuids, chain[:reply] || result, fold) |> Map.merge(more(chain))}
+
+    ids = ids ++ Enum.map(due, &elem(&1, 0))
+    told = Map.merge(told, %{"session" => row.session_id, "turns" => ids})
+    {facts, over(told, Enum.flat_map(due, &elem(&1, 1)))}
   end
+
+  defp over(%{"chains" => chains} = told, uuids), do: %{told | "chains" => chains -- uuids}
+  defp over(told, _uuids), do: told
+
+  @doc "The messages whose turn has ended and waits for the commands that it left, of those in `told`."
+  @spec held(told, map) :: [String.t()]
+  def held(_told, %{fold: nil}), do: []
+
+  def held(told, now) do
+    for {_id, uuids, result} <- ended(now.fold),
+        chain(told, uuids, result, now) == :held,
+        uuid <- uuids,
+        uuid in told["chains"],
+        do: uuid
+  end
+
+  # What a turn's chain adds to it, or `:held` while it has a command open. Rules 1 and 2.
+  defp chain(told, uuids, result, now) do
+    mine = Enum.filter(uuids, &(&1 in (told["chains"] || [])))
+    chains = for uuid <- mine, chain = Fold.chain(now.fold, uuid), do: chain
+    open = Enum.find(chains, &(&1.closed == false))
+
+    cond do
+      mine == [] ->
+        %{}
+
+      Fold.limited?(result) ->
+        %{stopped: "limit"}
+
+      Fold.logged_out(result) != nil ->
+        %{stopped: "logged_out"}
+
+      chains == [] ->
+        %{}
+
+      open == nil ->
+        Map.take(hd(chains), [:reply, :outside])
+
+      over?(now) or Enum.any?(mine, &(&1 in (now[:late] || []))) ->
+        Map.take(open, [:reply, :work])
+
+      true ->
+        :held
+    end
+  end
+
+  defp more(%{stopped: why}), do: %{"stopped" => why}
+
+  defp more(%{work: work}) do
+    names = for {id, name} <- Enum.sort(work), do: first(name || id, @name)
+    %{"open" => Enum.take(names, @names)}
+  end
+
+  # Two texts share the room of one.
+  defp more(%{reply: reply, outside: %{text: text}}) when text not in [nil, ""] do
+    report = cut(reply.text, div(@report, 2))
+    outside = cut(text, div(@report, 2))
+
+    if report["cut"] || outside["cut"],
+      do:
+        Map.merge(report, %{
+          "outside" => outside["report"],
+          "cut" => true,
+          "size" => byte_size(reply.text || "") + byte_size(text)
+        }),
+      else: Map.put(report, "outside", text)
+  end
+
+  defp more(_chain), do: %{}
 
   # The turns that ended, each with an id that stays: the least uuid of the messages its result
   # answers, or the result's own uuid when it answers none. The fold keeps no order between the

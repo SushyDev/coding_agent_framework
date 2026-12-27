@@ -36,7 +36,10 @@ defmodule CodingAgentFramework.Sessions.Hosts do
 
   **`host_turns`**, one row for each turn that ended, with its report. A turn is kept whenever it
   comes. `mine` is false for one of an older fence: it is not the agent's any more. A node with a new
-  store may tell a turn again, which changes nothing.
+  store may tell a turn again, which changes nothing. The turn of a start's first message, or of an end, comes
+  once its commands are over. `outside` is then the reply of another message's turn that closed it. `open` names
+  the commands that were still open when the process was gone or the node's bound over. `stopped` is `limit` or
+  `logged_out` for a turn that ended so: it is no report (`CodingAgentFramework.Sessions.Facts`).
 
   **`host_messages`**, one row for each message and host it was ordered to, with the link's last
   `word` on it: `done`, `refused`, `unknown`, `late` (it went in after all), or nil while an order for
@@ -81,8 +84,8 @@ defmodule CodingAgentFramework.Sessions.Hosts do
            @state ++
            ~w(run run_n gone exited lost start_outcome start_reason began_n)a ++
            ~w(end_outcome end_reason end_fence)a
-  @turn_body ~w(turn report cut size subtype is_error error)a
-  @turn ~w(id host agent turn_id fence mine messages)a ++ @turn_body ++ ~w(log_offset at)a
+  @turn_body ~w(turn report cut size subtype is_error error outside stopped)a
+  @turn ~w(id host agent turn_id fence mine messages)a ++ @turn_body ++ ~w(open log_offset at)a
   @message ~w(message host agent word reason at hand carrier run_over way)a
   # The orders that carry a message.
   @messages ~w(message now)
@@ -118,7 +121,8 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   """
   # F-929, F-931, F-937 and F-972, for a store that has the table already.
   @added [
-    host_messages: ["hand INTEGER", "carrier TEXT", "run_over TEXT", "way TEXT", "n INTEGER"]
+    host_messages: ["hand INTEGER", "carrier TEXT", "run_over TEXT", "way TEXT", "n INTEGER"],
+    host_turns: ["outside TEXT", "open TEXT", "stopped TEXT"]
   ]
   @indexes """
   CREATE INDEX IF NOT EXISTS host_messages_carried ON host_messages (host, carrier)
@@ -320,7 +324,9 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   defp write(db, host, %{kind: "turn", agent: agent, fence: fence, body: body}, now?) do
     key = [host: host, agent: agent, turn_id: body["id"], fence: fence, mine: bit(now?)]
     told = for c <- @turn_body, do: {c, flat(body[Atom.to_string(c)])}
+    open = body["open"] && Store.text(body["open"])
     more = [messages: Store.text(body["messages"]), log_offset: body["offset"], at: now()]
+    more = [open: open] ++ more
     Store.insert(db, "host_turns", key ++ told ++ more, "ON CONFLICT DO NOTHING")
 
     for m when is_binary(m) <- body["messages"],
@@ -610,7 +616,8 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   defp turns(db, where, args) do
     for t <- Store.select(db, "host_turns", @turn, where, args) do
       flags = Map.new([:mine, :cut, :is_error], &{&1, t[&1] == 1})
-      t |> Map.merge(flags) |> Map.put(:messages, JSON.decode!(t.messages))
+      open = if t.open, do: JSON.decode!(t.open), else: []
+      t |> Map.merge(flags) |> Map.merge(%{messages: JSON.decode!(t.messages), open: open})
     end
   end
 

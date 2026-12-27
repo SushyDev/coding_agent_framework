@@ -88,6 +88,21 @@ defmodule CodingAgentFramework.Sessions.Orders do
 
   @free Table.free()
 
+  @doc """
+  The message of an order whose turn waits for the commands that it leaves (`model/tla/HostChain.tla`, rule 1),
+  or nil: a start's first message, and one whose order says `chain`, as an order that carries an end does.
+
+      iex> alias CodingAgentFramework.Sessions.Orders
+      iex> Orders.chain(%{kind: "message", body: %{"uuid" => "u1", "text" => "It ended.", "chain" => true}})
+      "u1"
+      iex> Orders.chain(%{kind: "message", body: %{"uuid" => "u1", "text" => "hi"}})
+      nil
+  """
+  @spec chain(order | map) :: String.t() | nil
+  def chain(%{kind: "start"} = order), do: uuid(order)
+  def chain(%{body: %{"chain" => true}} = order), do: uuid(order)
+  def chain(_order), do: nil
+
   @doc "The names of the launch variables an order to start may set."
   @spec variables() :: [String.t()]
   def variables, do: Map.keys(@variables)
@@ -128,7 +143,7 @@ defmodule CodingAgentFramework.Sessions.Orders do
   end
 
   def read(%{kind: kind, body: body}) when kind in ["message", "now"] do
-    with :ok <- fields(body, message_fields()),
+    with :ok <- fields(body, Map.put(message_fields(), "chain", &(&1 in [nil, true]))),
          do: {:ok, {:message, body["uuid"], body["text"]}}
   end
 

@@ -76,6 +76,8 @@ defmodule CodingAgentFramework.Sessions.Node do
   # is one wait for a busy store (`Store.busy_bound/0`, 2 s), which `Intake`'s own write may take
   # between its look at the time and the plug.
   @hooked_for 12_000
+  # As long as `Delegates` waits for a turn's work, by default.
+  @open_bound 14_400_000
   @boot "/proc/sys/kernel/random/boot_id"
   @schema """
   CREATE TABLE IF NOT EXISTS node_acts (n INTEGER PRIMARY KEY, state TEXT NOT NULL,
@@ -124,7 +126,8 @@ defmodule CodingAgentFramework.Sessions.Node do
     costs no more while there are none. Too low, such an order waits for the turn's end; too high, a
     hook is held for nothing;
   - optionally `timeout:`, a start's own (ms, 30 000 by default); `again_after:` (ms, 5 000 by
-    default); `hooked_for:` (ms, 12 000 by default), how long a hook may have an order; `clock:`, a function answering wall-clock ms; and `boot:`, this boot's id, or
+    default); `hooked_for:` (ms, 12 000 by default), how long a hook may have an order; `open_bound:` (ms, 4 hours by
+    default), how long a turn waits for the commands that it left, counted anew by a node that starts again; `clock:`, a function answering wall-clock ms; and `boot:`, this boot's id, or
     `programs:`, the host's, for `boot/2` to read it. A host whose boot can't be told does not
     start.
   """
@@ -288,6 +291,7 @@ defmodule CodingAgentFramework.Sessions.Node do
         timeout: Keyword.get(opts, :timeout, @timeout),
         again: Keyword.get(opts, :again_after, @again),
         hooked_for: Keyword.get(opts, :hooked_for, @hooked_for),
+        open_bound: Keyword.get(opts, :open_bound, @open_bound),
         waiting: Keyword.get(opts, :waiting),
         # By the number of an order that a hook took: that call, and how the hook ended.
         hooks: %{},
@@ -299,6 +303,9 @@ defmodule CodingAgentFramework.Sessions.Node do
         ran: %{},
         # When a run's branch was last asked for, by agent.
         heads: %{},
+        # Since when a turn waits for its commands, by agent and message, and the timer of the bound.
+        held: %{},
+        bound: nil,
         timer: nil,
         due: false
       }
@@ -420,6 +427,7 @@ defmodule CodingAgentFramework.Sessions.Node do
   @impl true
   def handle_info(:look, s), do: {:noreply, look_all(%{s | due: false})}
   def handle_info(:again, s), do: {:noreply, look_all(%{s | timer: nil})}
+  def handle_info(:bound, s), do: {:noreply, look_all(%{s | bound: nil})}
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, s) do
     {{agent, n, job, _pid}, jobs} = Map.pop!(s.jobs, ref)
@@ -618,6 +626,7 @@ defmodule CodingAgentFramework.Sessions.Node do
       end
     else
       s = answered(s, at)
+      s = held(s, at.agent, plan.held)
       s = if plan.job, do: run(s, at.agent, plan), else: s
       if plan.open?, do: again(s), else: s
     end
@@ -653,12 +662,21 @@ defmodule CodingAgentFramework.Sessions.Node do
       words: for({n, %{word: word}} when word != nil <- s.hooks, into: %{}, do: {n, word})
     }
 
-    p = %{acts: acts, told: told, facts: [], job: nil, mark: nil, owed?: false}
+    p = %{
+      acts: acts,
+      told: chains(told, at.orders, acts),
+      facts: [],
+      job: nil,
+      mark: nil,
+      owed?: false
+    }
+
     p = p |> Map.merge(Map.take(at, [:hold, :asked])) |> read(s.answers[at.agent], at.agent, view)
     p = p |> answer(s.answers[at.agent], at.orders, view) |> next(db, s, at.orders, view, key)
     open? = Enum.any?(p.acts, fn {_, act} -> act.state != :settled end)
     hooked? = Enum.any?(p.acts, fn {_, act} -> act.state == :hooked end)
     now = %{row: row, fold: fold, start: started(p.told, key), open?: open?, hooked?: hooked?}
+    now = Map.put(now, :late, late(s, at.agent))
     # A run is told gone before the next start's mark: that start makes the row its own.
     {facts, told_now} = Facts.due(p.told, now)
     told_now = Heads.ended(told_now, now)
@@ -667,6 +685,7 @@ defmodule CodingAgentFramework.Sessions.Node do
     Map.merge(p, %{
       told: told_now,
       facts: p.facts ++ facts,
+      held: Facts.held(told_now, now),
       acts: Map.merge(p.acts, p.mark || %{}),
       session: row && row.session_id,
       ids: if(row, do: [row.id, row.session_id], else: []),
@@ -676,6 +695,41 @@ defmodule CodingAgentFramework.Sessions.Node do
       writes?: p.mark != nil or p.acts != acts or told_now != told,
       open?: p.owed? or Enum.any?(at.orders, &(get_in(p.acts, [&1.n, :state]) != :settled))
     })
+  end
+
+  # The messages whose turn waits for its commands, from the first look at their order.
+  defp chains(told, orders, acts) do
+    known = told["chains"] || []
+
+    new =
+      for order <- orders,
+          get_in(acts, [order.n, :state]) != :settled,
+          uuid = Orders.chain(order),
+          uuid not in known,
+          do: uuid
+
+    if new == [], do: told, else: Map.put(told, "chains", known ++ new)
+  end
+
+  # Those that waited for the whole bound.
+  defp late(s, agent) do
+    now = s.clock.()
+    for {uuid, since} <- s.held[agent] || %{}, now - since >= s.open_bound, do: uuid
+  end
+
+  defp held(s, agent, []), do: %{s | held: Map.delete(s.held, agent)}
+
+  defp held(s, agent, uuids) do
+    before = s.held[agent] || %{}
+    since = Map.new(uuids, &{&1, Map.get_lazy(before, &1, s.clock)})
+    s = put_in(s.held[agent], since)
+    if s.bound, do: s, else: %{s | bound: Process.send_after(self(), :bound, to_bound(s))}
+  end
+
+  # To the first bound that is over. The clock may be set back, so a look may come too early.
+  defp to_bound(s) do
+    since = for {_agent, held} <- s.held, {_uuid, since} <- held, do: since
+    max(Enum.min(since) + s.open_bound - s.clock.(), min(s.open_bound, 1_000))
   end
 
   # The agent's row, its session's fold or nil, and whether that is for a stored fold that can't be
@@ -837,6 +891,7 @@ defmodule CodingAgentFramework.Sessions.Node do
         else: told
 
     told = unsure(told, Orders.uuid(order), outcome)
+    told = if outcome == :refused, do: unchained(told, order), else: told
 
     %{
       p
@@ -845,6 +900,12 @@ defmodule CodingAgentFramework.Sessions.Node do
         told: told
     }
   end
+
+  # It went in nowhere, so no turn of it comes.
+  defp unchained(%{"chains" => chains} = told, order),
+    do: %{told | "chains" => List.delete(chains, Orders.chain(order))}
+
+  defp unchained(told, _order), do: told
 
   # The messages that may still turn up, for the `late` fact.
   defp unsure(told, nil, _outcome), do: told
