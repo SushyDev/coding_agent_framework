@@ -7,8 +7,9 @@ defmodule CodingAgentFramework.StreamTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
+  import ExUnit.CaptureLog
 
-  alias CodingAgentFramework.{ClaudeCLI, HeadlessStandIn, Holder, Store, Stream}
+  alias CodingAgentFramework.{ClaudeCLI, HeadlessStandIn, Holder, Host, Store, Stream}
   alias CodingAgentFramework.Accounts.Account
   alias CodingAgentFramework.Stream.{Fold, Line, Table}
 
@@ -227,6 +228,86 @@ defmodule CodingAgentFramework.StreamTest do
     {:ok, _} = Stream.write(s, "c1", {:message, "go on"})
     resumed = row!(ctx, s, &(&1.session == "c1" and &1.session_id == "c1"))
     assert resumed.problems == 1
+  end
+
+  # F-974, `StreamCut.tla`'s PowerLost: the processes end, and the log keeps less than was read.
+  test "a log a loss of power cut below its offset is read on from its end after a resume", ctx do
+    {s, log, row} = settled!(ctx, "p1")
+    kill_held!(ctx, "p1")
+    :ok = GenServer.stop(s)
+    cut!(log, div(row.offset, 2))
+
+    s = start!(ctx)
+    exited = row!(ctx, s, & &1.gone)
+    assert exited.cuts == %{count: 1, offset: row.offset, open: true}
+    assert {exited.offset, exited.events} == {row.offset, row.events}
+
+    ctx = %{ctx | stream: s}
+    hold!(ctx, "p1", stand_in(ctx, resume: "p1"))
+    from = row!(ctx, s, & &1.live_seen)
+    assert from.cuts == %{count: 1, offset: row.offset, open: false}
+    assert from.offset < row.offset
+    assert binary_part(File.read!(log), from.offset - 1, 1) == "\n"
+
+    {:ok, %{uuid: u}} = Stream.write(s, "p1", {:message, "go on"})
+    after_ = row!(ctx, s, &(&1.messages[u].state == :delivered and &1.idle))
+    # Every line the resumed process wrote, once, and none from before.
+    lines = log |> File.read!() |> binary_part(from.offset, after_.offset - from.offset)
+    assert after_.events - row.events == lines |> String.split("\n", trim: true) |> length()
+    assert {after_.problems, after_.cuts} == {row.problems, from.cuts}
+  end
+
+  # `StreamCut.tla`'s PersonCuts and CutIsRead.
+  test "a live process's log cut below its offset is unknown until its place stands", ctx do
+    {s, log, %{offset: offset, events: events}} = settled!(ctx, "p2")
+    whole = File.read!(log)
+    gone = {:unknown, {:log_place_gone, offset}}
+    cut!(log, div(offset, 2))
+
+    said =
+      capture_log(fn ->
+        assert Stream.read_session(s, "p2") == gone
+        # Longer than the offset again, with other lines: the place is no newline.
+        File.write!(log, String.duplicate("x", offset) <> "\n", [:append])
+        assert Stream.read_session(s, "p2") == gone
+        assert {:ok, %{failed: [{"p2", ^gone}]}} = Stream.read(s)
+        assert Stream.hook(s, "p2", ["n1"], timeout: scaled(5_000)) == gone
+        File.rm!(log)
+        assert Stream.read_session(s, "p2") == gone
+      end)
+
+    assert said |> String.split("event log of p2") |> length() == 2
+    {:ok, %{rows: [row]}} = Stream.rows(s)
+    assert row.cuts == %{count: 1, offset: offset, open: true}
+    assert {row.offset, row.events, row.gone} == {offset, events, false}
+
+    File.write!(log, whole)
+    assert {:ok, %{offset: ^offset} = back} = Stream.read_session(s, "p2")
+    assert back.cuts == %{count: 1, offset: offset, open: false}
+  end
+
+  test "a row of a build that knew no cuts, whose log's last line is still written, is read on",
+       ctx do
+    {s, log, %{offset: offset}} = settled!(ctx, "p3", "half a line")
+    refute File.read!(log) |> String.ends_with?("\n")
+    :ok = GenServer.stop(s)
+
+    host = host().name
+    {:ok, db} = Table.open(ctx.db)
+    %{"p3" => d} = Table.delegates(db, host)
+    old = %{d | fold: Map.delete(d.fold, :cuts)}
+    [_id] = Table.write(db, host, [{"p3", old}], 1_000)
+
+    s = start!(ctx)
+    assert {:ok, %{offset: ^offset, cuts: cuts}} = Stream.read_session(s, "p3")
+    assert cuts == %{count: 0, offset: nil, open: false}
+  end
+
+  test "a stream of a host over ssh does not start", ctx do
+    Process.flag(:trap_exit, true)
+    far = Host.ssh("far", "/none/ssh", "far", "/none/kill")
+    opts = [programs: programs(far), holder: ctx.holder, home: ctx.dir, db: ctx.db]
+    assert Stream.start_link(opts) == {:error, {:not_local, "far"}}
   end
 
   test "a process that exits before a read sees it live is seen gone once its hold is told",
@@ -462,6 +543,17 @@ defmodule CodingAgentFramework.StreamTest do
     row!(ctx, s, &(&1.session == session and &1.live_seen))
     s
   end
+
+  # Holds `session` and has one turn of it read to its end: the stream, its log and its row.
+  defp settled!(ctx, session, text \\ "first") do
+    s = hold!(ctx, session)
+    {:ok, %{uuid: u}} = Stream.write(s, session, {:message, text})
+    row = row!(ctx, s, &(&1.messages[u].state == :delivered and &1.idle))
+    {s, Path.join([ctx.dir, "streams", session, "events.jsonl"]), row}
+  end
+
+  # The same file, with its first `size` bytes.
+  defp cut!(log, size), do: File.write!(log, binary_part(File.read!(log), 0, size))
 
   # Ends the process `Holder.Process` recorded for `session`, by its pid, and waits for its
   # socket. The record is `<pid> <start time>`.

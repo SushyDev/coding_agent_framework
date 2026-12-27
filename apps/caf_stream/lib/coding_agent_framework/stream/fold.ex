@@ -98,6 +98,7 @@ defmodule CodingAgentFramework.Stream.Fold do
           unwoken: non_neg_integer,
           retrying: map | nil,
           retry_bytes: non_neg_integer,
+          cuts: %{count: non_neg_integer, offset: non_neg_integer | nil, open: boolean},
           compacting: compacting | nil,
           start_errors: [%{kind: String.t(), name: String.t(), reason: String.t()}],
           start_hook: boolean | nil,
@@ -132,6 +133,7 @@ defmodule CodingAgentFramework.Stream.Fold do
       unwoken: 0,
       retrying: nil,
       retry_bytes: 0,
+      cuts: %{count: 0, offset: nil, open: false},
       compacting: nil,
       start_errors: [],
       start_hook: nil,
@@ -798,6 +800,41 @@ defmodule CodingAgentFramework.Stream.Fold do
   end
 
   @doc """
+  The log ended before the offset, or is another file: the offset's place in it is gone
+  (`StreamCut.tla`). `cuts` counts such places and keeps the offset of the last one; it is `open`
+  until the place stands again (`stands/1`) or a follow again sets a new one (`from_end/2`), so a
+  place that every read finds gone is counted once.
+
+      iex> alias CodingAgentFramework.Stream.Fold
+      iex> fold = Fold.place_gone(%{Fold.new() | offset: 812})
+      iex> {fold.cuts, Fold.place_gone(fold) == fold}
+      {%{count: 1, offset: 812, open: true}, true}
+  """
+  @spec place_gone(t) :: t
+  def place_gone(%{cuts: %{open: true}} = fold), do: fold
+
+  def place_gone(%{cuts: %{count: n}} = fold),
+    do: %{fold | cuts: %{count: n + 1, offset: fold.offset, open: true}}
+
+  @doc "The offset's place stands: a file that was away is back. What was counted stays."
+  @spec stands(t) :: t
+  def stands(%{cuts: %{open: true}} = fold), do: put_in(fold.cuts.open, false)
+  def stands(fold), do: fold
+
+  @doc """
+  `FollowsCut`: the resumed process appends to a log of `size` bytes, whose last line is whole.
+  What is before that was read, or was written after the cut and can't be told from it, so
+  nothing of it is read again.
+
+      iex> alias CodingAgentFramework.Stream.Fold
+      iex> fold = Fold.from_end(%{Fold.new() | offset: 812}, 40)
+      iex> {fold.offset, fold.cuts}
+      {40, %{count: 1, offset: 812, open: false}}
+  """
+  @spec from_end(t, non_neg_integer) :: t
+  def from_end(fold, size), do: stands(%{place_gone(fold) | offset: size, retry_bytes: 0})
+
+  @doc """
   `HeldTold`: `Sessions` held the process, so a later exit is this process's, whether or not a
   read saw it live. An exit already seen stays seen.
   """
@@ -937,6 +974,7 @@ defmodule CodingAgentFramework.Stream.Fold do
     |> Map.put_new(:unwoken, 0)
     |> Map.put_new(:retrying, nil)
     |> Map.put_new(:retry_bytes, 0)
+    |> Map.put_new(:cuts, %{count: 0, offset: nil, open: false})
     |> Map.put_new(:compacting, nil)
     |> Map.put_new(:start_errors, [])
     |> Map.put_new(:start_hook, nil)
@@ -1024,8 +1062,10 @@ defmodule CodingAgentFramework.Stream.Fold do
 
   @doc """
   How far the delegate got, as the stall watch measures it (`Watchdog.tla`'s `mark`, F-893): the
-  offset less the `api_retry` lines read. Every other line moves it, and it never falls. A map
-  with no `retry_bytes`, such as an interactive delegate's hook mark, answers its offset.
+  offset less the `api_retry` lines read. Every other line moves it. The offset falls only when
+  the log lost its end, so a delegate whose log did answers a word that has the count of `cuts`
+  too: it is never a mark from before (F-974). A map with no `retry_bytes`, such as an
+  interactive delegate's hook mark, answers its offset.
 
       iex> alias CodingAgentFramework.Stream.Fold
       iex> retry = ~s({"type":"system","subtype":"api_retry","attempt":1,"max_retries":10}\\n)
@@ -1034,8 +1074,13 @@ defmodule CodingAgentFramework.Stream.Fold do
       {69, 0, 1}
       iex> Fold.progress(%{offset: 7})
       7
+      iex> Fold.progress(Fold.from_end(fold, 40))
+      "40/1"
   """
-  @spec progress(map) :: integer | nil
+  @spec progress(map) :: integer | String.t() | nil
+  def progress(%{offset: offset, retry_bytes: retries, cuts: %{count: n}}) when n > 0,
+    do: "#{offset - retries}/#{n}"
+
   def progress(%{offset: offset, retry_bytes: retries}), do: offset - retries
   def progress(%{offset: offset}), do: offset
 
