@@ -187,32 +187,35 @@ defmodule CodingAgentFramework.Scheduler.Table do
   The units each resource's unreleased leases hold, as the rows say. For each `{:long, r}` key
   of `capacity` (F-438, `Scheduler.Short`), also the units of `r` the leases not taken as short
   hold under that key: a lease with no estimate's `short` is long. For each `{:not_landing, r}`
-  key (F-672, `Scheduler.Reserve`), the units of `r` the leases of every class but landing
-  hold, pool grants on this host among them. For each `{:long_not_landing, r}` key (F-680),
-  the units of `r` the leases that are both hold.
+  key (F-672, `Scheduler.Reserve`), the units of `r` the leases of every class not in `served`
+  hold (F-970, `Reserve.served/1`; landings alone by default), pool grants on this host among
+  them. For each `{:long_not_landing, r}` key (F-680), the units of `r` the leases that are
+  both hold.
   """
-  @spec held(db, map) :: %{
+  @spec held(db, map, [atom]) :: %{
           (String.t() | {:long | :not_landing | :long_not_landing, String.t()}) => non_neg_integer
         }
-  def held(db, capacity \\ %{}), do: db |> unreleased() |> units(capacity)
+  def held(db, capacity \\ %{}, served \\ [:landing]),
+    do: db |> unreleased() |> units(capacity, served)
 
-  @doc "The same units as `held/2`, of lease rows already read (F-941)."
-  @spec units([map], map) :: %{term => non_neg_integer}
-  def units(leases, capacity) do
+  @doc "The same units as `held/3`, of lease rows already read (F-941)."
+  @spec units([map], map, [atom]) :: %{term => non_neg_integer}
+  def units(leases, capacity, served) do
     shares = for {{share, r}, _} <- capacity, do: {share, r}
+    served = Enum.map(served, &to_string/1)
 
     for lease <- leases,
         {resource, n} <- lease.units,
-        key <- [resource | shares(lease, resource, shares)],
+        key <- [resource | shares(lease, resource, shares, served)],
         reduce: %{} do
       held -> Map.update(held, key, n, &(&1 + n))
     end
   end
 
   # The shares a lease's units of `resource` count in besides the resource itself.
-  defp shares(lease, resource, shares) do
+  defp shares(lease, resource, shares, served) do
     long = lease.short != true
-    other = to_string(lease.class) != "landing"
+    other = to_string(lease.class) not in served
 
     for {share, ^resource} = key <- shares,
         (share == :long and long) or (share == :not_landing and other) or
@@ -287,17 +290,26 @@ defmodule CodingAgentFramework.Scheduler.Table do
   (the units waiting requests of a higher class need, which they hold). Answers `{:ok, lease}`
   or `{:full, resource}`, the first resource that does not fit. A resource with no capacity
   never fits. The units checked are the request's `check` when it has one (a long run's,
-  with `{:long, r}`, F-438, and any but a landing's, with `{:not_landing, r}`, F-672), else
-  its `units`; the row keeps its `units`. `also` gets the new
+  with `{:long, r}`, F-438, and any but a class in `served`, with `{:not_landing, r}`, F-672,
+  F-970), else its `units`; the row keeps its `units`. `served` must be the classes `check` was
+  made with (`Reserve.served/1`). `also` gets the new
   lease inside the same transaction: a lander row is marked granted with it (F-671), so a crash
   never leaves a lease its row does not name.
   """
-  @spec grant(db, map, map, map, integer, (map -> term)) ::
+  @spec grant(db, map, map, map, integer, [atom], (map -> term)) ::
           {:ok, map}
           | {:full, String.t() | {:long | :not_landing | :long_not_landing, String.t()}}
-  def grant(db, request, capacity, reserved, now, also \\ fn _lease -> :ok end) do
+  def grant(
+        db,
+        request,
+        capacity,
+        reserved,
+        now,
+        served \\ [:landing],
+        also \\ fn _lease -> :ok end
+      ) do
     Store.transaction(db, fn ->
-      held = held(db, capacity)
+      held = held(db, capacity, served)
 
       full =
         checked(request)
@@ -327,11 +339,11 @@ defmodule CodingAgentFramework.Scheduler.Table do
   request's `needs`, `run` and `copy`. Answers `{:ok, lease}`, or `{:full, resource}` with
   `:pool` when no host was chosen.
   """
-  @spec grant_pool(db, map, map, map, integer, ([map], map -> map | nil)) ::
+  @spec grant_pool(db, map, map, map, integer, [atom], ([map], map -> map | nil)) ::
           {:ok, map} | {:full, String.t() | :pool}
-  def grant_pool(db, request, capacity, reserved, now, choose) do
+  def grant_pool(db, request, capacity, reserved, now, served, choose) do
     Store.transaction(db, fn ->
-      held = held(db, capacity)
+      held = held(db, capacity, served)
 
       full =
         Enum.find(Enum.sort(checked(request)), fn {r, n} ->
