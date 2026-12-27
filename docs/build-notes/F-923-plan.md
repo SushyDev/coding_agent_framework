@@ -80,8 +80,8 @@ run **holds** its copy. `CopyPick.tla` states the rules.
 7. **Nothing stale.** The sync compares content and no longer copies times: rsync `-c` in place
    of `-t`. A file with other content is written, and so gets the time of the sync. A file with
    the same content is not touched. See the next section.
-8. **Built from nothing.** `Copies.fresh/3` removes one copy of a project on a host, named or
-   the one used last, through today's `remove`. It is refused while something may run in it. The
+8. **Built from nothing.** `Copies.fresh/3` removes one numbered copy of a project on a host, named
+   or the one used last, by an eviction's step. It is refused while something may run in it. The
    surface offers it to an app and a person. The next run that takes that number builds it all.
 9. **Services** keep their named copies. So do deploy builds.
 10. **Removal** keeps F-667's moment, limits, batch and refusals. Only the order changes: first

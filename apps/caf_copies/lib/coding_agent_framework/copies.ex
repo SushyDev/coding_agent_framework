@@ -1181,6 +1181,52 @@ defmodule CodingAgentFramework.Copies do
   end
 
   @doc """
+  Removes one numbered copy, so the next run that takes its number builds it from nothing (F-923): for
+  a person or an app that does not trust an old build. `copy`'s `name` says which; `nil` is the one of
+  the project used last on the host. It goes by an eviction's own step (`evict/4`, `Evict.tla`), so it is
+  refused by the same names while something may run in it: `{:turn_held, holder, until}`,
+  `{:project_busy, name}`, `:in_use` (a job, or a run that holds it) and `:locked`. A copy with no number
+  is refused, `{:not_numbered, name}`: a stopped service may keep its data there. `:no_copy` when the
+  project has none by that name there. Options: `:timeout` (ms) of each host step. Answers the name.
+
+      {:ok, "+copy-2"} = Copies.fresh(copies, %{copy | name: nil}, timeout: 30_000)
+  """
+  @spec fresh(GenServer.server(), map, keyword) ::
+          {:ok, String.t()} | {:refused, term} | {:unknown, term}
+  def fresh(copies, %{name: name} = copy, opts) do
+    timeout = Keyword.fetch!(opts, :timeout)
+    {host, project, _} = key(copy)
+
+    with true <- (name == nil or Keep.numbered?(name)) || {:refused, {:not_numbered, name}},
+         {:ok, _} <- Programs.take(copy.programs, @remove_needs),
+         {:ok, %{in_use: in_use}} <- call(copies, :config),
+         rows when is_list(rows) <- call(copies, :turns),
+         mine = for(%{host: ^host, project: ^project} = r <- rows, Keep.numbered?(r.name), do: r),
+         mine = Enum.filter(mine, &(name in [nil, &1.name])),
+         %{name: found} <- Enum.max_by(mine, &(&1.used || 0), fn -> {:refused, :no_copy} end),
+         copy = %{copy | name: found},
+         {:ok, _} <- place(copy) do
+      case evict_one(copies, copy, nil, %{in_use: in_use, timeout: timeout}) do
+        {:ok, :removed} ->
+          clear(copy, nil, timeout)
+          {:ok, found}
+
+        {:kept, why} ->
+          {:refused, why}
+
+        {:stop, why} ->
+          {:unknown, why}
+
+        {:unknown, why, _until} ->
+          {:unknown, why}
+
+        other ->
+          other
+      end
+    end
+  end
+
+  @doc """
   Evicts copies of `copy`'s host for the run that holds `copy`'s turn and has not synced it yet
   (F-667, `model/tla/Evict.tla`): the numbered copies above their project's declared number first
   (`:numbers`, F-923), then all others, each of the two by oldest last use. Only a new copy evicts, one with no

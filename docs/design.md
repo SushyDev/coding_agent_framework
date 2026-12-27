@@ -4300,6 +4300,9 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   made at the same path later is a new one, and its first sync cleans. A sync says on the row which
   worktree it comes from, and writes the name at its end only while that is still there. The sweep
   comes to this only once the tree is known to be gone.
+  A person or an app can have one numbered copy built from nothing (F-923, `fresh_copy/4`,
+  `Copies.fresh/3`): the named one, or the one used last. It is removed by an eviction's own step, with
+  the same refusals. A copy with no number is refused, as a stopped service may keep data there.
   A host's copies are also evicted (F-667, `Evict.tla`). Its entry declares `copies_max`, the
   most copies it keeps (100 by default), and `copies_floor`, the fewest bytes free in its
   `dir` (20 GiB by default; `Hosts.copies/1`). `Copies.Table` keeps each copy's last use,

@@ -979,6 +979,29 @@ defmodule CodingAgentFramework do
     end
   end
 
+  # The bound of each host step of a copy's removal, and of the look for the host's programs.
+  @copy_removal 30_000
+
+  @doc """
+  Has the next run of `project` on `host` build from nothing (F-923): removes the numbered copy `name`,
+  or with `nil` the one used last there, as `CodingAgentFramework.Copies.fresh/3` says, with every
+  refusal. A copy in use is refused, and nothing waits for it. The workstation has no numbered copies.
+
+      CodingAgentFramework.fresh_copy("a", "box", "app", nil)
+      #=> {:ok, "+copy-2"}
+  """
+  @spec fresh_copy(String.t(), String.t(), String.t(), String.t() | nil) ::
+          {:ok, String.t()} | {:refused, term} | {:unknown, term}
+  def fresh_copy(instance, host, project, name) do
+    with {:ok, copies} <- tree_part(instance, :copies),
+         {:ok, hosts} <- tree_part(instance, :hosts),
+         {:ok, %{programs: programs, dir: dir}} <-
+           Hosts.reach(hosts, host, :place, @copy_removal) do
+      copy = %{programs: programs, dir: dir, project: project, name: name}
+      Copies.fresh(copies, copy, timeout: @copy_removal)
+    end
+  end
+
   @doc """
   Makes the node on `host` run the release `commit` (F-891), which `build_node/3` built there, and answers
   once the node said hello with it. `CodingAgentFramework.Deploy.Switch.run/1` names every answer; a host
@@ -3823,11 +3846,13 @@ defmodule CodingAgentFramework do
 
   # F-667: the copies of `host` a job or service may still run in, each part's own rows read
   # read-only, which eviction keeps. A read that fails is unknown, and the pass removes nothing.
+  # A tree with no agents has no `Services`, nor their file, and its home never had one (F-214).
   defp copies_in_use(c, host) do
-    reads = [
-      {Places.db(:jobs), "jobs", &Jobs.Table.live_copies(&1, host)},
-      {Places.db(:services), "services", &Services.Table.live_copies(&1, host)}
-    ]
+    services = {Places.db(:services), "services", &Services.Table.live_copies(&1, host)}
+
+    reads =
+      [{Places.db(:jobs), "jobs", &Jobs.Table.live_copies(&1, host)}] ++
+        if(c.agents, do: [services], else: [])
 
     Enum.reduce_while(reads, {:ok, []}, fn {file, table, read}, {:ok, used} ->
       case Store.read_only(Config.path(c, file), table, [], read) do
@@ -3860,7 +3885,6 @@ defmodule CodingAgentFramework do
   # and the project's nested checkout copies whose folder is gone (F-460). The numbered copies stay and
   # forget the tree (F-923). `pid.(:copies)` is read at the sweep, since `Copies` starts after
   # `Sessions`.
-  @copy_removal 30_000
   defp worktree_copies(c, config, %{project: project} = tree) do
     checkout =
       with {:ok, data} <- Map.fetch(c.projects, project),

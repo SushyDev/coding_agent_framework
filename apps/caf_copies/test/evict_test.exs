@@ -102,6 +102,12 @@ defmodule CodingAgentFramework.Copies.EvictTest do
     File.exists?(path)
   end
 
+  # A file that stays at each sync of the same worktree, as a build does.
+  defp built(copy) do
+    {:ok, {path, _lock}} = Copies.tree(copy)
+    Path.join(path, "built")
+  end
+
   defp row(c, copy),
     do: Enum.find(Copies.turns(c.copies), &(&1.project == copy.project and &1.name == copy.name))
 
@@ -243,6 +249,50 @@ defmodule CodingAgentFramework.Copies.EvictTest do
     assert {:ok, :taken} = Copies.take(c.copies, a, "next")
     assert {:ok, _} = sync(c, a, "next")
     refute File.exists?(Path.join(path, "_build/half"))
+  end
+
+  test "fresh removes the copy used last, or the named one, and its number builds from nothing",
+       c do
+    one = made(c, "p", "+copy-1")
+    two = made(c, "p", "+copy-2")
+    made(c, "p", "caf.node")
+    made(c, "q", "+copy-3")
+    for copy <- [one, two], do: File.write!(built(copy), "x")
+
+    assert {:ok, "+copy-2"} = Copies.fresh(c.copies, %{two | name: nil}, timeout: 10_000)
+    refute on_host?(two)
+    assert File.exists?(built(one))
+    made(c, "p", "+copy-2")
+    refute File.exists?(built(two))
+
+    assert {:ok, "+copy-1"} = Copies.fresh(c.copies, one, timeout: 10_000)
+    refute on_host?(one)
+    assert {:refused, :no_copy} = Copies.fresh(c.copies, one, timeout: 10_000)
+    assert {:refused, :no_copy} = Copies.fresh(c.copies, copy(c, "r", nil), timeout: 10_000)
+    node = copy(c, "p", "caf.node")
+    fresh = Copies.fresh(c.copies, node, timeout: 10_000)
+    assert fresh == {:refused, {:not_numbered, "caf.node"}}
+    assert on_host?(node)
+  end
+
+  test "fresh is refused by name while something may run in the copy, and changes nothing", c do
+    a = made(c, "p", "+copy-1")
+    File.write!(built(a), "x")
+    fresh = fn -> Copies.fresh(c.copies, a, timeout: 10_000) end
+
+    File.write!(c.in_use, "p/+copy-1\n")
+    assert fresh.() == {:refused, :in_use}
+    File.write!(c.in_use, "")
+
+    {:ok, :taken} = Copies.take(c.copies, a, "r9")
+    assert {:refused, {:turn_held, "r9", _}} = fresh.()
+    {:ok, :given} = Copies.give_back(c.copies, a, "r9")
+
+    holder = hold_lock(c, a)
+    assert fresh.() == {:refused, :locked}
+    end_recorded(holder)
+    assert File.exists?(built(a))
+    assert %{state: "free"} = row(c, a)
   end
 
   test "TakeGuard: while a removal runs, no copy of its project is taken; once it ends, one is",
