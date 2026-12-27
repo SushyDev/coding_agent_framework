@@ -84,6 +84,16 @@ defmodule CodingAgentFramework.LinkHeardTest do
     refute_received {:heard, _}
   end
 
+  test "a host that is taken back is unheard after the same time as any other" do
+    h = heard()
+    for event <- [:removed, :returned], do: Heard.event(h.pid, event)
+    assert %{state: :heard} = read(h)
+    assert_received {:timer, {:unheard, 1}, _}
+    assert_received {:timer, {:unheard, 2} = unheard, 15_000}
+    send(h.pid, unheard)
+    assert %{state: :unheard} = read(h)
+  end
+
   test "the cut of a removal starts no count" do
     h = heard()
     assert_received {:timer, {:unheard, 1}, _}

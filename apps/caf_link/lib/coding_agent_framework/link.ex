@@ -63,6 +63,8 @@ defmodule CodingAgentFramework.Link do
     at INTEGER NOT NULL,
     UNIQUE (host, era, n));
   CREATE TABLE IF NOT EXISTS link_removed (host TEXT PRIMARY KEY, at INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS link_replaced (id INTEGER PRIMARY KEY, host TEXT NOT NULL,
+    era INTEGER NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL, at INTEGER NOT NULL);
   """
   @node [:node, :era, :written, :acked, :applied]
   @order [:n, :agent, :kind, :fence, :body, :at, :outcome]
@@ -163,6 +165,29 @@ defmodule CodingAgentFramework.Link do
   @spec removed?(Store.db(), String.t()) :: boolean
   def removed?(db, host),
     do: Store.query(db, "SELECT 1 FROM link_removed WHERE host = ?1", [host]) != []
+
+  @doc """
+  A person takes a removed host back (`model/tla/LinkReturn.tla`). In one commit:
+
+  - each order that the node never confirmed keeps its number and is `instead`, `%{kind, body}`, from then on,
+    for the agent and fence it had. So no number is missing, and what the host never got does not go out
+    late. Its outcome stays `unknown` with the detail `removed`. What it said before is gone;
+  - `fun.(db, first)` answers `{:ok, orders, answer, cues}`. Its orders go behind those, and `first` is the
+    number of the first one. No number before it is new to the host for sure.
+
+  The node may have had the first form of an order that was replaced. So its word on that number is taken,
+  and no callback hears of it.
+
+  The link takes a carrier again. Refused `:not_removed` for any other host. After `{:refused, reason}`,
+  nothing has changed. After an `unknown`, `removed?/2` says whether it was done.
+
+      {:ok, _} = Link.take_back(link, %{kind: "end", body: %{}}, fn _db, first -> {:ok, [], first, []} end)
+  """
+  @spec take_back(GenServer.server(), %{kind: String.t(), body: map}, (Store.db(), pos_integer ->
+                                                                         {:ok, [map], term, [map]}
+                                                                         | {:refused, term})) ::
+          {:ok, term} | {:refused, term} | {:unknown, term}
+  def take_back(link, instead, fun), do: Side.call(link, {:take_back, instead, fun})
 
   @doc "The orders with no outcome yet, the oldest first, each `%{n, agent, kind, fence, body, at, outcome}`."
   @spec open_orders(GenServer.server()) :: {:ok, [map]} | {:refused, term} | {:unknown, term}
@@ -269,6 +294,44 @@ defmodule CodingAgentFramework.Link do
     end)
   end
 
+  @impl true
+  def open_again(s, instead, fun) do
+    Side.atomic(s.db, fn ->
+      if s.written > s.acked, do: replace(s, instead)
+      Store.query(s.db, "DELETE FROM link_removed WHERE host = ?1", [s.host])
+
+      case fun.(s.db, s.written + 1) do
+        {:ok, orders, answer, cues} when is_list(orders) and is_list(cues) ->
+          {_, s} = append(%{s | removed: false}, orders)
+          {answer, keep(s, []), cues}
+
+        {:refused, reason} ->
+          throw({:refused, reason})
+
+        _ ->
+          throw({:refused, :bad_answer})
+      end
+    end)
+  end
+
+  defp replace(s, %{kind: kind, body: body}) do
+    sql =
+      "UPDATE link_orders SET kind = ?4, body = ?5 WHERE host = ?1 AND era = ?2 AND n > ?3"
+
+    Store.query(s.db, sql, [s.host, s.era, s.acked, kind, Store.text(body)])
+    row = [host: s.host, era: s.era, first: s.acked + 1, last: s.written]
+    Store.insert(s.db, "link_replaced", row ++ [at: System.system_time(:millisecond)])
+  end
+
+  defp replaced?(_s, nil), do: false
+
+  defp replaced?(s, n) do
+    sql =
+      "SELECT 1 FROM link_replaced WHERE host = ?1 AND era = ?2 AND ?3 BETWEEN first AND last LIMIT 1"
+
+    Store.query(s.db, sql, [s.host, s.era, n]) != []
+  end
+
   # Each order with no outcome is unknown from here. Answers them as they were.
   defp close(s, why) do
     open = unsettled_orders(s)
@@ -318,8 +381,12 @@ defmodule CodingAgentFramework.Link do
   def take(s, n, row) do
     with {:ok, fact, about} <- shaped(n, row) do
       Side.atomic(s.db, fn ->
-        order = if about, do: settle(s, about, fact.kind, fact.body)
-        applied(s, s.apply, Map.put(fact, :order, order))
+        if replaced?(s, about) do
+          {keep(s, applied: n), []}
+        else
+          order = if about, do: settle(s, about, fact.kind, fact.body)
+          applied(s, s.apply, Map.put(fact, :order, order))
+        end
       end)
     end
   end

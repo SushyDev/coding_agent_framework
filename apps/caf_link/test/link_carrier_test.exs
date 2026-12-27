@@ -403,6 +403,29 @@ defmodule CodingAgentFramework.LinkCarrierTest do
     assert {:ok, %{dial: :removed, cuts: 0}} = Carrier.status(carrier)
     refute_received {:timer, {:dial, _}, _}
     refute_received {:"$gen_cast", {:hold, _pgid, _dial}}
+
+    {:ok, _} =
+      Link.take_back(c.pair.link, %{kind: "end", body: %{}}, fn _, n -> {:ok, [], n, []} end)
+
+    Carrier.again(carrier)
+    assert_receive {:carrier, {:hello, 2}}, TestHost.scaled(5_000)
+  end
+
+  test "a host that is back before the carrier heard of its removal is dialed again", c do
+    mode(c, :join)
+    listen(c)
+    carrier = carry_with(c)
+    assert_receive {:carrier, {:hello, 1}}, TestHost.scaled(5_000)
+    :sys.suspend(carrier)
+    Carrier.again(carrier)
+    {:ok, []} = Link.remove(c.pair.link, fn _db, orders -> {:ok, orders, []} end)
+
+    {:ok, _} =
+      Link.take_back(c.pair.link, %{kind: "end", body: %{}}, fn _, n -> {:ok, [], n, []} end)
+
+    :sys.resume(carrier)
+    again(carrier)
+    assert_receive {:carrier, {:hello, 2}}, TestHost.scaled(5_000)
   end
 
   test "the real ssh and nc carry a fact, and each says why it could not", c do

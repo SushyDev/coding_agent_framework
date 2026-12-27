@@ -81,6 +81,82 @@ defmodule CodingAgentFramework.LinkRemovedTest do
     end
   end
 
+  @instead %{kind: "end", body: %{"how" => "now"}}
+
+  # A person takes the host back, with one new end for `a`: `LinkReturn.tla`.
+  defp back(pair) do
+    new = %{agent: "a", kind: "end", fence: 2, body: %{"how" => "now"}}
+    Link.take_back(pair.link, @instead, fn _db, first -> {:ok, [new], first, [:back]} end)
+  end
+
+  defp orders(pair, n) do
+    {:ok, orders} = Link.Node.orders(pair.node, n)
+    for o <- orders, do: {o.n, o.agent, o.kind, o.fence}
+  end
+
+  test "an order that was never confirmed goes out as an end, under its own number" do
+    pair = up()
+    {:ok, [1]} = Link.write(pair.link, [row("start")])
+    carry_all(pair)
+    {:ok, [2, 3]} = Link.write(pair.link, [row("message"), row("start", agent: "b", fence: 4)])
+    {:ok, _} = remove(pair)
+    assert Link.write(pair.link, []) == {:refused, :removed}
+    assert back(pair) == {:ok, 4}
+    assert_received {:link, {:cue, :back}}
+    assert_received {:link, :returned}
+    # Between the commit and the first dial.
+    pair = pair |> restart(:link) |> connect() |> carry_all()
+    ends = [{2, "a", "end", 1}, {3, "b", "end", 4}, {4, "a", "end", 2}]
+    assert orders(pair, 0) == [{1, "a", "start", 1} | ends]
+    assert %{state: :up, said: 4, written: 4} = status(pair, :link)
+    kept = for n <- 1..3, do: [n, "unknown", "removed"]
+    assert read(pair, :link, @outcomes) == kept ++ [[4, nil, nil]]
+    assert back(pair) == {:refused, :not_removed}
+  end
+
+  test "the word on a number that was replaced is taken, and nobody hears of it" do
+    pair = up()
+    {:ok, [1]} = Link.write(pair.link, [row("end")])
+    to_node_alone(pair)
+    {:ok, _} = remove(pair)
+    assert back(pair) == {:ok, 2}
+    {:ok, [1]} = Link.Node.write(pair.node, [row("done", about: 1)])
+    pair |> connect() |> carry_all()
+    # The node kept the order that it had under that number.
+    assert orders(pair, 1) == [{2, "a", "end", 2}]
+    assert %{state: :up, taken: 1} = status(pair, :link)
+    # The pair's `apply:` makes the table at the first fact it hears.
+    assert read(pair, :link, "SELECT name FROM sqlite_master WHERE name = 'seen'") == []
+    {:ok, [2]} = Link.Node.write(pair.node, [row("done", about: 2)])
+    carry_all(pair)
+    assert read(pair, :link, "SELECT n FROM seen") == [[2]]
+  end
+
+  test "a second removal and return do the same again" do
+    pair = up()
+    {:ok, [1]} = Link.write(pair.link, [row("start")])
+    {:ok, _} = remove(pair)
+    assert back(pair) == {:ok, 2}
+    assert {:ok, [%{n: 2, kind: "end"}]} = remove(pair)
+    assert back(pair) == {:ok, 3}
+    pair |> connect() |> carry_all()
+    assert orders(pair, 0) == [{1, "a", "end", 1}, {2, "a", "end", 2}, {3, "a", "end", 2}]
+    {:ok, [_, _]} = Link.Node.write(pair.node, for(n <- [2, 3], do: row("done", about: n)))
+    carry_all(pair)
+    assert read(pair, :link, "SELECT n FROM seen") == [[2]]
+  end
+
+  test "a return that its owner refuses changes nothing" do
+    pair = up()
+    {:ok, [1]} = Link.write(pair.link, [row("start")])
+    {:ok, _} = remove(pair)
+    no = fn _db, 2 -> {:refused, :changed} end
+    assert Link.take_back(pair.link, @instead, no) == {:refused, :changed}
+    assert Link.take_back(pair.link, @instead, fn _, _ -> :ok end) == {:refused, :bad_answer}
+    assert read(pair, :link, "SELECT kind FROM link_orders") == [["start"]]
+    assert %{state: :removed, written: 1} = status(pair, :link)
+  end
+
   test "a removal that its owner refuses changes nothing" do
     pair = up()
     {:ok, [1]} = Link.write(pair.link, [row("start")])

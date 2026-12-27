@@ -15,7 +15,8 @@ defmodule CodingAgentFramework.Link.Heard do
   carrier's keepalive, and ssh does not say when it last heard it. So with the default bounds a
   host reads as unheard at most about 24 s after its last word.
 
-  A host that a person removed is `:removed`, and nothing is told of it: no time counts for it.
+  A host that a person removed is `:removed`, and nothing is told of it: no time counts for it. Once
+  they take it back, the count starts.
 
   `told:` is the host's setting: `:state` (shown only, the default) or `{:notice, ms}`, which asks
   for a notice after that long. Whoever sends it leaves it out in the host's quiet hours.
@@ -39,7 +40,7 @@ defmodule CodingAgentFramework.Link.Heard do
   @spec event(GenServer.server(), term) :: :ok
   def event(heard, {:state, _}), do: GenServer.cast(heard, :hello)
   def event(heard, {:cut, _}), do: GenServer.cast(heard, :cut)
-  def event(heard, :removed), do: GenServer.cast(heard, :removed)
+  def event(heard, event) when event in [:removed, :returned], do: GenServer.cast(heard, event)
   def event(_, _), do: :ok
 
   @doc """
@@ -79,6 +80,7 @@ defmodule CodingAgentFramework.Link.Heard do
   end
 
   @impl true
+  def handle_cast(:returned, s), do: {:noreply, count(%{s | removed: false})}
   def handle_cast(_, %{removed: true} = s), do: {:noreply, s}
   # With no `since`, a timer that is still to come says nothing.
   def handle_cast(:removed, s), do: {:noreply, %{s | removed: true, since: nil, shown: false}}

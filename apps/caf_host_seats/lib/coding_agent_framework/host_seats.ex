@@ -42,6 +42,9 @@ defmodule CodingAgentFramework.HostSeats do
     (`CodingAgentFramework.HostSeats.Acts`).
   - `seen`: a person read that the worktree was gone.
   - `noted`: it had a seat when a person removed its host (`HostSeats.Removals`), so it may still run there.
+    `cleared` is when it no longer could. Once the host is back, `clears` is the number of the end that proves
+    it, and `tried` why that end did not: `unknown`, or a list as in `doubt`: `left`, `passed` or
+    `refused`, each with its reason.
 
   An agent's name is unique among the starts of all hosts that wait or are ordered. `ask/3` checks the
   names and the parent's cap of this host too, through two functions of the caller, in the transaction
@@ -73,7 +76,7 @@ defmodule CodingAgentFramework.HostSeats do
 
   @flags ~w(seat prepared resumed lost headless seen noted)a
   @columns ~w(id host agent project branch parent state reason since fence ending doubt run_n
-              doubted held asked stuck stuck_since at)a ++
+              doubted held asked stuck stuck_since at clears tried cleared)a ++
              @flags
   @schema """
   CREATE TABLE IF NOT EXISTS host_seats (id INTEGER PRIMARY KEY, host TEXT NOT NULL,
@@ -84,7 +87,7 @@ defmodule CodingAgentFramework.HostSeats do
     headless INTEGER NOT NULL DEFAULT 0, run_n INTEGER,
     asked TEXT NOT NULL DEFAULT '0:-:0', stuck TEXT, stuck_since INTEGER,
     doubted INTEGER, held TEXT, seen INTEGER NOT NULL DEFAULT 0,
-    noted INTEGER NOT NULL DEFAULT 0,
+    noted INTEGER NOT NULL DEFAULT 0, clears INTEGER, tried TEXT, cleared INTEGER,
     body TEXT NOT NULL, at INTEGER NOT NULL);
   CREATE UNIQUE INDEX IF NOT EXISTS host_seats_name ON host_seats (agent)
     WHERE state IN ('waiting', 'ordered');
@@ -99,7 +102,9 @@ defmodule CodingAgentFramework.HostSeats do
   @again "again"
   # The doubt after the outcome of a start was passed over: it may have run, or not.
   @no_outcome ~s(["passed","start"])
-  @removed "host IN (SELECT host FROM host_removals)"
+  @removed "host IN (SELECT host FROM host_removals WHERE returned IS NULL)"
+  # It may still run on a host that was removed, also once that host is back.
+  @uncleared "noted = 1 AND cleared IS NULL"
   # No end is told, and no word of a person stands for it.
   @endless "id IN (SELECT id FROM host_starts WHERE ended IS NULL AND awaits = 0)"
 
@@ -130,6 +135,9 @@ defmodule CodingAgentFramework.HostSeats do
           held: String.t() | nil,
           seen: boolean,
           noted: boolean,
+          clears: pos_integer | nil,
+          tried: String.t() | nil,
+          cleared: integer | nil,
           at: integer
         }
   @typedoc """
@@ -188,7 +196,8 @@ defmodule CodingAgentFramework.HostSeats do
   - `:release`, once the start is over and the commit of its end is here;
   - `:remove` after it, also for a start that was given up. One that the host refused is not asked again.
 
-  A host that was removed is not called, so the release alone is due there.
+  A host that was removed is not called, so the release alone is due there. Once it is back, a tree is not removed
+  while the agent may still run in it.
   """
   @spec due(db, pos_integer) :: due | nil
   def due(db, id), do: with(%{prepared: true} = row <- get(db, id), do: step(db, row)) || nil
@@ -200,6 +209,7 @@ defmodule CodingAgentFramework.HostSeats do
     cond do
       Removals.at(db, row.host) != nil -> released(row, start)
       row.asked == @again -> {:fetch, start, asked}
+      Starts.here(start) == :ok and row.noted and row.cleared == nil -> released(row, start)
       Starts.here(start) == :ok -> if row.state == "over", do: last(start)
       asked != row.asked -> {:fetch, start, asked}
       true -> nil
@@ -273,6 +283,7 @@ defmodule CodingAgentFramework.HostSeats do
 
   Refused: `{:taken, host}`, `:here` for this one; `{:still_there, host}` while a start of that name was
   given up on the same host and its end is not told, since the node would refuse the new one; `{:removed, host}`;
+  `{:returning, host, agents}` while one of these may still run there from before the host was removed;
   `{:cap, cap, holders}`; `{:bad, field}`; and `{:held, row}` while another start holds the branch.
   """
   @spec ask(db, map, keyword) :: {:ok, row} | {:refused, term}
@@ -285,6 +296,7 @@ defmodule CodingAgentFramework.HostSeats do
     with {:ok, _} <- Orders.read(%{kind: "start", body: whole}) do
       Store.transaction(db, fn ->
         with nil <- Removals.at(db, ask.host) && {:refused, {:removed, ask.host}},
+             :ok <- returned(db, ask.host),
              :ok <- free(db, ask.agent, taken),
              :ok <- left_there(db, ask.host, ask.agent),
              :ok <- within(holding(db, ask.parent) ++ holding.(db, ask.parent), cap),
@@ -319,6 +331,13 @@ defmodule CodingAgentFramework.HostSeats do
     case select(db, "host = ?1 AND agent = ?2 AND state = 'given_up'", [host, agent]) do
       [] -> :ok
       _ -> {:refused, {:still_there, host}}
+    end
+  end
+
+  defp returned(db, host) do
+    case select(db, "host = ?1 AND #{@uncleared} ORDER BY id", [host]) do
+      [] -> :ok
+      rows -> {:refused, {:returning, host, Enum.map(rows, & &1.agent)}}
     end
   end
 
@@ -583,9 +602,51 @@ defmodule CodingAgentFramework.HostSeats do
       end
 
       for row <- of_run(db, host, fact), do: head(db, row, fact.body)
+      for row <- uncleared(db, host, fact), do: clears(db, row, fact)
       answer
     end
   end
+
+  defp uncleared(db, host, %{agent: agent}),
+    do: select(db, "host = ?1 AND agent = ?2 AND lost = 0 AND #{@uncleared}", [host, agent])
+
+  # `LinkReturn.tla`, rule 4: only the word on the new end proves something, by its number alone. After an
+  # `unknown` the node goes on ending that process, and tells `gone` or `left`.
+  defp clears(db, %{clears: n} = row, %{order: %{n: n}} = fact) when n != nil do
+    case fact do
+      %{kind: "done"} ->
+        cleared(db, row, [])
+
+      # Nothing of it runs there, and what did run told its head before. If none did, none comes.
+      %{kind: "refused", body: %{"reason" => "no_session"}} ->
+        cleared(db, row, headless(db, row))
+
+      # Nothing more comes, and nobody ends that process. So a person has to look.
+      %{kind: "refused", body: body} ->
+        set(db, row.id, tried: ["refused", body["reason"]], doubted: now())
+
+      %{kind: "unknown"} ->
+        set(db, row.id, tried: "unknown", doubted: now())
+    end
+  end
+
+  # Only the setup of its start ran, so no head comes.
+  defp clears(db, %{tried: tried} = row, %{kind: "gone", body: %{"ran" => false}})
+       when tried != nil,
+       do: cleared(db, row, headless(db, row))
+
+  defp clears(db, %{tried: tried} = row, %{kind: "gone"}) when tried != nil,
+    do: cleared(db, row, [])
+
+  defp clears(db, %{tried: tried} = row, %{kind: "left", body: body}) when tried != nil,
+    do: set(db, row.id, tried: ["left", body["tries"], body["reason"]], doubted: now())
+
+  defp clears(_db, _row, _fact), do: :ok
+
+  defp cleared(db, row, more), do: set(db, row.id, [cleared: now()] ++ more)
+
+  defp headless(db, row),
+    do: if(Starts.get(db, row.id).ended == nil, do: [headless: 1], else: [])
 
   # The start whose last run a `head` names, over or not. A store that was lost numbers from 1 again.
   defp of_run(db, host, %{kind: "head", agent: agent, fence: fence, body: %{"run" => run}}) do
@@ -689,8 +750,10 @@ defmodule CodingAgentFramework.HostSeats do
   def lost(db, host, orders) do
     now = now()
 
+    # The new store knows nothing of an agent that is noted either, so its end would prove nothing.
     lost =
-      "UPDATE host_seats SET lost = 1, doubted = ?2 WHERE host = ?1 AND lost = 0 AND #{@there}"
+      "UPDATE host_seats SET lost = 1, doubted = ?2, clears = NULL, tried = NULL " <>
+        "WHERE host = ?1 AND lost = 0 AND (#{@there} OR (#{@uncleared}))"
 
     Store.query(db, lost, [host, now])
     # A run that is over, and whose head was not told. The new store knows nothing of it.
@@ -725,6 +788,28 @@ defmodule CodingAgentFramework.HostSeats do
 
     agents = for %{agent: agent} <- rows ++ orders, uniq: true, do: agent
     [%{topic: "host_agents:#{host}", ids: agents}]
+  end
+
+  @doc """
+  The orders for a host that a person takes back (`Return`), the first of them under the number `first`: one end
+  for each agent that may still run there. It goes under the fence as the removal moved it, since the node judges
+  an end by the agent's name. For `Removals.take_back/2`, in its transaction. Answers the cues too.
+
+  One whose host had lost its store gets no end, since the answer would prove nothing: it waits for `word/2`.
+  """
+  @spec take_back(db, String.t(), pos_integer) :: {[map], [map]}
+  def take_back(db, host, first) do
+    rows = select(db, "host = ?1 AND #{@uncleared} ORDER BY id", [host])
+
+    ends =
+      for {row, n} <- rows |> Enum.reject(& &1.lost) |> Enum.with_index(first) do
+        set(db, row.id, clears: n, tried: nil)
+        fence = Hosts.agent(db, host, row.agent).fence
+        %{agent: row.agent, kind: "end", fence: fence, body: %{"how" => "now"}}
+      end
+
+    cue = %{topic: "host_agents:#{host}", ids: Enum.map(rows, & &1.agent)}
+    {Hosts.orders(db, host, ends), if(rows == [], do: [], else: [cue])}
   end
 
   # Nothing of it went to the host.
@@ -773,6 +858,11 @@ defmodule CodingAgentFramework.HostSeats do
       end
     end
 
+    for %{clears: n, tried: tried} = row <- uncleared(db, host, fact),
+        (n != nil and match?(%{order: %{n: ^n}}, fact)) or
+          (tried != nil and fact.kind in ~w(gone left)),
+        do: set(db, row.id, tried: ["passed", "end"], doubted: now())
+
     # The head of an earlier run says nothing: that of the last one is still to come.
     for row <- of_run(db, host, fact), do: set(db, row.id, headless: 1)
     Hosts.passed(db, host, fact)
@@ -790,6 +880,9 @@ defmodule CodingAgentFramework.HostSeats do
   - else its `doubt`, but for an end that is `unknown`: the node goes on ending that process, and tells
     `gone` or `left`.
 
+  So does an agent from before its host was removed, once that host is back: `store_lost`, `left`,
+  `passed` or `refused`.
+
   And each start that is over while nothing will tell its end: `no_head`. Of a removed host that is each one whose
   end was not told, while it holds its branch.
   """
@@ -797,8 +890,11 @@ defmodule CodingAgentFramework.HostSeats do
   def unsure(db) do
     over = "state = 'over' AND (headless = 1 OR doubt = '#{@no_outcome}') AND #{@endless}"
 
+    noted = "#{@uncleared} AND (lost = 1 OR tried != 'unknown')"
+    unsure = "#{@there} OR (#{over}) OR (#{noted})"
+
     heard =
-      for row <- select(db, "NOT #{@removed} AND (#{@there} OR (#{over})) ORDER BY id", []),
+      for row <- select(db, "NOT #{@removed} AND (#{unsure}) ORDER BY id", []),
           why = why(row),
           do: {row, why}
 
@@ -842,6 +938,13 @@ defmodule CodingAgentFramework.HostSeats do
     )
   end
 
+  defp why(%{noted: true, cleared: nil, lost: true}), do: "store_lost"
+
+  defp why(%{noted: true, cleared: nil, tried: tried}) when tried not in [nil, "unknown"],
+    do: tried
+
+  # The answer to its new end is still to come.
+  defp why(%{noted: true, cleared: nil}), do: nil
   defp why(%{state: "over"}), do: "no_head"
   defp why(%{lost: true}), do: "store_lost"
   defp why(%{doubt: "[\"end\"," <> _}), do: nil
@@ -854,7 +957,8 @@ defmodule CodingAgentFramework.HostSeats do
 
   A start with no end gets it from the next fetch that begins now (`Starts.by_word/2`). So the word is taken
   for a start that is over too, when `unsure/1` names it. While its `head` can still come by itself it is
-  refused `:not_unsure`. For a start of a removed host it is `{:removed, host}`: no fetch would come.
+  refused `:not_unsure`. For a start of a removed host it is `{:removed, host}`: no fetch would come. Once that
+  host is back, the word clears an agent that was noted there, if `unsure/1` names it.
   """
   @spec word(db, pos_integer) :: {:ok, row} | {:refused, term}
   def word(db, id) do
@@ -872,6 +976,16 @@ defmodule CodingAgentFramework.HostSeats do
           if row.lost or row.doubt != nil do
             {:ok, _} = Starts.by_word(db, id)
             {:ok, over(db, id, "word")}
+          else
+            {:refused, :not_unsure}
+          end
+
+        %{noted: true, cleared: nil} ->
+          if row.lost or row.tried not in [nil, "unknown"] do
+            cleared(db, row, [])
+            start = Starts.get(db, id)
+            if start.ended == nil and start.holds, do: says(db, row)
+            {:ok, get(db, id)}
           else
             {:refused, :not_unsure}
           end

@@ -28,7 +28,8 @@ defmodule CodingAgentFramework.Link.Side do
   **Events**, by `notify:`, each after its commit: `{:state, state}`, `{:took, n}` (the other
   side's row `n` is stored or applied here), `{:cue, cue}` (one that a callback answered),
   `{:said, n}` (the other side has ours up to `n`) and `{:cut, reason}`. And `:removed`, once a person
-  removed the host, and at each start after that. Its state reads `:removed` from then on.
+  removed the host, and at each start after that. Its state reads `:removed` from then on, until
+  `:returned`: a person took the host back.
 
   A store that stays busy cuts the link with `:store_busy`, and nothing is lost: the rows are
   sent again after the next hello. `write` answers it as a refusal.
@@ -105,7 +106,10 @@ defmodule CodingAgentFramework.Link.Side do
   """
   @callback close_for_good(side :: map, (Store.db(), [map] -> term)) ::
               {:ok, {answer :: term, map, cues :: list}} | {:refused, term}
-  @optional_callbacks pass_over: 3, passed_over?: 3, close_for_good: 2
+  @doc "Opens a side that was closed for good, with what `fun` writes and the orders it answers."
+  @callback open_again(side :: map, instead :: map, (Store.db(), pos_integer -> term)) ::
+              {:ok, {answer :: term, map, cues :: list}} | {:refused, term}
+  @optional_callbacks pass_over: 3, passed_over?: 3, close_for_good: 2, open_again: 3
 
   @doc false
   def start_link(role, opts), do: GenServer.start_link(__MODULE__, {role, opts})
@@ -206,6 +210,23 @@ defmodule CodingAgentFramework.Link.Side do
   defp answer({request, _}, %{side: %{removed: true}} = s)
        when request in [:connect, :write, :remove],
        do: {:reply, {:refused, :removed}, s}
+
+  # No carrier is there, so nothing is to be sent yet.
+  defp answer({:take_back, instead, fun}, %{side: %{removed: true}} = s) do
+    case s.role.open_again(s.side, instead, fun) do
+      {:ok, {answer, side, cues}} ->
+        cue(s, cues)
+        s.notify.(:returned)
+        {:reply, {:ok, answer}, %{s | side: side}}
+
+      refused ->
+        {:reply, refused, s}
+    end
+  rescue
+    Store.Busy -> {:reply, {:refused, {:sqlite, :busy}}, s}
+  end
+
+  defp answer({:take_back, _, _}, s), do: {:reply, {:refused, :not_removed}, s}
 
   defp answer({:remove, fun}, s) do
     case s.role.close_for_good(s.side, fun) do
