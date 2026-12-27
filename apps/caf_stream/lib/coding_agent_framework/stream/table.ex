@@ -78,16 +78,24 @@ defmodule CodingAgentFramework.Stream.Table do
   row); `:unread` before the first. Each row holds its fold's fields
   beside `id`, `session`, `socket` and `transcript`, the lines' text left out, and
   `load_problems`: what was wrong with the stored fold (`[]` when nothing), as `load/1` says.
+
+  A session whose stored bytes are no fold at all is in no row, since nothing is known of it: it
+  is named in `unreadable` (F-978). It is followed, so it never reads as one that is not.
   """
-  @spec rows(db, String.t()) :: :unread | {:ok, %{read_at: integer, rows: [map]}}
+  @spec rows(db, String.t()) ::
+          :unread | {:ok, %{read_at: integer, rows: [map], unreadable: [String.t()]}}
   def rows(db, host) do
     with {:ok, at} <- last_read(db, host) do
-      rows = select(db, "host = ?1 ORDER BY id", [host])
-      {:ok, %{read_at: at, rows: Enum.map(rows, &to_row/1)}}
+      rows = for row <- select(db, "host = ?1 ORDER BY id", [host]), do: to_row(row)
+      {unreadable, rows} = Enum.split_with(rows, & &1.unreadable)
+      {:ok, %{read_at: at, rows: rows, unreadable: Enum.map(unreadable, & &1.session)}}
     end
   end
 
-  @doc "The rows of `host` with these ids."
+  @doc """
+  The rows of `host` with these ids. One whose bytes are no fold is here too, with `unreadable:
+  true` and the fields of a new fold, which say nothing of its session (F-978).
+  """
   @spec rows_by_id(db, String.t(), [integer]) :: [map]
   def rows_by_id(db, host, ids) do
     db
@@ -95,7 +103,9 @@ defmodule CodingAgentFramework.Stream.Table do
     |> Enum.map(&to_row/1)
   end
 
-  @doc "The row of `host`'s `session`, as `rows/2` gives it, or nil. One read by the unique key."
+  @doc """
+  The row of `host`'s `session`, as `rows_by_id/3` gives it, or nil. One read by the unique key.
+  """
   @spec get(db, String.t(), String.t()) :: map | nil
   def get(db, host, session) do
     case select(db, "host = ?1 AND session = ?2", [host, session]) do
@@ -113,12 +123,16 @@ defmodule CodingAgentFramework.Stream.Table do
     end
   end
 
-  @doc "The writer's own view at its start: each session's socket, transcript and whole fold."
-  @spec delegates(db, String.t()) :: %{String.t() => map}
+  @doc """
+  The writer's own view at its start: each session's socket, transcript and whole fold, or
+  `:unreadable` for one whose stored bytes are no fold (F-978).
+  """
+  @spec delegates(db, String.t()) :: %{String.t() => map | :unreadable}
   def delegates(db, host) do
     for row <- select(db, "host = ?1", [host]), into: %{} do
-      {fold, _problems} = load(row.fold)
-      {row.session, %{socket: row.socket, transcript: row.transcript, fold: fold}}
+      {fold, problems} = load(row.fold)
+      delegate = %{socket: row.socket, transcript: row.transcript, fold: fold}
+      {row.session, if(unreadable?(problems), do: :unreadable, else: delegate)}
     end
   end
 
@@ -173,11 +187,14 @@ defmodule CodingAgentFramework.Stream.Table do
     {Fold.upgrade(fold), problems}
   end
 
+  # Bytes that are no term, or a term that is no map: the offset and the messages are not known.
+  defp unreadable?(problems), do: Enum.any?(problems, &(&1 in [:unreadable, :not_a_map]))
+
   defp to_row(row) do
     {fold, problems} = load(row.fold)
     lines = Map.new(fold.lines, fn {k, l} -> {k, Map.delete(l, :line)} end)
-    row = row |> Map.delete(:fold) |> Map.put(:load_problems, problems)
-    Map.merge(%{fold | lines: lines}, row)
+    said = %{load_problems: problems, unreadable: unreadable?(problems)}
+    %{fold | lines: lines} |> Map.merge(Map.delete(row, :fold)) |> Map.merge(said)
   end
 
   defp select(db, where, args), do: Store.select(db, "stream_delegates", @columns, where, args)

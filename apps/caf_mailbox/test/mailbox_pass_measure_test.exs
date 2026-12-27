@@ -12,7 +12,7 @@ defmodule CodingAgentFramework.MailboxPassMeasureTest.Parts do
   @impl true
   def handle_call({:waiter?, _account, _session}, _from, s), do: {:reply, {:ok, false}, s}
   def handle_call(:read, _from, s), do: {:reply, {:ok, %{ids: []}}, s}
-  def handle_call(:rows, _from, s), do: {:reply, {:ok, %{rows: s}}, s}
+  def handle_call(:rows, _from, s), do: {:reply, {:ok, %{rows: s, unreadable: []}}, s}
   def handle_call(other, _from, s), do: {:reply, {:refused, {:not_played, other}}, s}
 end
 

@@ -29,6 +29,8 @@ defmodule CodingAgentFramework.Sessions.Orders do
   - `row`: its row in `agents`, or nil. `start_order` is the key (`key/2`) of the start that made
     it, so a row of an earlier run settles no other start;
   - `fold`: the fold of the row's session in `Stream`, or nil;
+  - `unreadable`: whether it is nil since the stored one can't be read (F-978). What became of a
+    message whose act began is then unknown, never that it did not go in;
   - `ran`: whether the record of a process is newer than the row;
   - `boot` and `now`: this boot's id and the wall-clock time;
   - `commit` and `store`: the node's build, and the id of its store;
@@ -64,6 +66,7 @@ defmodule CodingAgentFramework.Sessions.Orders do
           :now => integer,
           :commit => String.t(),
           :store => String.t(),
+          optional(:unreadable) => boolean,
           optional(:words) => %{pos_integer => :delivered | :back | :unknown}
         }
   @type outcome :: :done | :refused | :unknown
@@ -441,6 +444,7 @@ defmodule CodingAgentFramework.Sessions.Orders do
   defp message(job, uuid, order, act, passed, view) do
     cond do
       delivered?(view, uuid) -> {:done, nil}
+      act != nil and view[:unreadable] == true -> {:unknown, :row_unreadable}
       act == nil and fence(view.row) != order.fence -> {:refused, :no_process}
       over?(view) -> message_over(uuid, act, view)
       view.fold == nil -> if passed, do: {:refused, :ended}, else: :wait

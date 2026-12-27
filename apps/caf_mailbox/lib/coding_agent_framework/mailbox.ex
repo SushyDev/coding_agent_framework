@@ -2598,10 +2598,10 @@ defmodule CodingAgentFramework.Mailbox do
     if r.first, do: Stream.read(r.stream, timeout: @step)
     now = now()
 
-    folds =
-      with {:ok, %{rows: rows}} <- Stream.rows(r.stream, timeout: @step),
-           do: Map.new(rows, &{&1.session, &1}),
-           else: (_ -> nil)
+    {folds, unreadable} =
+      with {:ok, %{rows: rows, unreadable: bad}} <- Stream.rows(r.stream, timeout: @step),
+           do: {Map.new(rows, &{&1.session, &1}), bad},
+           else: (_ -> {nil, []})
 
     {forced_ms, forced} =
       timed(fn -> for(to <- ended, act = forced_end(r, to), into: %{}, do: {to, act}) end)
@@ -2627,7 +2627,8 @@ defmodule CodingAgentFramework.Mailbox do
     missed = for {_, {_, part}} <- seen, miss <- Map.get(part, :missed, []), do: miss
     missed = missed ++ for({_, why} <- cut, do: {"a pass's read", why})
     slow_pass(now, {forced_ms, registry_ms}, {counts, read_ms, missed})
-    read = %{now: now, folds: folds, forced: forced, seen: seen, looks: looks}
+    read = %{now: now, folds: folds, unreadable: unreadable, forced: forced}
+    read = Map.merge(read, %{seen: seen, looks: looks})
     Map.merge(read, %{unreached: unreached, marks: r.marks})
   end
 
@@ -3166,13 +3167,13 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   defp read_settle(s, m, read) do
-    evidence = %{
-      fold: read.folds[m.session_id || session_of(s, m)],
-      calls: s.calls,
-      now: read.now
-    }
+    session = m.session_id || session_of(s, m)
+    evidence = %{fold: read.folds[session], calls: s.calls, now: read.now}
+    unreadable? = session != nil and session in read.unreadable
 
     case {@read[m.via], read.seen[m.id]} do
+      # F-978: its session's fold can't be read, which is not that the fold has no trace of it.
+      _ when unreadable? -> :keep
       {nil, _} -> Transport.settle(m, evidence)
       {key, {^m, part}} -> Transport.settle(m, Map.put(evidence, key, part))
       _ -> :keep

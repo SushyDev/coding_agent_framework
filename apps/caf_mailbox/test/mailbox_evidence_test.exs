@@ -11,7 +11,7 @@ defmodule CodingAgentFramework.MailboxEvidenceTest.Parts do
   @impl true
   def handle_call({:waiter?, _account, _session}, _from, s), do: {:reply, {:ok, false}, s}
   def handle_call(:read, _from, s), do: {:reply, {:ok, %{ids: []}}, s}
-  def handle_call(:rows, _from, s), do: {:reply, {:ok, %{rows: []}}, s}
+  def handle_call(:rows, _from, s), do: {:reply, {:ok, %{rows: [], unreadable: []}}, s}
 end
 
 defmodule CodingAgentFramework.MailboxEvidenceTest.Intake do

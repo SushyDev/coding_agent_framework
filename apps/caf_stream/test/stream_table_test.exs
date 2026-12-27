@@ -228,19 +228,21 @@ defmodule CodingAgentFramework.StreamTableTest do
              row(db)
   end
 
-  test "bytes that are not a term load as a new fold, with a problem", %{db: db} do
-    rewrite(db, "not a term")
+  # F-978: it was read as a new fold, offset 0 and no messages.
+  test "bytes that are no term, or no map, are an unreadable row, never a new fold", %{db: db} do
+    %{id: id, unreadable: false} = row(db)
 
-    assert %{offset: 0, messages: messages, load_problems: [:unreadable]} = row(db)
-    assert messages == %{}
-    assert writers_fold(db) == Fold.new()
-  end
-
-  test "a term that is not a map loads as a new fold, with a problem", %{db: db} do
-    rewrite(db, :erlang.term_to_binary([1, 2]))
-
-    assert %{offset: 0, load_problems: [:not_a_map]} = row(db)
-    assert writers_fold(db) == Fold.new()
+    for {bytes, problem} <- [
+          {"not a term", :unreadable},
+          {:erlang.term_to_binary([1, 2]), :not_a_map}
+        ] do
+      rewrite(db, bytes)
+      assert Table.rows(db, @host) == {:ok, %{read_at: 1_000, rows: [], unreadable: ["s1"]}}
+      assert Table.delegates(db, @host) == %{"s1" => :unreadable}
+      assert %{unreadable: true, load_problems: [^problem]} = Table.get(db, @host, "s1")
+      # What the `Tracker`'s source reads.
+      assert [%{session: "s1", unreadable: true}] = Table.rows_by_id(db, @host, [id])
+    end
   end
 
   test "rows_by_id answers the same problems as rows", %{db: db, fold: fold} do

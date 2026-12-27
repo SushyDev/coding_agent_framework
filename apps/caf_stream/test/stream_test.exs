@@ -304,6 +304,51 @@ defmodule CodingAgentFramework.StreamTest do
     assert cuts == %{count: 0, offset: nil, open: false}
   end
 
+  # F-978: a new fold in its place would read the log from byte 0 and take each message again.
+  test "a row that can't be read is left alone, said once, and the others are read on", ctx do
+    {s, _log, %{messages: messages}} = settled!(ctx, "bad")
+    {^s, _log, _row} = settled!(ctx, "good")
+    :ok = GenServer.stop(s)
+    [took] = Map.keys(messages)
+
+    {:ok, db} = Table.open(ctx.db)
+    sql = "UPDATE stream_delegates SET fold = ?1 WHERE session = 'bad'"
+    Store.query(db, sql, [{:blob, "not a term"}])
+    stored = fn -> Store.query(db, "SELECT * FROM stream_delegates WHERE session = 'bad'", []) end
+    before = stored.()
+    unknown = {:unknown, {:row_unreadable, "bad"}}
+
+    said =
+      capture_log(fn ->
+        s = start!(ctx)
+        assert {:ok, %{failed: [{"bad", ^unknown}]}} = Stream.read(s)
+        {:ok, %{uuid: u}} = Stream.write(s, "good", {:message, "second"})
+        # Each read of it is a pass that meets the other one too.
+        row!(ctx, s, &(&1.session == "good" and &1.messages[u].state == :delivered and &1.idle))
+        assert {:ok, %{rows: [%{session: "good"}], unreadable: ["bad"]}} = Stream.rows(s)
+
+        for call <- [
+              &Stream.follow(&1, "bad", "bad", "/none"),
+              &Stream.held(&1, "bad"),
+              &Stream.write(&1, "bad", {:message, took, "first"}),
+              &Stream.interrupt(&1, "bad"),
+              &Stream.answer(&1, "bad", "r1", "allow"),
+              &Stream.end_session(&1, "bad"),
+              &Stream.take_back(&1, "bad", took),
+              &Stream.pass_over(&1, "bad", took),
+              &Stream.hook(&1, "bad", ["n1"], timeout: scaled(5_000)),
+              &Stream.unhook(&1, "bad", ["n1"]),
+              &Stream.read_session(&1, "bad"),
+              &Stream.log(&1, "bad", {:last, 100})
+            ],
+            do: assert(call.(s) == unknown)
+      end)
+
+    assert said |> String.split("the stored row of bad can't be read") |> length() == 2
+    assert stored.() == before
+    assert Enum.count(HeadlessStandIn.taken(ctx.dir), &(&1 == "message #{took}")) == 1
+  end
+
   test "a stream of a host over ssh does not start", ctx do
     Process.flag(:trap_exit, true)
     far = Host.ssh("far", "/none/ssh", "far", "/none/kill")

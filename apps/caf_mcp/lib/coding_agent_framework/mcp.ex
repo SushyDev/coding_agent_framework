@@ -773,6 +773,7 @@ defmodule CodingAgentFramework.MCP do
           "start_errors: MCP servers and plugins that failed to load, so it runs without them; " <>
           "log_cuts: its event log lost its end, so some of its events may be lost, and while " <>
           "open nothing of it is read; " <>
+          "row_unreadable: what the framework stored of it can't be read, so nothing of it is; " <>
           "pending: the framework's rows not yet in; one with wake false waits for the next that wakes. " <>
           "a cut entry has its offset, for transcript(raw: true, from: offset). " <>
           "events: true adds its event log's end, raw: true its transcript's last bytes. " <>
@@ -871,7 +872,9 @@ defmodule CodingAgentFramework.MCP do
           "other calls first; ask again. unknown{turn_unread} says its transcript's turn " <>
           "could not be read, which is the operator's too. unknown{log_place_gone, offset}: its " <>
           "event log lost its end, and only the operator's force: true ends it: " <>
-          "ok{stopped, log_lines_lost}. Only the operator ends a main " <>
+          "ok{stopped, log_lines_lost}. unknown{row_unreadable, session}: what the framework " <>
+          "stored of it can't be read, and force: true alone ends it too: " <>
+          "ok{stopped, row_unreadable}. Only the operator ends a main " <>
           "session.",
       inputSchema: %{
         type: "object",
@@ -2705,6 +2708,10 @@ defmodule CodingAgentFramework.MCP do
   defp log_cuts_of(%{log_cuts: %{} = cuts}), do: %{log_cuts: cuts}
   defp log_cuts_of(_a), do: %{}
 
+  # F-978: a headless delegate whose stored row can't be read, so nothing of it is.
+  defp row_unreadable_of(%{row_unreadable: true}), do: %{row_unreadable: true}
+  defp row_unreadable_of(_a), do: %{}
+
   defp look(ctx, a, flags) do
     with {:ok, {tmod, t}} <- transcripts(ctx, a) do
       read =
@@ -2730,6 +2737,7 @@ defmodule CodingAgentFramework.MCP do
           |> Map.merge(retrying_of(a))
           |> Map.merge(start_errors_of(a))
           |> Map.merge(log_cuts_of(a))
+          |> Map.merge(row_unreadable_of(a))
           |> Map.merge(if(is_binary(a[:transcript]), do: %{path: a.transcript}, else: %{})),
           queue(read)
         )

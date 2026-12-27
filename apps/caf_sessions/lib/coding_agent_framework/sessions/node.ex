@@ -371,7 +371,7 @@ defmodule CodingAgentFramework.Sessions.Node do
   defp hookable(s, orders, ask) do
     # Most calls find no `now` order of their agent, and read no more than the orders.
     if Enum.any?(orders, &(&1.kind == "now")) do
-      {row, fold} = rows(s.db, s, ask.agent)
+      {row, fold, _unreadable} = rows(s.db, s, ask.agent)
       ask = %{session: ask.session_id, room: ask.room}
       Orders.hookable(orders, acts(s.db, orders), {row, fold}, ask)
     else
@@ -633,7 +633,7 @@ defmodule CodingAgentFramework.Sessions.Node do
   # What the rows of an agent, its orders and the last act's answer come to: the facts, the acts
   # that change, and the act to make next. It reads `db` alone, so it holds in a transaction too.
   defp plan(db, s, at) do
-    {row, fold} = rows(db, s, at.agent)
+    {row, fold, unreadable} = rows(db, s, at.agent)
     acts = acts(db, at.orders)
     told = told(db, at.agent)
     key = row && row.start_order
@@ -641,6 +641,7 @@ defmodule CodingAgentFramework.Sessions.Node do
     view = %{
       row: row,
       fold: fold,
+      unreadable: unreadable,
       ran: Map.get(s.ran, key, false),
       boot: s.boot,
       now: s.clock.(),
@@ -674,9 +675,15 @@ defmodule CodingAgentFramework.Sessions.Node do
     })
   end
 
+  # The agent's row, its session's fold or nil, and whether that is for a stored fold that can't be
+  # read (F-978).
   defp rows(db, s, agent) do
     row = Table.get(db, s.host, agent)
-    {row, row && row.session_id && Stream.Table.get(db, s.host, row.session_id)}
+
+    case row && row.session_id && Stream.Table.get(db, s.host, row.session_id) do
+      %{unreadable: true} -> {row, nil, true}
+      fold -> {row, fold, false}
+    end
   end
 
   # What the host answered about the branch.

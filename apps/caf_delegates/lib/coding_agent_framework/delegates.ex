@@ -628,8 +628,12 @@ defmodule CodingAgentFramework.Delegates do
     lost its end (F-974) answers each stop `{:unknown, {:log_place_gone, offset}}` and runs on:
     nothing can say that its turn ended. The operator's forced stop alone ends it, whatever its
     turn does: `{:ok, {:stopped, :log_lines_lost}}`, its row's reason `log_lines_lost` when it
-    had no report. A refusal means the delegate may still run: a report not delivered, a
-    row open to it, a move under way. One exception: a `running` row whose agent row ended is
+    had no report. One whose stored `Stream` row can't be read (F-978) answers each fix
+    `{:unknown, {:row_unreadable, session}}`, but for the forced stop, which ends it the same
+    way: `{:ok, {:stopped, :row_unreadable}}`. With its process gone already, that stop settles
+    its row `failed` and answers `{:ok, :already_stopped}`. A refusal means the delegate may
+    still run: a report not delivered, a row open to it, a move under way. One exception: a
+    `running` row whose agent row ended is
     refused `{:status, "ended"}`. `Sessions` refuses its resume, so the next cue settles it
     `failed` with a notice (F-608), as below.
     A `running` row whose agent row another start of its name took, free with no session its
@@ -679,6 +683,11 @@ defmodule CodingAgentFramework.Delegates do
       Delegates.fix_check({:end, :force}, state)
       #=> :ok
   """
+  # F-978: no fix can be judged by a row that can't be read. The operator's forced stop is not
+  # judged by it.
+  def fix_check(fix, %{row_unreadable: session}) when fix != {:end, :force},
+    do: {:unknown, {:row_unreadable, session}}
+
   # F-542: a running row whose agent row another start took has no session to fix or resume.
   # Only a stop reaches it, and the act settles the row.
   def fix_check(fix, %{orphan: true}) when fix not in @ends,
@@ -709,7 +718,7 @@ defmodule CodingAgentFramework.Delegates do
   # F-516 (`StopClaim.tla`'s ForcedStops): the operator's forced stop skips the report checks,
   # so a delegate that will never report is still ended. A move under way still refuses it.
   def fix_check({:end, :force}, state) do
-    case fix_check(:end, state) do
+    case fix_check(:end, Map.delete(state, :row_unreadable)) do
       {:refused, {:report, _report}} -> :ok
       checked -> checked
     end
@@ -1509,7 +1518,7 @@ defmodule CodingAgentFramework.Delegates do
 
   defp handle_request({:fix_state, parent, name, ends}, _from, s) do
     reply =
-      case child(%{s | ends: ends}, parent, name) do
+      case fixed_child(%{s | ends: ends}, parent, name) do
         {:ok, row, agent, fold} -> claimed(%{s | ends: ends}, row, agent, fold)
         {:starting, row} -> {:ok, starting(row)}
         {:waiting, row} -> {:ok, waiting(row)}
@@ -1539,7 +1548,7 @@ defmodule CodingAgentFramework.Delegates do
   defp handle_request({:fix, parent, name, fix, state, ends}, from, s) do
     read = %{s | ends: ends}
 
-    case child(read, parent, name) do
+    case fixed_child(read, parent, name) do
       {:ok, row, agent, fold} ->
         case claimed(read, row, agent, fold) do
           {:ok, now} ->
@@ -5832,6 +5841,22 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
+  # F-978: `child/3` for a fix, with a delegate whose stored `Stream` row can't be read: its state
+  # says so, and `fix_check/2` lets the operator's forced stop alone through. One settled whose
+  # process is gone has nothing left to fix, so what can't be read of it matters to none.
+  defp fixed_child(s, parent, name) do
+    with {:unknown, {:row_unreadable, session}} <- child(s, parent, name) do
+      row = Table.latest_of(s.db, s.host, name)
+      agent = agent(s, row)
+      gone? = Agents.free?(agent) and not Agents.moving?(agent)
+      fold = %{offset: nil, gone: gone?, ending: false, requests: %{}, sessionless: gone?}
+
+      if gone? and row.status in ~w(finished failed),
+        do: {:ok, row, agent, fold},
+        else: {:ok, row, agent, Map.put(fold, :row_unreadable, session)}
+    end
+  end
+
   defp pending_parent(s, row),
     do: Enum.find_value(Map.values(s.pending), &(&1.id == row.id && &1.parent))
 
@@ -5850,6 +5875,7 @@ defmodule CodingAgentFramework.Delegates do
       # F-461: a stop answers already stopped only with no move under way or able to begin.
       |> Map.put(:moving, Agents.moving?(agent) and agent.move)
       |> Map.put(:limited, Agents.limit(agent) != nil)
+      |> Map.merge(Map.take(fold, [:row_unreadable]))
 
     # F-542: named only when it holds, so every other state reads as before.
     state = if orphan_fold?(row, fold), do: Map.put(state, :orphan, true), else: state
@@ -5996,8 +6022,12 @@ defmodule CodingAgentFramework.Delegates do
     else
       {:unknown, {:log_place_gone, _}} = unknown ->
         if force and lost?(fold),
-          do: stop_lost(s, row, agent, from),
+          do: stop_lost(s, row, agent, from, :log_lines_lost),
           else: {:reply, unknown, s}
+
+      # Only a forced stop comes here with such a row (`fix_check/2`).
+      {:unknown, {:row_unreadable, _}} when force ->
+        stop_lost(s, row, agent, from, :row_unreadable)
 
       other ->
         {:reply, other, s}
@@ -6008,12 +6038,13 @@ defmodule CodingAgentFramework.Delegates do
   # delegate whose log was cut. The row said so before, and `unmoved/4` looked again just now; a
   # place that is back answers there, and the stop is as any forced one. No read can say that its
   # turn ended, and nothing else ends it, so SIGTERM goes whatever it does. Its row and the
-  # answer say that lines of the log were lost: a report may have been in them.
-  defp stop_lost(s, row, agent, from) do
+  # answer say that lines of the log were lost: a report may have been in them. F-978: the same
+  # for one whose stored row can't be read; `why` is what both say.
+  defp stop_lost(s, row, agent, from, why) do
     if row.report == "none",
-      do: write(s, row, status: "finished", report: "unreported", reason: "log_lines_lost")
+      do: write(s, row, status: "finished", report: "unreported", reason: Atom.to_string(why))
 
-    handed(s, row, from, [for: :now] ++ stop_opts(s, agent), :log_lines_lost)
+    handed(s, row, from, [for: :now] ++ stop_opts(s, agent), why)
     {:noreply, s}
   end
 
@@ -6445,9 +6476,14 @@ defmodule CodingAgentFramework.Delegates do
 
   defp streamed(s, %{session_id: sid}) when is_binary(sid) do
     case bounded(s, :stream_rows, &Stream.rows(s.stream, timeout: &1)) do
-      {:ok, %{rows: rows}} ->
+      {:ok, %{rows: rows, unreadable: bad}} ->
         found = Enum.find(rows, &(&1.session == sid))
-        if found, do: {:ok, found}, else: {:unknown, :not_followed}
+
+        cond do
+          found != nil -> {:ok, found}
+          sid in bad -> {:unknown, {:row_unreadable, sid}}
+          true -> {:unknown, :not_followed}
+        end
 
       unread_or_failed ->
         unread_or_failed

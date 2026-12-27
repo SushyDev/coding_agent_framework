@@ -5822,10 +5822,13 @@ defmodule CodingAgentFramework.Sessions do
     with true <- state.stream != nil or {:unknown, :no_stream},
          {:ok, _} <-
            if(read?, do: Stream.read(state.stream, timeout: @stream), else: {:ok, :cued}),
-         {:ok, %{rows: rows}} <- Stream.rows(state.stream, timeout: @stream) do
-      case Enum.find(rows, &(&1.session == row.session_id)) do
-        nil -> {:unknown, :not_followed}
-        followed -> {:ok, followed}
+         {:ok, %{rows: rows, unreadable: bad}} <- Stream.rows(state.stream, timeout: @stream) do
+      followed = Enum.find(rows, &(&1.session == row.session_id))
+
+      cond do
+        followed != nil -> {:ok, followed}
+        row.session_id in bad -> {:unknown, {:row_unreadable, row.session_id}}
+        true -> {:unknown, :not_followed}
       end
     end
   end
