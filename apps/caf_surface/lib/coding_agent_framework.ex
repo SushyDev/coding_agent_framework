@@ -1078,12 +1078,9 @@ defmodule CodingAgentFramework do
   end
 
   defp lease_rows(c, ended) do
-    read = fn db ->
-      released = if ended > 0, do: Scheduler.Table.released(db, ended), else: []
-      Scheduler.Table.unreleased(db) ++ released
-    end
+    path = Config.path(c, Places.caf_db())
 
-    with {:ok, rows} <- Store.read_only(Config.path(c, Places.caf_db()), "leases", [], read) do
+    with {:ok, rows} <- Scheduler.Table.held_and_released(path, ended) do
       {:ok,
        for l <- rows do
          l

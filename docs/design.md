@@ -2353,7 +2353,8 @@ release times, and for a job's lease the job's command, copy, log path (both on 
 state and exit code; the first 200 copies with their paths and turns; each resource's capacity,
 held capacity units and waiting requests, `%{capacity, held, waiting}` (`Scheduler.waiting/2`,
 F-300); and `Scheduler.pressure/2`. The leases, the jobs and the copies are read once
-each, read-only, from their parts' files, leases first, and the pressure from the running
+each, read-only, from their parts' files, leases first (the held and the ended ones in one
+snapshot, so a lease that ends meanwhile is in the answer once, F-981), and the pressure from the running
 `Scheduler`. A job's row keeps its command (`argv`) from its ask. A heavy command's lease
 (`caf-run`) shows its agent, its tool call's id, its process and its release; its command and
 log are kept nowhere (F-266's new-1). The other calls are B3's rest.

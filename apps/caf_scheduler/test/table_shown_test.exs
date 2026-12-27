@@ -34,6 +34,24 @@ defmodule CodingAgentFramework.Scheduler.TableShownTest do
     assert {:ok, %{rows: [%{id: ^gone}]}} = Reader.source_read(Table.meta(), db, [], [gone])
   end
 
+  # F-981: `holds/2` read the ended leases, then the held ones, so this lease was in neither.
+  test "a lease that ends between the two reads of held and released is in the answer once" do
+    path = Path.join(test_dir(), "both.db")
+    {:ok, db} = Table.open(path)
+    ended = lease(db, "ended", "granted", 2)
+    ending = lease(db, "ending", "granted", nil)
+    held = lease(db, "held", "granted", nil)
+    stop = fn -> Store.query(db, "UPDATE leases SET released_at = 3 WHERE id = ?1", [ending]) end
+    ids = fn {:ok, rows} -> Enum.map(rows, &{&1.id, &1.released_at}) end
+
+    assert ids.(Table.held_and_released(path, 20, stop)) ==
+             [{ending, nil}, {held, nil}, {ended, 2}]
+
+    # The next read has the end, newest first, and 0 asks for no ended one.
+    assert ids.(Table.held_and_released(path, 20)) == [{held, nil}, {ending, 3}, {ended, 2}]
+    assert ids.(Table.held_and_released(path, 0)) == [{held, nil}]
+  end
+
   defp lease(db, request, outcome, released_at) do
     fields = [request_id: request, outcome: outcome, class: "c", module: "m", units: "{}"]
     times = [asked_at: 1, decided_at: 1, released_at: released_at]
