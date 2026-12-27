@@ -188,7 +188,7 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
     refute File.exists?(Path.join(c.dir, "seen-b2"))
 
     File.rm!(Path.join(c.dir, "hold"))
-    assert {:ok, %{exit: 0}} = Task.await(first, 30_000)
+    assert {:ok, %{exit: 0}} = Task.await(first, scaled(30_000))
     assert {:ok, %{exit: 0}} = run(c, "b3")
     assert length(migrated(c)) == 1
   end
@@ -451,7 +451,7 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
     assert TestPostgres.databases(c.pg, prefix) == [prefix <> "a", prefix <> "b"]
 
     File.rm!(Path.join(c.dir, "hold-c17439"))
-    assert {:ok, %{exit: 0}} = Task.await(first, 30_000)
+    assert {:ok, %{exit: 0}} = Task.await(first, scaled(30_000))
     assert {:ok, []} = dropped(c, "c17439")
     assert TestPostgres.databases(c.pg, prefix) == []
   end

@@ -79,10 +79,10 @@ defmodule CodingAgentFramework.StandInTest do
     refute File.exists?(Path.join(dir, "inner/pids"))
   end
 
-  # F-218: the waiter stand-in's wait for the hook has the test's own 5 s bound. A hook that
-  # never exits is ended with its group, the task answers `{:timeout, 5_000}`, and nothing is
+  # F-218: the waiter stand-in's wait for the hook has a bound of 5 s, scaled. A hook that
+  # never exits is ended with its group, the task answers `{:timeout, ms}`, and nothing is
   # written to the transcript.
-  test "a waiter hook that never exits is ended with its group after 5 s" do
+  test "a waiter hook that never exits is ended with its group after its bound" do
     dir = test_dir()
     {hook, child} = {Path.join(dir, "hook.pid"), Path.join(dir, "child.pid")}
 
@@ -103,11 +103,12 @@ defmodule CodingAgentFramework.StandInTest do
 
     from = System.monotonic_time(:millisecond)
     task = WaiterStandIn.turn_end(settings, "s1", transcript, :idle)
-    assert {:timeout, 5_000} = Task.await(task, 15_000)
+    bound = scaled(5_000)
+    assert {:timeout, ^bound} = Task.await(task, bound + scaled(10_000))
     waited = System.monotonic_time(:millisecond) - from
 
-    # No sooner than its bound, and within 3 s after it: the KILL and the exit's wait.
-    assert waited in 5_000..(5_000 + 3_000)
+    # No sooner than its bound, and within 3 s, scaled, after it: the KILL and the exit's wait.
+    assert waited in bound..(bound + scaled(3_000))
     refute File.exists?(transcript)
 
     for file <- [hook, child] do

@@ -137,6 +137,10 @@ defmodule CodingAgentFramework.JobsTest do
     File.rename!(path <> ".new", path)
   end
 
+  # Under load a read of the job can pass its bound: the answer is unknown, and the row stays owed.
+  defp settled_as(jobs, id, state),
+    do: await(fn -> Jobs.settle(jobs, id) end, &(&1.state == state), scaled(20_000))
+
   defp run(c, id, host, args, opts \\ []) do
     {copy, opts} = Keyword.pop(opts, :copy)
     where = %{host: host, project: "p", name: "w", copy: copy}
@@ -283,7 +287,7 @@ defmodule CodingAgentFramework.JobsTest do
     jobs = start_supervised!({Jobs, c.opts})
 
     assert {:ok, %{job: "jl", end: {:exit, 4}}} = late(jobs)
-    assert {:ok, %{state: "exited"} = row} = Jobs.settle(jobs, "jl")
+    assert {:ok, %{state: "exited"} = row} = settled_as(jobs, "jl", "exited")
     assert Jobs.changed(row) == {:ok, %{count: 1, paths: ["a.txt"]}}
   end
 
@@ -309,7 +313,7 @@ defmodule CodingAgentFramework.JobsTest do
     jobs = start_supervised!({Jobs, c.opts})
 
     assert {:ok, %{job: "jc", end: {:exit, 0}}} = late(jobs)
-    assert {:ok, %{state: "exited"} = row} = Jobs.settle(jobs, "jc")
+    assert {:ok, %{state: "exited"} = row} = settled_as(jobs, "jc", "exited")
     assert Jobs.changed(row) == {:ok, %{count: 1, paths: ["a.txt"]}}
     assert {:ok, :done} = Jobs.fetch(jobs, "jc", sync_timeout: scaled(5_000))
     assert File.read!(Path.join(c.wt, "n.txt")) == "job\n"
@@ -362,7 +366,7 @@ defmodule CodingAgentFramework.JobsTest do
       jobs = bounded(c, scaled(60_000))
       c = %{c | jobs: jobs}
       dead_caller(c, ~w(writewait a.txt job))
-      assert {:ok, %{state: "exited"}} = Jobs.settle(jobs, "r-1")
+      assert {:ok, %{state: "exited"}} = settled_as(jobs, "r-1", "exited")
       # The first settle starts the bound, and the second reads it.
       for _ <- 1..2, do: Jobs.cue(jobs, %{topic: :host})
       assert %{state: "held", until: until} = held(jobs, "r")
@@ -381,7 +385,7 @@ defmodule CodingAgentFramework.JobsTest do
       jobs = bounded(c, 1)
       c = %{c | jobs: jobs}
       dead_caller(c, ~w(writewait a.txt job))
-      assert {:ok, %{state: "exited"}} = Jobs.settle(jobs, "r-1")
+      assert {:ok, %{state: "exited"}} = settled_as(jobs, "r-1", "exited")
       assert {:ok, _} = held_as(jobs, "r", "unfetched")
 
       assert {:ok, "+copy-1"} = Jobs.hold(jobs, "q", @box, ["+copy-1"])
@@ -422,7 +426,7 @@ defmodule CodingAgentFramework.JobsTest do
 
       File.write!(Path.join(c.dir, "fifo"), "0\n")
       {:ok, _} = read_when(Path.join(c.dir, "box/jobs/r-1.exit"), "0\n", scaled(5_000))
-      assert {:ok, %{state: "exited"}} = Jobs.settle(jobs, "r-1")
+      assert {:ok, %{state: "exited"}} = settled_as(jobs, "r-1", "exited")
       assert {:ok, %{id: "r-1", stale: nil}} = Jobs.result(jobs, "r")
     end
 
@@ -548,7 +552,7 @@ defmodule CodingAgentFramework.JobsTest do
     {:ok, _} = pid(c, 1)
     File.write!(Path.join(c.wt, "a.txt"), "edit\n")
     File.write!(Path.join(c.dir, "fifo"), "0\n")
-    assert {:ok, %{exit: 0, fetch: {:conflict, ["a.txt"]}}} = Task.await(task, 15_000)
+    assert {:ok, %{exit: 0, fetch: {:conflict, ["a.txt"]}}} = Task.await(task, scaled(15_000))
     assert File.read!(Path.join(c.wt, "a.txt")) == "edit\n"
     assert File.read!(Path.join(c.dir, "box/copies/p/w/app_alpha/a.txt")) == "job\n"
     assert leftovers(c) == []
@@ -591,7 +595,7 @@ defmodule CodingAgentFramework.JobsTest do
       assert niceness(pid) == n
       File.rm!(Path.join([c.dir, "pids", pid]))
       File.write!(Path.join(c.dir, "fifo"), "0\n")
-      assert {:ok, %{exit: 0}} = Task.await(task, 15_000)
+      assert {:ok, %{exit: 0}} = Task.await(task, scaled(15_000))
     end
 
     assert {:ok, [%{target: "job:n3", act: "unlowered", outcome: "not_verified"}]} =
@@ -611,7 +615,7 @@ defmodule CodingAgentFramework.JobsTest do
     task = Task.async(fn -> run(c, "jd", "box", ["wait"], timeout: 1_000) end)
     {:ok, [pid]} = pid(c, 1)
     File.write!(Path.join(c.dir, "down"), "")
-    assert {:unknown, :dropped} = Task.await(task, 15_000)
+    assert {:unknown, :dropped} = Task.await(task, scaled(15_000))
     assert {:ok, :gone} = gone(pid)
     assert File.read!(Path.join(c.dir, "box/jobs/jd.exit")) == "timeout\n"
     File.rm!(Path.join(c.dir, "down"))
@@ -660,7 +664,7 @@ defmodule CodingAgentFramework.JobsTest do
       task = Task.async(fn -> run(c, "hd", "box", ["wait"], timeout: 1_000, history: "suite") end)
       {:ok, _} = pid(c, 2)
       File.write!(Path.join(c.dir, "down"), "")
-      assert {:unknown, :dropped} = Task.await(task, 15_000)
+      assert {:unknown, :dropped} = Task.await(task, scaled(15_000))
       File.rm!(Path.join(c.dir, "down"))
       assert {:ok, %{job: "hd", end: {:unknown, :timeout}}} = late(c.jobs)
       assert [%{job: "ht"}] = Jobs.history(c.jobs, "suite")
@@ -694,7 +698,7 @@ defmodule CodingAgentFramework.JobsTest do
         timeout: scaled(5_000)
       )
 
-    assert {:unknown, :no_exit} = Task.await(task, 15_000)
+    assert {:unknown, :no_exit} = Task.await(task, scaled(15_000))
     assert %{state: "lost", code: nil} = Enum.find(Jobs.rows(c.jobs), &(&1.id == "jn"))
   end
 
@@ -723,7 +727,7 @@ defmodule CodingAgentFramework.JobsTest do
     jobs = start_supervised!({Jobs, c.opts})
 
     assert {:ok, %{job: "jr", end: {:exit, 4}, fetch: :not_fetched}} = late(jobs)
-    assert {:ok, %{state: "exited", code: 4, late: "told"}} = Jobs.settle(jobs, "jr")
+    assert {:ok, %{state: "exited", code: 4, late: "told"}} = settled_as(jobs, "jr", "exited")
     no_second(jobs)
   end
 
@@ -1130,12 +1134,12 @@ defmodule CodingAgentFramework.JobsTest do
     job = Task.async(fn -> run(c, "jo", "test", ["deaf"], heavy()) end)
     pid = orphaned(c, "jo")
 
-    assert {:ok, %{state: "running"}} = Jobs.settle(c.jobs, "jo")
+    assert {:ok, %{state: "running"}} = settled_as(c.jobs, "jo", "running")
     assert lease_of(c, "jo").released_at == nil
     assert alive?(pid)
 
     File.write!(Path.join(c.dir, "fifo"), "0\n")
-    assert {:unknown, :no_exit} = Task.await(job, 15_000)
+    assert {:unknown, :no_exit} = Task.await(job, scaled(15_000))
     assert %{state: "lost"} = row(c, "jo")
     assert {:ok, _} = released(c, "jo")
   end
@@ -1147,7 +1151,7 @@ defmodule CodingAgentFramework.JobsTest do
 
     # The command ignores TERM too, so the KILL after it is what ends it.
     assert {:ok, :asked} = Jobs.cancel(c.jobs, "jk")
-    assert {:unknown, _canceled} = Task.await(job, 15_000)
+    assert {:unknown, _canceled} = Task.await(job, scaled(15_000))
     assert {:ok, :gone} = gone(pid)
     assert %{state: "canceled"} = row(c, "jk")
     assert {:ok, _} = released(c, "jk")
@@ -1200,8 +1204,8 @@ defmodule CodingAgentFramework.JobsTest do
     assert lease_of(c, "jh2") == nil
 
     File.write!(Path.join(c.dir, "fifo"), "0\n")
-    assert {:ok, %{exit: 0}} = Task.await(first, 15_000)
-    assert {:ok, %{exit: 0}} = Task.await(second, 15_000)
+    assert {:ok, %{exit: 0}} = Task.await(first, scaled(15_000))
+    assert {:ok, %{exit: 0}} = Task.await(second, scaled(15_000))
     assert lease_of(c, "jh2").id > lease_of(c, "jh1").id
   end
 
@@ -1219,8 +1223,8 @@ defmodule CodingAgentFramework.JobsTest do
     assert [%{request_id: "job:jg1", units: %{"slot" => 1}}] = held.()
 
     File.write!(Path.join(c.dir, "fifo"), "0\n")
-    assert {:ok, %{exit: 0}} = Task.await(heavy, 15_000)
-    assert {:ok, %{exit: 0}} = Task.await(land, 15_000)
+    assert {:ok, %{exit: 0}} = Task.await(heavy, scaled(15_000))
+    assert {:ok, %{exit: 0}} = Task.await(land, scaled(15_000))
     assert %{class: "landing", units: ^units} = lease_of(c, "jg2")
   end
 
@@ -1247,7 +1251,7 @@ defmodule CodingAgentFramework.JobsTest do
     File.mkdir_p!(Path.join(c.dir, "ws/jobs/jt.exit.fence"))
 
     jobs = start_supervised!({Jobs, c.opts})
-    assert {:ok, %{state: "refused"}} = Jobs.settle(jobs, "jn")
+    assert {:ok, %{state: "refused"}} = settled_as(jobs, "jn", "refused")
     assert File.regular?(Path.join(c.dir, "ws/jobs/jn.exit.fence"))
     assert {:ok, %{state: "lost"}} = await(fn -> settled(jobs, "jt") end, scaled(5_000))
   end
@@ -1332,7 +1336,7 @@ defmodule CodingAgentFramework.JobsTest do
 
     assert {:ok, %{job: "jc2", end: {:refused, :interrupted}}} = late(c.jobs)
     File.write!(Path.join(c.dir, "fifo"), "0\n")
-    assert {:ok, %{exit: 0}} = Task.await(first, 15_000)
+    assert {:ok, %{exit: 0}} = Task.await(first, scaled(15_000))
     # Its request was refused once its caller died, and never granted (F-276): a row when it
     # was queued first, none when the Scheduler read the call after the kill (F-306).
     case lease_of(c, "jc2") do
@@ -1547,7 +1551,7 @@ defmodule CodingAgentFramework.JobsTest do
 
       File.rm!(Path.join(c.dir, "down"))
       File.write!(Path.join(c.dir, "fifo"), "0\n")
-      {c, Task.await(a, 30_000), b}
+      {c, Task.await(a, scaled(30_000)), b}
     end
 
     test "the older grant's late end is its own row's, stale, and the run's end is the newer's",
@@ -1578,7 +1582,7 @@ defmodule CodingAgentFramework.JobsTest do
       a = Task.async(fn -> run(c, "ra", "box", ["wait"], [timeout: 1_000] ++ run) end)
       {:ok, _} = pid(c, 1)
       File.write!(Path.join(c.dir, "down"), "")
-      assert {:unknown, :dropped} = Task.await(a, 15_000)
+      assert {:unknown, :dropped} = Task.await(a, scaled(15_000))
 
       assert {:ok, %{exit: 0}} = run(c, "rb", "test", ~w(exit 0), run)
       File.rm!(Path.join(c.dir, "down"))
@@ -1602,7 +1606,7 @@ defmodule CodingAgentFramework.JobsTest do
       a = Task.async(fn -> run(c, "ra", "box", ["wait"], [timeout: 1_000] ++ run) end)
       {:ok, _} = pid(c, 1)
       File.write!(Path.join(c.dir, "down"), "")
-      assert {:unknown, :dropped} = Task.await(a, 15_000)
+      assert {:unknown, :dropped} = Task.await(a, scaled(15_000))
       assert {:ok, :none} = Jobs.result(c.jobs, "r")
       File.rm!(Path.join(c.dir, "down"))
 
