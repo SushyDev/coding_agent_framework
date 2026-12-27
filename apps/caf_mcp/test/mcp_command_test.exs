@@ -20,8 +20,13 @@ defmodule CodingAgentFramework.MCPCommandTest do
     none =
       for key <- ~w(mailbox delegates services tracker stream transcripts acts)a, do: {key, nil}
 
+    row = start_supervised!({Agent, fn -> :ok end}, id: :row)
     opts = [dir: dir, port: 1, grants: grants, workstation: "mac"]
-    opts = opts ++ [place: fn _ -> {:refused, :no_worktree} end, extensions: []]
+
+    opts =
+      opts ++
+        [live: fn _ -> live(row) end, place: fn _ -> {:refused, :no_worktree} end, extensions: []]
+
     timing = [tool_timeout: 600_000, margin: 60_000, efforts: ["low"]]
     mcp = start_supervised!({MCP, none ++ opts ++ timing})
     {:ok, _} = MCP.issue(mcp, "d1")
@@ -49,10 +54,14 @@ defmodule CodingAgentFramework.MCPCommandTest do
       bound: 60_000
     }
 
-    c = %{dir: dir, on: on, link: link, caller: caller, header: MCP.header(dir, "d1")}
+    c = %{dir: dir, on: on, link: link, row: row, caller: caller, header: MCP.header(dir, "d1")}
     port = serve(c, 0)
     :ok = Command.prepare(dir, programs(), port)
     Map.put(c, :port, port)
+  end
+
+  defp live(row) do
+    with :busy <- Agent.get(row, & &1), do: raise(Store.Busy, waited: 5)
   end
 
   defp serve(c, port) do
@@ -104,6 +113,23 @@ defmodule CodingAgentFramework.MCPCommandTest do
       # A loaded host may be slower than the bound at which it names the id.
       assert said == "" or said =~ "--id #{id}"
     end
+  end
+
+  # F-988: the ask for an id is refused already, and so is a call or a take-up under an id it had.
+  test "says that its agent ended, and that a row was not read, with nothing made", c do
+    id = NodeCaller.new_id()
+    Agent.update(c.row, fn _ -> {:refused, :agent_ended} end)
+
+    for words <- [["message", "{}"], ["--id", id, "message", "{}"], ["--id", id]] do
+      assert {1, json, ""} = run(c, words)
+      assert %{"refused" => %{"reason" => "agent_ended", "text" => text}} = JSON.decode!(json)
+      assert text =~ "A person can resume it"
+    end
+
+    Agent.update(c.row, fn _ -> :busy end)
+    assert {75, "", said} = run(c, ["message", "{}"])
+    assert said =~ "Nothing was made"
+    refute_received {:fact, %{kind: "call"}}
   end
 
   test "names its id when no outcome came, and a second run with the id alone has it", c do

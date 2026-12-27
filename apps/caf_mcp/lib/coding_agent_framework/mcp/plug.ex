@@ -22,6 +22,12 @@ defmodule CodingAgentFramework.MCP.Plug do
   sends `instructions`, the agents' rules (`MCP.instructions/0`): the rule on a delivered
   answer (F-468), then the rule on a push (F-483).
 
+  The token of an agent whose row says that no process of it may live is refused by name (F-988,
+  `ToolToken.tla`): `agent_ended` or `agent_stopped`, with a text. The row is read again once the body has
+  come. A row that cannot be read refuses nothing: the call is answered `unknown`. Neither writes a row or
+  acts. Both are a tool's outcome, not a status, since a client may drop its whole server for one. `tools/list`
+  gets an error with the text, or 503. `initialize` and `ping` are answered: they tell nothing of any agent.
+
   With `take:`, which a node gives it (`CodingAgentFramework.MCP.OnNode.take/6`), it also serves a command
   (`CodingAgentFramework.MCP.Command`), under the same token. `POST /call` answers a new id.
   `POST /call/<tool>?id=<id>&wait=<ms>` has the tool's arguments as its body, and `POST /call?id=<id>&wait=<ms>`
@@ -69,10 +75,12 @@ defmodule CodingAgentFramework.MCP.Plug do
     with {:path, {:ok, path}} <- {:path, served(conn.path_info, opts)},
          {:from, {127, 0, 0, 1}} <- {:from, conn.remote_ip},
          {:token, [token]} <- {:token, given},
-         {:ok, agent} <- MCP.who(mcp, token),
+         {:ok, _} <- caller(MCP.who(mcp, token)),
          {:method, "POST"} <- {:method, conn.method},
-         {:ok, body, conn} <- read_body(conn, length: @max_body) do
-      asked(path, conn, opts, agent, body)
+         {:ok, body, conn} <- read_body(conn, length: @max_body),
+         # Asked again: its agent may have ended while the body came.
+         {:ok, caller} <- caller(MCP.who(mcp, token)) do
+      asked(path, conn, opts, caller, body)
     else
       {:path, _} -> send_resp(conn, 404, "")
       {:method, _} -> send_resp(conn, 405, "")
@@ -80,10 +88,26 @@ defmodule CodingAgentFramework.MCP.Plug do
       {:token, _} -> send_resp(conn, 403, "")
       {:refused, :unknown_token} -> send_resp(conn, 403, "")
       {:more, _, conn} -> send_resp(conn, 413, "")
-      {:unknown, _} -> send_resp(conn, 503, "")
       _ -> send_resp(conn, 400, "")
     end
   end
+
+  # Who asks: the agent's name, or the outcome that each of its calls gets instead (F-988). A client
+  # that got a status here might drop the whole server, so the request says it in its own form.
+  defp caller({:ok, agent}), do: {:ok, agent}
+  defp caller({:unknown, _} = unread), do: {:ok, unread}
+
+  defp caller({:refused, {reason, agent}}) when reason in [:agent_ended, :agent_stopped] do
+    status = if reason == :agent_ended, do: "ended", else: "stopped"
+
+    text =
+      "caf has the agent `#{agent}` as #{status}, so it takes no tool call from it. Nothing was " <>
+        "done. The connection to caf works. A person can resume it."
+
+    {:ok, {:refused, %{reason: reason, agent: agent, text: text}}}
+  end
+
+  defp caller(other), do: other
 
   defp served(["mcp"], _opts), do: {:ok, :mcp}
   defp served(["call"], %{take: take}) when take != nil, do: {:ok, {:call, nil}}
@@ -99,6 +123,12 @@ defmodule CodingAgentFramework.MCP.Plug do
         send_resp(conn, 400, "")
     end
   end
+
+  defp asked({:call, _}, conn, _opts, {:refused, _} = over, _body),
+    do: told(conn, {:over, "refused", MCP.json(over)})
+
+  defp asked({:call, _}, conn, _opts, {:unknown, _}, _body),
+    do: told(conn, {:unmade, "The caller's row could not be read. Nothing was made."})
 
   defp asked({:call, tool}, conn, opts, agent, body) do
     conn = fetch_query_params(conn)
@@ -162,6 +192,11 @@ defmodule CodingAgentFramework.MCP.Plug do
 
   defp answer(conn, _opts, _agent, "ping", %{"id" => id}), do: reply(conn, id, %{})
 
+  defp answer(conn, _opts, {:refused, %{text: text}}, "tools/list", %{"id" => id}),
+    do: send_json(conn, %{jsonrpc: "2.0", id: id, error: %{code: -32000, message: text}})
+
+  defp answer(conn, _opts, {:unknown, _}, "tools/list", _msg), do: send_resp(conn, 503, "")
+
   # The caller's own list: the framework's tools and the app's its scope holds.
   defp answer(conn, opts, agent, "tools/list", %{"id" => id}) do
     case MCP.tools(opts.mcp, agent) do
@@ -183,9 +218,11 @@ defmodule CodingAgentFramework.MCP.Plug do
     write = &write(conn, id, tool, &1)
 
     written =
-      if is_map(args),
-        do: opts.call.(agent, tool, args, write, fn -> client(conn) end),
-        else: write.({:refused, {:bad, :args}})
+      cond do
+        is_tuple(agent) -> write.(agent)
+        is_map(args) -> opts.call.(agent, tool, args, write, fn -> client(conn) end)
+        true -> write.({:refused, {:bad, :args}})
+      end
 
     case written do
       {:ok, conn} -> conn

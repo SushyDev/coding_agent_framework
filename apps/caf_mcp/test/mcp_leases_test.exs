@@ -26,7 +26,12 @@ defmodule CodingAgentFramework.MCPLeasesTest do
     opts =
       [dir: dir, port: 4795, grants: Grants.new(tree, operator: "op"), acts: :unused] ++
         Enum.map(~w(mailbox delegates services tracker stream)a, &{&1, {StandIn, self()}}) ++
-        [workstation: "ws", transcripts: nil, place: fn _ -> {:refused, :no_worktree} end] ++
+        [
+          workstation: "ws",
+          transcripts: nil,
+          live: fn _ -> :ok end,
+          place: fn _ -> {:refused, :no_worktree} end
+        ] ++
         [tool_timeout: 600_000, margin: 60_000, efforts: ~w(low high)] ++ scheduler
 
     start_supervised!(Supervisor.child_spec({MCP, opts}, id: make_ref()))

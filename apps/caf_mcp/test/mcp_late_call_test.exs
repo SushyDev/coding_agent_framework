@@ -73,6 +73,7 @@ defmodule CodingAgentFramework.MCPLateCallTest do
          stream: {StandIn, self()},
          transcripts: nil,
          place: place,
+         live: fn _ -> :ok end,
          tool_timeout: 600_000,
          margin: 60_000,
          efforts: ~w(low medium high)}

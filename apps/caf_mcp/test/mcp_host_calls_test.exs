@@ -52,7 +52,12 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
 
     mcp =
       [dir: test_dir(), port: 4791, grants: Grants.new(tree, operator: "op"), acts: :unused] ++
-        [workstation: "ws", transcripts: nil, place: fn _ -> {:refused, :no_worktree} end] ++
+        [
+          workstation: "ws",
+          transcripts: nil,
+          live: fn _ -> :ok end,
+          place: fn _ -> {:refused, :no_worktree} end
+        ] ++
         [tool_timeout: 600_000, margin: 60_000, efforts: ~w(low)] ++
         [extensions: [%{name: "kb", scope: %{projects: ["app"]}, tools: tools}]] ++ parts
 

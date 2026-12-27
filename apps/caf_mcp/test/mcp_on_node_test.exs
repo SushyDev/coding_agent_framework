@@ -25,7 +25,15 @@ defmodule CodingAgentFramework.MCPOnNodeTest do
     bundles = [%{name: "app", scope: %{projects: ["app"]}, tools: tools(me)}]
     place = fn _ -> {:refused, :no_worktree} end
 
-    opts = [dir: test_dir(), port: 1, grants: grants, workstation: "mac", place: place]
+    opts = [
+      dir: test_dir(),
+      port: 1,
+      grants: grants,
+      workstation: "mac",
+      place: place,
+      live: fn _ -> :ok end
+    ]
+
     mcp = start_supervised!({MCP, none ++ opts ++ timing ++ [extensions: bundles]})
     {:ok, app} = MCP.extensions(bundles, 600_000, 60_000)
 

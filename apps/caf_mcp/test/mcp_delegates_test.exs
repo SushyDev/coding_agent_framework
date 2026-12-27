@@ -134,6 +134,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
          stream: {Stream, ctx.stream},
          transcripts: {Transcripts, transcripts},
          place: fn _ -> {:refused, :none} end,
+         live: fn _ -> :ok end,
          tool_timeout: 600_000,
          margin: 60_000,
          efforts: @efforts,

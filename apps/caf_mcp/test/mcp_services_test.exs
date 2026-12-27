@@ -70,6 +70,7 @@ defmodule CodingAgentFramework.MCPServicesTest do
          stream: {__MODULE__, :unused},
          transcripts: nil,
          place: fn agent -> {:ok, %{project: "app", name: agent, worktree: wt}} end,
+         live: fn _ -> :ok end,
          cap: 60_000,
          tool_timeout: 3_600_000,
          margin: 60_000,
