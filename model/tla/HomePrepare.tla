@@ -49,9 +49,13 @@
 (* every early file with them. A folder made or removed after T0 can       *)
 (* change them: a name encoded with loss may map elsewhere, map no more,   *)
 (* or be added (`NameChange`). The hold compares the whole set with the    *)
-(* record's. For a name that changed or went, each kept file the early     *)
-(* rewrite changed is cloned again; for a name added, each kept file that  *)
-(* holds it, found by a scan of the kept files.                            *)
+(* record's. When they differ in any way, each kept file the early         *)
+(* rewrite changed (its two digests differ) is cloned again and rewritten  *)
+(* with the hold's names. A file that names a project folder holds the     *)
+(* old path of the folder's tree, and every early rewrite maps the old     *)
+(* paths of all moved trees: so the early rewrite changed every file that  *)
+(* names a project folder, one added after T0 included, and no scan of     *)
+(* the kept files is needed.                                               *)
 (*                                                                         *)
 (* Assumptions this spec does not model; the code checks each at run time  *)
 (* or names it:                                                            *)
@@ -82,6 +86,12 @@
 (*     change (`again`), never as a bad clone. Here `Digest` is one step.  *)
 (*   - A file with several names in the trees is cloned per name, as the   *)
 (*     move's copy does: each name is a path here, its inode the same.     *)
+(*   - Each project folder's pair begins with the old path of a moved      *)
+(*     tree, and each early rewrite maps the old paths of all moved trees, *)
+(*     not only its own tree's: a file of the home may name an account's   *)
+(*     folder. Here the files are the home's and the names an account's.   *)
+(*     The hold refuses by name, before it changes anything, a pair that   *)
+(*     begins with no moved tree's old path.                               *)
 (*                                                                         *)
 (* Breaks, each removing one guard:                                        *)
 (*   ByPath         a file stays by its path, whatever inode is there now  *)
@@ -95,7 +105,8 @@
 (*   OldName        a file cloned under the hold goes under its old folder *)
 (*   OldNames       the hold keeps a file rewritten under old names        *)
 (*   AddedOnly      the hold compares only the names added                 *)
-(*   NoScan         the hold does not scan kept files for an added name    *)
+(*   ChangedOnly    the hold compares only the names that changed or went  *)
+(*   OwnPrefix      an early rewrite maps only its own tree's old paths    *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -105,7 +116,7 @@ CONSTANTS
 
 Breaks == {"none", "ByPath", "SeenAtListing", "DoneAtClone", "NoDigest", "FolderAtFirst",
            "NoRemovals", "EarlyDatabase", "Resume", "OldName", "OldNames", "AddedOnly",
-           "NoScan"}
+           "ChangedOnly", "OwnPrefix"}
 
 ASSUME Break \in Breaks
 ASSUME MaxActs \in Nat
@@ -389,18 +400,26 @@ Restart ==
 (* the paths does not matter, and a cut is the same step run again. So the  *)
 (* whole hold is one step, ending with the early tree renamed into place.   *)
 
-\* The hold compares the names it reads with the record's, the whole set. A name that maps
-\* elsewhere or no more ("changed") makes each kept file the early rewrite changed (its two
-\* digests differ) be cloned again. A name added makes each kept file that holds it be cloned
-\* again: a scan of the kept files for its text.
+\* The hold compares the names it reads with the record's, the whole set: a name that maps
+\* elsewhere or no more ("changed"), or one added. When they differ, each kept file the early
+\* rewrite changed (its two digests differ) is cloned again.
 Changed(k) == rnames[k] # 0 /\ rnames[k] # names[k]
 Added(k) == rnames[k] = 0 /\ names[k] # 0
-Rewrote(i) == old[i] \/ \E k \in Refs(i) : rnames[k] # 0
 
-NamesKeep(p) ==
-    \/ Break = "OldNames"
-    \/ /\ (Break = "AddedOnly" \/ ~\E k \in Keys : Changed(k)) \/ ~Rewrote(src[p])
-       /\ \A k \in Keys : Added(k) => (Break = "NoScan" \/ k \notin Refs(src[p]))
+Differ ==
+    CASE Break = "AddedOnly" -> \E k \in Keys : Added(k)
+      [] Break = "ChangedOnly" -> \E k \in Keys : Changed(k)
+      [] OTHER -> \E k \in Keys : Changed(k) \/ Added(k)
+
+\* The early rewrite changed a file that held an old path. One that names a project folder
+\* holds the old path of the folder's tree, which every early rewrite maps. "OwnPrefix" maps
+\* only the file's own tree's paths and the pairs read: a name not read is left.
+Rewrote(i) ==
+    \/ old[i]
+    \/ /\ Refs(i) # {}
+       /\ Break # "OwnPrefix" \/ \E k \in Refs(i) : rnames[k] # 0
+
+NamesKeep(p) == Break = "OldNames" \/ ~Differ \/ ~Rewrote(src[p])
 
 Keep(p) ==
     /\ stage[p] = "done"
