@@ -42,6 +42,7 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
       here.("kb_put"),
       Map.put(here.("kb_early"), :later, fn _ -> true end),
       Map.put(here.("kb_land"), :commit, true),
+      Map.put(here.("kb_now"), :moment, true),
       tool("kb_nowhere", act),
       Map.put(tool("kb_there", act), :place, :node)
     ]
@@ -102,8 +103,10 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
 
   defp fact(tool, more \\ []) do
     {id, more} = Keyword.pop(more, :id, @id)
-    body = %{"call" => id, "tool" => tool, "args" => %{"a" => 1}}
-    Map.merge(%{agent: "app-fix", kind: "call", fence: 2, body: body}, Map.new(more))
+    {behind, more} = Keyword.pop(more, :after, [])
+    body = %{"call" => id, "tool" => tool, "args" => %{"a" => 1}, "after" => behind}
+    fact = %{agent: "app-fix", kind: "call", fence: 2, age: 40, body: body}
+    Map.merge(fact, Map.new(more))
   end
 
   # A fact of the node, applied and cued as the link does it.
@@ -295,6 +298,69 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
     refute_received {:act, _, _, _}
   end
 
+  test "NoLateAct: a call of the moment that is too old, or of unknown age, is refused by name",
+       c do
+    unit_git = put_in(fact("unit_git").body["args"], %{"op" => "remove_worktree"})
+    late = [fact("kb_now"), fact("interrupt"), unit_git, fact("service_send")]
+
+    for {fact, n} <- Enum.with_index(late), age <- [60_001, -1] do
+      id = String.replace_suffix(@id, "11", "#{n}#{if age < 0, do: 0, else: 1}")
+      tell(c, put_in(%{fact | age: age}.body["call"], id))
+      assert %{"refused" => ["too_old", ms]} = outcome(ordered())
+      assert if(age < 0, do: ms == age, else: ms >= age)
+    end
+
+    refute_received {:act, _, _, _}
+    # Any other call may come late.
+    tell(c, fact("kb_put", id: @other, age: 86_400_000))
+    acts("kb_put", {:ok, 1})
+    assert outcome(ordered()) == %{"ok" => 1}
+  end
+
+  test "NoLateAct: a call of the moment ages while it is here, also over a restart", c do
+    stop_supervised!(HostCaller)
+    now = fact("kb_now", age: 30_000)
+    {:ok, [], _} = written(c.link, &HostCalls.apply_fact(&1, "mac", 2, now))
+    back = &Store.query(&1, "UPDATE host_calls SET at = at - 40000", [])
+    written(c.link, back)
+    start_caller(c)
+    assert %{"refused" => ["too_old", ms]} = outcome(ordered())
+    assert ms >= 70_000
+
+    # This host's clock was set back after the call came.
+    ahead = %{HostCalls.get(c.db, %{host: "mac", agent: "app-fix", call: @id}) | at: 1}
+    assert HostCalls.age(ahead) > 30_000
+    assert HostCalls.age(%{ahead | at: System.system_time(:millisecond) + 90_000}) < 0
+  end
+
+  test "InOrder: a call waits for each earlier one that it names, also over a restart", c do
+    third = String.replace_suffix(@id, "11", "13")
+    gone = String.replace_suffix(@id, "11", "19")
+    tell(c, fact("kb_put"))
+    tell(c, fact("kb_early", id: @other))
+    # The two were made at once, so neither waits for the other.
+    assert_receive {:act, first, _, _}, scaled(5_000)
+    assert_receive {:act, second, _, _}, scaled(5_000)
+
+    # It names itself and one that is not known too. Neither holds it.
+    tell(c, fact("kb_now", id: third, after: [@id, @other, gone, third]))
+    # `kb_early` has answered at once, which is an outcome.
+    assert %{body: %{"call" => @other}} = ordered()
+    row = %{host: "mac", agent: "app-fix", call: third}
+    assert %{state: "owed", waits: [@id]} = HostCalls.get(c.db, row)
+    refute Enum.any?(HostCalls.due(c.db, ["mac"]), &(&1.call == third))
+    refute_received {:act, _, _, _}
+
+    stop_supervised!(HostCaller)
+    start_caller(c)
+    # The restart cut the first one: `unknown` is its outcome.
+    assert %{body: %{"call" => @id, "outcome" => %{"unknown" => "cut"}}} = ordered()
+    acts("kb_now", {:ok, 3})
+    assert %{body: %{"call" => ^third, "outcome" => %{"ok" => 3}}} = ordered()
+    assert HostCalls.get(c.db, row).waits == []
+    for pid <- [first, second], do: send(pid, {:done, {:ok, 1}})
+  end
+
   test "an answer too long for the link keeps its word, and says its size", c do
     tell(c, fact("kb_put"))
     acts("kb_put", {:ok, String.duplicate("a", 1_100_000)})
@@ -308,6 +374,16 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
     # A number is the id of a call made here, and its message would take that one's key.
     number = fact("kb_put", id: "42")
     assert HostCalls.apply_fact(c.db, "mac", 2, number) == {:refused, {:bad_fact, "call"}}
+    # No `after`, or one out of shape, is never read as an empty one.
+    good = fact("kb_put")
+    no_age = %{good | age: nil}
+    no_after = %{good | body: Map.delete(good.body, "after")}
+    ids = for ids <- [nil, @other, [7], ["x"]], do: put_in(good.body["after"], ids)
+    commits = for name <- ["--all", 7], do: put_in(good.body["commit"], name)
+
+    for bad <- [no_age, no_after] ++ ids ++ commits,
+        do: assert(HostCalls.apply_fact(c.db, "mac", 2, bad) == {:refused, {:bad_fact, "call"}})
+
     assert HostCalls.passed(c.db, "mac", number) == {:ok, [], [], %{call: nil}}
 
     assert {:ok, [order], [], %{call: "answered"}} = HostCalls.passed(c.db, "mac", bad)

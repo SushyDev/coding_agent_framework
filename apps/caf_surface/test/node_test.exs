@@ -1094,7 +1094,8 @@ defmodule CodingAgentFramework.NodeTest do
     # A tool call is asked of the agent's fence, and goes to the table of the calls.
     {:ok, _} = MCP.HostCalls.open(path)
     [id, other] = for _ <- 1..2, do: Stream.uuid()
-    call = fact.("call", %{"call" => id, "tool" => "agents", "args" => %{}})
+    body = %{"call" => id, "tool" => "agents", "args" => %{}, "after" => []}
+    call = Map.put(fact.("call", body), :age, 0)
     owed = [%{topic: "host_calls:mac"}]
     assert tell.(%{call | fence: 2}) == {:refused, {:not_ordered, "d1", 2}}
     assert HostLinks.apply_fact(db, "mac", "mac", call) == {:refused, {:own_host, "mac"}}
