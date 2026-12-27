@@ -10,7 +10,7 @@ defmodule CodingAgentFramework.StuckLinksTest do
 
   setup do
     db = Path.join(test_dir(), "watch.db")
-    remedies = Map.take(Watch.default_remedies(), ["stuck_link"])
+    remedies = Map.take(Watch.default_remedies(), ["stuck_link", "host_down"])
     me = self()
     notify = fn cue -> with {:cue, _} <- send(me, {:cue, cue}), do: :ok end
     watch = start_supervised!({Watch, db: db, remedies: remedies, notify: notify})
@@ -32,7 +32,18 @@ defmodule CodingAgentFramework.StuckLinksTest do
   end
 
   defp set(ctx, links) do
-    rows = for {host, link} <- links, do: %{host: Atom.to_string(host), link: link}
+    rows =
+      for {host, link} <- links do
+        # `{:at, state}` is a host whose processes are not up.
+        {state, link} =
+          case link do
+            {:at, state} -> {state, nil}
+            link -> {:running, link}
+          end
+
+        %{host: Atom.to_string(host), state: state, link: link}
+      end
+
     Agent.update(ctx.links, fn _ -> {:ok, rows} end)
   end
 
@@ -46,7 +57,7 @@ defmodule CodingAgentFramework.StuckLinksTest do
 
   test "a stuck link is one symptom, with the fact it is stuck at", ctx do
     state = "stuck_link:mac:n1:7"
-    answer = {:ok, %{stuck: [state], waiting: []}}
+    answer = {:ok, %{down: [], stuck: [state], waiting: []}}
     assert says(ctx, mac: stuck(7), pi: link(:up, 3)) == answer
     assert says(ctx, mac: stuck(7), pi: link(:up, 3)) == answer
 
@@ -66,7 +77,7 @@ defmodule CodingAgentFramework.StuckLinksTest do
 
     for between <- [link(:down, 6), link(:greeting, 6), link(:up, 6), nil] do
       waiting = ["stuck_link:mac:n1:7"]
-      assert says(ctx, mac: between) == {:ok, %{stuck: [], waiting: waiting}}
+      assert says(ctx, mac: between) == {:ok, %{down: [], stuck: [], waiting: waiting}}
       assert symptoms(ctx) == open
     end
 
@@ -126,5 +137,71 @@ defmodule CodingAgentFramework.StuckLinksTest do
   defp passed(ctx) do
     assert_receive {:cue, _}, scaled(5_000)
     unless symptoms(ctx) == [{"stuck_link:mac:n1:7", "passed"}], do: passed(ctx)
+  end
+
+  # `host_down` (F-958, HostDown.tla).
+  defp ended(at, last \\ {:link, :sqlite}), do: {:at, {:ended, last, at}}
+
+  defp downs(ctx) do
+    {:ok, rows} = Watch.read(ctx.watch, kind: "host_down")
+    for r <- rows, do: {r.state, r.status}
+  end
+
+  test "a host that is down is one symptom for each end, with a name that is cut", ctx do
+    long = Module.concat([String.duplicate("Long", 50)])
+    one = {:ok, %{down: ["host_down:mac:5"], stuck: [], waiting: []}}
+    assert says(ctx, mac: ended(5, {:link, long}), pi: link(:up, 3)) == one
+    assert says(ctx, mac: ended(5, {:link, long}), pi: link(:up, 3)) == one
+
+    # Another detector, as after a restart, finds the same row.
+    ctx = %{ctx | detector: start(ctx)}
+    assert says(ctx, mac: ended(5, {:link, long}), pi: link(:up, 3)) == one
+
+    assert {:ok, [%{target: "host:mac", since: 5, status: "open", evidence: evidence}]} =
+             Watch.read(ctx.watch, kind: "host_down")
+
+    assert %{"host" => "mac", "last" => "link, Long" <> _ = last} = JSON.decode!(evidence)
+    assert String.length(last) == String.length("link, ") + 100
+
+    says(ctx, mac: ended(6, :not_known), pi: link(:up, 3))
+    assert downs(ctx) == [{"host_down:mac:5", "passed"}, {"host_down:mac:6", "open"}]
+  end
+
+  test "it passes once the host runs or has no node, and not while it starts", ctx do
+    says(ctx, mac: ended(5), pi: ended(5))
+
+    assert says(ctx, mac: {:at, :starting}, pi: ended(5)) ==
+             {:ok, %{down: ["host_down:pi:5"], stuck: [], waiting: ["host_down:mac:5"]}}
+
+    assert downs(ctx) == [{"host_down:mac:5", "open"}, {"host_down:pi:5", "open"}]
+    says(ctx, mac: link(:down, 0), pi: ended(5))
+    assert downs(ctx) == [{"host_down:mac:5", "passed"}, {"host_down:pi:5", "open"}]
+    says(ctx, mac: link(:down, 0))
+    assert downs(ctx) == [{"host_down:mac:5", "passed"}, {"host_down:pi:5", "passed"}]
+  end
+
+  # The one cue of an end comes while nothing can be written, and no other cue follows.
+  test "an end whose first write was refused is written by a later check", ctx do
+    name = :"watch_#{System.unique_integer([:positive])}"
+    set(ctx, mac: ended(5))
+    late = start(%{ctx | watch: name, again_after: 1})
+    assert {:refused, _} = StuckLinks.check(late)
+    me = self()
+    notify = fn cue -> with {:cue, _} <- send(me, {:cue, cue}), do: :ok end
+    given = [db: Path.join(test_dir(), "late.db"), name: name, notify: notify]
+    given = [remedies: Watch.default_remedies()] ++ given
+    start_supervised!({Watch, given}, id: :late)
+    assert_receive {:cue, _}, scaled(5_000)
+    assert downs(%{watch: name}) == [{"host_down:mac:5", "open"}]
+  end
+
+  # A list that lacks `stuck_link` refuses that symptom, and the person is asked all the same.
+  test "a stuck link that can't be written holds up no host that is down", ctx do
+    given = [db: Path.join(test_dir(), "own.db")]
+    given = [remedies: Map.take(Watch.default_remedies(), ["host_down"])] ++ given
+    ctx = %{ctx | watch: start_supervised!({Watch, given}, id: :own)}
+    ctx = %{ctx | detector: start(ctx)}
+    assert says(ctx, linux: stuck(7), mac: ended(5)) == {:refused, {:unknown_kind, "stuck_link"}}
+    assert downs(ctx) == [{"host_down:mac:5", "open"}]
   end
 end

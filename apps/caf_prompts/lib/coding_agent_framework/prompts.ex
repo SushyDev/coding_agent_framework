@@ -25,6 +25,7 @@ defmodule CodingAgentFramework.Prompts do
   | `limit` | the `Sessions` rows of an account's mains whose move to another account is asked, one prompt per account and limit (F-416c) | a row of its `pool` is at step `prompt` |
   | `usage_credits` | `Sessions`' agent row on the usage limit menu, the account able to spend | its step is `credits` |
   | `limit` | `Delegates`' or `Mains`' start row refused at a usage limit (F-196) | the row is `waiting`, not answered for this reset |
+  | `restarts` | `Watch`'s `host_down` symptom: a host's processes ended for good (F-958, `HostDown.tla`) | the row is `open`: nobody started the host since |
 
   A later kind is one more clause of `list/2` and of `answer/5`, and the same data.
 
@@ -40,7 +41,8 @@ defmodule CodingAgentFramework.Prompts do
   is a new prompt, F-205), `"login:<host>:<account>:<refused_at>"` (another host's, F-891: the
   workstation's own keeps the form without a host), `"limit:<agent>:<until>"`, `"limit:account:<account>:<until>"`,
   `"usage_credits:<agent>:<until>"`, `"limit:start:delegate:<row>"`, `"limit:start:main:<row>"`
-  and `"unreadable:<agent>:<at>"`, `at` the wall-clock ms it opened);
+  `"unreadable:<agent>:<at>"`, `at` the wall-clock ms it opened, and `"restarts:<host>:<at>"`, `at`
+  the one end it is for, so each end is a new prompt);
   `status` is `open`, `answering` (an answer is on its way to the owner; for a remedy answered
   `act`, its act not yet ended),
   or for a dialog `cut` or `unknown` (a restart cut its press: a person clears it,
@@ -175,6 +177,7 @@ defmodule CodingAgentFramework.Prompts do
   | `remedy` | the `Watch`'s row answered elsewhere (a healer copying a person's answer, F-183), or its state passed | the row's `answered_by`; `{:framework, :passed}` |
   | `login` | a check before a start or a resume finds the account logged in | `{:framework, :logged_in}` |
   | `unreadable` | `Sessions`' look reads the screen recognized | `{:framework, :passed}` |
+  | `restarts` | the host runs again, however it was started, is at another end, or has no node any more | `{:framework, :passed}` |
   | start's `limit` | its deadline passes: its owner takes the wait | `{:framework, :default}`, else `{:framework, :passed}` |
   | `usage_credits` | its deadline passes: the healer takes the stop | `{:framework, :default}` |
   | `limit` (an agent's or an account's) | the limit leaves its row (a reset, a turn after it), or its deadline moves it or goes on (F-441) | `{:framework, :default}` past its deadline, else `{:framework, :passed}` |
@@ -245,7 +248,8 @@ defmodule CodingAgentFramework.Prompts do
   @tool_input_bound 16_384
   @no_tool %{tool_name: nil, tool_input: nil, tool_input_cut: nil}
 
-  @kinds ~w(permission denied stop_cap dialog ask remedy login limit usage_credits unreadable)
+  @kinds ~w(permission denied stop_cap dialog ask remedy login limit usage_credits unreadable
+            restarts)
   # An unreadable screen's ways out (F-503c).
   @ways ~w(redraw interrupt end)
 
@@ -321,7 +325,8 @@ defmodule CodingAgentFramework.Prompts do
   with `read_back:` (the ms an allow of a `denied` prompt waits for its read-back, `Refusals`'
   default when absent, F-500) and `refusals_db:` (its file: with it, a held denial that can
   only be denied is never listed, since `Refusals` settles it, F-665), `acts_db:` (`acts:`'s
-  file, where a remedy answered `act` is read),
+  file, where a remedy answered `act` is read), `restart:` (a function of a host, its end's `at` and
+  who answers, which starts that host again; without it no `restarts` prompt is listed, F-958),
   `notify:` (a function of one cue), `clock:` (wall-clock ms, the instance's, as `Limits`' is, for
   a deadline), `press:` (the press bound a dialog's press waits, as `Sessions`' `Inlet` answers
   it; without it a dialog's answer is refused `{:bad, :press}`, F-828), `again_after:`
@@ -522,6 +527,11 @@ defmodule CodingAgentFramework.Prompts do
     to move, some of its `ticked`, each once, or `"wait"` (none). Each main it lists takes its
     own answer through `Sessions.answer_limit/6`: a ticked one `"move"`, the others `"go_on"`.
     Answers `{:ok, %{moving: names, answers: %{name => answer}}}`.
+
+  - `restarts` (F-958): `"start"`, which starts the host's processes with a new budget, by the act of
+    `CodingAgentFramework.start_host_link/3`: `{:ok, :running}`. It starts only the end that the
+    prompt is for: a host that runs, is starting, or ended again since is refused with that state,
+    `:running`, `:starting` or `{:ended, last, at}`. So is one that could not start.
 
   The prompt is read now and must be `open`, and the choice one it offers; the owner then takes
   it (`Intake.answer/4` with `by: who`, `Sessions.answer_dialog/5` with `by: who`,
@@ -781,6 +791,7 @@ defmodule CodingAgentFramework.Prompts do
           Map.merge(owners, %{
             logins: opts[:logins],
             stream: opts[:stream],
+            restart: opts[:restart],
             press: opts[:press],
             clock: clock,
             take: Keyword.get(opts, :take, @take),
@@ -1576,6 +1587,7 @@ defmodule CodingAgentFramework.Prompts do
         remedies(rows, asked) ++
         acting(s, rows, acted) ++
         logins(s) ++
+        restarts(s) ++
         limits(rows) ++ starts(s)
 
     # Only a permission names a tool (F-345), and only a remedy a symptom (F-590); every other
@@ -2084,6 +2096,40 @@ defmodule CodingAgentFramework.Prompts do
       "then answer check"
   end
 
+  # HostDown.tla: each open `host_down` row is one end of one host. Only the function that starts a
+  # host knows what a host is, so without it there is nothing to answer.
+  defp restarts(%{owners: owners} = s) do
+    rows =
+      if owners[:restart],
+        do: Watch.Table.select(s.wdb, "status = 'open' AND kind = 'host_down'", []),
+        else: []
+
+    for row <- rows, %{"host" => host, "last" => last} <- [decode(row.evidence)] do
+      text =
+        "the link to host #{host} is down: its processes ended too often, or could not start " <>
+          "(last: #{last}). It stays down, and its agents run on unheard, until you answer start"
+
+      fields = %{
+        id: "restarts:#{host}:#{row.since}",
+        kind: "restarts",
+        status: "open",
+        subagent: nil,
+        text: text,
+        options: ~w(start),
+        opened_at: row.since,
+        deadline: nil
+      }
+
+      Map.merge(of(nil), fields)
+    end
+  end
+
+  # A host's name may hold a `:`, and `at` is a number.
+  defp host_end("restarts:" <> key) do
+    {host, [at]} = key |> String.split(":") |> Enum.split(-1)
+    {Enum.join(host, ":"), at}
+  end
+
   # The usage limit's prompts, by the row's step (`Sessions.Limit.prompt/1`); the mains of one
   # account's pool in one prompt (F-416c).
   defp limits(rows) do
@@ -2199,6 +2245,12 @@ defmodule CodingAgentFramework.Prompts do
       ["ask", n] ->
         settled_if(match?(%{kind: "ask"}, Mailbox.Table.get(s.mbdb, int(n))))
 
+      ["restarts", _ | _] ->
+        {host, at} = host_end(id)
+        where = "kind = 'host_down' AND target = ?1 AND state = ?2"
+        row = ["host:#{host}", "host_down:#{host}:#{at}"]
+        settled_if(Watch.Table.select(s.wdb, where, row) != [])
+
       ["remedy", n] ->
         settled_if(Watch.Table.select(s.wdb, "id = ?1", [int(n)]) != [])
 
@@ -2271,6 +2323,7 @@ defmodule CodingAgentFramework.Prompts do
     do: if(choice in options, do: {:ok, choice}, else: {:refused, {:bad, :choice}})
 
   defp choose(%{kind: "login"}, "check", _who), do: {:ok, :check}
+  defp choose(%{kind: "restarts"}, "start", _who), do: {:ok, :start}
 
   # The account's prompt (F-416c): the mains to move, some of those it ticked, each once, or
   # "wait" (none).
@@ -2383,6 +2436,11 @@ defmodule CodingAgentFramework.Prompts do
       ["login", host, _account, _refused_at] ->
         {:refused, {:on_host, host}}
     end
+  end
+
+  defp hand(owners, %{kind: "restarts", id: id}, :start, who) do
+    {host, at} = host_end(id)
+    owners.restart.(host, int(at), who)
   end
 
   # A start's wait is its owner's row: `Delegates` or `Mains` lets one answer in per reset.

@@ -676,7 +676,11 @@ defmodule CodingAgentFramework.NodeTest do
 
   # Ends the host's `Link` again and again, until its processes stay down.
   defp spend(links, host) do
-    case Link.Hosts.part(links, host, :link) do
+    # Just after a start the parts are not all known yet.
+    there = fn -> {:ok, Link.Hosts.part(links, host, :link)} end
+    {:ok, part} = await(there, &(&1 != {:refused, :starting}))
+
+    case part do
       {:ok, pid} ->
         ref = Process.monitor(pid)
         Process.exit(pid, :kill)
@@ -737,6 +741,97 @@ defmodule CodingAgentFramework.NodeTest do
     assert start.("old") == {:refused, :no_node}
     assert start.("box") == {:refused, :unknown_host}
     assert {:ok, [_]} = Acts.rows(parts.acts, target: "host:mac")
+  end
+
+  # F-958. The app's own list of remedies has no `host_down`, and the prompt is there all the same.
+  test "a person is asked once for each time a host is down, and never for one that is off",
+       ctx do
+    hosts =
+      for name <- ["linux", "mac"], into: %{} do
+        host = ssh(ctx.dir, name, "exit 255")
+        {name, %{host: host, dir: "/var/lib/caf/fw", pool: true, node: @node}}
+      end
+
+    own = Map.take(Watch.default_remedies(), ["end_owed"])
+    more = [remedies: own] ++ noded(hosts)
+    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), more)
+    parts = CodingAgentFramework.parts(start(c))
+    {:ok, _} = CodingAgentFramework.subscribe(c.instance, ["links", "prompts"])
+    answer = &CodingAgentFramework.answer(c.instance, &1.id, "start", "sam")
+
+    # Started from the page: the prompt closes, and its late answer starts nothing.
+    capture_log(fn -> spend(parts.links, "mac") end)
+    first = asked(c, &match?([_], &1)) |> hd()
+    assert %{kind: "restarts", options: ["start"], agent: nil, id: "restarts:mac:" <> _} = first
+    assert first.text =~ "host mac is down" and first.text =~ "(last: link, :killed)"
+    assert CodingAgentFramework.start_host_link(c.instance, "mac", "sam") == {:ok, :running}
+    asked(c, &(&1 == []))
+    assert answer.(first) == {:refused, :settled}
+
+    # Down again: another prompt, whose answer is the same act.
+    capture_log(fn -> spend(parts.links, "mac") end)
+    second = asked(c, &match?([_], &1)) |> hd()
+    assert second.id != first.id
+    assert answer.(first) == {:refused, :settled}
+    assert {:ok, %{"mac" => {:ended, _, at}, "linux" => :running}} = Link.Hosts.read(parts.links)
+    assert second.id == "restarts:mac:#{at}"
+
+    # An answer for another end, as one that was read before this end, starts nothing.
+    stale = HostLinks.start(parts.links, parts.acts, "mac", at - 1, "sam")
+    assert {:refused, {:ended, _, ^at}} = stale
+    assert answer.(second) == {:ok, :running}
+    asked(c, &(&1 == []))
+
+    acts = for _ <- 1..2, do: %{actor: "sam", act: "start_link", outcome: "verified"}
+    assert {:ok, rows} = Acts.rows(parts.acts, target: "host:mac", act: "start_link")
+    assert Enum.map(rows, &Map.take(&1, [:actor, :act, :outcome])) == acts
+  end
+
+  # The app's own list says what the framework may do, and hides nothing that is only shown.
+  test "an own list of remedies shows each kind with no remedy, and allows no other act", ctx do
+    own = Map.take(Watch.default_remedies(), ["end_owed"])
+    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), remedies: own)
+    watch = CodingAgentFramework.parts(start(c)).watch
+
+    symptom = fn kind ->
+      %{kind: kind, target: "host:mac", state: "#{kind}:1", source: "test", since: 1}
+    end
+
+    assert {:ok, _} = Watch.record(watch, symptom.("stuck_link"))
+
+    assert {:ok, [%{status: "open"}]} =
+             CodingAgentFramework.symptoms(c.instance, kind: "stuck_link")
+
+    assert Watch.record(watch, symptom.("lost_viewer")) ==
+             {:refused, {:unknown_kind, "lost_viewer"}}
+
+    # Every kind that was added has no act.
+    {:ok, list} = CodingAgentFramework.remedies(c.instance, :list)
+    assert for({kind, %{remedy: r}} when r != nil <- list, do: kind) == ["end_owed"]
+  end
+
+  test "an own entry for a kind that is only shown is kept", ctx do
+    own = %{"host_down" => %{remedy: "mine", cap: 3}}
+    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), remedies: own)
+    start(c)
+
+    assert {:ok, %{"host_down" => %{remedy: "mine", cap: 3}, "stuck_link" => %{remedy: nil}}} =
+             CodingAgentFramework.remedies(c.instance, :list)
+  end
+
+  # The open `restarts` prompts, once they are as `ready` says. Each change of them is cued.
+  defp asked(c, ready) do
+    {:ok, prompts} = CodingAgentFramework.prompts(c.instance, kind: "restarts")
+
+    if ready.(prompts) do
+      prompts
+    else
+      receive do
+        {:caf_cue, %{topic: "prompts"}} -> asked(c, ready)
+      after
+        scaled(10_000) -> flunk("no more cue of the prompts, which were #{inspect(prompts)}")
+      end
+    end
   end
 
   test "an instance whose hosts have no node has no links", ctx do

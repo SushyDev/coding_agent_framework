@@ -1056,7 +1056,7 @@ comes back only by the operator's approval.
 
 This tier is for the world outside the BEAM (a lost viewer, an orphan, an idle child). A crash
 of the framework's own code is OTP's to heal, within its restart budget ("Processes and
-restarts"); the two meet at the top, where a budget run out is a prompt too.
+restarts"); the two meet at the top, where a host's budget run out is a prompt too (F-958).
 
 The healer never ends a working agent (a remedy whose target's turn runs is refused before the
 claim), never changes code, and never retries: a remedy that did not help is a new symptom for a
@@ -1461,6 +1461,7 @@ The first remedies on this shape, decided (F-180's new-6), each a small unit:
 | `absent_main` | a declared main session whose process is gone while the tree runs | one resume through `Mains` under the `Scheduler` | once per absence; a second absence within a bound is a `remedy` prompt |
 | `hooks_silent` | a tool call the transcript shows with no `Intake` row of its session within a bound (F-184) | none: shown only | — |
 | `stuck_link` | the link to a host that is stuck at a fact this instance can't take (F-925, `StuckLinks`) | none: a person passes over the fact (`pass_fact/4`) | — |
+| `host_down` | a host whose link's processes ended more often than `restarts` allows, or could not start (F-958, `StuckLinks`); never one that is only off | none: a person answers its `restarts` prompt, or starts it from the page | — |
 | `mcp_dropped` | an agent's MCP connection gone | none yet: shown only | — |
 | `limited` | an account's usage limit ("Usage limits", F-181) | `press_stop`, `go_on`, `move` | as "Usage limits" says |
 
@@ -1641,16 +1642,19 @@ and a crash is healed by its supervisor, deterministically, from the rows.
   - `systemd-run` and `systemctl` are the host's own programs, found on its `PATH` with the
     rest, never ones devenv brings: they are clients of the running user manager, which only the
     host's own systemd is, and a host without systemd has neither.
-- **The restart budget is the healing budget.** Each agent process runs under its own small
-  supervisor with an intensity (`max_restarts` in `max_seconds`, the app's, three in a minute by
-  default). Past it, that supervisor gives up; the dynamic supervisor does not restart it
-  (`:temporary`), and `Sessions` records the fact and opens a prompt of kind `restarts` for a
-  person, with the crashes' reasons. The agent runs on under dtach meanwhile, unsupervised, which
-  the view shows; the person's answer starts its process again, which re-adopts.
-- **The same per host and per account.** Each host has a supervisor of its own (its reaper, its
-  connection, its sampler, its copies' and jobs' and services' readers), and each account its
-  readers (`Registry`, `Transcripts`, `Usage`), so a host that drops or an account whose files
-  cannot be read restarts alone. Each has an intensity, and past it a prompt.
+- **The restart budget is the healing budget.** The processes of one host's link run under a
+  supervisor of their own with an intensity, the config's `restarts` (`Link.Hosts`). Past it that
+  supervisor gives up, nothing starts it again by itself, and a person gets a prompt of kind
+  `restarts` (F-958, `HostDown.tla`). It names the host and what ended last, and its one answer,
+  `start`, starts them with a new budget. There is one prompt for each time the host is down. It
+  closes once the host runs, whoever started it. The agents there run on meanwhile.
+- **Not built: the same per agent and per account.** No agent has a process of its own yet (B4), so
+  no supervisor counts one agent's crashes. `Sessions`, `Registry`, `Transcripts` and `Usage` are
+  each one part of the instance's tree, for every agent and account. So a crash of one counts
+  against the tree's one budget, and past it the whole tree ends ("The top", below). No prompt
+  opens then, since the inbox ends with the tree. The agents run on under dtach, and the next
+  start of the instance re-adopts them. B4 gives each agent such a supervisor. Then its `restarts`
+  prompt is one more row that `Prompts` reads.
 - **A read never waits on a host** (F-728, `Job.tla`'s `ReadsAnswered`). `Jobs` does its host
   work (the start's sweep, the settle of owed rows, a clone's drop) in a process of its own,
   linked to it, one work at a time in the order asked. The work writes rows through `Jobs`,
@@ -1760,7 +1764,7 @@ by label, a default, a deadline, its owner and its status (`open`, `answering`, 
 | `exit` | `Sessions`, from Claude Code's own exit prompt read on the pane | `Sessions`' checked press |
 | `unreadable` | `Sessions`, on its running row, when `Mailbox`'s typed write answers that the screen still reads unrecognized after the `Inlet`'s one redraw (F-503c, `Inlet.tla`); one per agent, kept while open, no default and no deadline | `redraw` and `interrupt`: `Inlet.mend/4`, a read first and a key only over an unrecognized one; `end`: the agent's end by its kind |
 | `remedy` | the `Watch`, for a symptom state its healer leaves to a person (F-182) | the `Watch`: "approve" puts the kind's remedy back on the allow-list; "leave"; for a state asked for its bound, "act" (the remedy once, under the person's claim, F-190) in place of "approve" |
-| `restarts` | a supervisor whose budget ran out | its process started again |
+| `restarts` | `StuckLinks`, for a host whose processes ended for good: its open `host_down` symptom (F-958); an agent's comes with B4 | `start`: the act of `start_host_link/3`, for that one end; no default and no deadline |
 | `stop_cap` | the `Stop` hold, at Claude Code's cap of 8 blocks in a row, in place of being overridden (decided) | `Intake`'s hold: go on, or let the turn end |
 | `policy` | the app (confirm a landing, say) | the app's callback |
 
@@ -2502,7 +2506,7 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 | `registry:<host>:<account>` | `Registry` | `Sessions`, `Mover` (a move's stop is asked again only on this cue and the stream's) |
 | `stream:<host>` | `Stream` | `Sessions`, `Delegates`, `Mailbox`, `Mover`, `Usage` (a headless session's windows and limit), `Limits` (a headless agent's limit), a node's `Sessions.Node` (F-891) |
 | `logins:<host>` | `Logins`; for another host, the link's transaction (F-891) | `Prompts` (a `login` prompt opened or closed), `Mailbox` (a mark cleared: rows held at a logged-out screen go in, F-582), a node's `Logins.Facts` (a login that changed is told to the instance, F-891) |
-| `links` | the instance's links to other hosts (`HostLinks`, F-891) | `StuckLinks` (F-925); an app reads `host_links/1` again |
+| `links` | the instance's links to other hosts (`HostLinks`, F-891) | `StuckLinks` (F-925, F-958); an app reads `host_links/1` again |
 | `host_agents:<host>` | the link's transaction, for an agent on another host (F-891) | none yet |
 | `tmux:<host>:<server>` | `TmuxSampler` | `Sessions`, `Recoveries` |
 | `owed:<host>` | `Sessions`, while a row owes an end (F-953) | `Recoveries` |
@@ -6034,8 +6038,18 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   each with the config's `restarts` as its budget. A host that spends it stays down, and so does one
   that could not start. No supervisor counts that end (`:temporary`), so neither another host nor the
   tree sees it. It is shown with what ended last, and starts again only when a person asks
-  (`start_host_link/3`, an act in `Acts`). The `restarts` prompt ("The restart budget is the healing
-  budget") is not built yet.
+  (`start_host_link/3`, an act in `Acts`).
+- **A person is asked when a host is down** (F-958, `HostDown.tla`). `StuckLinks` reads each host's
+  state at its start and at each cue of `links`. It records an end as the symptom `host_down`, one
+  for each end by its `at`. An open row is a `restarts` prompt. A check that could not write comes
+  again, so a busy store loses none. The row passes once the host runs, is at another end or has no
+  node. While the host is starting, or could not be read, the row stays.
+  An answer names its end, down to `Link.Hosts`. A host that runs, is starting or ended again since
+  is refused by that name, and nothing starts. Two ends of one host never have the same `at`, also
+  in one millisecond.
+  A host that is off, asleep or unreachable opens no prompt. Only the dial's own process ends then,
+  and the `Link.Carrier` waits and dials again (`Carrier.tla`), so no restart is spent.
+  The text has the part's name and the crash's name (`Hushed.tag/1`), never what the crash held.
 - **Where the links stand in the instance's tree** (F-891, `HostLinks`). `Link.Hosts` is the last
   part, there only when a host has a node. The tree is `rest_for_one`, so the end of `Link.Hosts`
   itself restarts no other part, though it uses one of the tree's own restarts. When an earlier part
