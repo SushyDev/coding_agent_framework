@@ -152,7 +152,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     {:ok, config} = Config.new(update_in(ctx.fields, [:projects, "app"], says))
 
     assert %{keeps: %{"app" => ^keep}, numbers: %{"app" => 3}} =
-             :sys.get_state(start(config).copies)
+             state_of(start(config).copies)
   end
 
   # F-915: each part that gives Claude Code a model has the config's list.
@@ -160,7 +160,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     parts = start(%{ctx.config | refused_models: ["fable"]})
 
     for part <- ~w(sessions mailbox delegates mains mover)a,
-        do: assert({part, :sys.get_state(parts[part]).refused_models} == {part, ["fable"]})
+        do: assert({part, state_of(parts[part]).refused_models} == {part, ["fable"]})
 
     refused = {:refused, {:model_refused, "claude-fable-5-2"}}
     args = %{"project" => "app", "name" => "app-two", "brief" => "Go."}
@@ -473,7 +473,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     row = %{id: "land-1", host: "ws", project: "app", name: "app-land", state: "exited"}
     :ok = Jobs.Table.put(jobs, Map.merge(row, %{code: 3, late: "owed"}))
 
-    assert_receive {:caf_cue, %{topic: "jobs", ids: ["land-1"]}}, 20_000
+    assert_receive {:caf_cue, %{topic: "jobs", ids: ["land-1"]}}, scaled(20_000)
 
     {:ok, _} =
       await(fn -> ok(match?(%{code: 3, late: "told"}, Jobs.Table.get(jobs, "land-1")) || nil) end)
@@ -587,7 +587,7 @@ defmodule CodingAgentFramework.SurfaceTest do
           do: pid
 
     assert schedulers == [parts.scheduler]
-    assert %{source: :psi, psi: ^dir, pressure: %{opts: opts}} = :sys.get_state(parts.scheduler)
+    assert %{source: :psi, psi: ^dir, pressure: %{opts: opts}} = state_of(parts.scheduler)
     assert opts[:full] == 0.05
     assert %{level: :ok, source: :psi} = Scheduler.pressure(parts.scheduler)
 
@@ -926,7 +926,7 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     put.("busy")
     parts = start(config)
-    assert %{follow: 50, interval: 60_000} = :sys.get_state(parts.registry)
+    assert %{follow: 50, interval: 60_000} = state_of(parts.registry)
     {:ok, _} = CodingAgentFramework.subscribe(ctx.i, ["registry"])
 
     status = fn ->
@@ -1200,7 +1200,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert post_input.("PreToolUse", "Bash", closed) == ""
     # The hook reached the live `Mailbox` through its lookup.
     mailbox = parts.mailbox
-    assert_receive {:after, %{tool_name: "Read", agent: nil}, ^mailbox}, 5_000
+    assert_receive {:after, %{tool_name: "Read", agent: nil}, ^mailbox}, scaled(5_000)
   end
 
   # A session's start through the app's hook (F-236).
@@ -1227,7 +1227,7 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     assert {:ok, %{status: 0, output: out}} =
              Shell.run(host(), program!(:sh), ["-c", ~s(eval "$1" < "$2"), "sh", command, input],
-               timeout: 20_000
+               timeout: scaled(20_000)
              )
 
     assert JSON.decode!(out)["hookSpecificOutput"] == %{
@@ -1243,7 +1243,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     args = ["heavy", "toolu_t1", "app-main", "--", "echo ran; exit 4"]
 
     assert {:ok, %{status: 4, output: "ran\n"}} =
-             Shell.run(host(), wrapper, args, timeout: 20_000)
+             Shell.run(host(), wrapper, args, timeout: scaled(20_000))
 
     assert {:ok, %{units: %{"slot" => 1}, holder: {"run", _}, module: "app-main"}} =
              await(
@@ -1317,7 +1317,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     q = &("'" <> String.replace(&1, "'", ~S('\'')) <> "'")
     wrapper = q.(Path.join(ctx.home, "bin/caf-run"))
     sh = "cd #{q.(cwd)} && exec #{wrapper} landing #{q.(id)} #{q.(agent)} -- #{q.(command)}"
-    Shell.run(host(), program!(:sh), ["-c", sh], timeout: 20_000)
+    Shell.run(host(), program!(:sh), ["-c", sh], timeout: scaled(20_000))
   end
 
   defp lease(parts, request_id),
@@ -1864,7 +1864,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     for topic <- written() do
       Cues.cue(cues, %{topic: topic, ids: []})
       # Once Cues has handled the cue, each stand-in has it in its queue, before the ask.
-      :sys.get_state(cues)
+      state_of(cues)
       got = for {key, pid} <- stand_ins, kept(pid) != [], do: key
 
       kind =
@@ -1947,7 +1947,7 @@ defmodule CodingAgentFramework.SurfaceTest do
         end
       end)
 
-    assert_receive {:caf_cue, %{topic: "prompts", ids: [id]}}, 20_000
+    assert_receive {:caf_cue, %{topic: "prompts", ids: [id]}}, scaled(20_000)
     assert {:ok, [p]} = CodingAgentFramework.prompts(ctx.i, subtree: "app-main")
     assert %{id: ^id, kind: "permission", agent: ^name, parent: "app-main", project: "app"} = p
     assert {:ok, []} = CodingAgentFramework.prompts(ctx.i, kind: "dialog")
@@ -1967,7 +1967,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert {:ok, :sent} = CodingAgentFramework.answer(ctx.i, id, "allow", "sam")
     assert Task.await(holder, 25_000) =~ ~s("behavior":"allow")
     assert {:refused, :settled} = CodingAgentFramework.answer(ctx.i, id, "deny", "sam")
-    assert_receive {:caf_cue, %{topic: "prompts", ids: [^id]}}, 20_000
+    assert_receive {:caf_cue, %{topic: "prompts", ids: [^id]}}, scaled(20_000)
     assert {:refused, :no_instance} = CodingAgentFramework.prompts("nope")
 
     # The operator's answer of a dialog the agent never showed: the inbox has none.
@@ -2066,12 +2066,12 @@ defmodule CodingAgentFramework.SurfaceTest do
     sym = %{kind: "end_owed", target: "app-main", state: "k1", source: "healer", since: 1}
     {:ok, %{id: sid}} = CodingAgentFramework.Watch.record(parts.watch, sym)
     {:ok, ^sid} = CodingAgentFramework.Watch.ask(parts.watch, sym, :not_on_list)
-    assert_receive {:caf_cue, %{topic: "watch", ids: [^sid]}}, 20_000
+    assert_receive {:caf_cue, %{topic: "watch", ids: [^sid]}}, scaled(20_000)
 
     assert {:ok, [%{id: ^sid, status: "asked"}]} =
              CodingAgentFramework.symptoms(ctx.i, kind: "end_owed")
 
-    assert_receive {:caf_cue, %{topic: "prompts", ids: ["remedy:" <> _ = id]}}, 20_000
+    assert_receive {:caf_cue, %{topic: "prompts", ids: ["remedy:" <> _ = id]}}, scaled(20_000)
     assert {:ok, :answered} = CodingAgentFramework.answer(ctx.i, id, "approve", "sam")
     assert {:ok, %{"end_owed" => %{allowed: true}}} = CodingAgentFramework.remedies(ctx.i, :list)
     assert {:refused, :no_instance} = CodingAgentFramework.symptoms("nope")
@@ -2097,14 +2097,14 @@ defmodule CodingAgentFramework.SurfaceTest do
     {:new, _} = CodingAgentFramework.Intake.Table.insert(intake, row.host, "work", event, at)
     :ok = CodingAgentFramework.Backgrounds.cue(parts.backgrounds)
 
-    assert_receive {:caf_cue, %{topic: "backgrounds", ids: [_]}}, 20_000
+    assert_receive {:caf_cue, %{topic: "backgrounds", ids: [_]}}, scaled(20_000)
 
     assert {:ok, [%{agent: "app-bg", task: "b1", owner: "a1"}]} =
              CodingAgentFramework.background_commands(ctx.i, "app-bg")
 
     # The `Mover`, which starts before the part, reads the same rows for a move's blockers.
     assert {:ok, [%{task: "b1", owner: "a1"}]} =
-             :sys.get_state(parts.mover).commands.("app-bg")
+             state_of(parts.mover).commands.("app-bg")
 
     assert {:refused, :no_instance} = CodingAgentFramework.background_commands("nope")
 
@@ -2123,7 +2123,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     {:ok, _} = CodingAgentFramework.Transcripts.read(parts.transcripts, [{"work", "s9", file}])
 
     refusal = "refusal:work:s9:#{id}"
-    assert_receive {:caf_cue, %{topic: "refusals:" <> _, ids: [^refusal]}}, 20_000
+    assert_receive {:caf_cue, %{topic: "refusals:" <> _, ids: [^refusal]}}, scaled(20_000)
 
     assert {:ok, [%{refusal_id: ^refusal, kind: "permission-rule", tool_name: "Bash"}]} =
              CodingAgentFramework.refusals(ctx.i, limit: 10)
@@ -2179,10 +2179,14 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert {row.id, row.name, row.turn} == {listed.id, "app-unit-two", "working"}
 
     # A tree whose agents are not loaded hides no row: only the tree's fields are unknown (F-866).
-    :sys.replace_state(parts.tracker, fn s ->
-      fold = Tracker.Fold.loading(s.fold, "sessions:ws")
-      %{s | fold: elem(Tracker.Fold.read(fold, "sessions:ws", :all, {:unknown, :test}), 0)}
-    end)
+    :sys.replace_state(
+      parts.tracker,
+      fn s ->
+        fold = Tracker.Fold.loading(s.fold, "sessions:ws")
+        %{s | fold: elem(Tracker.Fold.read(fold, "sessions:ws", :all, {:unknown, :test}), 0)}
+      end,
+      scaled(5_000)
+    )
 
     assert {:ok, [unread]} = CodingAgentFramework.agent_rows(ctx.i, session_id: two.session_id)
     assert {unread.turn, unread.owing} == {"unread", ["sessions:ws"]}
@@ -2391,9 +2395,9 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert Enum.slice(order, jobs, 3) == [:jobs, :runs_follow, :runs_drain]
 
     wrapper = Path.join(ctx.home, "bin/caf-run")
-    sh = fn cmd -> Shell.run(host(), program!(:sh), ["-c", cmd], timeout: 40_000) end
+    sh = fn cmd -> Shell.run(host(), program!(:sh), ["-c", cmd], timeout: scaled(40_000)) end
     gate = Path.join(ctx.dir, "gate")
-    {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: 5_000)
+    {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: scaled(5_000))
 
     # The one slot, held by a run until the test opens its gate.
     held = ~s(echo held > '#{gate}.ran'; exec cat '#{gate}')
@@ -2479,7 +2483,7 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     start_supervised!({CodingAgentFramework, config})
     gate = Path.join(ctx.dir, "gate")
-    {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: 5_000)
+    {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: scaled(5_000))
     err = Path.join(ctx.dir, "follow.err")
     wrapper = Path.join(ctx.home, "bin/caf-run")
 
@@ -2490,7 +2494,11 @@ defmodule CodingAgentFramework.SurfaceTest do
       ~s(cd '#{wt}' && '#{wrapper}' --host box --fetch out.txt heavy toolu_s nobody -- ) <>
         ~s("#{command}" 2> '#{err}')
 
-    run = Task.async(fn -> Shell.run(host(), program!(:sh), ["-c", line], timeout: 90_000) end)
+    run =
+      Task.async(fn ->
+        Shell.run(host(), program!(:sh), ["-c", line], timeout: scaled(90_000))
+      end)
+
     {:ok, _} = read_when(gate <> ".ran", "held\n", 30_000)
     started = "caf-run: started on box (job run-toolu_s)\n"
     {:ok, _} = read_when(err, started, 10_000)
@@ -2508,7 +2516,7 @@ defmodule CodingAgentFramework.SurfaceTest do
 
   # The test's held row, once a cue of `intake` names it.
   defp held(intake) do
-    assert_receive {:caf_cue, %{topic: "intake:ws:work"}}, 20_000
+    assert_receive {:caf_cue, %{topic: "intake:ws:work"}}, scaled(20_000)
 
     case for(
            %{session_id: "f314"} = r <- CodingAgentFramework.Intake.Table.waiting(intake, "ws"),

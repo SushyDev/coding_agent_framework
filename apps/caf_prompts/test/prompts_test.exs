@@ -1327,7 +1327,7 @@ defmodule CodingAgentFramework.PromptsTest do
 
     assert {:ok, _} = Sessions.stop(ctx.sessions, "alpha", press: @press)
     Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
-    assert_receive {:prompts, %{topic: "prompts", ids: [^dialog]}}, 5_000
+    assert_receive {:prompts, %{topic: "prompts", ids: [^dialog]}}, scaled(5_000)
 
     assert {:ok, %{prompts: [%{id: ^dialog, status: "closed", by: {:framework, :ended}}]}} =
              Prompts.answered(ctx.prompts, agent: "alpha")
@@ -1345,7 +1345,7 @@ defmodule CodingAgentFramework.PromptsTest do
       await(
         fn ->
           Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
-          if MapSet.member?(:sys.get_state(ctx.prompts).opened, id), do: {:ok, id}
+          if MapSet.member?(state_of(ctx.prompts).opened, id), do: {:ok, id}
         end,
         scaled(5_000)
       )
@@ -1364,7 +1364,7 @@ defmodule CodingAgentFramework.PromptsTest do
           # As the host's sampler does: the registry read first, then its cue.
           _ = CodingAgentFramework.Registry.read(ctx.registry)
           Sessions.cue(ctx.sessions, %{topic: "registry:test:work", ids: []})
-          :sys.get_state(ctx.sessions)
+          state_of(ctx.sessions)
           Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
           row = Sessions.Agents.get(agents, "alpha")
 
@@ -1476,7 +1476,7 @@ defmodule CodingAgentFramework.PromptsTest do
     assert cued(ctx) == [id]
 
     answer = Task.async(fn -> Prompts.answer(ctx.prompts, id, choice, "sam") end)
-    assert_receive {:settling, slow}, 5_000
+    assert_receive {:settling, slow}, scaled(5_000)
 
     # The Mailbox stored the answer and cued: the inbox reads that cue before the row settles.
     assert cued(ctx) == [id]
@@ -1516,7 +1516,7 @@ defmodule CodingAgentFramework.PromptsTest do
         {:ok, {:asked, n}} = Mailbox.ask(ctx.mailbox, "d1", [question(header)])
         assert cued(ctx) == ["ask:#{n}"]
         answer = Task.async(fn -> Prompts.answer(ctx.prompts, "ask:#{n}", choice, "sam") end)
-        assert_receive {:settling, slow}, 5_000
+        assert_receive {:settling, slow}, scaled(5_000)
         assert cued(ctx) == ["ask:#{n}"]
         SlowSettle.go(slow)
         assert {:ok, _} = Task.await(answer)
@@ -1543,7 +1543,7 @@ defmodule CodingAgentFramework.PromptsTest do
     assert cued(ctx) == [id]
 
     caller = spawn(fn -> Prompts.answer(ctx.prompts, id, @rebase, "sam") end)
-    assert_receive {:settling, slow}, 5_000
+    assert_receive {:settling, slow}, scaled(5_000)
     assert cued(ctx) == [id]
     assert {:ok, [%{id: ^id, status: "answering"}]} = Prompts.read(ctx.prompts)
     quiet(ctx)
@@ -1572,7 +1572,7 @@ defmodule CodingAgentFramework.PromptsTest do
     prompts = start_supervised!({Prompts, Keyword.put(ctx.popts, :acts, acts)})
 
     # Its first read lets it go, cues it, and writes its fact: the answerer, outcome unknown.
-    assert_receive {:prompts, %{topic: "prompts", ids: [^id]}}, 5_000
+    assert_receive {:prompts, %{topic: "prompts", ids: [^id]}}, scaled(5_000)
     assert {:ok, []} = Prompts.read(prompts)
 
     assert %{^id => %{"by" => "sam", "outcome" => "unknown", "late" => true}} =
@@ -1598,10 +1598,10 @@ defmodule CodingAgentFramework.PromptsTest do
     # The row settles. The caller's read went to the inbox before the start; the ledger's cue
     # has the new one read, which lets it go and writes its fact.
     SlowSettle.go(slow)
-    assert_receive {:DOWN, ^ref, :process, ^caller, :normal}, 5_000
+    assert_receive {:DOWN, ^ref, :process, ^caller, :normal}, scaled(5_000)
     assert_receive {:prompts, %{topic: "prompts", ids: [^id]}}
     Prompts.cue(prompts, %{topic: "acts"})
-    assert_receive {:prompts, %{topic: "prompts", ids: [^id]}}, 5_000
+    assert_receive {:prompts, %{topic: "prompts", ids: [^id]}}, scaled(5_000)
     assert {:ok, []} = Prompts.read(prompts)
 
     assert %{^id => %{"by" => "sam"} = fact} = closed_facts(ctx.acts)
@@ -1616,7 +1616,7 @@ defmodule CodingAgentFramework.PromptsTest do
   # each read of every prompt is one call of `Prompts.list/1` in that process, traced.
   test "the cues queued behind a read are answered by one read, which is current", ctx do
     prompts = ctx.prompts
-    :sys.get_state(prompts)
+    state_of(prompts)
     :erlang.trace_pattern({Prompts, :list, 1}, true, [:local])
     on_exit(fn -> :erlang.trace_pattern({Prompts, :list, 1}, false, [:local]) end)
     1 = :erlang.trace(prompts, true, [:call])
@@ -1628,12 +1628,12 @@ defmodule CodingAgentFramework.PromptsTest do
     # An ask written before that read is in it.
     {:ok, {:asked, id}} = Mailbox.ask(ctx.mailbox, "d1", [question("Base")])
     :ok = :sys.resume(prompts)
-    assert_receive {:trace, ^prompts, :call, {Prompts, :list, [_]}}, 5_000
-    assert_receive {:prompts, %{topic: "prompts", ids: [_] = ids}}, 5_000
+    assert_receive {:trace, ^prompts, :call, {Prompts, :list, [_]}}, scaled(5_000)
+    assert_receive {:prompts, %{topic: "prompts", ids: [_] = ids}}, scaled(5_000)
     assert ids == ["ask:#{id}"]
 
     # One read in all for the thousand cues.
-    :sys.get_state(prompts)
+    state_of(prompts)
     assert {:message_queue_len, 0} = Process.info(prompts, :message_queue_len)
     refute_received {:trace, ^prompts, :call, _}
   end
@@ -1658,7 +1658,7 @@ defmodule CodingAgentFramework.PromptsTest do
         Mailbox.Table.store(ctx.mtable, Map.merge(row, %{uuid: Stream.uuid(), status: "kept"}))
 
       Prompts.cue(ctx.prompts, %{topic: "mailbox"})
-      assert_receive {:prompts, %{topic: "prompts", ids: [_] = ids}}, 1_000
+      assert_receive {:prompts, %{topic: "prompts", ids: [_] = ids}}, scaled(1_000)
       assert ids == ["ask:#{two}"]
       assert {:ok, [_, _]} = Prompts.read(ctx.prompts, [kind: "ask"], timeout: 1_000)
       :ok = :sys.resume(ctx.mailbox)
@@ -1676,7 +1676,10 @@ defmodule CodingAgentFramework.PromptsTest do
       on_exit(fn -> if Process.alive?(mailbox), do: :sys.resume(mailbox) end)
 
       caller = Task.async(fn -> Prompts.answer(ctx.prompts, id, @rebase, "sam") end)
-      assert_receive {:trace, ^mailbox, :receive, {:"$gen_call", _, {:answer, ^n, _, _}}}, 5_000
+
+      assert_receive {:trace, ^mailbox, :receive, {:"$gen_call", _, {:answer, ^n, _, _}}},
+                     scaled(5_000)
+
       assert {:ok, [%{id: ^id, status: "open"}]} = Prompts.read(ctx.prompts, [], timeout: 1_000)
       assert {:ok, [%{status: "claimed"}]} = Acts.rows(ctx.acts, act: "answer")
 
@@ -1711,14 +1714,14 @@ defmodule CodingAgentFramework.PromptsTest do
       }
 
       {:ok, {:asked, id}} = Mailbox.ask(ctx.mailbox, "d1", [q])
-      assert_receive {:cue, %{topic: "mailbox" <> _} = cue}, 5_000
+      assert_receive {:cue, %{topic: "mailbox" <> _} = cue}, scaled(5_000)
       flush_cues()
       pid = ctx.prompts
 
       {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(Path.join(ctx.dir, "caf.db")) end)
       Prompts.cue(pid, cue)
-      assert_receive {:prompts, %{topic: "prompts", ids: ["ask:" <> _]}}, 10_000
-      assert %{opened: opened} = :sys.get_state(pid, 10_000)
+      assert_receive {:prompts, %{topic: "prompts", ids: ["ask:" <> _]}}, scaled(10_000)
+      assert %{opened: opened} = :sys.get_state(pid, scaled(10_000))
       assert MapSet.size(opened) == 0
       assert {:ok, []} = Acts.rows(ctx.acts, act: "opened")
 
@@ -1729,7 +1732,7 @@ defmodule CodingAgentFramework.PromptsTest do
 
       :ok = CodingAgentFramework.Store.let_go(held)
       Prompts.cue(pid, cue)
-      :sys.get_state(pid)
+      state_of(pid)
       assert {:ok, [%{act: "opened"}]} = Acts.rows(ctx.acts, act: "opened")
       assert Process.alive?(pid)
     end
@@ -1912,13 +1915,13 @@ defmodule CodingAgentFramework.PromptsTest do
     pid = start_supervised!({Prompts, ctx.popts ++ [again_after: 50]})
     _ = :sys.get_state(pid, scaled(5_000))
     {:ok, {:asked, _id}} = Mailbox.ask(ctx.mailbox, "d1", [question("Base")])
-    assert_receive {:cue, %{topic: "mailbox" <> _} = cue}, 5_000
+    assert_receive {:cue, %{topic: "mailbox" <> _} = cue}, scaled(5_000)
     flush_cues()
 
     {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(Path.join(ctx.dir, "caf.db")) end)
     Prompts.cue(pid, cue)
-    assert_receive {:prompts, %{topic: "prompts", ids: ["ask:" <> _]}}, 10_000
-    assert %{opened: opened} = :sys.get_state(pid, 10_000)
+    assert_receive {:prompts, %{topic: "prompts", ids: ["ask:" <> _]}}, scaled(10_000)
+    assert %{opened: opened} = :sys.get_state(pid, scaled(10_000))
     assert MapSet.size(opened) == 0
     :ok = CodingAgentFramework.Store.let_go(held)
 

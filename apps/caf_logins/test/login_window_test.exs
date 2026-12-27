@@ -369,7 +369,7 @@ defmodule CodingAgentFramework.LoginWindowTest do
     {:ok, db} = Table.open(ctx.opts[:db])
     tables = Store.query(db, "SELECT name FROM sqlite_master WHERE type = 'table'", [])
     stored = inspect(for [t] <- tables, do: Store.query(db, "SELECT * FROM #{t}", []))
-    status = inspect(:sys.get_status(ctx.logins))
+    status = inspect(:sys.get_status(ctx.logins, scaled(5_000)))
 
     Process.flag(:trap_exit, true)
 

@@ -162,7 +162,7 @@ defmodule CodingAgentFramework.SessionsTidyTest do
   defp put_off!(ctx) do
     assert {:ok, _} =
              await(fn ->
-               case :sys.get_state(ctx.tidy).tidy do
+               case state_of(ctx.tidy).tidy do
                  %{running: nil, timer: timer} when timer != nil -> {:ok, timer}
                  other -> {:not_yet, other}
                end

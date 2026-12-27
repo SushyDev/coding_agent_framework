@@ -88,7 +88,7 @@ defmodule CodingAgentFramework.SessionsCompactionTest do
 
   defp applied(sessions) do
     assert {:ok, _} =
-             await(fn -> if :sys.get_state(sessions).menus == %{}, do: {:ok, :written} end)
+             await(fn -> if state_of(sessions).menus == %{}, do: {:ok, :written} end)
   end
 
   test "each look writes what it read, at a change alone, with one read of the pane", ctx do
@@ -126,7 +126,7 @@ defmodule CodingAgentFramework.SessionsCompactionTest do
     :ok = Looks.set(ctx.looks, {:answer, spinner(2)})
 
     sessions = sessions(ctx)
-    :sys.get_state(sessions)
+    state_of(sessions)
     assert %{state: :unknown, since: ^since, why: "restart"} = Compaction.of(row(ctx))
 
     later(ctx, 2_000)

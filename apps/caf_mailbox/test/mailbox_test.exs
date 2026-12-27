@@ -60,9 +60,9 @@ defmodule CodingAgentFramework.MailboxTest do
       log =
         ExUnit.CaptureLog.capture_log(fn ->
           :ok = Mailbox.cue(m, %{topic: "stream:test", ids: []})
-          :sys.get_state(m, 10_000)
+          :sys.get_state(m, scaled(10_000))
           :ok = Mailbox.cue(m, %{topic: "stream:test", ids: []})
-          :sys.get_state(m, 10_000)
+          :sys.get_state(m, scaled(10_000))
         end)
 
       assert Process.alive?(m), log
@@ -103,7 +103,7 @@ defmodule CodingAgentFramework.MailboxTest do
       ExUnit.CaptureLog.capture_log(fn ->
         m = restart(Keyword.put(ctx.mopts, :notify, notify))
         Process.put(:mailbox, m)
-        assert_receive {:held, first, held}, 10_000
+        assert_receive {:held, first, held}, scaled(10_000)
         second = if first == one, do: two, else: one
         # The hand-on's answer is taken: no hand is left, and the Mailbox lives on. Its write
         # (the answer's attempt: `Stream` could not mark under the lock either) is skipped too,
@@ -111,7 +111,7 @@ defmodule CodingAgentFramework.MailboxTest do
         {:ok, state} =
           await(
             fn ->
-              with %{pass: nil, hands: h} = s when h == %{} <- :sys.get_state(m), do: {:ok, s}
+              with %{pass: nil, hands: h} = s when h == %{} <- state_of(m), do: {:ok, s}
             end,
             10_000
           )
@@ -165,11 +165,11 @@ defmodule CodingAgentFramework.MailboxTest do
       {{m, second, held}, _log} =
         ExUnit.CaptureLog.with_log(fn ->
           m = restart(Keyword.put(ctx.mopts, :notify, notify))
-          assert_receive {:held, first, held}, 10_000
+          assert_receive {:held, first, held}, scaled(10_000)
           second = if first == one, do: two, else: one
 
           idle = fn ->
-            with %{pass: nil, pass_timer: t} = s when t != nil <- :sys.get_state(m), do: {:ok, s}
+            with %{pass: nil, pass_timer: t} = s when t != nil <- state_of(m), do: {:ok, s}
           end
 
           {:ok, _} = await(idle, 10_000)
@@ -718,7 +718,7 @@ defmodule CodingAgentFramework.MailboxTest do
       )
 
     {:ok, {:queued, id}} = Mailbox.report(m, "d1", "main", key, {:reply, "Done.", %{}})
-    assert_receive {:took, {:ok, %{id: ^id, kind: "reply", text: "Done."}}}, 5_000
+    assert_receive {:took, {:ok, %{id: ^id, kind: "reply", text: "Done."}}}, scaled(5_000)
     assert %{status: "sending", via: "call"} = Table.get(ctx.mtable, id)
     assert {:refused, {:status, "sending"}} = Mailbox.await(m, "main", key, 1)
     assert {:ok, :delivered} = settle(wait, :written)
@@ -731,7 +731,10 @@ defmodule CodingAgentFramework.MailboxTest do
     key = Stream.uuid()
     {:ok, {:queued, id}} = Mailbox.report(m, "d1", "main", key, {:notice, "Killed twice."})
     wait = caller(m, key, 10_000)
-    assert_receive {:took, {:ok, %{id: ^id, kind: "notice", text: "Killed twice."}}}, 5_000
+
+    assert_receive {:took, {:ok, %{id: ^id, kind: "notice", text: "Killed twice."}}},
+                   scaled(5_000)
+
     assert {:ok, :queued} = settle(wait, :failed)
     assert %{status: "queued", again: 1, via: nil} = Table.get(ctx.mtable, id)
 
@@ -749,12 +752,12 @@ defmodule CodingAgentFramework.MailboxTest do
     key = Stream.uuid()
     {:ok, {:queued, id}} = Mailbox.report(m, "d1", "main", key, {:reply, "Done.", %{}})
     wait = caller(m, key, 10_000)
-    assert_receive {:took, {:ok, %{id: ^id}}}, 5_000
+    assert_receive {:took, {:ok, %{id: ^id}}}, scaled(5_000)
     assert :ended = settle(wait, nil)
     {:ok, _} = until(ctx, id, &(&1.status == "queued" and &1.again == 1))
 
     wait = caller(m, key, 10_000)
-    assert_receive {:took, {:ok, %{id: ^id}}}, 5_000
+    assert_receive {:took, {:ok, %{id: ^id}}}, scaled(5_000)
     GenServer.stop(m)
     Process.put(:mailbox, restart(ctx.mopts))
     assert {:ok, %{again: 1}} = until(ctx, id, &(&1.status == "queued"))
@@ -794,7 +797,7 @@ defmodule CodingAgentFramework.MailboxTest do
     key = Stream.uuid()
     {:ok, {:queued, id}} = Mailbox.report(m, "d1", "main", key, {:reply, "Done.", %{}})
     wait = caller(m, key, 10_000)
-    assert_receive {:took, {:ok, %{id: ^id}}}, 5_000
+    assert_receive {:took, {:ok, %{id: ^id}}}, scaled(5_000)
     {:ok, lock} = await(fn -> CodingAgentFramework.Store.hold(ctx.mopts[:db]) end, scaled(10_000))
 
     send(wait.pid, {:settle, :written})
@@ -810,7 +813,7 @@ defmodule CodingAgentFramework.MailboxTest do
     assert {:ok, %{again: 1, attempt: attempt}} = await(queued, scaled(20_000))
     assert attempt in ["gone", "no_delivery"]
 
-    assert [] = CodingAgentFramework.Store.Skip.owed(:sys.get_state(m))
+    assert [] = CodingAgentFramework.Store.Skip.owed(state_of(m))
   end
 
   # F-810: the lock is held through a restart. `Mailbox` starts, as its start no longer writes.
@@ -827,7 +830,7 @@ defmodule CodingAgentFramework.MailboxTest do
     {m, log} =
       ExUnit.CaptureLog.with_log(fn ->
         m = restart(Keyword.put(ctx.mopts, :grants, grants))
-        assert %{operators: true} = :sys.get_state(m, 30_000)
+        assert %{operators: true} = :sys.get_state(m, scaled(30_000))
         m
       end)
 
@@ -836,7 +839,7 @@ defmodule CodingAgentFramework.MailboxTest do
     :ok = CodingAgentFramework.Store.let_go(lock)
     Process.put(:mailbox, m)
     assert {:ok, %{attempt: nil}} = until(ctx, id, &(&1.status == "kept"))
-    assert %{operators: false} = :sys.get_state(m)
+    assert %{operators: false} = state_of(m)
   end
 
   defp owed(mailbox) do
@@ -995,7 +998,7 @@ defmodule CodingAgentFramework.MailboxTest do
   # A Mailbox the test stopped or restarted runs no pass of this cue: its successor settles on
   # its own start.
   defp passed?(mailbox) do
-    :sys.get_state(mailbox).pass == nil
+    state_of(mailbox).pass == nil
   catch
     :exit, {:noproc, _} -> true
   end

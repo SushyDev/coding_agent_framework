@@ -403,7 +403,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
         end
       end)
 
-    assert_receive :held, 5_000
+    assert_receive :held, scaled(5_000)
     assert {:ok, %{held: [id]} = state} = Delegates.fix_state(ctx.delegates, "main", name)
 
     assert {:refused, {:not_held, "0"}} =
@@ -570,7 +570,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     # F-137's new-4: the brief's marked line, once found, is read from its offset.
     at = byte_size(JSON.encode!(before)) + 1
-    assert %{{^sid, ^u} => ^at} = :sys.get_state(ctx.delegates).marks
+    assert %{{^sid, ^u} => ^at} = state_of(ctx.delegates).marks
 
     assert {:ok, %{status: "delivered"}} = brief(ctx, u)
     assert {:ok, %{kind: "reply", from: ^name, to: "main"}} = Mailbox.answer_to(ctx.mailbox, u)
@@ -626,10 +626,10 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, _} =
       await(fn ->
         cue_read(ctx)
-        if Map.has_key?(:sys.get_state(ctx.delegates).marks, {sid, u}), do: {:ok, true}
+        if Map.has_key?(state_of(ctx.delegates).marks, {sid, u}), do: {:ok, true}
       end)
 
-    :sys.get_state(ctx.delegates)
+    state_of(ctx.delegates)
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
 
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
@@ -665,7 +665,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, _} =
       await(fn ->
         cue_read(ctx)
-        if Map.has_key?(:sys.get_state(ctx.delegates).open_work, id), do: {:ok, true}
+        if Map.has_key?(state_of(ctx.delegates).open_work, id), do: {:ok, true}
       end)
 
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
@@ -706,7 +706,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, _} =
       await(fn ->
         cue_read(ctx)
-        if Map.has_key?(:sys.get_state(ctx.delegates).open_work, id), do: {:ok, true}
+        if Map.has_key?(state_of(ctx.delegates).open_work, id), do: {:ok, true}
       end)
 
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
@@ -749,7 +749,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     # The start's answer cues this process (F-620) before the call answers, and that cue's walk
     # would take the report if it ran after the reply below, as it can on a loaded host. The
     # state read runs it first; no other walk comes before the parent's stop (no cue is sent).
-    :sys.get_state(ctx.delegates, 30_000)
+    :sys.get_state(ctx.delegates, scaled(30_000))
     text = "Look.\n\n[delivery #{u}]"
     assert {:ok, [^text]} = await(fn -> nonempty(ScreenStandIn.prompts(ctx.dir)) end)
     {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
@@ -772,7 +772,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     # A cue reads the row again: it is not resumed, and its report stays as the stop took it.
     cue_read(ctx)
-    :sys.get_state(ctx.delegates)
+    state_of(ctx.delegates)
     assert %{status: "finished", report: "taken", resumes: 0} = Table.get(ctx.dtable, id)
   end
 
@@ -787,7 +787,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       # A person's turn that ends with the work still open closes nothing.
       lines(path, [user("How far?"), reply("m2", "Half way."), turn_end()])
       for _ <- 1..3, do: cue_read(ctx)
-      :sys.get_state(ctx.delegates)
+      state_of(ctx.delegates)
       assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
 
       queued = %{"type" => "queued_command", "prompt" => task_done("b-1", "tu-1")}
@@ -839,7 +839,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     ])
 
     for _ <- 1..3, do: cue_read(ctx)
-    :sys.get_state(ctx.delegates)
+    state_of(ctx.delegates)
     assert %{text: ^text, taken_by: "open_work"} = Table.get(ctx.dtable, row.id)
     assert {:ok, %{id: ^report}} = Mailbox.answer_to(ctx.mailbox, u)
     assert turn_notices(ctx) == []
@@ -862,7 +862,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, _} =
       await(fn ->
         cue_read(ctx)
-        if Map.has_key?(:sys.get_state(ctx.delegates).open_work, id), do: {:ok, true}
+        if Map.has_key?(state_of(ctx.delegates).open_work, id), do: {:ok, true}
       end)
 
     # Its brief settled delivered, so no row to it is open when its stop reads it idle.
@@ -1083,7 +1083,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, _} =
       await(fn ->
         cue_read(ctx)
-        if Map.has_key?(:sys.get_state(ctx.delegates).open_work, id), do: {:ok, true}
+        if Map.has_key?(state_of(ctx.delegates).open_work, id), do: {:ok, true}
       end)
 
     {:ok, _} = await(fn -> delivered(ctx, u) end)
@@ -1091,7 +1091,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert {:ok, turn} = Fold.reply_to(File.read!(path), "[delivery #{u}]")
     assert %{open: ["mix test"], closed: true, outside: nil} = turn
     cue_read(ctx)
-    :sys.get_state(ctx.delegates)
+    state_of(ctx.delegates)
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
     {id, name, u, path}
   end
@@ -1173,7 +1173,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, _} =
       await(fn ->
         cue_read(ctx)
-        if Map.has_key?(:sys.get_state(ctx.delegates).open_work, id), do: {:ok, true}
+        if Map.has_key?(state_of(ctx.delegates).open_work, id), do: {:ok, true}
       end)
   end
 
@@ -1252,7 +1252,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert %{to_agent: "main", reply_to: "key:turn:test:r-own", text: told, wake: 0} = notice
     assert told == "Delegate #{name}, in a turn of its own after its report:\n\nIt passed."
     cue_read(ctx)
-    :sys.get_state(ctx.delegates)
+    state_of(ctx.delegates)
     assert [_] = turn_notices(ctx)
 
     # F-222: after a restart its marks are new, so reading the report's turn changes the state;
@@ -1263,7 +1263,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     child = Supervisor.child_spec({Delegates, ctx.dopts}, id: make_ref(), restart: :temporary)
     delegates = start_supervised!(child)
     cue_read(ctx, delegates)
-    :sys.get_state(delegates)
+    state_of(delegates)
     assert Process.alive?(delegates)
     assert [_] = turn_notices(ctx)
   end
@@ -1292,7 +1292,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     assert {:ok, [_]} = told_after_read(ctx, path, 1)
     # The read's last cue may still be queued: its settle is over before the count starts.
-    :sys.get_state(ctx.delegates)
+    state_of(ctx.delegates)
 
     # Settled, with the transcript read to its end: count what a burst of cues costs now.
     :erlang.trace_pattern({CodingAgentFramework.Delegates, :settle, 1}, true, [:local])
@@ -1303,7 +1303,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     :ok = :sys.suspend(ctx.delegates)
     for _ <- 1..50, do: Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
     :ok = :sys.resume(ctx.delegates)
-    :sys.get_state(ctx.delegates)
+    state_of(ctx.delegates)
     :erlang.trace(ctx.delegates, false, [:call])
 
     calls = traced(ctx.delegates, [])
@@ -1526,7 +1526,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     %{name: name, brief_uuid: u} = Table.get(ctx.dtable, id)
     parent_takes(ctx, u)
     %{id: agent, pid: pid, proc_start: start} = Agents.get(ctx.agents, name)
-    procs = :sys.get_state(ctx.sessions).procs
+    procs = state_of(ctx.sessions).procs
     signal = &Holder.Process.signal(procs, %{pid: pid, start: start}, &1)
     on_exit(fn -> signal.("CONT") end)
     # The process lives on through each SIGTERM.
@@ -1612,7 +1612,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     pid = ctx.delegates
 
     fn ->
-      :sys.get_state(pid)
+      state_of(pid)
 
       Stream.repeatedly(fn ->
         receive do
@@ -1908,12 +1908,12 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     for n <- 1..@measured, do: running(ctx, "unit/m#{n}", 2000)
 
     cue_read(ctx)
-    :sys.get_state(ctx.delegates, 600_000)
+    :sys.get_state(ctx.delegates, scaled(600_000))
 
     # Each settle twice, at the same load: as built, and with nothing kept, as before F-758.
     runs =
       for keep <- [true, false], _ <- 1..5 do
-        if not keep, do: :sys.replace_state(ctx.delegates, &%{&1 | own: %{}})
+        if not keep, do: :sys.replace_state(ctx.delegates, &%{&1 | own: %{}}, scaled(5_000))
         {us, calls} = :timer.tc(fn -> settles(ctx, 1) end)
         bytes = for {:bytes, n} <- calls, reduce: 0, do: (sum -> sum + n)
         {keep, div(us, 1000), Enum.count(calls, &(&1 == :text)), bytes}
@@ -1958,7 +1958,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   defp turn_kept(ctx) do
     await(fn ->
       cue_read(ctx)
-      own = Map.values(:sys.get_state(ctx.delegates, 600_000).own)
+      own = Map.values(:sys.get_state(ctx.delegates, scaled(600_000)).own)
       keys = Enum.flat_map(own, &Map.keys/1)
       if Enum.any?(keys, &match?({:turn, _}, &1)), do: {:ok, keys}
     end)
@@ -1974,7 +1974,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     for _ <- 1..n do
       cue_read(ctx)
-      :sys.get_state(ctx.delegates, 600_000)
+      :sys.get_state(ctx.delegates, scaled(600_000))
     end
 
     :erlang.trace(ctx.delegates, false, [:call])
@@ -2025,7 +2025,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert [_] = turn_notices(ctx)
     # Read again, nothing more is stored.
     Delegates.cue(w.delegates, %{topic: "transcripts:test:work"})
-    :sys.get_state(w.delegates)
+    state_of(w.delegates)
     assert {:ok, %{text: "Yes, green."}} = Mailbox.reply(w.mailbox, m)
     assert [_] = turn_notices(ctx)
   end
@@ -2094,13 +2094,13 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, _} =
       await(fn ->
         cue_read(ctx, delegates)
-        if :sys.get_state(delegates).idle[id], do: {:ok, 1}
+        if state_of(delegates).idle[id], do: {:ok, 1}
       end)
 
     Agent.update(ctx.clock, &(&1 + 60_000))
     cue_read(ctx, delegates)
     cue_read(ctx, delegates)
-    :sys.get_state(delegates)
+    state_of(delegates)
     {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.dir, "caf.db"))
     rows = Enum.reject(Enum.map(1..20, &Mailbox.Table.get(mtable, &1)), &is_nil/1)
 
@@ -2167,7 +2167,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     hook!(ctx, sid)
     first = stall_seen(ctx, id, :none)
 
-    %{wake: %{ref: before}} = :sys.get_state(ctx.delegates)
+    %{wake: %{ref: before}} = state_of(ctx.delegates)
     session = :trace.session_create(:one_wake, self(), [])
     1 = :trace.process(session, ctx.delegates, true, [:call, :arity])
     armed = [{[:_, :_, :deadline, :_], [], [{:return_trace}]}]
@@ -2182,7 +2182,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     end)
 
     trace_delivered(ctx.delegates)
-    %{wake: %{ref: last}} = :sys.get_state(ctx.delegates)
+    %{wake: %{ref: last}} = state_of(ctx.delegates)
     refs = armed_refs([before])
     assert length(refs) > 1
     assert Enum.filter(refs, &is_integer(Process.read_timer(&1))) == [last]
@@ -2196,7 +2196,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     end
 
     :sys.resume(ctx.delegates)
-    :sys.get_state(ctx.delegates)
+    state_of(ctx.delegates)
     trace_delivered(ctx.delegates)
     # One for all two hundred; a wake of `again/1` that fires after its read brings one more.
     assert trace_count({Delegates, :settle, 1}) in 1..2
@@ -2212,7 +2212,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     shell!(ctx, sid)
     hook!(ctx, sid)
     stall_seen(ctx, id, :none)
-    %{idle: %{^id => %{since: since}}} = :sys.get_state(ctx.delegates)
+    %{idle: %{^id => %{since: since}}} = state_of(ctx.delegates)
 
     Agent.update(ctx.clock, &(&1 + 59_000))
     assert %{wake: %{at: at}} = settle(ctx)
@@ -2309,7 +2309,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     # The slot's holder ends; the queued ask is granted now.
     Agent.update(work, &Map.put(&1, "run:other", :ended))
     Scheduler.cue(sched, %{topic: "jobs"})
-    assert_receive {:lease, "run:tu-1", {:ok, _}}, 5_000
+    assert_receive {:lease, "run:tu-1", {:ok, _}}, scaled(5_000)
     assert {:ok, %{open: [%{id: "run:tu-1", state: :held}]}} = runs.(name, 5_000)
 
     # Four hours of its job: the same.
@@ -2407,7 +2407,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     shell!(ctx, sid, "busy")
     :ok = Hold.release(registry)
 
-    refute Map.has_key?(:sys.get_state(ctx.delegates).idle, id)
+    refute Map.has_key?(state_of(ctx.delegates).idle, id)
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
     assert idle_notices(ctx) == []
   end
@@ -2436,7 +2436,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     {:ok, _} =
       await(fn ->
-        idle = :sys.get_state(ctx.delegates).idle
+        idle = state_of(ctx.delegates).idle
         if Enum.all?(ids, &match?(%{key: {:idle, _}}, idle[&1])), do: {:ok, idle}
       end)
 
@@ -2602,7 +2602,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     test "are all of them at a start", %{one: {one, _}, two: {two, _}} = ctx do
       still!(ctx)
       ctx = restart_with(ctx, Keyword.put(ctx.dopts, :registry, ctx.held))
-      %{looked: looked} = :sys.get_state(ctx.delegates)
+      %{looked: looked} = state_of(ctx.delegates)
       assert Map.has_key?(looked, {:row, one}) and Map.has_key?(looked, {:row, two})
     end
 
@@ -2617,7 +2617,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       lines(path, [%{"type" => "system", "subtype" => "note"}])
       {:ok, %{failed: []}} = Transcripts.read(ctx.dopts[:transcripts])
       :ok = __MODULE__.Hold.release(ctx.held)
-      :sys.get_state(ctx.delegates)
+      state_of(ctx.delegates)
       assert walked(ctx) == [one]
       still!(ctx)
     end
@@ -2640,7 +2640,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       # Its rest is over: the time alone brings nothing of what the parts hold.
       Agent.update(ctx.clock, &(&1 + 300_000))
       assert one in walked(ctx)
-      refute MapSet.member?(:sys.get_state(ctx.delegates).owed, {:row, one})
+      refute MapSet.member?(state_of(ctx.delegates).owed, {:row, one})
     end
 
     # LookAll and SkipForgets: a busy store stops the settle at its first row, so neither row
@@ -2679,7 +2679,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       assert_receive {:holding, :read}, scaled(10_000)
       shell!(ctx, sid)
       :ok = __MODULE__.Hold.release(ctx.held)
-      :sys.get_state(ctx.delegates)
+      state_of(ctx.delegates)
       assert %{status: "running", report: "none"} = Table.get(ctx.dtable, one)
     end
 
@@ -2746,7 +2746,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       on_exit(fn -> File.chmod(bad.path, 0o644) end)
       {_asked, walked} = one_settle(ctx, fn -> move_rows(ctx, made) end)
       assert length(walked) == 3
-      %{owed: owed, shared: nil} = :sys.get_state(ctx.delegates)
+      %{owed: owed, shared: nil} = state_of(ctx.delegates)
       assert for(m <- made, MapSet.member?(owed, {:row, m.id}), do: m.id) == [bad.id]
 
       # Its rest over, the next settle reads it anew.
@@ -2755,7 +2755,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       {asked, walked} = one_settle(ctx, fn -> :ok end)
       assert walked == [bad.id]
       assert asked[{:transcripts, :read}] == 1
-      refute MapSet.member?(:sys.get_state(ctx.delegates).owed, {:row, bad.id})
+      refute MapSet.member?(state_of(ctx.delegates).owed, {:row, bad.id})
     end
 
     # PassCut for the part: no answer at all, once, twice and a third time.
@@ -2794,7 +2794,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
         {asked, walked} = one_settle(ctx, fn -> move_rows(ctx, made) end)
         assert length(walked) == 3
         assert asked[{:transcripts, :read}] == 1
-        s = :sys.get_state(ctx.delegates)
+        s = state_of(ctx.delegates)
         assert s.shared == nil
         for m <- made, do: assert(MapSet.member?(s.owed, {:row, m.id}))
       end
@@ -2816,7 +2816,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       lines(path, [tool_line(2), reply("m3", "Built.")])
       :ok = Hold.release(registry)
 
-      assert %{owed: owed} = :sys.get_state(ctx.delegates)
+      assert %{owed: owed} = state_of(ctx.delegates)
       assert MapSet.member?(owed, {:row, id})
       assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
       assert {:ok, %{text: "Built."}} = cue_until(ctx, id, &(&1.status == "finished"))
@@ -2835,7 +2835,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       lost = start_supervised!({__MODULE__.PlaceLost, ctx.dopts[:transcripts]})
       ctx = restart_with(ctx, Keyword.put(ctx.dopts, :transcripts, lost))
       assert %{owed: owed} = :sys.get_state(ctx.delegates, scaled(20_000))
-      assert %{table: nil} = :sys.get_state(lost)
+      assert %{table: nil} = state_of(lost)
       assert MapSet.member?(owed, {:row, id})
       assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
 
@@ -2868,7 +2868,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       assert {:ok, _} = Mailbox.message(ctx.mailbox, "main", name, "One thing more.")
       :ok = Hold.release(registry)
 
-      refute Map.has_key?(:sys.get_state(ctx.delegates).quiet, id)
+      refute Map.has_key?(state_of(ctx.delegates).quiet, id)
       assert Agents.get(ctx.agents, name).status == "running"
     end
 
@@ -3023,12 +3023,12 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     pid = ctx.delegates
     Transcripts.read(ctx.dopts[:transcripts])
     Registry.read(ctx.registry)
-    :sys.get_state(pid)
+    state_of(pid)
     row = {Delegates, :settle_row, 3}
     :erlang.trace_pattern(row, true, [:local])
     :erlang.trace(pid, true, [:call])
     Delegates.cue(pid, %{topic: topic})
-    s = :sys.get_state(pid)
+    s = state_of(pid)
     :erlang.trace(pid, false, [:call])
     trace_delivered(pid)
     :erlang.trace_pattern(row, false, [:local])
@@ -3089,7 +3089,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, _} =
       await(fn ->
         cue_read(ctx)
-        if Map.has_key?(:sys.get_state(ctx.delegates).marks, {sid, u}), do: {:ok, true}
+        if Map.has_key?(state_of(ctx.delegates).marks, {sid, u}), do: {:ok, true}
       end)
 
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
@@ -3119,7 +3119,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     # Its process gone, a cue reads the row again: it is not resumed, and stays as it ended.
     cue_read(ctx)
-    :sys.get_state(ctx.delegates)
+    state_of(ctx.delegates)
     assert %{status: "finished", report: "unreported", resumes: 0} = Table.get(ctx.dtable, id)
 
     # Its agent row ends, so it no longer holds its parent's place under the cap.
@@ -3177,7 +3177,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, _} =
       await(fn ->
         cue_read(ctx)
-        if Map.has_key?(:sys.get_state(ctx.delegates).marks, {sid, u}), do: {:ok, true}
+        if Map.has_key?(state_of(ctx.delegates).marks, {sid, u}), do: {:ok, true}
       end)
 
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
@@ -3201,7 +3201,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     # The settle walks the delegate's row next, its process gone: it is not resumed.
     :ok = __MODULE__.HeldCut.release(standin)
-    :sys.get_state(ctx.delegates)
+    state_of(ctx.delegates)
     assert %{status: "finished", report: "unreported", resumes: 0} = Table.get(ctx.dtable, id)
     assert Agents.free?(Agents.get(ctx.agents, name))
     assert {:ok, [^text]} = {:ok, ScreenStandIn.prompts(ctx.dir)}
@@ -3252,7 +3252,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, _} =
       await(fn ->
         cue_read(ctx, delegates)
-        idle = :sys.get_state(delegates).idle
+        idle = state_of(delegates).idle
         if idle[first.id] && idle[last.id], do: {:ok, idle}
       end)
 
@@ -3274,7 +3274,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert_receive {:holding, {{:stop, ^two, _, _, _, _, _}, _}}, scaled(10_000)
 
     # The pass steps the second row with its process still idle: it was ended, so no notice.
-    :sys.get_state(delegates)
+    state_of(delegates)
     assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, last.id)
     {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.dir, "caf.db"))
     rows = Enum.reject(Enum.map(1..20, &Mailbox.Table.get(mtable, &1)), &is_nil/1)
@@ -3317,7 +3317,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, _} =
       await(fn ->
         cue_read(ctx)
-        if Map.has_key?(:sys.get_state(ctx.delegates).marks, {sid, u}), do: {:ok, true}
+        if Map.has_key?(state_of(ctx.delegates).marks, {sid, u}), do: {:ok, true}
       end)
 
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
@@ -3366,7 +3366,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, _} =
       await(fn ->
         cue_read(ctx)
-        if Map.has_key?(:sys.get_state(ctx.delegates).marks, {sid, u}), do: {:ok, true}
+        if Map.has_key?(state_of(ctx.delegates).marks, {sid, u}), do: {:ok, true}
       end)
 
     # Ctrl-G makes the stand-in draw its garbled pane, which no fixture matches.
@@ -3457,12 +3457,12 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     # Past the bound, nothing tells the parent it is idle.
     for _ <- 1..2 do
       cue_read(ctx, delegates)
-      :sys.get_state(delegates)
+      state_of(delegates)
       Agent.update(ctx.clock, &(&1 + 60_000))
     end
 
     Delegates.cue(delegates, %{topic: "registry:test:work"})
-    assert :sys.get_state(delegates).idle == %{}
+    assert state_of(delegates).idle == %{}
     {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.dir, "caf.db"))
     rows = Enum.reject(Enum.map(1..20, &Mailbox.Table.get(mtable, &1)), &is_nil/1)
     refute Enum.any?(rows, &(&1.text =~ "idle with no report"))
@@ -4050,7 +4050,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert {:ok, %{kind: "reply"}} = answered(w, m)
     ref = Process.monitor(w.delegates)
     Process.exit(w.delegates, :kill)
-    assert_receive {:DOWN, ^ref, :process, _, _}, 5_000
+    assert_receive {:DOWN, ^ref, :process, _, _}, scaled(5_000)
     session!(ctx, w.sid, "idle")
     assert {:ok, _} = Sessions.stop(ctx.dopts[:sessions], w.name, press: @press)
     away = w.path <> ".away"
@@ -4099,7 +4099,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     read.()
   end
 
-  defp state(w), do: :sys.get_state(w.delegates, 30_000)
+  defp state(w), do: :sys.get_state(w.delegates, scaled(30_000))
 
   # What the framework told the parent of its delegate.
   defp framework(ctx) do
@@ -4188,7 +4188,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       fn ->
         Transcripts.read(w.transcripts)
         Delegates.cue(w.delegates, %{topic: "transcripts:test:work"})
-        %{answered: done, own: own} = :sys.get_state(w.delegates)
+        %{answered: done, own: own} = state_of(w.delegates)
 
         case Mailbox.reply(w.mailbox, id) do
           {:ok, _} = ok ->
@@ -4208,7 +4208,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       fn ->
         Transcripts.read(w.transcripts)
         Delegates.cue(w.delegates, %{topic: "transcripts:test:work"})
-        :sys.get_state(w.delegates)
+        state_of(w.delegates)
         nonempty(turn_notices(ctx))
       end,
       scaled(5_000)
@@ -4250,7 +4250,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     await(fn ->
       Mailbox.cue(ctx.mailbox, %{topic: "transcripts:test:work", ids: []})
-      :sys.get_state(ctx.mailbox)
+      state_of(ctx.mailbox)
 
       case Mailbox.Table.by_uuid(mtable, u) do
         %{status: "sending"} -> :sending
@@ -4338,7 +4338,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   defp restart_with(ctx, opts) do
     ref = Process.monitor(ctx.delegates)
     Process.exit(ctx.delegates, :kill)
-    assert_receive {:DOWN, ^ref, :process, _, _}, 5_000
+    assert_receive {:DOWN, ^ref, :process, _, _}, scaled(5_000)
     child = Supervisor.child_spec({Delegates, opts}, id: make_ref(), restart: :temporary)
     %{ctx | delegates: start_supervised!(child)}
   end
@@ -4361,13 +4361,13 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
   defp settle(ctx) do
     cue_read(ctx)
-    :sys.get_state(ctx.delegates)
+    state_of(ctx.delegates)
   end
 
   # As `settle/1`, with no reader asked: one a test holds would not answer.
   defp settle_only(ctx) do
     Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
-    :sys.get_state(ctx.delegates)
+    state_of(ctx.delegates)
   end
 
   # The session state a settle last read row `id`'s later turns at.

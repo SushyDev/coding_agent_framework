@@ -77,7 +77,7 @@ defmodule CodingAgentFramework.IntakeKeptDenyTest do
 
     {:ok, held} = await(fn -> Store.hold(db) end, scaled(10_000))
     answer(callback, {:deny, "not here"})
-    owed = fn -> if (owed = :sys.get_state(intake).owed) != [], do: {:ok, owed} end
+    owed = fn -> if (owed = state_of(intake).owed) != [], do: {:ok, owed} end
     assert {:ok, [{:owed_decision, ^id}]} = await(owed, scaled(10_000))
 
     :ok = :sys.suspend(intake)

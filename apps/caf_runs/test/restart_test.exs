@@ -74,14 +74,17 @@ defmodule CodingAgentFramework.RunsRestartTest do
     err = Path.join(ctx.dir, id <> ".err")
     w = Runs.wrapper(ctx.runs)
     cmd = ~s('#{w}' #{args} heavy #{id} fix-1 -- '#{command}' 2> '#{err}')
-    task = Task.async(fn -> Shell.run(host(), program!(:sh), ["-c", cmd], timeout: 40_000) end)
+
+    task =
+      Task.async(fn -> Shell.run(host(), program!(:sh), ["-c", cmd], timeout: scaled(40_000)) end)
+
     {task, err}
   end
 
   # A run holding the one slot until its gate opens.
   defp held(ctx) do
     gate = Path.join(ctx.dir, "gate")
-    {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: 5_000)
+    {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: scaled(5_000))
     {task, _err} = wrapper(ctx, "toolu_h", "echo held > #{gate}.ran; exec cat #{gate}")
     {:ok, _} = read_when(gate <> ".ran", "held")
     {task, gate}

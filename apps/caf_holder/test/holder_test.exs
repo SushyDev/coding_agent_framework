@@ -180,7 +180,7 @@ defmodule CodingAgentFramework.HolderEnvTest do
     # SHLVL); the held process has those and the allowed ones, and nothing else.
     {:ok, %{status: 0, output: plain}} =
       Shell.run(host(), program!(:env), ["-i", program!(:sh), "-c", program!(:env)],
-        timeout: 5_000
+        timeout: scaled(5_000)
       )
 
     own = plain |> parse() |> Map.keys()

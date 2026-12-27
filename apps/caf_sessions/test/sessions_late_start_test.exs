@@ -91,7 +91,7 @@ defmodule CodingAgentFramework.SessionsLateStartTest do
     assert row(ctx) == nil
 
     assert [{:act_answer, ^act, {:refused, :caller_gone}}] =
-             :sys.get_state(ctx.sessions, 10_000).owed
+             :sys.get_state(ctx.sessions, scaled(10_000)).owed
 
     assert {:ok, %{status: "claimed"}} = Acts.get(ctx.acts, act)
 
@@ -107,7 +107,7 @@ defmodule CodingAgentFramework.SessionsLateStartTest do
 
     assert {:ok, %{outcome: "failed", reason: why}} = await(settled, 20_000)
     assert why =~ "caller_gone"
-    assert %{owed: []} = :sys.get_state(ctx.sessions, 10_000)
+    assert %{owed: []} = :sys.get_state(ctx.sessions, scaled(10_000))
     assert {:ok, %{name: "late"}} = start_again(ctx)
   end
 
@@ -128,7 +128,7 @@ defmodule CodingAgentFramework.SessionsLateStartTest do
 
     assert {:ok, %{status: "settled", outcome: "failed", reason: why}} = Acts.get(ctx.acts, act)
     assert why =~ "store_busy"
-    assert %{owed: []} = :sys.get_state(ctx.sessions, 10_000)
+    assert %{owed: []} = :sys.get_state(ctx.sessions, scaled(10_000))
     assert {:ok, %{name: "late"}} = start_again(ctx)
   end
 

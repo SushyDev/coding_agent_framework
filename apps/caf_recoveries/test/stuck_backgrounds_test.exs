@@ -176,7 +176,7 @@ defmodule CodingAgentFramework.StuckBackgroundsTest do
   # A hung command writes nothing, so no cue comes: the interval reads it again (F-189's new-4).
   test "with an interval, it reads by itself, with no cue and no check", ctx do
     _healer = healer!(ctx, interval: 10)
-    assert_receive {:read, %{pid: 7}}, 5_000
+    assert_receive {:read, %{pid: 7}}, scaled(5_000)
     tick(ctx, @quiet)
     key = "stuck_background:app-fix:#{ctx.group.pid}:#{ctx.group.start}"
     # A read after the bound ends the group; the record is written before the signal.

@@ -107,7 +107,9 @@ defmodule CodingAgentFramework.RemoteHostTest do
     # The stand-in is a non-interactive ssh: a command sent with no locale runs in `C`.
     bare = %{c.mac | locale: nil}
     [sh | args] = [program!(:sh), "-c", @probe, program!(:wc)]
-    assert {:ok, %{status: 0, output: "[] [] 2\n"}} = Shell.run(bare, sh, args, timeout: 5_000)
+
+    assert {:ok, %{status: 0, output: "[] [] 2\n"}} =
+             Shell.run(bare, sh, args, timeout: scaled(5_000))
 
     assert {:ok, %{exit: 0, log: "[C.UTF-8] [C.UTF-8] 1\n"}} = run(c, "j1", "mac", [sh | args])
   end
@@ -389,7 +391,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
 
       run = fn ->
         {:ok, %{status: status}} =
-          Shell.run(host(), program!(:sh), ["-c", sh], timeout: 40_000)
+          Shell.run(host(), program!(:sh), ["-c", sh], timeout: scaled(40_000))
 
         {status, File.read!(out), File.read!(err)}
       end
@@ -488,7 +490,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
       task =
         Task.async(fn ->
           {:ok, %{status: status}} =
-            Shell.run(host(), program!(:bash), ["-c", sh], timeout: 40_000)
+            Shell.run(host(), program!(:bash), ["-c", sh], timeout: scaled(40_000))
 
           status
         end)
@@ -519,7 +521,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
       assert {:ok, group} = await(fn -> whole_line(pid) end)
 
       {:ok, %{status: 0}} =
-        Shell.run(host(), program!(:kill), ["-KILL", "--", "-" <> group], timeout: 5_000)
+        Shell.run(host(), program!(:kill), ["-KILL", "--", "-" <> group], timeout: scaled(5_000))
 
       assert Task.await(task, 20_000) == 128 + 9
 
@@ -620,7 +622,10 @@ defmodule CodingAgentFramework.RemoteHostTest do
       line = "#{wrapper} heavy '#{id}' 'run-app' -- '#{command}'"
       {out, err} = {Path.join(c.dir, id <> ".out"), Path.join(c.dir, id <> ".err")}
       sh = "cd '#{cwd}' && #{line} > '#{out}' 2> '#{err}'"
-      {:ok, %{status: status}} = Shell.run(host(), program!(:sh), ["-c", sh], timeout: 40_000)
+
+      {:ok, %{status: status}} =
+        Shell.run(host(), program!(:sh), ["-c", sh], timeout: scaled(40_000))
+
       {status, File.read!(out), File.read!(err)}
     end
 

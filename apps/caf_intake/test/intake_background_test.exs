@@ -126,7 +126,7 @@ defmodule CodingAgentFramework.IntakeBackgroundTest do
 
     # The deny is a decision as any other: its row keeps what went out. The plug marks it
     # answered by a cast after the response; a call after it waits for that (F-319's new-3).
-    :sys.get_state(intake)
+    TestHost.state_of(intake)
     assert [row] = rows(db)
     assert {row.actor, row.hold} == {"app", "answered"}
 

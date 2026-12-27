@@ -683,7 +683,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
         Delegates.cue(ctx.delegates, %{topic: "stream:test", ids: []})
         Mailbox.cue(ctx.mailbox, %{topic: "stream:test", ids: []})
         Mailbox.status(ctx.mailbox, 0)
-        :sys.get_state(ctx.delegates)
+        state_of(ctx.delegates)
         row = Enum.find(Table.with_status(ctx.dtable, "test", ~w(running finished)), ready?)
         if row, do: {:ok, row}
       end,
@@ -706,7 +706,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
         Delegates.cue(ctx.delegates, %{topic: "stream:test", ids: []})
         Mailbox.cue(ctx.mailbox, %{topic: "stream:test", ids: []})
         Mailbox.status(ctx.mailbox, 0)
-        :sys.get_state(ctx.delegates)
+        state_of(ctx.delegates)
 
         for t <- ~w(sessions:test stream:test transcripts:test:work),
             do: Tracker.cue(ctx.tracker, %{topic: t})

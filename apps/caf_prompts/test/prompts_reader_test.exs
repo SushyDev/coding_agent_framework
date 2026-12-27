@@ -101,7 +101,7 @@ defmodule CodingAgentFramework.PromptsReaderTest do
     refute_received {:"$gen_call", _, {:close_late, _}}
   end
 
-  defp queued(reader), do: :queue.len(:sys.get_state(reader).queue)
+  defp queued(reader), do: :queue.len(state_of(reader).queue)
 
   # Point 5: the inbox writes a late close only for a prompt whose answer row is neither open
   # nor taken when it writes. The rows come after the inbox's first read, which would close a

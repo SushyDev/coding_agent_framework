@@ -285,7 +285,7 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
     held = start_supervised!({HeldIntake, self()})
     m = restart(Map.put(ctx, :mopts, Keyword.put(ctx.mopts, :intake, held)))
     {:ok, {:queued, one}} = Mailbox.message(m, "d1", "main", "held one")
-    assert_receive {:held, from, text}, 5_000
+    assert_receive {:held, from, text}, scaled(5_000)
     assert text =~ "held one"
 
     {:ok, {:queued, two}} = Mailbox.message(m, "d1", "main", "after it")
@@ -330,7 +330,7 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
     # The first row stays due, and holds the rows after it from its sender.
     :ok = Table.update(ctx.mtable, one, status: "ended")
     cue(ctx)
-    assert_receive {:held, from, text}, 5_000
+    assert_receive {:held, from, text}, scaled(5_000)
     %{uuid: u2} = Table.get(ctx.mtable, two)
     assert text == "[message from d1] framed\n\n[delivery #{u2}]"
     GenServer.reply(from, {:ok, :sent})
@@ -374,7 +374,7 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
     m = restart(Map.put(ctx, :mopts, Keyword.put(ctx.mopts, :intake, held)))
     Process.put(:mailbox, m)
     {:ok, {:queued, one}} = Mailbox.message(m, "d1", "main", "in flight")
-    assert_receive {:held, from, _text}, 5_000
+    assert_receive {:held, from, _text}, scaled(5_000)
 
     assert {:refused, {:not_free, "running"}} = Mailbox.ended_while_sending(m, "main")
 
@@ -418,7 +418,7 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
     m = restart(Map.put(ctx, :mopts, mopts))
     Process.put(:mailbox, m)
     {:ok, {:queued, one}} = Mailbox.message(m, "d1", "main", "in flight")
-    assert_receive {:held, _from, _text}, 5_000
+    assert_receive {:held, _from, _text}, scaled(5_000)
 
     # An end not forced is no evidence: the claim must say so.
     {:ok, plain} = Acts.claim(acts, "op", "main", "s0", "end")
@@ -497,7 +497,7 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
   # A Mailbox the test stopped or restarted runs no pass of this cue: its successor settles on
   # its own start.
   defp passed?(mailbox) do
-    :sys.get_state(mailbox).pass == nil
+    state_of(mailbox).pass == nil
   catch
     :exit, {:noproc, _} -> true
   end

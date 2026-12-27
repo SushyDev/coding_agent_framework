@@ -560,7 +560,7 @@ defmodule CodingAgentFramework.InletTest do
     end)
 
     # The long press runs: its keys went, and wait in the stopped program's pane.
-    assert_receive {:write, _, {:keys, ["Down"]}}, 10_000
+    assert_receive {:write, _, {:keys, ["Down"]}}, scaled(10_000)
     {:ok, bound} = Inlet.press_bound(inlet)
     assert {:ok, ^bound} = Inlet.press_bound(inlet)
 
@@ -575,7 +575,7 @@ defmodule CodingAgentFramework.InletTest do
 
     assert {{:refused, :busy}, true} = {answer, took >= 1_000}
     refute_received {:long, _}
-    assert_receive {:long, {:ok, :sent}}, 60_000
+    assert_receive {:long, {:ok, :sent}}, scaled(60_000)
     assert {:ok, _} = await(fn -> File.read(Path.join(long, "trusted")) end)
 
     # The short press never ran: its dialog is as it was, and nothing was trusted.
@@ -595,7 +595,7 @@ defmodule CodingAgentFramework.InletTest do
     end)
 
     # The press runs: its first key went.
-    assert_receive {:write, _, {:keys, _}}, 10_000
+    assert_receive {:write, _, {:keys, _}}, scaled(10_000)
 
     assert {:ok, :sent} =
              Inlet.type(inlet, "alpha", "after",
@@ -604,7 +604,7 @@ defmodule CodingAgentFramework.InletTest do
                turn: fn -> :ok end
              )
 
-    assert_receive {:press, {:ok, :sent}}, 10_000
+    assert_receive {:press, {:ok, :sent}}, scaled(10_000)
     assert {:ok, ["after"]} = submitted(ctx, 1)
   end
 

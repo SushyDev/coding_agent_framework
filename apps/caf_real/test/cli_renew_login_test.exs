@@ -70,7 +70,11 @@ defmodule CodingAgentFramework.Cli.RenewLoginTest do
     # `-p` reads its stdin to the end, and a port's stays open.
     line = ["-c", ~S(exec "$@" < /dev/null), "sh", TestHost.program!(:env)] ++ vars
     host = Host.local("ws", TestHost.program!(:kill))
-    answer = Shell.run(host, TestHost.program!(:sh), line ++ [ctx.claude | args], timeout: 90_000)
+
+    answer =
+      Shell.run(host, TestHost.program!(:sh), line ++ [ctx.claude | args],
+        timeout: TestHost.scaled(90_000)
+      )
 
     requests = ctx.api |> ScriptedApi.requests() |> Enum.drop(asked)
     file = ctx.dir |> Path.join(".credentials.json") |> File.read!() |> JSON.decode!()

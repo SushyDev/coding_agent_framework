@@ -152,7 +152,7 @@ defmodule CodingAgentFramework.ServicesTest do
 
     log =
       ExUnit.CaptureLog.capture_log(fn ->
-        :sys.get_state(start_supervised!({Services, c.opts}))
+        state_of(start_supervised!({Services, c.opts}))
       end)
 
     turns = Map.new(Copies.turns(c.opts[:copies]), &{&1.name, &1})
@@ -867,9 +867,9 @@ defmodule CodingAgentFramework.ServicesTest do
       skips =
         skips_of(pid, "Services", fn ->
           Services.cue(pid, %{topic: :host})
-          assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(pid, 30_000)
+          assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(pid, scaled(30_000))
           send(pid, :tick)
-          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(pid, 30_000)
+          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(pid, scaled(30_000))
         end)
 
       assert skips == 1
@@ -877,7 +877,7 @@ defmodule CodingAgentFramework.ServicesTest do
 
       :ok = CodingAgentFramework.Store.let_go(held)
       Services.cue(pid, %{topic: :host})
-      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(pid, 30_000)
+      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(pid, scaled(30_000))
       assert Process.alive?(pid)
       # A read of the host may be late on a loaded one, so the next cue settles too.
       ended = fn ->

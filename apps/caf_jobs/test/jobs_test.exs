@@ -171,7 +171,7 @@ defmodule CodingAgentFramework.JobsTest do
   # Once handed on, a late end is not handed on again at the next cue.
   defp no_second(jobs) do
     Jobs.cue(jobs, %{topic: :host})
-    :sys.get_state(jobs)
+    state_of(jobs)
     refute_received {:late, _}
   end
 
@@ -318,7 +318,7 @@ defmodule CodingAgentFramework.JobsTest do
 
   # F-923, CopyPick.tla. A run `r` of box holds a numbered copy.
   describe "a run holds its numbered copy" do
-    defp held(jobs, run), do: Jobs.Holds.get(:sys.get_state(jobs).db, run, "box")
+    defp held(jobs, run), do: Jobs.Holds.get(state_of(jobs).db, run, "box")
 
     # Waits until the hold of `run` reads `state`, at each settle a cue asks for.
     defp held_as(jobs, run, state) do
@@ -429,7 +429,7 @@ defmodule CodingAgentFramework.JobsTest do
     test "a job that was stopped marks its copy, and one that exits does not", c do
       assert {:ok, "+copy-1"} = Jobs.hold(c.jobs, "r", @box, [])
       assert {:ok, "+copy-2"} = Jobs.hold(c.jobs, "q", @box, ["+copy-1"])
-      copies = :sys.get_state(c.opts[:copies]).db
+      copies = state_of(c.opts[:copies]).db
       cut = fn copy -> Copies.Table.get(copies, {"box", "p", copy}).trees =~ ~s("cut":true) end
       assert {:ok, %{exit: 3}} = run(c, "q-1", "box", ~w(exit 3), run: "q", copy: "+copy-2")
       refute cut.("+copy-2")
@@ -684,11 +684,14 @@ defmodule CodingAgentFramework.JobsTest do
     task = Task.async(fn -> run(c, "jn", "box", ["wait"]) end)
     {:ok, [pid]} = pid(c, 1)
     ps = ["-o", "pgid=", "-p", pid]
-    {:ok, %{status: 0, output: pgid}} = Shell.run(host(), program!(:ps), ps, timeout: 5_000)
+
+    {:ok, %{status: 0, output: pgid}} =
+      Shell.run(host(), program!(:ps), ps, timeout: scaled(5_000))
+
     # The wrapper leads the group, and its command line names this test's directory.
     {:ok, %{status: 0}} =
       Shell.run(host(), program!(:kill), ["-KILL", "--", "-" <> String.trim(pgid)],
-        timeout: 5_000
+        timeout: scaled(5_000)
       )
 
     assert {:unknown, :no_exit} = Task.await(task, 15_000)
@@ -779,7 +782,7 @@ defmodule CodingAgentFramework.JobsTest do
     # second is stored, and the row is told. (A cue may already have come between the two.)
     assert {:ok, %{job: "jk", end: {:exit, 5}}} = late(jobs)
     assert {:ok, %{job: "jk", end: {:exit, 5}}} = late(jobs)
-    :sys.get_state(jobs)
+    state_of(jobs)
     assert %{state: "exited", late: "told"} = Enum.find(Jobs.rows(jobs), &(&1.id == "jk"))
     no_second(jobs)
   end
@@ -839,7 +842,7 @@ defmodule CodingAgentFramework.JobsTest do
     assert %{reason: "done"} = ended(again)
     # One wake per end: a cue finds nothing left to tell.
     Jobs.cue(c.jobs, %{topic: :host})
-    :sys.get_state(c.jobs)
+    state_of(c.jobs)
     refute_received {:ended, _}
   end
 
@@ -890,7 +893,7 @@ defmodule CodingAgentFramework.JobsTest do
     c = keyed(c)
     assert {:ok, ^read} = Jobs.read(c.jobs, id)
     Jobs.cue(c.jobs, %{topic: :host})
-    :sys.get_state(c.jobs)
+    state_of(c.jobs)
     refute_received {:ended, _}
   end
 
@@ -917,7 +920,7 @@ defmodule CodingAgentFramework.JobsTest do
     write_whole_in(other, ".caf-fetch-9/z")
 
     jobs = start_supervised!({Jobs, c.opts})
-    :sys.get_state(jobs)
+    state_of(jobs)
 
     assert Path.wildcard(Path.join(c.wt, ".caf-fetch-[0-9]*"), match_dot: true) == []
     for f <- keep, do: assert(File.exists?(Path.join(c.wt, f)))
@@ -979,7 +982,7 @@ defmodule CodingAgentFramework.JobsTest do
     notify = fn cue -> send(test, {:cue, cue, Jobs.Table.get(db, "jr")}) end
     start_supervised!({Jobs, c.opts ++ [notify: notify]})
 
-    assert_receive {:cue, first, seen}, 5_000
+    assert_receive {:cue, first, seen}, scaled(5_000)
     assert %{topic: "jobs", ids: ["jr"]} = first
     assert %{state: "running", late: "owed"} = seen
   end
@@ -995,7 +998,7 @@ defmodule CodingAgentFramework.JobsTest do
 
     test = self()
     pid = start_supervised!({Jobs, c.opts ++ [notify: &send(test, {:cue, &1})]})
-    :sys.get_state(pid)
+    state_of(pid)
     marked = for _ <- 1..5, do: assert_receive({:cue, %{ids: [_]}})
     assert Enum.sort(for {:cue, %{ids: [id]}} <- marked, do: id) == ~w(js1 js2 js3 js4 js5)
     whole = %{topic: "jobs"}
@@ -1034,7 +1037,7 @@ defmodule CodingAgentFramework.JobsTest do
     log =
       ExUnit.CaptureLog.capture_log(fn ->
         # The give-back runs before the start answers any call.
-        :sys.get_state(start_supervised!({Jobs, c.opts}))
+        state_of(start_supervised!({Jobs, c.opts}))
       end)
 
     turns = Map.new(Copies.turns(c.opts[:copies]), &{&1.name, &1})
@@ -1353,8 +1356,8 @@ defmodule CodingAgentFramework.JobsTest do
       Exqlite.Sqlite3.close(db)
       # The start's own settle hands it on; it is owed again for the cue under the hold.
       jobs = start_supervised!({Jobs, c.opts ++ [interval: 60_000]})
-      assert_receive {:late, %{job: "jl"}}, 10_000
-      :sys.get_state(jobs)
+      assert_receive {:late, %{job: "jl"}}, scaled(10_000)
+      state_of(jobs)
       {:ok, db} = Jobs.Table.open(path)
       :ok = Jobs.Table.put(db, %{Jobs.Table.get(db, "jl") | late: "owed"})
       Exqlite.Sqlite3.close(db)
@@ -1364,9 +1367,9 @@ defmodule CodingAgentFramework.JobsTest do
       skips =
         skips_of(jobs, "Jobs", fn ->
           Jobs.cue(jobs, %{topic: :host})
-          assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(jobs, 30_000)
+          assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(jobs, scaled(30_000))
           send(jobs, :tick)
-          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(jobs, 30_000)
+          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(jobs, scaled(30_000))
         end)
 
       assert skips == 1
@@ -1376,7 +1379,7 @@ defmodule CodingAgentFramework.JobsTest do
       # Each skipped settle told the app before its write met the lock: a late end is handed on
       # at least once, as after a crash.
       Jobs.cue(jobs, %{topic: :host})
-      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(jobs, 30_000)
+      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(jobs, scaled(30_000))
       assert %{late: "told"} = row(%{c | jobs: jobs}, "jl")
     end
 
@@ -1396,7 +1399,7 @@ defmodule CodingAgentFramework.JobsTest do
       {jobs, log} =
         ExUnit.CaptureLog.with_log(fn ->
           jobs = start_supervised!({Jobs, c.opts ++ [interval: 60_000]})
-          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(jobs, 30_000)
+          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(jobs, scaled(30_000))
           jobs
         end)
 
@@ -1404,8 +1407,8 @@ defmodule CodingAgentFramework.JobsTest do
       assert %{late: "owed"} = row(%{c | jobs: jobs}, "js")
       :ok = CodingAgentFramework.Store.let_go(held)
       Jobs.cue(jobs, %{topic: :host})
-      assert_receive {:late, %{job: "js"}}, 10_000
-      assert %{busy: %{streak: 0}} = :sys.get_state(jobs, 30_000)
+      assert_receive {:late, %{job: "js"}}, scaled(10_000)
+      assert %{busy: %{streak: 0}} = :sys.get_state(jobs, scaled(30_000))
       assert %{late: "told"} = row(%{c | jobs: jobs}, "js")
     end
 
@@ -1434,7 +1437,7 @@ defmodule CodingAgentFramework.JobsTest do
       {jobs, _log} =
         ExUnit.CaptureLog.with_log(fn ->
           jobs = start_supervised!({Jobs, c.opts ++ [interval: 60_000]})
-          assert %{marks: [], busy: %{streak: 2}} = :sys.get_state(jobs, 30_000)
+          assert %{marks: [], busy: %{streak: 2}} = :sys.get_state(jobs, scaled(30_000))
           jobs
         end)
 
@@ -1445,8 +1448,8 @@ defmodule CodingAgentFramework.JobsTest do
       CodingAgentFramework.Store.query(db, "DROP TRIGGER cut", [])
       Exqlite.Sqlite3.close(db)
       Jobs.cue(jobs, %{topic: :host})
-      assert_receive {:late, %{job: "r2"}}, 10_000
-      assert %{busy: %{streak: 0}} = :sys.get_state(jobs, 30_000)
+      assert_receive {:late, %{job: "r2"}}, scaled(10_000)
+      assert %{busy: %{streak: 0}} = :sys.get_state(jobs, scaled(30_000))
       refute_received {:late, %{job: "r1"}}
       c = %{c | jobs: jobs}
       assert %{state: "interrupted", late: "told"} = row(c, "r1")
@@ -1501,7 +1504,10 @@ defmodule CodingAgentFramework.JobsTest do
       {jobs, log} =
         ExUnit.CaptureLog.with_log(fn ->
           jobs = start_supervised!({Jobs, c.opts ++ [interval: 60_000]})
-          assert %{marks: [%{id: "ja", state: "interrupted"}]} = :sys.get_state(jobs, 30_000)
+
+          assert %{marks: [%{id: "ja", state: "interrupted"}]} =
+                   :sys.get_state(jobs, scaled(30_000))
+
           jobs
         end)
 

@@ -126,8 +126,8 @@ defmodule CodingAgentFramework.InterventionsTest do
 
     # The next tick of its own timer, seen as it comes, then handled.
     :erlang.trace(reader, true, [:receive])
-    assert_receive {:trace, ^reader, :receive, :place}, 5_000
-    _ = :sys.get_state(reader)
+    assert_receive {:trace, ^reader, :receive, :place}, scaled(5_000)
+    _ = state_of(reader)
     :erlang.trace(reader, false, [:receive])
 
     assert IntakeTable.stale(ctx.intake, "test", wall - 1) == []
@@ -136,7 +136,7 @@ defmodule CodingAgentFramework.InterventionsTest do
     log =
       ExUnit.CaptureLog.capture_log(fn ->
         send(ctx.owner, :prune)
-        _ = :sys.get_state(ctx.owner)
+        _ = state_of(ctx.owner)
       end)
 
     refute log =~ "interventions"
@@ -192,13 +192,13 @@ defmodule CodingAgentFramework.InterventionsTest do
       assert Interventions.check(reader) == {:unknown, :store_busy}
       send(reader, :check)
       send(reader, :place)
-      assert %{past: 0, stored: nil} = :sys.get_state(reader, 20_000)
+      assert %{past: 0, stored: nil} = :sys.get_state(reader, scaled(20_000))
       assert {:ok, []} = Acts.rows(ctx.acts, act: "typed")
 
       :ok = Store.let_go(held)
       state = "typed:test:#{typed}"
       assert {:ok, %{recorded: [^state]}} = Interventions.check(reader)
-      assert %{past: ^typed, stored: ^typed} = :sys.get_state(reader)
+      assert %{past: ^typed, stored: ^typed} = state_of(reader)
       assert IntakeTable.place(ctx.intake, "test", "interventions") == typed
     end
   end
@@ -254,7 +254,7 @@ defmodule CodingAgentFramework.InterventionsTest do
     assert IntakeTable.place(ctx.intake, "test", "interventions") == headless
     :ok = stop_supervised(Interventions)
     reader = start_supervised!({Interventions, ctx.opts})
-    assert :sys.get_state(reader).past == headless
+    assert state_of(reader).past == headless
     assert {:ok, %{recorded: []}} = Interventions.check(reader)
     assert {:ok, [_one]} = Acts.rows(ctx.acts, act: "typed")
   end
@@ -263,13 +263,13 @@ defmodule CodingAgentFramework.InterventionsTest do
     early = prompt(ctx, "s9", "p1", "whose?")
     later = prompt(ctx, "s1", "p2", "mine")
     assert {:ok, %{recorded: [_]}} = Interventions.check(ctx.reader)
-    assert :sys.get_state(ctx.reader).past == early - 1
+    assert state_of(ctx.reader).past == early - 1
     # The place stored is the one before the row it has not decided, so no prune takes it.
     assert IntakeTable.place(ctx.intake, "test", "interventions") == early - 1
 
     at(ctx, @t0 + 60_000)
     assert {:ok, %{recorded: []}} = Interventions.check(ctx.reader)
-    assert :sys.get_state(ctx.reader).past == later
+    assert state_of(ctx.reader).past == later
     assert IntakeTable.place(ctx.intake, "test", "interventions") == later
   end
 
@@ -309,7 +309,7 @@ defmodule CodingAgentFramework.InterventionsTest do
     send(reader, :check)
     :ok = :sys.resume(reader)
 
-    assert %{past: ^typed} = :sys.get_state(reader)
+    assert %{past: ^typed} = state_of(reader)
     assert checks(reader) == 1
     assert {:ok, [%{act: "typed"}]} = Acts.rows(ctx.acts, act: "typed")
   end
@@ -329,12 +329,12 @@ defmodule CodingAgentFramework.InterventionsTest do
       end)
 
     send(reader, :check)
-    assert %{past: 0} = :sys.get_state(reader, 20_000)
+    assert %{past: 0} = :sys.get_state(reader, scaled(20_000))
     :ok = CodingAgentFramework.Store.let_go(held)
 
     assert {:ok, ^typed} =
              await(fn ->
-               case :sys.get_state(reader) do
+               case state_of(reader) do
                  %{past: ^typed} -> {:ok, typed}
                  s -> {:not_yet, s.past}
                end
@@ -361,7 +361,7 @@ defmodule CodingAgentFramework.InterventionsTest do
     end
 
     test "a check whose interrupt was not written looks at its transcript again", ctx do
-      looked = :sys.get_state(ctx.reader).looked
+      looked = state_of(ctx.reader).looked
       stop_line(ctx, "i-1", 5_000)
 
       {:ok, held} =
@@ -370,11 +370,11 @@ defmodule CodingAgentFramework.InterventionsTest do
         end)
 
       assert Interventions.check(ctx.reader) == {:unknown, :store_busy}
-      assert :sys.get_state(ctx.reader).looked == looked
+      assert state_of(ctx.reader).looked == looked
       :ok = CodingAgentFramework.Store.let_go(held)
 
       assert {:ok, %{recorded: ["interrupt:app-epic:i-1"]}} = Interventions.check(ctx.reader)
-      assert :sys.get_state(ctx.reader).looked != looked
+      assert state_of(ctx.reader).looked != looked
     end
 
     test "after a restart no interrupt is missed and none is recorded twice", ctx do
@@ -424,7 +424,7 @@ defmodule CodingAgentFramework.InterventionsTest do
       typed = "typed:test:#{prompt(ctx, "s1", "p1", "also look at the tests")}"
       assert {:ok, %{recorded: [^typed]}} = Interventions.check(reader)
       send(reader, :check)
-      assert is_reference(:sys.get_state(reader).again)
+      assert is_reference(state_of(reader).again)
 
       opts = [programs: programs(), accounts: ["work"], db: ctx.opts[:intake_db]]
       back = start_supervised!({Transcripts, opts})
@@ -439,7 +439,7 @@ defmodule CodingAgentFramework.InterventionsTest do
       # The framework's own interrupts cannot be read, so the line cannot be judged.
       :ok = :sys.suspend(ctx.acts)
       assert {:ok, %{recorded: []}} = Interventions.check(reader)
-      assert :sys.get_state(reader).looked == %{}
+      assert state_of(reader).looked == %{}
       send(reader, :check)
       assert is_reference(:sys.get_state(reader, scaled(20_000)).again)
       :ok = :sys.resume(ctx.acts)
@@ -461,7 +461,7 @@ defmodule CodingAgentFramework.InterventionsTest do
     :ok = stop_supervised(Interventions)
     reader = start_supervised!({Interventions, Keyword.merge(ctx.opts, opts)})
     {:ok, %{recorded: []}} = Interventions.check(reader)
-    _ = :sys.get_state(reader)
+    _ = state_of(reader)
     reader
   end
 

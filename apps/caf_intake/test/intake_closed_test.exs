@@ -55,7 +55,7 @@ defmodule CodingAgentFramework.IntakeClosedTest do
   # Returns once a second post waits beside the one held.
   defp joined(intake) do
     joined = fn ->
-      [hold] = Map.values(:sys.get_state(intake).holds)
+      [hold] = Map.values(state_of(intake).holds)
       if hold[:older], do: {:ok, hold}
     end
 
@@ -334,7 +334,7 @@ defmodule CodingAgentFramework.IntakeClosedTest do
   # Returns once the call with this id waits for a grant that another holds.
   defp waits(intake) do
     waits = fn ->
-      if Enum.any?(Map.values(:sys.get_state(intake).holds), & &1[:waits]), do: :ok
+      if Enum.any?(Map.values(state_of(intake).holds), & &1[:waits]), do: :ok
     end
 
     assert await(fn -> if waits.(), do: {:ok, :waits} end, scaled(10_000)) == {:ok, :waits}

@@ -127,7 +127,7 @@ defmodule CodingAgentFramework.FeedsTest do
     agent(ctx, "app-one", "app")
     wake(ctx)
     assert_receive {:caf_feed, ^second, {:changes, _}}
-    _ = :sys.get_state(ctx.feed)
+    _ = TestHost.state_of(ctx.feed)
     refute_received {:caf_feed, ^first, _}
     send(other, :end)
   end
@@ -153,7 +153,7 @@ defmodule CodingAgentFramework.FeedsTest do
 
     agent(ctx, "app-two", "app")
     wake(ctx)
-    _ = :sys.get_state(ctx.feed)
+    _ = TestHost.state_of(ctx.feed)
     refute_received {:caf_feed, ^ref, _}
   end
 
@@ -170,7 +170,7 @@ defmodule CodingAgentFramework.FeedsTest do
     assert_receive {:caf_feed, ^ref, {:changes, %{prev: ^version, upserts: [], deletes: []}}},
                    TestHost.scaled(10_000)
 
-    _ = :sys.get_state(ctx.feed)
+    _ = TestHost.state_of(ctx.feed)
     refute_received {:caf_feed, ^ref, {:behind, _}}
   end
 
@@ -181,7 +181,7 @@ defmodule CodingAgentFramework.FeedsTest do
     agent(ctx, "app-one", "app")
     assert {:refused, {:subscribed, ^ref}} = Feeds.subscribe(ctx.names, :agents, :all, other)
     wake(ctx)
-    _ = :sys.get_state(ctx.feed)
+    _ = TestHost.state_of(ctx.feed)
 
     assert_received {:caf_feed, ^ref, {:changes, %{prev: 0, version: 1, upserts: [_]}}}
     refute_received {:caf_feed, ^ref, _}
@@ -198,11 +198,11 @@ defmodule CodingAgentFramework.FeedsTest do
     assert Feeds.subscribe(ctx.names, :agents, {:project, "app"}, self()) ==
              {:unknown, :store_busy}
 
-    %{busy: true, timer: timer} = :sys.get_state(ctx.feed)
+    %{busy: true, timer: timer} = TestHost.state_of(ctx.feed)
     assert is_reference(timer)
 
     wake(ctx)
-    assert %{busy: true, timer: ^timer} = :sys.get_state(ctx.feed)
+    assert %{busy: true, timer: ^timer} = TestHost.state_of(ctx.feed)
     assert_received {:caf_feed, ^ref, {:behind, %{reason: :store_busy}}}
     refute_received {:caf_feed, ^ref, _}
     :ok = Sqlite3.close(lock)
@@ -225,7 +225,7 @@ defmodule CodingAgentFramework.FeedsTest do
 
     assert_receive {:caf_feed, ^ref, {:changes, batch}}, TestHost.scaled(5_000)
     assert keys(batch.upserts) == [{:agent, "app-one"}]
-    _ = :sys.get_state(feed)
+    _ = TestHost.state_of(feed)
     :erlang.trace(feed, false, [:call])
     traced = :erlang.trace_delivered(feed)
     assert_receive {:trace_delivered, ^feed, ^traced}, TestHost.scaled(5_000)

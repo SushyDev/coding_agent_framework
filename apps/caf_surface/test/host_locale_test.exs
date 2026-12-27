@@ -27,7 +27,7 @@ defmodule CodingAgentFramework.HostLocaleTest do
     args = ["-c", @probe, program!(:wc)]
 
     assert {:ok, %{status: 0, output: "[C.UTF-8] [C.UTF-8] 1\n"}} =
-             Shell.run(c.host, program!(:sh), args, timeout: 10_000)
+             Shell.run(c.host, program!(:sh), args, timeout: scaled(10_000))
   end
 
   test "a held program on the host runs in its locale, though env -i starts it empty", c do
@@ -64,7 +64,10 @@ defmodule CodingAgentFramework.HostLocaleTest do
 
     args = ["-S", socket, "show-environment", "-g"]
     tmux = c.programs.paths.tmux
-    assert {:ok, %{status: 0, output: env}} = Shell.run(c.host, tmux, args, timeout: 10_000)
+
+    assert {:ok, %{status: 0, output: env}} =
+             Shell.run(c.host, tmux, args, timeout: scaled(10_000))
+
     assert "LC_ALL=C.UTF-8" in String.split(env, "\n")
     assert "LANG=C.UTF-8" in String.split(env, "\n")
 

@@ -304,7 +304,7 @@ defmodule CodingAgentFramework.TmuxContractTest do
 
   defp tmux(%{server: server, socket: socket}, args) do
     {:ok, %{status: 0, output: out}} =
-      Shell.run(server.host, server.tmux, ["-S", socket | args], timeout: 5_000)
+      Shell.run(server.host, server.tmux, ["-S", socket | args], timeout: scaled(5_000))
 
     out
   end
@@ -357,7 +357,10 @@ defmodule CodingAgentFramework.TmuxContractTest do
 
   defp buffers(%{impl: :cli, server: server, socket: socket}) do
     args = ["-S", socket, "list-buffers", "-F", "\#{buffer_name}"]
-    {:ok, %{status: 0, output: out}} = Shell.run(server.host, server.tmux, args, timeout: 5_000)
+
+    {:ok, %{status: 0, output: out}} =
+      Shell.run(server.host, server.tmux, args, timeout: scaled(5_000))
+
     String.split(out, "\n", trim: true)
   end
 
@@ -373,7 +376,7 @@ defmodule CodingAgentFramework.TmuxContractTest do
   defp set_tag(%{impl: :cli, server: server, socket: socket}, pane, tag) do
     value = if tag, do: [server.tag, tag], else: ["-u", server.tag]
     args = ["-S", socket, "set-option", "-p", "-t", pane | value]
-    {:ok, %{status: 0}} = Shell.run(server.host, server.tmux, args, timeout: 5_000)
+    {:ok, %{status: 0}} = Shell.run(server.host, server.tmux, args, timeout: scaled(5_000))
     :ok
   end
 end

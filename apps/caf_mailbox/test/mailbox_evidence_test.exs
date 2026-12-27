@@ -311,7 +311,7 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
 
     assert %{status: "delivered"} = Table.get(c.mt, w3)
     # Each read had its own 5 s, at once: none was cut, and the pass took one 5 s, not two.
-    assert :sys.get_state(c.mailbox).unreached == MapSet.new()
+    assert state_of(c.mailbox).unreached == MapSet.new()
     assert ms < @step + scaled(4_000), "the pass took #{ms} ms"
 
     assert [%{status: "sending"}, %{status: "sending"}] = [
@@ -333,7 +333,7 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
       with_log(fn -> pass(c.mailbox) end)
       if w, do: assert(%{status: "delivered"} = Table.get(c.mt, w))
       # r1's read had its 5 s each time: it keeps its place, first by id.
-      assert :sys.get_state(c.mailbox).unreached == MapSet.new()
+      assert state_of(c.mailbox).unreached == MapSet.new()
     end
 
     assert %{status: "sending"} = Table.get(c.mt, w1)
@@ -390,7 +390,7 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
     assert ms < @step, "the pass took #{ms} ms"
     assert %{status: "delivered"} = Table.get(c.mt, w2)
     assert %{status: "unknown", via: "tool_context"} = Table.get(c.mt, n1)
-    assert MapSet.member?(:sys.get_state(c.mailbox).unreached, n1)
+    assert MapSet.member?(state_of(c.mailbox).unreached, n1)
   end
 
   test "a read that raises decides nothing for its addressee, and the pass and Mailbox go on" do
@@ -415,7 +415,7 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
     assert %{status: "queued", via: nil} = Table.get(c.mt, q1)
     # A cut look asks no pass at once, which would loop: its timer brings the next one.
     idle(c.mailbox)
-    assert is_reference(:sys.get_state(c.mailbox).pass_timer)
+    assert is_reference(state_of(c.mailbox).pass_timer)
   end
 
   test "the pass applies its reads once all have ended, in row order, after a slow first read" do
@@ -528,7 +528,7 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
 
     pass(c.mailbox)
     refute_received {:turn_checked, _}
-    assert is_reference(:sys.get_state(c.mailbox).pass_timer)
+    assert is_reference(state_of(c.mailbox).pass_timer)
 
     :ok = Intake.answer(intake, {:ok, false})
     assert_receive {:turn_checked, :ok}, scaled(10_000)
@@ -544,7 +544,7 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
 
     pass(c.mailbox)
     refute_received {:turn_checked, _}
-    assert is_reference(:sys.get_state(c.mailbox).pass_timer)
+    assert is_reference(state_of(c.mailbox).pass_timer)
 
     assert_receive {:turn_checked, :ok}, scaled(10_000)
   end
@@ -559,7 +559,7 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
 
     pass(c.mailbox)
     refute_received {:turn_checked, _}
-    assert :sys.get_state(c.mailbox).pass_timer == nil
+    assert state_of(c.mailbox).pass_timer == nil
   end
 
   test "a registry cue alone moves a row once its busy addressee's session file reads idle" do
@@ -598,7 +598,7 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
       {:ok, _} = await(fn -> if busy?(c.mailbox), do: {:ok, true} end, scaled(5_000))
       for _ <- 1..5, do: Mailbox.cue(c.mailbox, %{topic: "registry:test:work"})
       # Each looks only, and they share one pass after this one.
-      assert %{again: :looks} = :sys.get_state(c.mailbox)
+      assert %{again: :looks} = state_of(c.mailbox)
     after
       :sys.resume(registry)
     end
@@ -772,7 +772,7 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
       await(
         fn ->
           row = Table.get(c.mt, id)
-          state = :sys.get_state(c.mailbox)
+          state = state_of(c.mailbox)
 
           rests =
             match?(%{status: "queued", attempt: ^attempt}, row) and state.hands == %{} and
@@ -881,12 +881,12 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
 
   defp open_now(mt), do: Enum.map(Table.open_rows(mt), &Map.take(&1, [:id, :status, :via]))
 
-  defp busy?(mailbox), do: :sys.get_state(mailbox).pass != nil
+  defp busy?(mailbox), do: state_of(mailbox).pass != nil
 
   defp idle(mailbox) do
     {:ok, _} =
       await(
-        fn -> if match?(%{pass: nil, again: nil}, :sys.get_state(mailbox)), do: {:ok, true} end,
+        fn -> if match?(%{pass: nil, again: nil}, state_of(mailbox)), do: {:ok, true} end,
         scaled(60_000)
       )
   end

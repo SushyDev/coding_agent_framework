@@ -101,7 +101,7 @@ defmodule CodingAgentFramework.LinkHostsTest do
     assert {:ok, %{"mac" => {:ended, {:link, :boom}, 7}, "linux" => :running}} = Hosts.read(links)
     assert Process.alive?(links)
     # Only the other host's group runs: no supervisor started this one again.
-    assert %{active: 1} = DynamicSupervisor.count_children(:sys.get_state(links).sup)
+    assert %{active: 1} = DynamicSupervisor.count_children(TestHost.state_of(links).sup)
     assert parts(links, "linux") == others
     assert Enum.all?(others, &Process.alive?/1)
 
@@ -196,7 +196,7 @@ defmodule CodingAgentFramework.LinkHostsTest do
     links = hosts([host(c, "mac")])
     up("mac")
     parts(links, "mac")
-    [mon] = for {mon, {"mac", :group}} <- :sys.get_state(links).mons, do: mon
+    [mon] = for {mon, {"mac", :group}} <- TestHost.state_of(links).mons, do: mon
     # What a monitor on a process that is gone gives.
     capture_log(fn ->
       send(links, {:DOWN, mon, :process, self(), :noproc})
@@ -207,7 +207,7 @@ defmodule CodingAgentFramework.LinkHostsTest do
   # The messages of an end, in the order the test gives. The real ones come from two processes, so
   # no test can order them. The host's processes run on.
   defp ends(links, order) do
-    mons = Map.new(:sys.get_state(links).mons, fn {mon, watched} -> {watched, mon} end)
+    mons = Map.new(TestHost.state_of(links).mons, fn {mon, watched} -> {watched, mon} end)
     [_, link, _] = parts(links, "mac")
     of = %{group: {"mac", :group}, link: {"mac", :link, link}}
     # So all of them are there before it reads the first.

@@ -119,7 +119,7 @@ defmodule CodingAgentFramework.SchedulerViewTest do
 
     # The hold was one reason among four, and the only one the release takes away.
     assert {:ok, :released} = Scheduler.release_host(s, "host_a")
-    assert_receive {:lease, "job:r1", {:ok, %{host: "host_a"}}}, 5_000
+    assert_receive {:lease, "job:r1", {:ok, %{host: "host_a"}}}, scaled(5_000)
     assert {:ok, %{waiting: [], leases: [_, _]}} = Scheduler.view(s)
   end
 
@@ -146,6 +146,6 @@ defmodule CodingAgentFramework.SchedulerViewTest do
     assert ws.units == %{"slot" => %{declared: 2, taken: 0}}
 
     free.(500)
-    assert_receive {:lease, "run:h1", {:ok, _}}, 5_000
+    assert_receive {:lease, "run:h1", {:ok, _}}, scaled(5_000)
   end
 end

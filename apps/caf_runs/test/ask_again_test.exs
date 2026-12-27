@@ -55,7 +55,7 @@ defmodule CodingAgentFramework.Runs.AskAgainTest do
     sh = ~s(cd '#{c.wt}' && '#{w}' --host box heavy toolu_a1 fix-1 -- ': pinned' 2> '#{err}')
 
     assert {:ok, %{status: 69, output: ""}} =
-             Shell.run(host(), program!(:sh), ["-c", sh], timeout: 60_000)
+             Shell.run(host(), program!(:sh), ["-c", sh], timeout: scaled(60_000))
 
     assert File.read!(err) == "caf-run: the run ended 0; its log was not read\n"
     assert [first, again] = Agent.get(c.agent, & &1.asks)

@@ -90,7 +90,7 @@ defmodule CodingAgentFramework.SubagentEndMeasureTest do
   end
 
   defp wait_end(t, round) do
-    assert_receive {:cue, _}, 10_000
+    assert_receive {:cue, _}, scaled(10_000)
     {:ok, row} = Transcripts.session(t, "a", "s#{round}")
 
     case row.subagents["t1"] do

@@ -105,7 +105,7 @@ defmodule CodingAgentFramework.Runs.RemoteBesideTest do
     line = String.replace(line, " --host ", flags <> " --host ", global: false)
     assert line =~ "--host 'box'"
     sh = "cd '#{c.wt}' && #{line}"
-    Shell.run(host(), program!(:sh), ["-c", sh], timeout: 60_000)
+    Shell.run(host(), program!(:sh), ["-c", sh], timeout: scaled(60_000))
   end
 
   # The run's group on the host: a numbered copy of project "p".

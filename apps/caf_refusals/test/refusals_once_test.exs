@@ -250,19 +250,19 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
     {task, hold} = deny(c, "toolu_1", @star)
     assert {:ok, :allowed_once} = allow_once(c, hold)
     assert output(task)["retry"] == true
-    assert %{armed: false, ref: undelivered} = :sys.get_state(c.refusals).grants[hold]
+    assert %{armed: false, ref: undelivered} = state_of(c.refusals).grants[hold]
     deliver(c)
-    assert %{armed: true, ref: window} = :sys.get_state(c.refusals).grants[hold]
+    assert %{armed: true, ref: window} = state_of(c.refusals).grants[hold]
     assert window != undelivered
 
     # No repeat: the window passes, and Refusals ends the grant. The delivery bound's own timer,
     # which the delivery replaced, ends nothing.
     send(c.refusals, {:grant, hold, undelivered})
-    assert %{armed: true} = :sys.get_state(c.refusals).grants[hold]
+    assert %{armed: true} = state_of(c.refusals).grants[hold]
     send(c.refusals, {:grant, hold, window})
     assert grant_end(c) == "expired_unused"
     assert output(post(c, "PreToolUse", "toolu_2", @star)) == ""
-    assert :sys.get_state(c.intake).grants == %{}
+    assert state_of(c.intake).grants == %{}
     refute File.exists?(Settings.path(c.work))
   end
 

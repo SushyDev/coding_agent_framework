@@ -204,7 +204,7 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
   defp idle(moves) do
     {:ok, _} =
       await(fn ->
-        if :sys.get_state(moves).busy == %{}, do: {:ok, :idle}, else: {:not_yet, :busy}
+        if state_of(moves).busy == %{}, do: {:ok, :idle}, else: {:not_yet, :busy}
       end)
   end
 
@@ -569,7 +569,7 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
   defp signed(moves) do
     {:ok, _} =
       await(fn ->
-        if :sys.get_state(moves).signs, do: {:not_yet, :busy}, else: {:ok, :signed}
+        if state_of(moves).signs, do: {:not_yet, :busy}, else: {:ok, :signed}
       end)
   end
 
@@ -689,7 +689,7 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
         moves = moves(c, host: host)
         Moves.look(moves, "mac")
         changed("mac", "a")
-        refute inspect(:sys.get_state(moves), limit: :infinity) =~ @brief
+        refute inspect(state_of(moves), limit: :infinity) =~ @brief
       end)
 
     assert log =~ "the pass of mac ended early"

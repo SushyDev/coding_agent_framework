@@ -361,7 +361,7 @@ defmodule CodingAgentFramework.RecoveriesTest do
 
     {:ok, again} = Recoveries.start_link(ctx.opts)
     # The cut is taken after the start (F-739), before any message is read.
-    _ = :sys.get_state(again)
+    _ = state_of(again)
     assert {:ok, [%{id: ^sid, reason: "interrupted"}]} = Watch.read(ctx.watch, status: "asked")
   end
 

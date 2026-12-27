@@ -7,7 +7,7 @@ defmodule CodingAgentFramework.TrackerLoadTest do
   """
   use ExUnit.Case, async: true
 
-  import CodingAgentFramework.TestHost, only: [await: 1, scaled: 1]
+  import CodingAgentFramework.TestHost, only: [state_of: 1, await: 1, scaled: 1]
   import ExUnit.CaptureLog
 
   alias CodingAgentFramework.Tracker
@@ -143,7 +143,7 @@ defmodule CodingAgentFramework.TrackerLoadTest do
     # The streams' load fails: the row is not missing, its source is unread.
     capture_log(fn ->
       send(reading("stream:h"), :fail)
-      await(fn -> if :sys.get_state(t).load == nil, do: {:ok, :ended} end)
+      await(fn -> if state_of(t).load == nil, do: {:ok, :ended} end)
       assert ask.([{"stream:h", 7}]) == {:unknown, {:unread, ["stream:h"]}}
       send(reading("stream:h"), :go)
       loaded(:stream)
@@ -209,7 +209,7 @@ defmodule CodingAgentFramework.TrackerLoadTest do
       failed("sessions:h")
       refute_received {:notify, %{topic: "tracker:loaded"}}
       # The outcome comes before the loader's exit, and one loader runs at most.
-      await(fn -> if :sys.get_state(t).load == nil, do: {:ok, :ended} end)
+      await(fn -> if state_of(t).load == nil, do: {:ok, :ended} end)
       Tracker.cue(t, %{topic: "sessions:h", ids: [1]})
       send(reading("sessions:h"), :go)
     end)

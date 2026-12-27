@@ -706,7 +706,7 @@ defmodule CodingAgentFramework.MailboxTypedTest do
   # A Mailbox the test stopped or restarted runs no pass of this cue: its successor settles on
   # its own start.
   defp passed?(mailbox) do
-    :sys.get_state(mailbox).pass == nil
+    state_of(mailbox).pass == nil
   catch
     :exit, {:noproc, _} -> true
   end

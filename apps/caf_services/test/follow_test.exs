@@ -183,7 +183,7 @@ defmodule CodingAgentFramework.Services.FollowTest do
 
     :ok = :sys.suspend(services)
     File.rm!(Path.join(c.dir, "hold"))
-    assert_receive {:told, "web-a", text}, 30_000
+    assert_receive {:told, "web-a", text}, scaled(30_000)
     :ok = :sys.resume(services)
 
     assert text =~ "swap to #{second} answered {:unknown, {:services,"
@@ -249,7 +249,7 @@ defmodule CodingAgentFramework.Services.FollowTest do
   test "a polled follow's refusal is a follow act on the service", c do
     assert {:ok, %{served: first}} = start(c)
     broken = merge(c.dev, "three", true)
-    assert_receive {:told, "web-a", text}, 30_000
+    assert_receive {:told, "web-a", text}, scaled(30_000)
     assert text =~ "still serves #{first}" and text =~ broken
 
     {:ok, [act]} =

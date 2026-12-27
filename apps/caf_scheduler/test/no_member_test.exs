@@ -110,7 +110,7 @@ defmodule CodingAgentFramework.NoMemberTest do
     Agent.update(ctx.world, &%{&1 | now: at("07:30")})
     beat(ctx)
     Scheduler.cue(s, %{topic: "jobs:ws"})
-    assert_receive {:lease, "r1", {:ok, %{host: "host_b"}}}, 5_000
+    assert_receive {:lease, "r1", {:ok, %{host: "host_b"}}}, scaled(5_000)
   end
 
   test "a revision veto refuses, a pressure veto waits", ctx do
@@ -143,7 +143,7 @@ defmodule CodingAgentFramework.NoMemberTest do
 
     beat(ctx)
     Scheduler.cue(s, %{topic: "jobs:ws"})
-    assert_receive {:lease, "r1", {:ok, %{host: "host_b"}}}, 5_000
+    assert_receive {:lease, "r1", {:ok, %{host: "host_b"}}}, scaled(5_000)
   end
 
   test "a held member and one with no beat: refused only once the beat's member is final",
@@ -174,7 +174,7 @@ defmodule CodingAgentFramework.NoMemberTest do
 
     assert_receive {:lease, "r1",
                     {:refused, {:no_member, [{"host_a", {:vetoed, _}}, {"host_b", {:held, _}}]}}},
-                   5_000
+                   scaled(5_000)
   end
 
   test "a member that lacks a label refuses, by what it lacks", ctx do
@@ -215,7 +215,7 @@ defmodule CodingAgentFramework.NoMemberTest do
 
     beat(ctx)
     Scheduler.cue(s, %{topic: "jobs:ws"})
-    assert_receive {:lease, "r1", {:ok, %{host: "host_b"}}}, 5_000
+    assert_receive {:lease, "r1", {:ok, %{host: "host_b"}}}, scaled(5_000)
 
     assert {:ok, :held} = Scheduler.hold_host(s, "host_b", "off")
 
@@ -231,7 +231,7 @@ defmodule CodingAgentFramework.NoMemberTest do
 
     assert {:refused, {:no_member, [{"host_b", :full}]}} = Scheduler.request(s, now.("r1"))
     assert reason(s, "r1") == ~s(["no_member",[["host_b","full"]]])
-    assert :sys.get_state(s).entries == []
+    assert state_of(s).entries == []
 
     beat(ctx)
     assert {:ok, %{host: "host_b"}} = Scheduler.request(s, now.("r2"))
@@ -258,6 +258,8 @@ defmodule CodingAgentFramework.NoMemberTest do
     beat(ctx)
     Scheduler.cue(s, %{topic: "jobs:ws"})
     until = at("08:30")
-    assert_receive {:lease, "r1", {:refused, {:no_member, [{"host_b", {:quiet, ^until}}]}}}, 5_000
+
+    assert_receive {:lease, "r1", {:refused, {:no_member, [{"host_b", {:quiet, ^until}}]}}},
+                   scaled(5_000)
   end
 end

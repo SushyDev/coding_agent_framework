@@ -46,7 +46,7 @@ defmodule CodingAgentFramework.NodeLookMeasureTest do
   # The answer of the second call comes after the look that the first one asked for.
   defp look(node) do
     :ok = Sessions.Node.look(node)
-    for _ <- 1..2, do: :sys.get_state(node, 60_000)
+    for _ <- 1..2, do: :sys.get_state(node, TestHost.scaled(60_000))
   end
 
   defp start(path, turns) do

@@ -203,7 +203,7 @@ defmodule CodingAgentFramework.RefusalsTest do
 
       try do
         Refusals.cue(refusals, cue)
-        state = :sys.get_state(refusals)
+        state = state_of(refusals)
         assert Skip.count(state) == %{skipped: 0, streak: 0}
         assert Skip.owed(state) == []
         refute_received {:refusals, _}
@@ -279,7 +279,7 @@ defmodule CodingAgentFramework.RefusalsTest do
       assert {:ok, rows} = Refusals.read(refusals)
       assert MapSet.new(rows, & &1.refusal_id) == all
       assert length(rows) == 3
-      assert Skip.owed(:sys.get_state(refusals)) == []
+      assert Skip.owed(state_of(refusals)) == []
       refute_received {:refusals, _, _}
     end
 
@@ -311,7 +311,7 @@ defmodule CodingAgentFramework.RefusalsTest do
         skips_of(refusals, "Refusals", fn ->
           Refusals.cue(refusals, cue)
           Refusals.cue(refusals, cue)
-          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(refusals, 10_000)
+          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(refusals, scaled(10_000))
         end)
 
       assert skips == 1
@@ -320,9 +320,9 @@ defmodule CodingAgentFramework.RefusalsTest do
 
       :ok = Store.let_go(held)
       Refusals.cue(refusals, cue)
-      assert_receive {:refusals, %{ids: [id]}}, 10_000
+      assert_receive {:refusals, %{ids: [id]}}, scaled(10_000)
       assert id == "refusal:work:s1:#{rule}"
-      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(refusals)
+      assert %{busy: %{skipped: 2, streak: 0}} = state_of(refusals)
     end
   end
 end

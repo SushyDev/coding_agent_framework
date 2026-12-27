@@ -7,6 +7,7 @@ defmodule CodingAgentFramework.IntakeDrainTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.IntakeSetup
+  import CodingAgentFramework.TestHost, only: [scaled: 1]
 
   alias CodingAgentFramework.Intake
 
@@ -17,7 +18,7 @@ defmodule CodingAgentFramework.IntakeDrainTest do
   # A request held through `Intake.Plug`, as Claude Code's post is, in a task of its own.
   defp hold(intake, t) do
     task = Task.async(fn -> post(intake, permission(t)) end)
-    assert_receive %{topic: "intake:h:work", ids: [id]}, 5_000
+    assert_receive %{topic: "intake:h:work", ids: [id]}, scaled(5_000)
     {task, id}
   end
 
@@ -35,7 +36,7 @@ defmodule CodingAgentFramework.IntakeDrainTest do
         end
       end)
 
-    assert_receive {:held, id}, 5_000
+    assert_receive {:held, id}, scaled(5_000)
     {pid, id}
   end
 
@@ -81,12 +82,12 @@ defmodule CodingAgentFramework.IntakeDrainTest do
     assert {:ok, %{passed: 0, lost: 0}} = Intake.drain(intake)
 
     assert %{status: 200, resp_body: ""} = post(intake, permission("t1"))
-    assert_receive %{topic: "intake:h:work", ids: [first]}, 5_000
+    assert_receive %{topic: "intake:h:work", ids: [first]}, scaled(5_000)
     # The plug's write is confirmed by a message, which the `Intake` reads before this call.
     assert {:ok, false} = Intake.waiter?(intake, "work", "s1")
     assert [%{id: ^first, hold: "passed"}] = rows(db)
     # The cue of its pass.
-    assert_receive %{topic: "intake:h:work", ids: [^first]}, 5_000
+    assert_receive %{topic: "intake:h:work", ids: [^first]}, scaled(5_000)
 
     assert {:ok, :open} = Intake.reopen(intake)
     {task, id} = hold(intake, "t2")
@@ -106,7 +107,7 @@ defmodule CodingAgentFramework.IntakeDrainTest do
 
     intake = start.(stop: stop)
     task = Task.async(fn -> post(intake, body("Stop")) end)
-    assert_receive {:asked, 0}, 5_000
+    assert_receive {:asked, 0}, scaled(5_000)
 
     assert {:ok, %{passed: 1, lost: 0}} = Intake.drain(intake)
     assert %{status: 200, resp_body: ""} = Task.await(task)
@@ -133,7 +134,7 @@ defmodule CodingAgentFramework.IntakeDrainTest do
     child = {Intake.Drain, intake: intake, timeout: 100, notify: &send(test, &1)}
 
     {:ok, sup} = Supervisor.start_link([child], strategy: :one_for_one)
-    assert_receive {:reopen, {:unknown, {:timeout, 100}}}, 5_000
+    assert_receive {:reopen, {:unknown, {:timeout, 100}}}, scaled(5_000)
     assert {:unknown, {:timeout, 100}} = Intake.reopen(intake, timeout: 100)
 
     :ok = :sys.resume(intake)

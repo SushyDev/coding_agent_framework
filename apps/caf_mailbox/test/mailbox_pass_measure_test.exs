@@ -233,7 +233,7 @@ defmodule CodingAgentFramework.MailboxPassMeasureTest do
   defp idle(mailbox) do
     {:ok, _} =
       await(
-        fn -> if match?(%{pass: nil, again: nil}, :sys.get_state(mailbox)), do: {:ok, true} end,
+        fn -> if match?(%{pass: nil, again: nil}, state_of(mailbox)), do: {:ok, true} end,
         600_000
       )
   end

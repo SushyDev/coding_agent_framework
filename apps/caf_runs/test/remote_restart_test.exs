@@ -213,7 +213,10 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     err = Path.join(c.dir, id <> ".err")
     w = Runs.wrapper(c.runs)
     sh = ~s(cd '#{c.wt}' && '#{w}' #{where} heavy #{id} fix-1 -- '#{command}' 2> '#{err}')
-    task = Task.async(fn -> Shell.run(host(), program!(:sh), ["-c", sh], timeout: 90_000) end)
+
+    task =
+      Task.async(fn -> Shell.run(host(), program!(:sh), ["-c", sh], timeout: scaled(90_000)) end)
+
     {task, err}
   end
 
@@ -461,7 +464,7 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     beat(c)
     port = first_tree(c)
     gate = Path.join(c.dir, "gate")
-    {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: 5_000)
+    {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: scaled(5_000))
     command = ": suite; echo x >> #{gate}.ran; read -r x < #{gate}; echo after"
     {run, err} = wrapper(c, "toolu_r3", "--pool", command)
     {:ok, _} = read_when(gate <> ".ran", "x\n", 30_000)
@@ -533,7 +536,7 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     form = Enum.flat_map(fields, fn {k, v} -> ["--data-urlencode", "#{k}=#{v}"] end)
     header = ["-H", "x-caf-secret: #{c.secret}", "http://127.0.0.1:#{port}/runs"]
     args = ["-sN", "--max-time", "30"] ++ form ++ header
-    {:ok, %{output: out}} = Shell.run(host(), program!(:curl), args, timeout: 40_000)
+    {:ok, %{output: out}} = Shell.run(host(), program!(:curl), args, timeout: scaled(40_000))
     # The stream's last line is its answer; a beat before it is a bare newline.
     out |> String.split("\n", trim: true) |> List.last()
   end

@@ -340,14 +340,14 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
              tool(mcp, t["app-main"], "board_land", %{"column" => "done"})
 
     # The work runs on after the answer: the row is `later`, with the early answer.
-    assert_receive {:land, worker}, 5_000
+    assert_receive {:land, worker}, scaled(5_000)
     assert %{state: "later", outcome: early} = Enum.find(MCP.calls(mcp), &(&1.id == id))
     assert JSON.decode!(early) == %{"ok" => %{}}
     refute_received {:notify, _, _, _}
 
     send(worker, {:go, {:refused, :column_full}})
     key = "mcp-call:#{id}"
-    assert_receive {:notify, "app-main", text, ^key}, 5_000
+    assert_receive {:notify, "app-main", text, ^key}, scaled(5_000)
     assert text == ~s(Outcome of your board_land call #{id}: {"refused":"column_full"})
     assert_answered(mcp, id, %{"refused" => "column_full"})
 
@@ -355,16 +355,16 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
     assert %{"ok" => %{"call" => crashed}} =
              tool(mcp, t["app-main"], "board_land", %{"column" => "done"})
 
-    assert_receive {:land, worker}, 5_000
+    assert_receive {:land, worker}, scaled(5_000)
     send(worker, {:go, :raise})
     key = "mcp-call:#{crashed}"
-    assert_receive {:notify, "app-main", text, ^key}, 5_000
+    assert_receive {:notify, "app-main", text, ^key}, scaled(5_000)
     assert text =~ ~s({"unknown":["crashed")
     refute_receive {:notify, _, _, _}, 200
 
     # The operator's call is never later: no message reaches it.
     call = Task.async(fn -> MCP.operate(mcp, "board_land", %{"column" => "done"}) end)
-    assert_receive {:land, worker}, 5_000
+    assert_receive {:land, worker}, scaled(5_000)
     send(worker, {:go, {:ok, :landed}})
     assert Task.await(call) == {:ok, :landed}
   end
@@ -411,12 +411,12 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
     assert %{"ok" => %{"call" => id}} =
              tool(mcp, t["app-main"], "board_land", %{"column" => "done"})
 
-    assert_receive {:land, worker}, 5_000
+    assert_receive {:land, worker}, scaled(5_000)
     stop_supervised!(MCP)
 
     mcp = start_supervised!({MCP, ctx.opts})
     key = "mcp-call:#{id}"
-    assert_receive {:notify, "app-main", text, ^key}, 5_000
+    assert_receive {:notify, "app-main", text, ^key}, scaled(5_000)
     assert text == ~s(Outcome of your board_land call #{id}: {"unknown":"cut"})
     assert_answered(mcp, id, %{"unknown" => "cut"})
     refute_receive {:notify, _, _, _}, 200
@@ -424,7 +424,7 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
     # Only the MCP server restarted: the worker runs on, and its outcome comes under the same
     # key, which `Mailbox` stores once (its unique `reply_to`), so the agent gets one message.
     send(worker, {:go, {:ok, :landed}})
-    assert_receive {:notify, "app-main", _late, ^key}, 5_000
+    assert_receive {:notify, "app-main", _late, ^key}, scaled(5_000)
   end
 
   # F-810: the start's write of the cut row meets a busy store. A trigger on the test's own
@@ -437,7 +437,7 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
     assert %{"ok" => %{"call" => id}} =
              tool(mcp, t["app-main"], "board_land", %{"column" => "done"})
 
-    assert_receive {:land, _worker}, 5_000
+    assert_receive {:land, _worker}, scaled(5_000)
     stop_supervised!(MCP)
 
     {:ok, db} =
@@ -448,14 +448,14 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
 
     mcp = start_supervised!({MCP, ctx.opts})
     key = "mcp-call:#{id}"
-    assert_receive {:notify, "app-main", _text, ^key}, 5_000
-    assert %{cut: [^id]} = :sys.get_state(mcp, 10_000)
+    assert_receive {:notify, "app-main", _text, ^key}, scaled(5_000)
+    assert %{cut: [^id]} = :sys.get_state(mcp, scaled(10_000))
     assert %{state: "later"} = Enum.find(MCP.calls(mcp), &(&1.id == id))
 
     CodingAgentFramework.Store.query(db, "DROP TRIGGER cut", [])
-    assert_receive {:notify, "app-main", text, ^key}, 15_000
+    assert_receive {:notify, "app-main", text, ^key}, scaled(15_000)
     assert text == ~s(Outcome of your board_land call #{id}: {"unknown":"cut"})
-    assert %{cut: []} = :sys.get_state(mcp, 10_000)
+    assert %{cut: []} = :sys.get_state(mcp, scaled(10_000))
     assert_answered(mcp, id, %{"unknown" => "cut"})
   end
 
@@ -474,7 +474,7 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
     mcp =
       ExUnit.CaptureLog.with_log(fn -> start_supervised!({MCP, ctx.opts}) end) |> elem(0)
 
-    assert %{called: ^id} = :sys.get_state(mcp, 10_000)
+    assert %{called: ^id} = :sys.get_state(mcp, scaled(10_000))
     assert %{state: "called"} = Enum.find(MCP.calls(mcp), &(&1.id == id))
 
     :ok = CodingAgentFramework.Store.let_go(lock)
@@ -484,7 +484,7 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
     end
 
     assert {:ok, :cut} = await(cut, scaled(15_000))
-    assert %{called: nil} = :sys.get_state(mcp, 10_000)
+    assert %{called: nil} = :sys.get_state(mcp, scaled(10_000))
   end
 
   # F-810: `MCP` has a `handle_info/2` of its own for `:cut`, so it logs any other message and

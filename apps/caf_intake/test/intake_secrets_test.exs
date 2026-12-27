@@ -4,6 +4,7 @@ defmodule CodingAgentFramework.IntakeSecretsTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.IntakeSetup, only: [body: 1]
+  import CodingAgentFramework.TestHost, only: [scaled: 1]
 
   alias CodingAgentFramework.Intake
   alias CodingAgentFramework.Intake.Secrets
@@ -168,7 +169,7 @@ defmodule CodingAgentFramework.IntakeSecretsTest do
 
       {:ok, pid} = Agent.start_link(fn -> held end)
 
-      for shown <- [held, :sys.get_status(pid)], text <- texts(shown) do
+      for shown <- [held, :sys.get_status(pid, scaled(5_000))], text <- texts(shown) do
         refute_secret(text)
       end
 

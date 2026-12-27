@@ -156,7 +156,7 @@ defmodule CodingAgentFramework.StartCueTest do
   # Each writer is up and done with its start: it answers only after its `handle_continue`.
   defp up(sup, writers) do
     parts = CodingAgentFramework.parts(sup)
-    for {part, _} <- writers, do: :sys.get_state(parts[part], 30_000)
+    for {part, _} <- writers, do: :sys.get_state(parts[part], scaled(30_000))
     :ok
   end
 

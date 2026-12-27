@@ -98,7 +98,7 @@ defmodule CodingAgentFramework.Jobs.ForwardsTest do
     script = ~s(printf "hello unix" | #{nc} -N -U "$PGHOST/.s.PGSQL.$PGPORT")
 
     assert {:ok, %{exit: 0}} = run(c, "fu", script, [forward])
-    assert_receive {:bytes, "hello unix"}, 5_000
+    assert_receive {:bytes, "hello unix"}, scaled(5_000)
   end
 
   test "StartsWithForwards: a job reaches a TCP listener through the port the host allocated",
@@ -110,7 +110,7 @@ defmodule CodingAgentFramework.Jobs.ForwardsTest do
     script = ~s([ "$DB_PORT" != #{port} ] && printf "hello tcp" | #{nc} -N "$DB_HOST" "$DB_PORT")
 
     assert {:ok, %{exit: 0}} = run(c, "ft", script, [forward])
-    assert_receive {:bytes, "hello tcp"}, 5_000
+    assert_receive {:bytes, "hello tcp"}, scaled(5_000)
   end
 
   test "FailedForwardRefuses: a forward whose local socket does not exist refuses the job", c do

@@ -161,7 +161,7 @@ defmodule CodingAgentFramework.MoverTest do
     # NoIdleRead: a turn runs, so the stop is refused at each reading and nothing is sent.
     assert {:ok, _} = row_when(ctx, "main", &(&1.move == "stopping"))
     {:ok, _} = CodingAgentFramework.Registry.read(ctx.registry)
-    :sys.get_state(mover())
+    state_of(mover())
     assert alive?(main.pid)
     assert %{account: "work", pid: pid} = row(ctx, "main")
     assert pid == main.pid
@@ -370,7 +370,7 @@ defmodule CodingAgentFramework.MoverTest do
     assert pre.(bash.(%{"command" => "make"})) == :allow
     assert Mover.pre_tool_use(ctx.agents).(bash.(%{"command" => "make"})) == :pass
     {:ok, _} = CodingAgentFramework.Registry.read(ctx.registry)
-    :sys.get_state(mover())
+    state_of(mover())
     assert alive?(main.pid)
 
     # It ends: the file says idle, and the move goes on.
@@ -525,7 +525,7 @@ defmodule CodingAgentFramework.MoverTest do
 
     assert {:ok, state} =
              await(fn ->
-               state = :sys.get_state(mover())
+               state = state_of(mover())
                if state.calls == %{}, do: {:ok, state}, else: state
              end)
 
@@ -613,7 +613,7 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, %{act: act}} = move(ctx, "main")
     assert_receive {:stop_asked, 1}, scaled(10_000)
     assert {:ok, _} = row_when(ctx, "main", &(&1.move == "stopping" and &1.status == "stopping"))
-    :sys.get_state(mover())
+    state_of(mover())
 
     status.("running")
     Mover.cue(mover(), %{topic: "sessions:test", ids: []})
@@ -1003,7 +1003,7 @@ defmodule CodingAgentFramework.MoverTest do
 
   # F-581: the app's launch is given the `Mover`'s bound, `launch_timeout:`, 30 s by default.
   test "the app's launch is given the Mover's launch bound", ctx do
-    assert :sys.get_state(mover()).launch_timeout == 30_000
+    assert state_of(mover()).launch_timeout == 30_000
     test = self()
     main(ctx)
     GenServer.stop(mover())
@@ -1186,7 +1186,7 @@ defmodule CodingAgentFramework.MoverTest do
     # The other two wait their turn, and neither launches meanwhile.
     assert {:ok, 2} =
              await(fn ->
-               n = length(:sys.get_state(mover()).queue)
+               n = length(state_of(mover()).queue)
                if n == 2, do: {:ok, n}, else: {:not_yet, n}
              end)
 
@@ -1595,7 +1595,7 @@ defmodule CodingAgentFramework.MoverTest do
     end)
 
     assert {:ok, %{act: act}} = move(ctx, "main")
-    assert_receive {:launch, old}, 15_000
+    assert_receive {:launch, old}, scaled(15_000)
     assert %{move: "resuming", status: "stopped", account: "work"} = row(ctx, "main")
 
     # The Mover ends, its step with it, while it asks for the launch; the next one takes the
@@ -1610,7 +1610,7 @@ defmodule CodingAgentFramework.MoverTest do
     {:ok, cut} = Acts.claim(ctx.acts, "operator", "main", %{cut: 1}, :move)
     {:ok, :acted} = Acts.acted(ctx.acts, cut)
     GenServer.stop(mover())
-    :sys.get_state(MoverSetup.restart(ctx))
+    state_of(MoverSetup.restart(ctx))
 
     assert {:ok, %{status: "settled", outcome: "failed", reason: "not_begun"}} =
              Acts.get(ctx.acts, cut)
@@ -1638,7 +1638,7 @@ defmodule CodingAgentFramework.MoverTest do
     end)
 
     assert {:ok, _} = move(ctx, "d1")
-    assert_receive {:launch, step}, 15_000
+    assert_receive {:launch, step}, scaled(15_000)
     {:ok, {:queued, id}} = Mailbox.notify(ctx.mailbox, "d1", "go on")
     assert %{status: "queued", uuid: uuid} = mrow(ctx, id)
     assert HeadlessStandIn.taken(ctx.dir) == [first_taken()]
@@ -1734,7 +1734,7 @@ defmodule CodingAgentFramework.MoverTest do
   # The step has ended once the Mover holds no call of the agent.
   defp step_taken(name) do
     {:ok, _} =
-      await(fn -> if not Map.has_key?(:sys.get_state(mover()).calls, name), do: {:ok, name} end)
+      await(fn -> if not Map.has_key?(state_of(mover()).calls, name), do: {:ok, name} end)
   end
 
   # F-690 (`Move.tla`'s Move_Drain: DrainBounded, NoMoveOverBlocker). A real long-lived child
@@ -1865,7 +1865,7 @@ defmodule CodingAgentFramework.MoverTest do
     assert %{"told" => "agent", "recorded" => "drain_blocked"} = Agents.move(row).waits
     tick(ctx, 1_000)
     tick(ctx, 1_000)
-    :sys.get_state(mover())
+    state_of(mover())
 
     assert [{:notify, "main", text, "drain:main:" <> _, :notice, "framework", _, _, _}] =
              MailboxGate.answered(d.gate)
@@ -1876,7 +1876,7 @@ defmodule CodingAgentFramework.MoverTest do
 
     # Past the move's deadline it still waits on the command, which no one ended: not given up.
     tick(ctx, 60_000)
-    :sys.get_state(mover())
+    state_of(mover())
     assert %{move: "stopping"} = row(ctx, "main")
     assert alive?(d.child.pid) and alive?(main.pid)
 
@@ -2194,7 +2194,7 @@ defmodule CodingAgentFramework.MoverTest do
 
     again(ctx)
     tick(ctx, 10_000)
-    :sys.get_state(mover())
+    state_of(mover())
     assert %{"since" => ^since, "until" => ^until} = late(row(ctx, "main"))
 
     tick(ctx, 10_000)
@@ -2560,7 +2560,7 @@ defmodule CodingAgentFramework.MoverTest do
   # A Mailbox the test stopped or restarted runs no pass of this cue: its successor settles on
   # its own start.
   defp passed?(mailbox) do
-    :sys.get_state(mailbox).pass == nil
+    state_of(mailbox).pass == nil
   catch
     :exit, {:noproc, _} -> true
   end

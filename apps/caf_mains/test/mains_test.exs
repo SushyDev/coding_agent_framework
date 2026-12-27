@@ -450,7 +450,7 @@ defmodule CodingAgentFramework.MainsTest do
         end
       end)
 
-    assert_receive :held, 5_000
+    assert_receive :held, scaled(5_000)
     assert {:ok, %{held: [id]} = state} = Mains.fix_state(mains, "app-epic")
     refute Map.has_key?(state, :offset)
     assert {:ok, before} = Mains.fix_state(mains, "app-epic", fix: :interrupt)
@@ -779,7 +779,7 @@ defmodule CodingAgentFramework.MainsTest do
     assert {:ok, _} = level(ctx, mains)
 
     late = Task.async(fn -> Mains.start_main(mains, "app", "app-epic", "Plan.") end)
-    assert_receive {:mcp, task}, 10_000
+    assert_receive {:mcp, task}, scaled(10_000)
     :ok = :sys.suspend(ctx.sessions)
     send(task, :go)
     assert {:ok, _} = await(fn -> start_queued(ctx.sessions, "app-epic") end)
@@ -1079,7 +1079,7 @@ defmodule CodingAgentFramework.MainsTest do
     end
 
     first = hold.("t1")
-    assert_receive {:held, "t1"}, 5_000
+    assert_receive {:held, "t1"}, scaled(5_000)
     assert {:ok, %{held: [id]} = state} = Mains.fix_state(mains, "app-main")
     assert {:refused, {:bad, :label}} = Mains.answer(mains, "app-main", id, "yes", state: state)
 
@@ -1096,7 +1096,7 @@ defmodule CodingAgentFramework.MainsTest do
              Mains.answer(mains, "app-main", id, "allow", state: state)
 
     second = hold.("t2")
-    assert_receive {:held, "t2"}, 5_000
+    assert_receive {:held, "t2"}, scaled(5_000)
     assert {:ok, %{held: [two]} = state} = Mains.fix_state(mains, "app-main")
     assert {:ok, :sent} = Mains.answer(mains, "app-main", two, "deny", state: state)
 
@@ -1232,7 +1232,7 @@ defmodule CodingAgentFramework.MainsTest do
     GenServer.stop(mains)
     mains = mains(ctx)
     # Declared after the start (F-739), before any message is read.
-    _ = :sys.get_state(mains)
+    _ = state_of(mains)
 
     assert %{kind: "main", status: "stopped", session_id: "s-app", project: "app"} =
              app = Agents.get(ctx.agents, "app-epic")
@@ -1682,7 +1682,7 @@ defmodule CodingAgentFramework.MainsTest do
                  end
                end)
 
-      assert %{busy: %{streak: 0}} = :sys.get_state(mains)
+      assert %{busy: %{streak: 0}} = state_of(mains)
     end
 
     # F-936 (`Checkout.tla`'s Busy, Ask and Declare): the hold covers the declare of the start.
@@ -1850,7 +1850,7 @@ defmodule CodingAgentFramework.MainsTest do
 
   # Once Mains owes no write, the store is held for `work`.
   defp under_hold(ctx, mains, work) do
-    _ = :sys.get_state(mains)
+    _ = state_of(mains)
     assert {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(ctx.mailbox_db) end)
     ExUnit.CaptureLog.capture_log(work)
     :ok = CodingAgentFramework.Store.let_go(held)
@@ -1936,7 +1936,7 @@ defmodule CodingAgentFramework.MainsTest do
   # A pass of Mains' waiting rows, as a cue runs one; the call after the cast answers once it ran.
   defp passed(mains) do
     Mains.cue(mains, %{topic: "sessions:test", ids: []})
-    :sys.get_state(mains)
+    state_of(mains)
   end
 
   # The account's record of a usage limit `s` seconds from the test's clock, read by `Usage`:
@@ -2015,7 +2015,7 @@ defmodule CodingAgentFramework.MainsTest do
   # settles and shows what its read of the waiting starts answered; no interval read comes.
   test "a thousand queued cues are one settle, which reads the last cue's waiting start", ctx do
     mains = mains(%{ctx | mains_opts: Keyword.put(ctx.mains_opts, :interval, 600_000)})
-    _ = :sys.get_state(mains)
+    _ = state_of(mains)
     :erlang.trace_pattern({Mains, :settle, 1}, true, [:local])
     :erlang.trace_pattern({Starts, :with_status, 3}, [{:_, [], [{:return_trace}]}], [:local])
     1 = :erlang.trace(mains, true, [:call])
@@ -2028,7 +2028,7 @@ defmodule CodingAgentFramework.MainsTest do
     CodingAgentFramework.Store.insert(ctx.starts, "main_starts", row ++ times)
     Mains.cue(mains, %{topic: "sessions:test", ids: []})
     :sys.resume(mains)
-    _ = :sys.get_state(mains)
+    _ = state_of(mains)
 
     traces = traced(mains)
     assert length(for {:trace, _, :call, {Mains, :settle, _}} <- traces, do: 1) == 1
@@ -2046,7 +2046,7 @@ defmodule CodingAgentFramework.MainsTest do
   test "a settle a busy store skipped is settled again by a timer, with no cue", ctx do
     opts = ctx.mains_opts |> Keyword.put(:interval, 600_000) |> Keyword.put(:again_after, 50)
     mains = mains(%{ctx | mains_opts: opts})
-    _ = :sys.get_state(mains)
+    _ = state_of(mains)
     row = [host: "test", project: "app", name: "app-never", account: "work", status: "starting"]
 
     CodingAgentFramework.Store.insert(

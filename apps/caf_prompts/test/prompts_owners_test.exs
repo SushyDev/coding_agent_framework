@@ -78,7 +78,7 @@ defmodule CodingAgentFramework.PromptsOwnersTest do
 
     {module, opts} = c.start
     inbox = start_supervised!({module, opts ++ [stream_db: c.db]})
-    s = :sys.get_state(inbox)
+    s = state_of(inbox)
 
     :erlang.trace_pattern({Agents, :live_and, 4}, true, [:local])
     on_exit(fn -> :erlang.trace_pattern({Agents, :live_and, 4}, false, [:local]) end)

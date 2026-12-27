@@ -91,7 +91,7 @@ defmodule CodingAgentFramework.Runs.RemoteForwardsTest do
 
     assert line =~ "--host 'box'"
     sh = "cd '#{c.wt}' && #{line}"
-    Shell.run(host(), program!(:sh), ["-c", sh], timeout: 60_000)
+    Shell.run(host(), program!(:sh), ["-c", sh], timeout: scaled(60_000))
   end
 
   # A listener of the test's own: each connection's bytes, once it closes, come to the test.
@@ -131,7 +131,7 @@ defmodule CodingAgentFramework.Runs.RemoteForwardsTest do
     assert {:ok, %{status: 0, output: out}} = wrapped(c, "toolu_f1", command)
     assert out =~ "caf-run: started on box (job run-toolu_f1)\n"
     assert out =~ "sent\n"
-    assert_receive {:bytes, "hello"}, 5_000
+    assert_receive {:bytes, "hello"}, scaled(5_000)
     assert {:ok, %{state: "exited", code: 0}} = Jobs.row(c.jobs, "run-toolu_f1")
     # F-369: the run's time on box is kept under its entry's name.
     assert [%{host: "box", job: "run-toolu_f1", ended: "exited", code: 0}] =

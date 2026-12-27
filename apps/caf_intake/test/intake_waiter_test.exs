@@ -25,7 +25,7 @@ defmodule CodingAgentFramework.IntakeWaiterTest do
         relay(me)
       end)
 
-    assert_receive {:held, ^pid, key, ref}, 5_000
+    assert_receive {:held, ^pid, key, ref}, scaled(5_000)
     {pid, key, ref}
   end
 
@@ -77,7 +77,7 @@ defmodule CodingAgentFramework.IntakeWaiterTest do
 
     {first, key, ref} = stand_in(intake)
     task = Task.async(fn -> Intake.deliver(intake, "work", "s1", "one") end)
-    assert_receive {:got, ^first, {^ref, {:decision, "one"}}}, 5_000
+    assert_receive {:got, ^first, {^ref, {:decision, "one"}}}, scaled(5_000)
     assert {:refused, :in_flight} = Intake.pass_waiter(intake, "work", "s1")
     Intake.written(intake, key, ref)
     assert {:ok, :sent} = Task.await(task)
@@ -104,10 +104,10 @@ defmodule CodingAgentFramework.IntakeWaiterTest do
     intake = start.([])
     {first, _, ref1} = stand_in(intake)
     {second, key2, ref2} = stand_in(intake)
-    assert_receive {:got, ^first, {^ref1, :release}}, 5_000
+    assert_receive {:got, ^first, {^ref1, :release}}, scaled(5_000)
 
     task = Task.async(fn -> Intake.deliver(intake, "work", "s1", "one") end)
-    assert_receive {:got, ^second, {^ref2, {:decision, "one"}}}, 5_000
+    assert_receive {:got, ^second, {^ref2, {:decision, "one"}}}, scaled(5_000)
     Intake.written(intake, key2, ref2)
     assert {:ok, :sent} = Task.await(task)
     refute_received {:got, ^first, {_, {:decision, _}}}
@@ -119,18 +119,18 @@ defmodule CodingAgentFramework.IntakeWaiterTest do
     intake = start.([])
     {first, key1, ref1} = stand_in(intake)
     task = Task.async(fn -> Intake.deliver(intake, "work", "s1", "one") end)
-    assert_receive {:got, ^first, {^ref1, {:decision, "one"}}}, 5_000
+    assert_receive {:got, ^first, {^ref1, {:decision, "one"}}}, scaled(5_000)
 
     {second, _, ref2} = stand_in(intake)
     {third, _, ref3} = stand_in(intake)
     # Of the two behind, the older is answered empty; the first's text is not touched.
-    assert_receive {:got, ^second, {^ref2, :release}}, 5_000
+    assert_receive {:got, ^second, {^ref2, :release}}, scaled(5_000)
     assert {:refused, :no_waiter} = Intake.deliver(intake, "work", "s1", "two")
     Intake.written(intake, key1, ref1)
     assert {:ok, :sent} = Task.await(task)
 
     task = Task.async(fn -> Intake.deliver(intake, "work", "s1", "two") end)
-    assert_receive {:got, ^third, {^ref3, {:decision, "two"}}}, 5_000
+    assert_receive {:got, ^third, {^ref3, {:decision, "two"}}}, scaled(5_000)
     send(third, {:stop})
     assert {:unknown, {:request_closed, _}} = Task.await(task)
   end
@@ -140,16 +140,16 @@ defmodule CodingAgentFramework.IntakeWaiterTest do
     intake = start.([])
     waiters = %{topic: "intake:h:work:waiters", ids: ["s1"]}
     {_first, _, _} = stand_in(intake)
-    assert_receive ^waiters, 5_000
+    assert_receive ^waiters, scaled(5_000)
     # A newer one takes the session's place: a cue.
     {second, key2, ref2} = stand_in(intake)
-    assert_receive ^waiters, 5_000
+    assert_receive ^waiters, scaled(5_000)
 
     task = Task.async(fn -> Intake.deliver(intake, "work", "s1", "one") end)
-    assert_receive {:got, ^second, {^ref2, {:decision, "one"}}}, 5_000
+    assert_receive {:got, ^second, {^ref2, {:decision, "one"}}}, scaled(5_000)
     Intake.written(intake, key2, ref2)
     assert {:ok, :sent} = Task.await(task)
-    assert_receive ^waiters, 5_000
+    assert_receive ^waiters, scaled(5_000)
     assert {:ok, false} = waiter?(intake)
   end
 
@@ -157,7 +157,7 @@ defmodule CodingAgentFramework.IntakeWaiterTest do
     intake = start.([])
     {_first, key1, ref1} = stand_in(intake)
     task = Task.async(fn -> Intake.deliver(intake, "work", "s1", "text") end)
-    assert_receive {:got, _, {^ref1, {:decision, "text"}}}, 5_000
+    assert_receive {:got, _, {^ref1, {:decision, "text"}}}, scaled(5_000)
 
     # The text's own write fails: it may have been read, so it is unknown, never sent again.
     Intake.closed(intake, key1, ref1)

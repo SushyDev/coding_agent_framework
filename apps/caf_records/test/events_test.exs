@@ -363,9 +363,9 @@ defmodule CodingAgentFramework.RecordsEventsTest do
         ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
           # F-860: cues queued before a read are one read, so each cue here waits for its skip.
           Records.cue(r, %{topic: "delegates:#{@host}"})
-          assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(r, 10_000)
+          assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(r, scaled(10_000))
           Records.cue(r, %{topic: "delegates:#{@host}"})
-          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(r, 10_000)
+          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(r, scaled(10_000))
         end)
 
       assert skips(log, r, "Records") == 1
@@ -378,7 +378,7 @@ defmodule CodingAgentFramework.RecordsEventsTest do
       :ok = Store.let_go(held)
       cue(r)
       assert status(r, a) == "research"
-      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(r)
+      assert %{busy: %{skipped: 2, streak: 0}} = state_of(r)
     end
 
     # F-860: the cue is taken, so a bounded timer brings its skipped read again, with no cue.
@@ -402,7 +402,7 @@ defmodule CodingAgentFramework.RecordsEventsTest do
   end
 
   defp skipped(r, n) do
-    case :sys.get_state(r, 10_000) do
+    case :sys.get_state(r, scaled(10_000)) do
       %{busy: %{skipped: skipped}} when skipped >= n -> {:ok, skipped}
       s -> {:not_yet, s[:busy]}
     end

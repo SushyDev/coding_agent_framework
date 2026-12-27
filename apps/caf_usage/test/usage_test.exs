@@ -897,7 +897,7 @@ defmodule CodingAgentFramework.UsageTest do
     # skipped and counted, the part lives on, and the next tick reads and writes as usual.
     test "a tick is skipped, a call answers store_busy, and the next tick runs" do
       %{accounts: accounts, usage: usage, db: db} = start(["a"], interval: 60_000)
-      assert_receive %{topic: "usage:h:a"}, 10_000
+      assert_receive %{topic: "usage:h:a"}, TestHost.scaled(10_000)
       now = System.os_time(:second)
       {:ok, file} = Accounts.usage_file(accounts, "a")
       File.mkdir_p!(Path.dirname(file))
@@ -909,7 +909,9 @@ defmodule CodingAgentFramework.UsageTest do
         TestHost.skips_of(usage, "Usage", fn ->
           send(usage, :tick)
           send(usage, :tick)
-          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(usage, 10_000)
+
+          assert %{busy: %{skipped: 2, streak: 2}} =
+                   :sys.get_state(usage, TestHost.scaled(10_000))
         end)
 
       assert skips == 1
@@ -918,8 +920,8 @@ defmodule CodingAgentFramework.UsageTest do
 
       :ok = Store.let_go(held)
       send(usage, :tick)
-      assert_receive %{topic: "usage:h:a", ids: [_]}, 10_000
-      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(usage)
+      assert_receive %{topic: "usage:h:a", ids: [_]}, TestHost.scaled(10_000)
+      assert %{busy: %{skipped: 2, streak: 0}} = TestHost.state_of(usage)
       assert {:ok, %{readings: %{"a" => %{used: 5.0}}}} = Usage.readings(usage)
     end
 
@@ -951,14 +953,14 @@ defmodule CodingAgentFramework.UsageTest do
 
       ExUnit.CaptureLog.capture_log(fn ->
         :ok = Usage.cue(usage, %{topic: "stream:h", ids: [1]})
-        assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(usage, 10_000)
+        assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(usage, TestHost.scaled(10_000))
       end)
 
       refute_received %{topic: "usage:h:b"}
       :ok = Store.let_go(held)
       :ok = Usage.cue(usage, %{topic: "stream:h", ids: [1]})
-      assert_receive %{topic: "usage:h:b", ids: [_]}, 10_000
-      assert %{busy: %{streak: 0}} = :sys.get_state(usage)
+      assert_receive %{topic: "usage:h:b", ids: [_]}, TestHost.scaled(10_000)
+      assert %{busy: %{streak: 0}} = TestHost.state_of(usage)
     end
   end
 
@@ -1003,7 +1005,7 @@ defmodule CodingAgentFramework.UsageTest do
     :sys.resume(usage)
 
     # The call waits behind the queued cues, so their one read is done once it answers.
-    _ = :sys.get_state(usage)
+    _ = TestHost.state_of(usage)
     assert stream_reads([]) == [last]
   end
 

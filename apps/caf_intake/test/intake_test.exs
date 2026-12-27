@@ -3,6 +3,7 @@ defmodule CodingAgentFramework.IntakeTest do
   use ExUnitProperties
 
   import CodingAgentFramework.IntakeSetup
+  import CodingAgentFramework.TestHost, only: [scaled: 1]
 
   alias CodingAgentFramework.{Intake, IntakeSetup}
   alias CodingAgentFramework.Intake.{Event, Table}
@@ -19,7 +20,7 @@ defmodule CodingAgentFramework.IntakeTest do
 
   defp hold(intake) do
     task = Task.async(fn -> post(intake, body("PermissionRequest", %{"tool_use_id" => "t1"})) end)
-    assert_receive %{topic: "intake:h:work", ids: [id]}, 5_000
+    assert_receive %{topic: "intake:h:work", ids: [id]}, scaled(5_000)
     {task, id}
   end
 
@@ -45,7 +46,7 @@ defmodule CodingAgentFramework.IntakeTest do
 
     held = request.(body("PermissionRequest", %{"tool_use_id" => "t1"}))
     task = Task.async(fn -> :httpc.request(:post, held, [timeout: 5_000], []) end)
-    assert_receive %{ids: [id]}, 5_000
+    assert_receive %{ids: [id]}, scaled(5_000)
     assert {:ok, :sent} = Intake.answer(intake, id, {:deny, "no"})
     {:ok, {{_, 200, _}, _, answer}} = Task.await(task)
 
@@ -86,7 +87,7 @@ defmodule CodingAgentFramework.IntakeTest do
     denied = fn tool_use_id, after_id ->
       fields = %{"tool_use_id" => tool_use_id, "tool_name" => "Bash", "reason" => "risky"}
       task = Task.async(fn -> post(intake, body("PermissionDenied", fields)) end)
-      assert_receive %{topic: "intake:h:work", ids: [id]} when id > after_id, 5_000
+      assert_receive %{topic: "intake:h:work", ids: [id]} when id > after_id, scaled(5_000)
       {task, id}
     end
 
@@ -141,7 +142,7 @@ defmodule CodingAgentFramework.IntakeTest do
     assert %{status: 200, resp_body: ""} = Task.await(task)
 
     start.([])
-    assert_receive %{topic: "intake:h:work", ids: ids}, 5_000
+    assert_receive %{topic: "intake:h:work", ids: ids}, scaled(5_000)
     assert Enum.sort(ids) == Enum.sort([id, id2])
     assert [%{hold: "lost"}, %{hold: "unknown"}] = rows(db)
   end

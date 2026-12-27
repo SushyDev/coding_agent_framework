@@ -284,7 +284,7 @@ defmodule CodingAgentFramework.SettleMeasureTest do
   end
 
   defp counted(delegates, names) do
-    _ = :sys.get_state(delegates, 1_800_000)
+    _ = :sys.get_state(delegates, scaled(1_800_000))
     :erlang.trace(delegates, false, [:call])
     ref = :erlang.trace_delivered(delegates)
     assert_receive {:trace_delivered, ^delegates, ^ref}, scaled(5_000)

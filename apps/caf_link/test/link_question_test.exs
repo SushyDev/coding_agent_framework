@@ -5,6 +5,7 @@ defmodule CodingAgentFramework.LinkQuestionTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.LinkPair
+  import CodingAgentFramework.TestHost, only: [scaled: 1, state_of: 1]
 
   alias CodingAgentFramework.{Link, Link.Wire}
 
@@ -13,7 +14,7 @@ defmodule CodingAgentFramework.LinkQuestionTest do
   @never [ask: 3_600_000, answer: 3_600_000]
 
   defp up(opts \\ @never), do: opts |> start() |> connect() |> carry_all()
-  defp timer(pair), do: :sys.get_state(pair.link).timer
+  defp timer(pair), do: state_of(pair.link).timer
 
   # The timer's own message. The state shows that the side has handled it.
   defp due(pair, timer, step) do
@@ -49,7 +50,7 @@ defmodule CodingAgentFramework.LinkQuestionTest do
 
   test "the node's answer goes out before it reads its store" do
     pair = up()
-    :sys.replace_state(pair.node, &put_in(&1.side.db, nil))
+    :sys.replace_state(pair.node, &put_in(&1.side.db, nil), scaled(5_000))
     # It sends its rows next, for which it needs the store.
     crash(pair.node, fn -> send(pair.node, {:link_in, self(), @ask}) end)
     assert_received {:link_out, _, @here}

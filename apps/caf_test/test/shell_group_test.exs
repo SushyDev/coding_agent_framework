@@ -69,7 +69,7 @@ defmodule CodingAgentFramework.ShellGroupTest do
 
     owner =
       spawn(fn ->
-        Shell.run(host(), program!(:sh), args(dir), timeout: 30_000, reaper: reaper)
+        Shell.run(host(), program!(:sh), args(dir), timeout: scaled(30_000), reaper: reaper)
       end)
 
     pids = pids(dir)
@@ -83,7 +83,7 @@ defmodule CodingAgentFramework.ShellGroupTest do
 
   test "without a reaper, the owner's death leaves the command running" do
     dir = test_dir()
-    owner = spawn(fn -> Shell.run(host(), program!(:sh), args(dir), timeout: 30_000) end)
+    owner = spawn(fn -> Shell.run(host(), program!(:sh), args(dir), timeout: scaled(30_000)) end)
     pids = pids(dir)
     ref = Process.monitor(owner)
     Process.exit(owner, :kill)
@@ -98,7 +98,7 @@ defmodule CodingAgentFramework.ShellGroupTest do
     reaper = reaper()
 
     assert {:ok, %{status: 0}} =
-             Shell.run(host(), program!(true), [], timeout: 5_000, reaper: reaper)
+             Shell.run(host(), program!(true), [], timeout: scaled(5_000), reaper: reaper)
 
     assert {:unknown, {:timeout, 100}} =
              Shell.run(host(), program!(:sleep), ["60"], timeout: 100, reaper: reaper)
@@ -135,8 +135,11 @@ defmodule CodingAgentFramework.ShellGroupTest do
 
   test "a status and output pass unchanged, a signal's included" do
     assert {:ok, %{status: 137, output: "out\n"}} =
-             Shell.run(host(), program!(:sh), ["-c", "echo out; kill -KILL $$"], timeout: 5_000)
+             Shell.run(host(), program!(:sh), ["-c", "echo out; kill -KILL $$"],
+               timeout: scaled(5_000)
+             )
 
-    assert {:ok, %{status: 0, output: ""}} = Shell.run(host(), program!(true), [], timeout: 5_000)
+    assert {:ok, %{status: 0, output: ""}} =
+             Shell.run(host(), program!(true), [], timeout: scaled(5_000))
   end
 end

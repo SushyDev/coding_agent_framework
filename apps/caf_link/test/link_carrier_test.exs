@@ -366,8 +366,8 @@ defmodule CodingAgentFramework.LinkCarrierTest do
     mode(c, :hang, ~s(#{@mark}\n{"hello":{"v":99,"commit":"c9"}}\n{"n":1,"row":"#{@mark}))
     carrier = carry_with(c)
     assert_receive {:carrier, {:hello, 1}}
-    dial = :sys.get_state(carrier).pid
-    assert %{text: @mark <> _, rest: "{\"n\":1" <> _} = :sys.get_state(dial)
+    dial = TestHost.state_of(carrier).pid
+    assert %{text: @mark <> _, rest: "{\"n\":1" <> _} = TestHost.state_of(dial)
     refute crash(dial, fn -> send(dial, {:no_such, @mark}) end) =~ @mark
     assert_receive {:carrier, {:cut, 1, reason, _}}
     refute inspect(reason) =~ @mark
@@ -378,7 +378,7 @@ defmodule CodingAgentFramework.LinkCarrierTest do
     {:ok, socket} = :gen_tcp.connect({:local, c.socket}, 0, [:binary, active: false])
     :ok = :gen_tcp.send(socket, ~s({"got":0}\n{"n":1,"row":"#{@mark}))
     assert_receive {:reached, {:link_in, connection, _}}
-    assert %{rest: "{\"n\":1" <> _} = :sys.get_state(connection)
+    assert %{rest: "{\"n\":1" <> _} = TestHost.state_of(connection)
     refute crash(connection, fn -> send(connection, {:no_such, @mark}) end) =~ @mark
     assert_receive {:node, {:cut, {:carrier, reason}}}
     refute inspect(reason) =~ @mark

@@ -123,7 +123,7 @@ defmodule CodingAgentFramework.MailboxReloadTest do
     main(ctx, ctx.sessions)
     m = mailbox(ctx, Keyword.put(ctx.mopts, :intake, start_supervised!({StuckIntake, self()})))
     {:ok, {:queued, one}} = Mailbox.message(m, "d1", "main", "due")
-    assert_receive {:held, from, _text}, 5_000
+    assert_receive {:held, from, _text}, scaled(5_000)
 
     assert {:refused, :message_due} = Mailbox.reload_plugins(m, "main")
     refute_received :passed

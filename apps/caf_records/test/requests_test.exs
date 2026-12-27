@@ -55,7 +55,7 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
     # its mailbox when the call answers. The second call answers after that `:place`, so no
     # sweep of the start runs on into the test (a hold met it under load, F-666).
     {:ok, _} = Records.list(records, %{})
-    _ = :sys.get_state(records)
+    _ = state_of(records)
     records
   end
 
@@ -300,7 +300,7 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
         ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
           send(ctx.records, :place)
           send(ctx.records, :place)
-          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(ctx.records, 10_000)
+          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(ctx.records, scaled(10_000))
         end)
 
       assert skips(log, ctx.records, "Records") == 1
@@ -311,7 +311,7 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
       :ok = CodingAgentFramework.Store.let_go(held)
       send(ctx.records, :place)
       assert [%{title: "Fix the login page.", status: "triage"}] = features(ctx.records)
-      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(ctx.records)
+      assert %{busy: %{skipped: 2, streak: 0}} = state_of(ctx.records)
     end
 
     # F-787: the start's sweep crashed the part, and with it every part after it in the tree.
@@ -323,7 +323,7 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
       records = start_held(ctx)
       send(records, :place)
       assert [%{title: "Fix the login page.", status: "triage"}] = features(records)
-      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(records)
+      assert %{busy: %{skipped: 2, streak: 0}} = state_of(records)
     end
 
     test "a first start that was skipped still files no request asked before it", ctx do
@@ -353,7 +353,7 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
     {records, log} =
       ExUnit.CaptureLog.with_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
         records = start_only(ctx, :held, [])
-        assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(records, 10_000)
+        assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(records, scaled(10_000))
         records
       end)
 

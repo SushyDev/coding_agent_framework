@@ -149,7 +149,7 @@ defmodule CodingAgentFramework.ActsTest do
     {acts, log} =
       ExUnit.CaptureLog.with_log(fn ->
         acts = start_supervised!({Acts, [start_id: "s2"] ++ ctx.opts})
-        assert %{busy: %{skipped: 1}} = :sys.get_state(acts, 30_000)
+        assert %{busy: %{skipped: 1}} = :sys.get_state(acts, scaled(30_000))
         acts
       end)
 

@@ -7,6 +7,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
   """
   use ExUnit.Case, async: true
 
+  import CodingAgentFramework.TestHost, only: [scaled: 1]
   alias CodingAgentFramework.{Grants, Mailbox, SessionsSetup, Store}
   alias CodingAgentFramework.Mailbox.{Table, Transport}
   alias CodingAgentFramework.Sessions.{Facts, Hosts}
@@ -72,7 +73,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
 
   # The next call that the link wrote, as the order it stores.
   defp ordered(state \\ :ok) do
-    assert_receive {:asked, asked, {^state, stored}}, 10_000
+    assert_receive {:asked, asked, {^state, stored}}, scaled(10_000)
     if state == :ok, do: Map.merge(asked, %{stored: hd(stored)}), else: asked
   end
 
@@ -106,7 +107,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     if is?.(row) do
       row
     else
-      assert_receive {:cue, %{topic: "mailbox"}}, 10_000, "still #{inspect(row)}"
+      assert_receive {:cue, %{topic: "mailbox"}}, scaled(10_000), "still #{inspect(row)}"
       until(ctx, id, is?)
     end
   end
@@ -132,7 +133,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
         rows
 
       rows ->
-        assert_receive {:cue, %{topic: "mailbox"}}, 10_000, "only #{inspect(rows)}"
+        assert_receive {:cue, %{topic: "mailbox"}}, scaled(10_000), "only #{inspect(rows)}"
         counted(ctx, count, read)
     end
   end
@@ -609,7 +610,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
       :ok = :logger.add_handler(ctx.test, __MODULE__, %{config: config})
       on_exit(fn -> :logger.remove_handler(ctx.test) end)
       turn(ctx, 1, [m.uuid])
-      assert_receive :skipped, 10_000
+      assert_receive :skipped, scaled(10_000)
       assert {replies(ctx), cursor(ctx)} == {[], 0}
       assert [%{owed: 1}] = Table.owed_rows(ctx.table)
 

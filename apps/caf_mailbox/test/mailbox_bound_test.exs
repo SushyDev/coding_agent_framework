@@ -194,7 +194,7 @@ defmodule CodingAgentFramework.MailboxBoundTest do
   defp cue(ctx) do
     {:ok, _} = Stream.read(ctx.stream)
     Mailbox.cue(ctx.mailbox, %{topic: "stream:test", ids: []})
-    {:ok, _} = await(fn -> if :sys.get_state(ctx.mailbox).pass == nil, do: {:ok, 1} end, 10_000)
+    {:ok, _} = await(fn -> if state_of(ctx.mailbox).pass == nil, do: {:ok, 1} end, 10_000)
   end
 
   # The row once a second more than the bound has passed since it was stored, read by a pass.

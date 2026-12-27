@@ -196,7 +196,7 @@ defmodule CodingAgentFramework.SchedulerTest do
       # monitors from then on, or finds ended now, and releases it either way. Before F-706 no
       # check asked about it, and this wait ran out.
       answers(ctx, "a", :ended)
-      assert_receive {:cue, %{topic: "scheduler:ws", ids: [^a]}}, 5_000
+      assert_receive {:cue, %{topic: "scheduler:ws", ids: [^a]}}, scaled(5_000)
       assert %{released_by: by} = Enum.find(Scheduler.leases(s), &(&1.id == a))
       assert by in ["reclaim", "monitor"]
     end
@@ -1002,7 +1002,7 @@ defmodule CodingAgentFramework.SchedulerTest do
 
     test = self()
     start_supervised!({Scheduler.Drain, scheduler: s, timeout: 1_000, notify: &send(test, &1)})
-    assert_receive {:reopen, {:ok, :open}}, 5_000
+    assert_receive {:reopen, {:ok, :open}}, scaled(5_000)
     assert {:queued, _} = Scheduler.request(s, req("r4", :delegate, %{"seat" => 1}))
   end
 
@@ -1037,12 +1037,12 @@ defmodule CodingAgentFramework.SchedulerTest do
     end
 
     s = start(ctx.opts, holders: %{"work" => each_key(stalled)})
-    assert_receive {:asked, "held", ^s}, 5_000
+    assert_receive {:asked, "held", ^s}, scaled(5_000)
 
     drain =
       start_supervised!({Scheduler.Drain, scheduler: s, timeout: 100, notify: &send(test, &1)})
 
-    assert_receive {:reopen, {:unknown, {:timeout, 100}}}, 5_000
+    assert_receive {:reopen, {:unknown, {:timeout, 100}}}, scaled(5_000)
     assert Process.alive?(drain)
 
     assert {:unknown, {:timeout, 100}} =
@@ -1097,7 +1097,7 @@ defmodule CodingAgentFramework.SchedulerTest do
       # timer (F-810), which meets the held lock again while it lasts, so a count is a floor: at
       # least one more than before, and the streak unbroken.
       more = fn before ->
-        assert %{busy: %{skipped: n, streak: n}} = :sys.get_state(s, 30_000)
+        assert %{busy: %{skipped: n, streak: n}} = :sys.get_state(s, scaled(30_000))
         assert n > before
         n
       end
@@ -1106,7 +1106,7 @@ defmodule CodingAgentFramework.SchedulerTest do
         ExUnit.CaptureLog.with_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
           # The level falls: the pressure's serve would grant "b", and meets the held lock.
           Agent.update(ctx.gates, &%{&1 | level: 0})
-          assert_receive {:cue, %{topic: "scheduler:ws", pressure: :ok}}, 10_000
+          assert_receive {:cue, %{topic: "scheduler:ws", pressure: :ok}}, scaled(10_000)
           one = more.(0)
           send(s, :tick)
           two = more.(one)
@@ -1133,9 +1133,9 @@ defmodule CodingAgentFramework.SchedulerTest do
 
       :ok = CodingAgentFramework.Store.let_go(held)
       Scheduler.cue(s, %{topic: "sessions:ws"})
-      assert_receive {:lease, "b", {:ok, %{id: _}}}, 10_000
-      assert_receive {:lease, "main", {:ok, %{id: _}}}, 10_000
-      assert %{busy: %{skipped: n, streak: 0}} = :sys.get_state(s)
+      assert_receive {:lease, "b", {:ok, %{id: _}}}, scaled(10_000)
+      assert_receive {:lease, "main", {:ok, %{id: _}}}, scaled(10_000)
+      assert %{busy: %{skipped: n, streak: 0}} = state_of(s)
       assert n >= four
     end
 
@@ -1165,9 +1165,9 @@ defmodule CodingAgentFramework.SchedulerTest do
 
       ExUnit.CaptureLog.capture_log(fn ->
         Agent.update(ctx.gates, &%{&1 | level: 0})
-        assert_receive {:held, held}, 10_000
-        assert_receive {:lease, first, {:ok, %{id: id}}}, 10_000
-        state = :sys.get_state(s, 30_000)
+        assert_receive {:held, held}, scaled(10_000)
+        assert_receive {:lease, first, {:ok, %{id: id}}}, scaled(10_000)
+        state = :sys.get_state(s, scaled(30_000))
         assert %{busy: %{skipped: 1, streak: 1}} = state
         assert MapSet.member?(state.monitored, id)
         assert [%{req: %{id: second}}] = state.entries
@@ -1179,8 +1179,8 @@ defmodule CodingAgentFramework.SchedulerTest do
       assert_received {:taken, held, first, second}
       :ok = CodingAgentFramework.Store.let_go(held)
       Scheduler.cue(s, %{topic: "sessions:ws"})
-      assert_receive {:lease, ^second, {:ok, %{id: _}}}, 10_000
-      assert %{entries: [], busy: %{streak: 0}} = :sys.get_state(s)
+      assert_receive {:lease, ^second, {:ok, %{id: _}}}, scaled(10_000)
+      assert %{entries: [], busy: %{streak: 0}} = state_of(s)
       refute_received {:lease, ^first, _}
     end
   end

@@ -231,7 +231,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
       pre.(Map.put(event, :tool_input, %{"command" => command}))
 
     sh = "cd '#{c.wt}' && #{env} #{line}"
-    Shell.run(host(), program!(:sh), ["-c", sh], timeout: 90_000)
+    Shell.run(host(), program!(:sh), ["-c", sh], timeout: scaled(90_000))
   end
 
   # F-894: a light run, asked for by its entry's name as a caller types it.
@@ -239,7 +239,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     line = "'#{Runs.wrapper(c.runs)}' #{options} light #{id} fix-1 -- '#{command}'"
 
     {:ok, r} =
-      Shell.run(host(), program!(:sh), ["-c", "cd '#{c.wt}' && #{line}"], timeout: 90_000)
+      Shell.run(host(), program!(:sh), ["-c", "cd '#{c.wt}' && #{line}"], timeout: scaled(90_000))
 
     {r.status, r.output}
   end
@@ -790,7 +790,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
   # request holds none), so the test reads its queue until `ids` are all in it.
   defp queued(c, ids) do
     TestHost.await(
-      fn -> {:ok, Enum.map(:sys.get_state(c.scheduler).entries, & &1.req.id)} end,
+      fn -> {:ok, Enum.map(state_of(c.scheduler).entries, & &1.req.id)} end,
       fn queue -> Enum.all?(ids, &(&1 in queue)) end,
       20_000
     )
@@ -899,7 +899,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
   end
 
   defp holds(c) do
-    db = :sys.get_state(c.jobs).db
+    db = state_of(c.jobs).db
     for r <- Jobs.rows(c.jobs), h = Jobs.Holds.get(db, r.run, r.host), do: h
   end
 
@@ -912,7 +912,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     {:ok, ctx} = Copies.Held.context(%{hosts: c.on, copies: c.copies}, where, 5_000)
     assert {:ok, :taken} = Copies.take(c.copies, ctx.copy, "hold")
     t = Task.async(fn -> wrapped(c, "toolu_f_turn", ": suite") end)
-    waiting = fn -> if :sys.get_state(c.copies).waiters != %{}, do: {:ok, :waiting} end
+    waiting = fn -> if state_of(c.copies).waiters != %{}, do: {:ok, :waiting} end
     assert {:ok, :waiting} = TestHost.await(waiting, scaled(20_000))
     assert {:ok, :given} = Copies.give_back(c.copies, ctx.copy, "hold")
 
@@ -984,7 +984,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     sh = "cd '#{c.wt}' && '#{wrapper}' --pool heavy toolu_h2 fix-1 -- ': pinned'"
 
     assert {:ok, %{status: 75, output: out}} =
-             Shell.run(host(), program!(:sh), ["-c", sh], timeout: 30_000)
+             Shell.run(host(), program!(:sh), ["-c", sh], timeout: scaled(30_000))
 
     assert out =~ "caf-run: not run (bad_pool)\n"
 

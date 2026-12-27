@@ -162,7 +162,7 @@ defmodule CodingAgentFramework.PassSkipTest do
 
       one = sql.(@t0 + 1)
       for n <- 2..6, do: assert({:queued, _} = Scheduler.request(s, pool("r#{n}")))
-      assert length(:sys.get_state(s).entries) == 6
+      assert length(state_of(s).entries) == 6
       assert sql.(@t0 + 2) == one
 
       # The whole check reads the leases once.
@@ -178,7 +178,7 @@ defmodule CodingAgentFramework.PassSkipTest do
       put(ctx, :work, "held", :ended)
       assert check(traced) == :passed
       assert_receive {:lease, "r1", {:ok, _}}
-      assert :sys.get_state(s).entries == []
+      assert state_of(s).entries == []
       assert check(traced) == :skipped
     end
 
@@ -250,7 +250,7 @@ defmodule CodingAgentFramework.PassSkipTest do
       assert_receive {:lease, "late", {:refused, _}}, scaled(5_000)
       assert calls(traced)[:pass]
       assert check(traced) == :skipped
-      assert [%{req: %{id: "r1"}}] = :sys.get_state(s).entries
+      assert [%{req: %{id: "r1"}}] = state_of(s).entries
     end
 
     test "a gate of the pressure", ctx do
@@ -348,7 +348,7 @@ defmodule CodingAgentFramework.PassSkipTest do
 
         set(ctx, unquote(key), unquote(Macro.escape(no_answer)))
         assert [check(traced), check(traced)] == [:passed, :passed]
-        assert :sys.get_state(s).mark == nil
+        assert state_of(s).mark == nil
         set(ctx, unquote(key), answers)
         assert [check(traced), check(traced)] == [:passed, :skipped]
       end
@@ -376,7 +376,7 @@ defmodule CodingAgentFramework.PassSkipTest do
 
     test "by a pass that met a busy store, and the next check grants", ctx do
       {{s, _}, _} = waiting(ctx)
-      assert :sys.get_state(s).mark != nil
+      assert state_of(s).mark != nil
       {:ok, held} = Store.hold(ctx.opts[:db])
       beat(ctx, "b")
 
@@ -407,10 +407,16 @@ defmodule CodingAgentFramework.PassSkipTest do
 
       settled(traced)
       # The mark forgets its edge, as one with a time nobody named would.
-      :sys.replace_state(s, &put_in(&1.mark.edge, nil))
+      :sys.replace_state(s, &put_in(&1.mark.edge, nil), scaled(5_000))
       set(ctx, :now, @t0 + @hour)
       assert check(traced) == :skipped
-      :sys.replace_state(s, &put_in(&1.mark.heal_at, System.monotonic_time(:millisecond)))
+
+      :sys.replace_state(
+        s,
+        &put_in(&1.mark.heal_at, System.monotonic_time(:millisecond)),
+        scaled(5_000)
+      )
+
       log = capture_log(fn -> assert check(traced) == :passed end)
       assert log =~ "the scheduler's checks missed: r1 left the queue"
       assert_receive {:lease, "r1", {:ok, %{host: "b"}}}

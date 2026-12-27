@@ -113,7 +113,7 @@ defmodule CodingAgentFramework.SessionsTest do
 
     child = {Sessions, Keyword.put(ctx.opts, :acts, acts)}
     again = start_supervised!(Supervisor.child_spec(child, id: :third, restart: :temporary))
-    :sys.get_state(again)
+    state_of(again)
 
     assert {:ok, [alpha, cut]} = Acts.rows(acts, actor: "sessions:test")
     assert %{target: "alpha", act: "start", status: "settled", outcome: "verified"} = alpha
@@ -126,7 +126,7 @@ defmodule CodingAgentFramework.SessionsTest do
     advance(ctx)
     gone = spawn(fn -> :ok end)
     sessions = restart(ctx, blind, registry: gone)
-    :sys.get_state(sessions)
+    state_of(sessions)
     assert %{status: "starting"} = Table.get(ctx.table, "test", "blind")
 
     # With a Registry that answers, the same row is decided.
@@ -270,7 +270,7 @@ defmodule CodingAgentFramework.SessionsTest do
     # Neither a cue nor a restart sets a late stop back to running.
     cue(ctx, ctx.sessions)
     sessions = restart(ctx, nil)
-    :sys.get_state(sessions)
+    state_of(sessions)
     assert %{status: "stopping"} = Table.get(ctx.table, "test", "deaf")
 
     assert {:ok, %{status: 0}} = kill(pid, "-CONT")
@@ -292,7 +292,7 @@ defmodule CodingAgentFramework.SessionsTest do
     assert {:unknown, {:no_exit, {:ok, :sent}}} = Task.await(stop)
 
     sessions = restart(ctx, nil)
-    :sys.get_state(sessions)
+    state_of(sessions)
     assert %{status: "stopping", end_asked: asked} = Table.get(ctx.table, "test", "deaf")
     assert is_integer(asked)
 
@@ -333,7 +333,7 @@ defmodule CodingAgentFramework.SessionsTest do
     )
 
     cue(ctx, ctx.sessions)
-    :sys.get_state(ctx.sessions)
+    state_of(ctx.sessions)
     assert %{status: "running"} = Table.get(ctx.table, "test", "kept")
 
     assert {:ok, %{session_id: ^id}} =
@@ -358,7 +358,7 @@ defmodule CodingAgentFramework.SessionsTest do
     log =
       capture_log(fn ->
         cue(ctx, sessions)
-        :sys.get_state(sessions)
+        state_of(sessions)
       end)
 
     assert log =~ "settle of running flaky decided nothing: process :unknown"
@@ -391,7 +391,7 @@ defmodule CodingAgentFramework.SessionsTest do
 
     # StopSettled: a cue while the socket lives settles nothing, one after it ended does.
     cue(ctx, ctx.sessions)
-    :sys.get_state(ctx.sessions)
+    state_of(ctx.sessions)
     assert %{status: "stopping"} = Table.get(ctx.table, "test", "linger")
     File.rm!(hold)
     {:ok, :absent} = await(fn -> absent(Holder.state(ctx.holder, "linger")) end, 10_000)
@@ -423,7 +423,7 @@ defmodule CodingAgentFramework.SessionsTest do
     assert {:ok, %{status: 0}} = kill(pid)
     assert {:ok, :gone} = await(fn -> if not alive?(pid), do: {:ok, :gone} end)
     cue(ctx, ctx.sessions)
-    :sys.get_state(ctx.sessions)
+    state_of(ctx.sessions)
     assert %{status: "running"} = Table.get(ctx.table, "test", "crashed")
 
     File.rm!(hold)

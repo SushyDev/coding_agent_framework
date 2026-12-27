@@ -166,7 +166,7 @@ defmodule CodingAgentFramework.Cli.ClosedHookTest do
         watcher = watch(ctx, name)
         pane!(ctx, name, root, ["go #{name}" | args])
         await_pane!(ctx, name, "the dialog", fn -> capture(ctx, name) =~ ~r/❯ 1\. Yes/ end)
-        assert_receive {:held, hold, asked}, 60_000
+        assert_receive {:held, hold, asked}, TestHost.scaled(60_000)
 
         connection =
           Enum.flat_map(steps, fn
@@ -176,7 +176,7 @@ defmodule CodingAgentFramework.Cli.ClosedHookTest do
 
             {:hook, answer} ->
               send(hold, {:answer, self(), answer})
-              assert_receive {:answered, ^hold, saw}, 10_000
+              assert_receive {:answered, ^hold, saw}, TestHost.scaled(10_000)
               [saw]
 
             :line ->

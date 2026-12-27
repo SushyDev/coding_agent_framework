@@ -908,7 +908,7 @@ defmodule CodingAgentFramework.DelegatesTest do
         Delegates.start_delegate(delegates, "main", "app", "unit/one", "opus", "Review it.")
       end)
 
-    assert_receive {:answer_held, "app-unit-one", {:ok, _}}, 30_000
+    assert_receive {:answer_held, "app-unit-one", {:ok, _}}, scaled(30_000)
     [%{id: id, status: "starting", brief_uuid: u}] = Table.latest(ctx.dtable, "test")
     stream_row(ctx, id, &match?({:result, _}, Stream.Fold.outcome(&1, u)))
 
@@ -1300,12 +1300,16 @@ defmodule CodingAgentFramework.DelegatesTest do
     {%{id: id, name: name, brief_uuid: u}, fifo} = background(ctx)
     %{session: sid} = stream_row(ctx, id, &(&1.last_result != nil))
 
-    :sys.replace_state(ctx.stream, fn s ->
-      unchained = &Map.new(&1, fn {k, m} -> {k, Map.delete(m, :chain)} end)
-      s = update_in(s.delegates[sid].fold.messages, unchained)
-      Stream.Table.write(s.db, s.host.name, [{sid, s.delegates[sid]}], nil)
-      s
-    end)
+    :sys.replace_state(
+      ctx.stream,
+      fn s ->
+        unchained = &Map.new(&1, fn {k, m} -> {k, Map.delete(m, :chain)} end)
+        s = update_in(s.delegates[sid].fold.messages, unchained)
+        Stream.Table.write(s.db, s.host.name, [{sid, s.delegates[sid]}], nil)
+        s
+      end,
+      scaled(5_000)
+    )
 
     assert {:ok, %{text: progress}} = cue_until(ctx, id, &(&1.report == "taken"))
     assert progress == "done #{u}"
@@ -1652,7 +1656,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       {:ok, {:queued, mid}} = Mailbox.message(mailbox(ctx), "main", name, "Again.")
       mailbox_cued(ctx)
       {:ok, _} = cue_until(ctx, one, &(&1.seat == "asking"))
-      assert [_] = :sys.get_state(scheduler).entries
+      assert [_] = state_of(scheduler).entries
       cue(ctx, current(ctx))
       assert %{status: "queued"} = Mailbox.Table.get(ctx.mtable, mid)
 
@@ -1770,7 +1774,7 @@ defmodule CodingAgentFramework.DelegatesTest do
           Delegates.start_delegate(delegates, "main", "app", "unit/three", "opus", "Go.")
         end)
 
-      {:ok, _} = await(fn -> if length(:sys.get_state(scheduler).entries) == 2, do: {:ok, 2} end)
+      {:ok, _} = await(fn -> if length(state_of(scheduler).entries) == 2, do: {:ok, 2} end)
 
       # The first finishes and frees its seat: the start queued first is granted it.
       File.rm!(Path.join(ctx.dir, "hold"))
@@ -1830,12 +1834,12 @@ defmodule CodingAgentFramework.DelegatesTest do
       # Delegates dies, and the Scheduler refuses its queued request `caller_gone` before the
       # new one starts: only the first ask's time keeps the start ahead of `later`.
       Process.exit(current(ctx), :kill)
-      {:ok, _} = await(fn -> ok(match?([_], :sys.get_state(scheduler).entries) || nil) end)
+      {:ok, _} = await(fn -> ok(match?([_], state_of(scheduler).entries) || nil) end)
       delegates = restart(ctx, scheduler: scheduler)
       # Its first settle, and the take-up before it, run once init has answered.
-      :sys.get_state(delegates)
+      state_of(delegates)
 
-      [first, second] = entries = Enum.sort_by(:sys.get_state(scheduler).entries, & &1.asked_at)
+      [first, second] = entries = Enum.sort_by(state_of(scheduler).entries, & &1.asked_at)
       assert first.pid == delegates and first.req.id =~ "test:#{two}:", queue(entries, delegates)
       assert second.req.id == "later"
       assert %{status: "starting", tell: "main"} = Table.get(ctx.dtable, two)
@@ -1853,7 +1857,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       {:ok, _} = freed(ctx, scheduler, one)
       {:ok, row} = until_running(ctx, "app-unit-two", @started)
       assert row.id == two and row.start == nil
-      assert [%{req: %{id: "later"}}] = :sys.get_state(scheduler).entries
+      assert [%{req: %{id: "later"}}] = state_of(scheduler).entries
 
       {:ok, notice} = await(fn -> ok(Enum.find(rows(ctx), &started_notice?(&1, row.name))) end)
       assert notice.to_agent == "main"
@@ -1874,7 +1878,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       after_created(ctx, two)
       assert {:queued, %{position: 2}} = Scheduler.request(scheduler, later)
       Process.exit(current(ctx), :kill)
-      {:ok, _} = await(fn -> ok(match?([_], :sys.get_state(scheduler).entries) || nil) end)
+      {:ok, _} = await(fn -> ok(match?([_], state_of(scheduler).entries) || nil) end)
       %{called_at: called} = Table.get(ctx.dtable, two)
 
       CodingAgentFramework.Store.query(
@@ -1885,15 +1889,15 @@ defmodule CodingAgentFramework.DelegatesTest do
       )
 
       delegates = restart(ctx, scheduler: scheduler)
-      assert %{take_up: kept} = :sys.get_state(delegates, 10_000)
+      assert %{take_up: kept} = :sys.get_state(delegates, scaled(10_000))
       assert MapSet.to_list(kept) == [two]
-      assert [%{req: %{id: "later"}}] = :sys.get_state(scheduler).entries
+      assert [%{req: %{id: "later"}}] = state_of(scheduler).entries
       assert %{status: "starting", called_at: ^called} = Table.get(ctx.dtable, two)
 
       CodingAgentFramework.Store.query(ctx.dtable, "DROP TRIGGER cut", [])
       Delegates.cue(delegates, %{topic: "delegates:test"})
-      assert %{take_up: nil} = :sys.get_state(delegates, 10_000)
-      [first, second] = entries = Enum.sort_by(:sys.get_state(scheduler).entries, & &1.asked_at)
+      assert %{take_up: nil} = :sys.get_state(delegates, scaled(10_000))
+      [first, second] = entries = Enum.sort_by(state_of(scheduler).entries, & &1.asked_at)
       assert first.pid == delegates and first.req.id =~ "test:#{two}:", queue(entries, delegates)
       assert second.req.id == "later"
       assert %{status: "starting", tell: "main"} = Table.get(ctx.dtable, two)
@@ -1956,11 +1960,11 @@ defmodule CodingAgentFramework.DelegatesTest do
       {:ok, %{id: two, queued: 1}} = begin(ctx, "unit/two", wait: false)
 
       # What a busy store left when it put a step back: the row, and no wait of it.
-      :sys.replace_state(current(ctx), &%{&1 | pending: %{}})
+      :sys.replace_state(current(ctx), &%{&1 | pending: %{}}, scaled(5_000))
       Delegates.cue(current(ctx), %{topic: "sessions:test", ids: []})
-      %{pending: pending} = :sys.get_state(current(ctx))
+      %{pending: pending} = state_of(current(ctx))
       assert [%{id: ^two}] = Map.values(pending)
-      assert [%{req: %{id: _}}] = :sys.get_state(scheduler).entries
+      assert [%{req: %{id: _}}] = state_of(scheduler).entries
 
       File.rm!(Path.join(ctx.dir, "hold"))
       allow(ctx, one, u)
@@ -1977,13 +1981,13 @@ defmodule CodingAgentFramework.DelegatesTest do
       stream_row(ctx, one, &(&1.requests["req-" <> u] != nil))
       {:ok, %{id: two, queued: 1}} = begin(ctx, "unit/two", wait: false)
       delegates = current(ctx)
-      [request] = Map.keys(:sys.get_state(delegates).pending)
+      [request] = Map.keys(state_of(delegates).pending)
 
       # The refusal's write meets the held store, so its answer has to come round again.
       # The hold tries once, and a part may be writing the file just then.
       assert {:ok, held} = await(fn -> Store.hold(Path.join(ctx.dir, "caf.db")) end, 10_000)
       send(delegates, {:lease, request, {:refused, :no_room}})
-      assert %{busy: %{skipped: n}, pending: pending} = :sys.get_state(delegates, 30_000)
+      assert %{busy: %{skipped: n}, pending: pending} = :sys.get_state(delegates, scaled(30_000))
       assert n >= 1 and is_map_key(pending, request)
       assert %{status: "starting"} = Table.get(ctx.dtable, two)
 
@@ -2144,7 +2148,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       log =
         ExUnit.CaptureLog.capture_log(fn ->
           restart(ctx, scheduler: scheduler)
-          :sys.get_state(current(ctx))
+          state_of(current(ctx))
         end)
 
       assert log =~ "row #{id} (#{name}) was left running behind a newer start of its name"
@@ -2211,7 +2215,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     {:ok, launch} = Delegates.launch(current(ctx), name)
     if more, do: restart(ctx, more), else: Process.exit(current(ctx), :kill)
     kill_delegate(ctx, id, [])
-    if more, do: :sys.get_state(current(ctx))
+    if more, do: state_of(current(ctx))
 
     {:ok, %{cwd: cwd}} =
       await(fn ->
@@ -2250,7 +2254,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     delegates = current(ctx)
     :erlang.trace(ctx.stream, true, [:receive, {:tracer, self()}])
     Delegates.cue(delegates, %{topic: "stream:test", ids: []})
-    :sys.get_state(delegates)
+    state_of(delegates)
     :erlang.trace(ctx.stream, false, [:receive])
     ref = :erlang.trace_delivered(ctx.stream)
     assert_receive {:trace_delivered, _, ^ref}
@@ -2297,7 +2301,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   defp reported(ctx, id) do
     {:ok, %{brief_uuid: u}} = cue_until(ctx, id, &(&1.report == "taken"))
     wait = caller(ctx, u, 10_000)
-    assert_receive {:took, {:ok, _}}, 10_000
+    assert_receive {:took, {:ok, _}}, scaled(10_000)
     assert {:ok, :delivered} = settle(wait, :written)
     mailbox_cued(ctx)
   end
@@ -2369,7 +2373,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   defp waits_in_memory(ctx) do
-    pending = :sys.get_state(current(ctx), 5_000).pending
+    pending = :sys.get_state(current(ctx), scaled(5_000)).pending
     Map.new(pending, fn {key, wait} -> {key, Map.take(wait, [:id, :name, :from, :seat])} end)
   catch
     :exit, why -> {:no_state, why}
@@ -2378,7 +2382,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   defp scheduled(nil), do: nil
 
   defp scheduled(scheduler) do
-    entries = for e <- :sys.get_state(scheduler, 5_000).entries, do: {e.req.id, e.pid}
+    entries = for e <- :sys.get_state(scheduler, scaled(5_000)).entries, do: {e.req.id, e.pid}
 
     leases =
       for l <- Scheduler.leases(scheduler), do: Map.take(l, [:holder, :outcome, :released_at])
@@ -3239,8 +3243,8 @@ defmodule CodingAgentFramework.DelegatesTest do
       # then would count a skip of the start's settle, and the pass, which meets no write,
       # would end that streak before the cues. The pass is cast while this read may be queued
       # already, so a second read follows it.
-      :sys.get_state(delegates, 10_000)
-      :sys.get_state(delegates, 10_000)
+      :sys.get_state(delegates, scaled(10_000))
+      :sys.get_state(delegates, scaled(10_000))
 
       lost =
         Table.starting(ctx.dtable, %{
@@ -3254,14 +3258,14 @@ defmodule CodingAgentFramework.DelegatesTest do
 
       # The start's settle and its seat pass end first (F-739: they run after the start), so
       # only the cues below meet the held lock.
-      _ = :sys.get_state(delegates, 10_000)
+      _ = :sys.get_state(delegates, scaled(10_000))
       {:ok, held} = await(fn -> Store.hold(Path.join(ctx.dir, "caf.db")) end)
 
       skips =
         skips_of(delegates, "Delegates", fn ->
           Delegates.cue(delegates, %{topic: "sessions:test", ids: []})
           Delegates.cue(delegates, %{topic: "sessions:test", ids: []})
-          assert %{busy: %{skipped: n, streak: n}} = :sys.get_state(delegates, 10_000)
+          assert %{busy: %{skipped: n, streak: n}} = :sys.get_state(delegates, scaled(10_000))
           assert n >= 1
         end)
 
@@ -3272,7 +3276,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       :ok = Store.let_go(held)
       Delegates.cue(delegates, %{topic: "sessions:test", ids: []})
       assert {:ok, %{reason: "interrupted"}} = row_when(ctx, lost, &(&1.status == "refused"))
-      assert %{busy: %{streak: 0}} = :sys.get_state(delegates)
+      assert %{busy: %{streak: 0}} = state_of(delegates)
       assert Process.alive?(delegates)
     end
 
@@ -3421,7 +3425,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     Process.put(:mailbox, start_mailbox(ctx))
 
     # The restart's first settle is done once the process answers a call; no clock moved.
-    :sys.get_state(restart(ctx, start_id: "second"))
+    state_of(restart(ctx, start_id: "second"))
     assert %{status: "refused", reason: "interrupted", brief_uuid: u} = Table.get(ctx.dtable, id)
     assert session_row(ctx, "app-unit-one") == nil
     assert [%{status: "ended"}] = Enum.filter(rows(ctx), &(&1.uuid == u))
@@ -3445,7 +3449,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:unknown, {:exit, :killed}} = Task.await(task)
 
     delegates = restart(ctx, start_id: "second")
-    :sys.get_state(delegates)
+    state_of(delegates)
     assert %{status: "starting"} = Table.get(ctx.dtable, id)
 
     assert {:ok, %{id: ^id, starting: ^deadline, again: true}} = start(ctx, "slow", "unit/slow")
@@ -3477,7 +3481,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     none =
       Table.starting(ctx.dtable, Map.merge(row, %{branch: "unit/none", name: "app-unit-none"}))
 
-    :sys.get_state(restart(ctx, start_id: "first"))
+    state_of(restart(ctx, start_id: "first"))
     assert %{status: "starting"} = Table.get(ctx.dtable, same)
     assert %{status: "starting"} = Table.get(ctx.dtable, none)
     assert start(ctx, "app", "unit/same") == {:refused, {:starting, "app-unit-same", deadline}}
@@ -3509,7 +3513,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, %{id: two, brief_uuid: u2}} = start(ctx, "app", "unit/two")
     wait = caller(ctx, u2, 10_000)
     {:ok, _} = cue_until(ctx, two, &(&1.report == "taken"))
-    assert_receive {:took, {:ok, %{kind: "reply", text: "done " <> ^u2}}}, 10_000
+    assert_receive {:took, {:ok, %{kind: "reply", text: "done " <> ^u2}}}, scaled(10_000)
     assert {:ok, %{status: "sending", via: "call"}} = Mailbox.answer_to(ctx.mailbox, u2)
 
     # The answer reached the agent: delivered, though its caller then ends.
@@ -3545,7 +3549,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
     wait = caller(ctx, u, 10_000)
     {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
-    assert_receive {:took, {:ok, _}}, 10_000
+    assert_receive {:took, {:ok, _}}, scaled(10_000)
 
     # Not yet delivered to its parent: a stop is refused, and the row stays finished.
     assert {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
@@ -3779,7 +3783,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
     delegates = current(ctx)
     first = Task.async(fn -> Delegates.fix(delegates, "main", name, :end, state) end)
-    assert_receive {:stop_held, ^name}, 10_000
+    assert_receive {:stop_held, ^name}, scaled(10_000)
 
     :ok = Table.update(ctx.dtable, id, status: "finished")
     :ok = Sessions.Table.update(ctx.table, session_row(ctx, name).id, status: "stopping")
@@ -3809,7 +3813,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     tick(ctx, 600_000 - 1)
     cue(ctx, current(ctx))
     assert %{status: "running"} = session_row(ctx, name)
-    assert :sys.get_state(current(ctx)).quiet[id].since == since
+    assert state_of(current(ctx)).quiet[id].since == since
     tick(ctx, 1)
     cue(ctx, current(ctx))
     ended(ctx, name)
@@ -3830,7 +3834,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     # 1 s short of the bound on the app's clock: the settle arms the wake at the bound.
     tick(ctx, 600_000 - 1_000)
     cue(ctx, current(ctx))
-    assert %{wake: %{at: at}} = :sys.get_state(current(ctx))
+    assert %{wake: %{at: at}} = state_of(current(ctx))
     assert at <= since + 600_000
     tick(ctx, 1_000)
     ended(ctx, name)
@@ -3846,20 +3850,20 @@ defmodule CodingAgentFramework.DelegatesTest do
     {id, name} = delivered(ctx)
     since = quiet_seen(ctx, id)
     ask = %{id: id, seat: 1, parent: nil, name: name}
-    :sys.replace_state(current(ctx), &put_in(&1.pending["seat-test"], ask))
+    :sys.replace_state(current(ctx), &put_in(&1.pending["seat-test"], ask), scaled(5_000))
 
     # A settle while the ask is under way leaves the row out: nothing else keeps a time.
     cue(ctx, current(ctx))
-    assert %{wake: nil, quiet: %{^id => %{since: ^since}}} = :sys.get_state(current(ctx))
+    assert %{wake: nil, quiet: %{^id => %{since: ^since}}} = state_of(current(ctx))
 
     send(current(ctx), {:lease, "seat-test", {:ok, %{}}})
-    assert %{again_at: again, wake: %{ref: ref}} = :sys.get_state(current(ctx))
+    assert %{again_at: again, wake: %{ref: ref}} = state_of(current(ctx))
     assert is_integer(again) and is_integer(Process.read_timer(ref))
 
     # The wake's settle walks the row and keeps its quiet end; no cue comes from here.
     {:ok, wake} =
       await(fn ->
-        case :sys.get_state(current(ctx)) do
+        case state_of(current(ctx)) do
           %{again_at: nil, wake: %{at: at} = wake} when at == since + 600_000 -> {:ok, wake}
           other -> {:not_yet, other.wake}
         end
@@ -3871,7 +3875,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   # F-860b: with no row that may move and nothing owed, a settle keeps no time and arms no wake.
   test "a settle with no open rows arms no wake", ctx do
     cue(ctx, current(ctx))
-    assert %{wake: nil, again_at: nil} = :sys.get_state(current(ctx))
+    assert %{wake: nil, again_at: nil} = state_of(current(ctx))
   end
 
   # F-842: an own end's claim has what its step's reads left, with a deadline on the clock Acts
@@ -3965,14 +3969,14 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     # Delegates alone is cued, twice: the second finds nothing moved.
     for _ <- 1..2, do: Delegates.cue(current(ctx), %{topic: "stream:test", ids: []})
-    assert :sys.get_state(current(ctx)).quiet[id] == nil
+    assert state_of(current(ctx)).quiet[id] == nil
     assert Mailbox.Table.get(ctx.mtable, m).status == "sending"
 
     :ok = __MODULE__.LateReplays.let_go(ctx.mopts[:stream])
     {:ok, _} = mailbox_until(ctx, m, &(&1.status == "delivered"))
     assert cue(ctx, current(ctx)).quiet[id] == nil
     mailbox_cued(ctx)
-    assert %{since: since} = :sys.get_state(current(ctx)).quiet[id]
+    assert %{since: since} = state_of(current(ctx)).quiet[id]
     assert since > first
   end
 
@@ -4368,7 +4372,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
     wait = caller(ctx, u, 10_000)
     {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
-    assert_receive {:took, {:ok, _}}, 10_000
+    assert_receive {:took, {:ok, _}}, scaled(10_000)
     assert {:ok, :delivered} = settle(wait, :written)
     stream_row(ctx, id, & &1.idle)
 
@@ -4380,7 +4384,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     delegates = restart(ctx, transcripts: standin, row_budget: scaled(120_000))
 
     # Its first settle holds at the first running row; the state read comes meanwhile.
-    assert_receive {:holding, ^standin}, @hold
+    assert_receive {:holding, ^standin}, scaled(@hold)
     between = &between(delegates, standin, &1, 4)
     assert {:ok, %{report: "taken"} = state} = between.(&Delegates.fix_state(&1, "main", name))
 
@@ -4429,7 +4433,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     delegates =
       restart(ctx, transcripts: standin, projects: projects, row_budget: scaled(120_000))
 
-    assert_receive {:holding, ^standin}, @hold
+    assert_receive {:holding, ^standin}, scaled(@hold)
 
     task =
       Task.async(fn ->
@@ -4446,8 +4450,8 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     # The task whose answer the settle took ends: its monitor went with its answer (F-757), so
     # no `:DOWN` of it comes, which would end the process. The second call follows any that did.
-    :sys.get_state(delegates, @hold)
-    :sys.get_state(delegates, @hold)
+    :sys.get_state(delegates, scaled(@hold))
+    :sys.get_state(delegates, scaled(@hold))
     assert Process.alive?(delegates)
   end
 
@@ -4463,7 +4467,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     standin = start_supervised!({__MODULE__.HeldTranscripts, self()})
     more = [transcripts: standin, scheduler: ctx.scheduler, row_budget: scaled(120_000)]
     delegates = restart(ctx, more)
-    assert_receive {:holding, ^standin}, @hold
+    assert_receive {:holding, ^standin}, scaled(@hold)
 
     {:ok, {:queued, mid}} = Mailbox.message(mailbox(ctx), "main", name, "Again.")
     # As the app's wiring cues Delegates at Mailbox's write.
@@ -4488,8 +4492,8 @@ defmodule CodingAgentFramework.DelegatesTest do
       delegates = restart(ctx, mailbox: standin, scheduler: ctx.scheduler)
       # Its first pass, every name, asks for nothing: no row is open to either. The start casts
       # it while this read may be queued already, so a second read follows it.
-      :sys.get_state(delegates)
-      :sys.get_state(delegates)
+      state_of(delegates)
+      state_of(delegates)
       assert %{seat: "free", asked_for: nil} = Table.get(ctx.dtable, two)
 
       # Row 2 is stored after the pass read Mailbox, and its cue comes as the pass runs.
@@ -4541,8 +4545,8 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     delegates = restart(ctx, scheduler: ctx.scheduler)
     # Its start's settle and first pass, which the start casts, are done before the measure.
-    :sys.get_state(delegates, 60_000)
-    :sys.get_state(delegates, 60_000)
+    :sys.get_state(delegates, scaled(60_000))
+    :sys.get_state(delegates, scaled(60_000))
     {:reductions, before} = Process.info(delegates, :reductions)
     # The time of each pass alone, from its cast to the read after it; not the row's store.
     took =
@@ -4551,7 +4555,7 @@ defmodule CodingAgentFramework.DelegatesTest do
           {:ok, {:queued, _}} = Mailbox.notify(mailbox(ctx), "main", "Note #{i}.", key: "n#{i}")
           began = System.monotonic_time(:microsecond)
           GenServer.cast(delegates, :seats)
-          :sys.get_state(delegates, 60_000)
+          :sys.get_state(delegates, scaled(60_000))
           took + System.monotonic_time(:microsecond) - began
       end
 
@@ -4572,14 +4576,14 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
     wait = caller(ctx, u, 10_000)
     {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
-    assert_receive {:took, {:ok, _}}, 10_000
+    assert_receive {:took, {:ok, _}}, scaled(10_000)
     assert {:ok, :delivered} = settle(wait, :written)
     stream_row(ctx, id, & &1.idle)
 
     standin = start_supervised!({__MODULE__.SlowStream, {ctx.stream, self()}})
     delegates = restart(ctx, stream: standin)
     # Its starting settle reads no log either (F-360).
-    :sys.get_state(delegates, @hold)
+    :sys.get_state(delegates, scaled(@hold))
     refute_received {:stream_read, ^standin}
 
     assert {:ok, %{report: "taken", gone: false} = state} =
@@ -4603,13 +4607,13 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
     wait = caller(ctx, u, 10_000)
     {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
-    assert_receive {:took, {:ok, _}}, 10_000
+    assert_receive {:took, {:ok, _}}, scaled(10_000)
     assert {:ok, :delivered} = settle(wait, :written)
     %{session: sid} = stream_row(ctx, id, & &1.idle)
 
     standin = start_supervised!({__MODULE__.FrozenStream, ctx.stream})
     delegates = restart(ctx, stream: standin)
-    :sys.get_state(delegates, @hold)
+    :sys.get_state(delegates, scaled(@hold))
     assert {:ok, %{report: "taken"} = state} = Delegates.fix_state(delegates, "main", name)
     :ok = __MODULE__.FrozenStream.freeze(standin)
 
@@ -4631,7 +4635,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
     wait = caller(ctx, u, 10_000)
     {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
-    assert_receive {:took, {:ok, _}}, 10_000
+    assert_receive {:took, {:ok, _}}, scaled(10_000)
     assert {:ok, :delivered} = settle(wait, :written)
     %{session: sid} = stream_row(ctx, id, & &1.idle)
 
@@ -4660,8 +4664,8 @@ defmodule CodingAgentFramework.DelegatesTest do
     {{first, second}, log} =
       own_log(fn ->
         restart(ctx, transcripts: standin, row_budget: 1_000)
-        assert_receive {:read, first, ^standin}, @hold
-        assert_receive {:read, second, ^standin}, @hold
+        assert_receive {:read, first, ^standin}, scaled(@hold)
+        assert_receive {:read, second, ^standin}, scaled(@hold)
         {first, second}
       end)
 
@@ -4683,7 +4687,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
     wait = caller(ctx, u, 10_000)
     {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
-    assert_receive {:took, {:ok, _}}, 10_000
+    assert_receive {:took, {:ok, _}}, scaled(10_000)
     assert {:ok, :delivered} = settle(wait, :written)
     stream_row(ctx, id, & &1.idle)
 
@@ -4766,7 +4770,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     # A budget past every hold, so only the test's word ends a held row.
     opts = [idle_bound: 0, projects: projects, mailbox: standin, row_budget: scaled(120_000)]
     delegates = restart(ctx, opts)
-    assert_receive {:holding_open, held, ^standin}, @hold
+    assert_receive {:holding_open, held, ^standin}, scaled(@hold)
     name = Enum.find(names, &(&1 != held))
     assert {:ok, %{status: "running"}} = idle_between(delegates, standin, name, held, 2)
     :ok = __MODULE__.HeldMailbox.release(standin, false)
@@ -4780,7 +4784,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
     wait = caller(ctx, u, 10_000)
     {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
-    assert_receive {:took, {:ok, _}}, 10_000
+    assert_receive {:took, {:ok, _}}, scaled(10_000)
     assert {:ok, :delivered} = settle(wait, :written)
     stream_row(ctx, id, & &1.idle)
 
@@ -4788,7 +4792,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     delegates = restart(ctx, stream: standin)
     assert {:ok, %{report: "taken"}} = Delegates.fix_state(delegates, "main", name)
     refute_received {:stream_read, ^standin}
-    :sys.get_state(delegates, @hold)
+    :sys.get_state(delegates, scaled(@hold))
     refute_received {:stream_read, ^standin}
   end
 
@@ -4812,7 +4816,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     budget = [strategy: :rest_for_one, max_restarts: 3, max_seconds: 5]
     Process.flag(:trap_exit, true)
     {:ok, tree} = Supervisor.start_link([child], budget)
-    assert_receive {:EXIT, ^tree, :shutdown}, 5_000
+    assert_receive {:EXIT, ^tree, :shutdown}, scaled(5_000)
   end
 
   # F-877: nor is a transcript that only this process reads one that moved.
@@ -4976,7 +4980,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     task = Task.async(fn -> Delegates.fix_state(delegates, "main", name) end)
     {:ok, _} = await(fn -> queued(delegates) end)
     :ok = __MODULE__.HeldMailbox.release(standin, true)
-    assert_receive {:holding_open, next, ^standin}, @hold
+    assert_receive {:holding_open, next, ^standin}, scaled(@hold)
     assert next != held
 
     case Task.yield(task, 4_000) do
@@ -5002,7 +5006,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     task = Task.async(fn -> call.(delegates) end)
     {:ok, _} = await(fn -> queued(delegates) end)
     :ok = __MODULE__.HeldTranscripts.release(standin, true)
-    assert_receive {:holding, ^standin}, @hold
+    assert_receive {:holding, ^standin}, scaled(@hold)
 
     case Task.await(task, 70_000) do
       {:unknown, {ran_out, _}} when ran_out in [:timeout, :busy] and tries > 1 ->
@@ -5164,7 +5168,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       await(fn ->
         mailbox_cued(ctx)
         cue(ctx, current(ctx))
-        if :sys.get_state(current(ctx)).idle[id], do: {:ok, 1}
+        if state_of(current(ctx)).idle[id], do: {:ok, 1}
       end)
   end
 
@@ -5176,7 +5180,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", branch)
     wait = caller(ctx, u, 10_000)
     {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
-    assert_receive {:took, {:ok, _}}, 10_000
+    assert_receive {:took, {:ok, _}}, scaled(10_000)
     assert {:ok, :delivered} = settle(wait, :written)
     mailbox_cued(ctx)
     {id, name}
@@ -5189,7 +5193,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       await(fn ->
         mailbox_cued(ctx)
         cue(ctx, current(ctx))
-        if entry = :sys.get_state(current(ctx)).quiet[id], do: {:ok, entry.since}
+        if entry = state_of(current(ctx)).quiet[id], do: {:ok, entry.since}
       end)
 
     since
@@ -5222,7 +5226,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   # Delegates' own end of row `id` as it holds it now (F-437).
-  defp retried(ctx, id), do: :sys.get_state(current(ctx)).quiet[id]
+  defp retried(ctx, id), do: state_of(current(ctx)).quiet[id]
 
   defp ends(acts), do: Enum.filter(own_acts(acts), &(&1.act == "end"))
 
@@ -5262,7 +5266,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       )
 
     # The own cue follows in the same task: `cue/2` waits for the settle that serves both.
-    :sys.get_state(current(ctx))
+    state_of(current(ctx))
     retry
   end
 
@@ -5297,7 +5301,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   # is called or the test ends: it reads no `end_session`, and lives.
   defp frozen(ctx, name) do
     %{pid: pid, proc_start: start} = session_row(ctx, name)
-    procs = :sys.get_state(ctx.sessions).procs
+    procs = state_of(ctx.sessions).procs
     thaw = fn -> Holder.Process.signal(procs, %{pid: pid, start: start}, "CONT") end
     on_exit(thaw)
     {:ok, :sent} = Holder.Process.signal(procs, %{pid: pid, start: start}, "STOP")
@@ -5426,7 +5430,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     tick(ctx, deadline - Agent.get(ctx.clock, & &1))
     assert {:ok, _} = await(fn -> owed_check(sessions, name) end, scaled(20_000))
     send(sessions, :look)
-    refute Map.has_key?(:sys.get_state(sessions, 20_000).pending, name)
+    refute Map.has_key?(:sys.get_state(sessions, scaled(20_000)).pending, name)
     # Taken after that `:deadline`, which the held store made owed.
     :ok = :sys.suspend(sessions, 20_000)
 
@@ -5456,20 +5460,20 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   # The start's process is held: its call waits for the check.
   defp held_start(sessions, name) do
-    case :sys.get_state(sessions, 20_000).pending[name] do
+    case :sys.get_state(sessions, scaled(20_000)).pending[name] do
       %{kind: :start, first: _} = pending -> {:ok, pending}
       _ -> nil
     end
   end
 
   defp owed_check(sessions, name),
-    do: if({:check, name} in :sys.get_state(sessions, 20_000).owed, do: {:ok, :owed})
+    do: if({:check, name} in :sys.get_state(sessions, scaled(20_000)).owed, do: {:ok, :owed})
 
   # Sessions' owed `:deadline` settle, sent again by a look, and a stream cue's settle.
   defp running_by_sessions(ctx, name) do
     send(ctx.sessions, :look)
     Sessions.cue(ctx.sessions, %{topic: "stream:test", ids: []})
-    :sys.get_state(ctx.sessions, 20_000)
+    :sys.get_state(ctx.sessions, scaled(20_000))
     row = session_row(ctx, name)
     if row.status == "running", do: {:ok, row}, else: row
   end
@@ -5485,7 +5489,7 @@ defmodule CodingAgentFramework.DelegatesTest do
         Delegates.start_delegate(delegates, "main", "app", "unit/one", "opus", "Review it.")
       end)
 
-    assert_receive {:start_held, "app-unit-one"}, 10_000
+    assert_receive {:start_held, "app-unit-one"}, scaled(10_000)
     assert session_row(ctx, "app-unit-one") == nil
     {standin, first}
   end
@@ -5515,7 +5519,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     {:ok, _} = Stream.read(ctx.stream)
     cued(mailbox(ctx), %{topic: "stream:test", ids: []})
     Delegates.cue(delegates, %{topic: "stream:test", ids: []})
-    :sys.get_state(delegates)
+    state_of(delegates)
   end
 
   # From here each start is given a SessionStart hook, and its process runs none and ends its turn
@@ -5625,7 +5629,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   # A Mailbox the test stopped or restarted runs no pass of this cue: its successor settles on
   # its own start.
   defp passed?(mailbox) do
-    :sys.get_state(mailbox).pass == nil
+    state_of(mailbox).pass == nil
   catch
     :exit, {:noproc, _} -> true
   end
@@ -5638,8 +5642,8 @@ defmodule CodingAgentFramework.DelegatesTest do
     %{name: name} = Table.get(ctx.dtable, one)
     delegates = restart(ctx, scheduler: ctx.scheduler)
     # The start's own pass, and any read queued behind it.
-    :sys.get_state(delegates)
-    :sys.get_state(delegates)
+    state_of(delegates)
+    state_of(delegates)
     :erlang.trace_pattern({Delegates, :seats, 1}, true, [:local])
     on_exit(fn -> :erlang.trace_pattern({Delegates, :seats, 1}, false, [:local]) end)
     1 = :erlang.trace(delegates, true, [:call])
@@ -5649,7 +5653,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     {:ok, {:queued, mid}} = Mailbox.message(mailbox(ctx), "main", name, "Again.")
     GenServer.cast(delegates, :seats)
     :sys.resume(delegates)
-    :sys.get_state(delegates)
+    state_of(delegates)
 
     :erlang.trace(delegates, false, [:call])
     ref = :erlang.trace_delivered(delegates)
@@ -5666,8 +5670,8 @@ defmodule CodingAgentFramework.DelegatesTest do
     one = finished(ctx, "unit/one")
     %{name: name} = Table.get(ctx.dtable, one)
     delegates = restart(ctx, scheduler: ctx.scheduler, again_after: 50)
-    :sys.get_state(delegates)
-    :sys.get_state(delegates)
+    state_of(delegates)
+    state_of(delegates)
     {:ok, {:queued, mid}} = Mailbox.message(mailbox(ctx), "main", name, "Again.")
     {:ok, held} = await(fn -> Store.hold(ctx.dopts[:db]) end, scaled(10_000))
 
