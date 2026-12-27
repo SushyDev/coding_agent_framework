@@ -683,16 +683,22 @@ defmodule CodingAgentFramework.TestHost do
     match?({:ok, %{status: 0}}, kill(pid, "-0"))
   end
 
-  # The longest a test runs is ExUnit's 60 s timeout, and the longest that uses a stand-in took
-  # about 1.2 s (F-66), so 90 s with no input outlasts every test and still ends a stand-in that
-  # every cleanup missed soon after its run.
-  @idle 90
-
   @doc """
   How many seconds a stand-in waits with no input before it ends by itself: no stand-in lives
-  past its run for long, even one whose VM was killed before it could end anything.
+  past its run for long, even one whose VM was killed before it could end anything. It is one and
+  a half times `test_timeout/0`, so no stand-in ends while its test still waits: a fixed 90 s was
+  shorter than a wait that a loaded host had made 140 s (F-980). With a `scale` it answers for
+  that factor.
+
+      iex> CodingAgentFramework.TestHost.stand_in_idle(1)
+      90
+
+      iex> CodingAgentFramework.TestHost.stand_in_idle(14)
+      1260
   """
-  def stand_in_idle, do: @idle
+  def stand_in_idle, do: stand_in_idle(scaled(1))
+
+  def stand_in_idle(scale), do: div(test_timeout(scale) * 3, 2_000)
 
   @doc """
   The end of a held stand-in's script, in place of `exec cat`: it records its pid in
@@ -707,7 +713,7 @@ defmodule CodingAgentFramework.TestHost do
     File.mkdir_p!(Path.join(dir, "pids"))
 
     ~s(: 2>/dev/null > "#{dir}/pids/$$" || exit 0; exec #{program!(:bash)} -c ) <>
-      ~s('while IFS= read -r -t #{@idle} l; do printf "%s\\n" "$l"; done' "$0")
+      ~s('while IFS= read -r -t #{stand_in_idle()} l; do printf "%s\\n" "$l"; done' "$0")
   end
 
   @doc """

@@ -276,8 +276,8 @@ defmodule CodingAgentFramework.OwnTest do
 
     # The scope's main is the "claude", and it starts the stray, so both are in its group.
     script =
-      ~s(: > "#{ctx.dir}/pids/$$"; #{program!(:bash)} -c 'read -r -t 90 l <> "$0"' "$0" & ) <>
-        ~s(echo $! > "$0.child"; read -r -t 90 l <> "$0")
+      ~s(: > "#{ctx.dir}/pids/$$"; #{program!(:bash)} -c 'read -r -t #{stand_in_idle()} l <> "$0"' "$0" & ) <>
+        ~s(echo $! > "$0.child"; read -r -t #{stand_in_idle()} l <> "$0")
 
     args =
       ["--user", "--scope", "--collect", "--quiet", "--expand-environment=no", "--unit=" <> unit] ++
