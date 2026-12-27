@@ -240,6 +240,53 @@ defmodule CodingAgentFramework.SessionsHostsTest do
       assert [%{hand: 3, word: nil}] = Hosts.words(db, "m2")
     end
 
+    test "gets a number that only grows, with each order and each word", %{db: db} do
+      assert {Hosts.last_word(db), Hosts.words_after(db, 0, 9)} == {0, []}
+      ordered(db, order("start", 1))
+      order = order("message", 2)
+      asked = Map.merge(order, %{hand: 1, rides: [{"r1", 1}]})
+      Hosts.orders(db, "mac", [asked])
+      assert news(db, 0) == [{1, "m1"}, {2, "m2"}, {3, "r1"}]
+      settled(db, order, "refused")
+      assert news(db, 3) == [{4, "m2"}, {5, "r1"}]
+
+      # The order replaces the row with the highest number, which is not used again.
+      Hosts.orders(db, "mac", [%{order("message", 3) | body: %{"uuid" => "r1", "text" => "hi"}}])
+      assert news(db, 5) == [{6, "r1"}]
+      told(db, "late", %{"message" => "r1"})
+      assert news(db, 6) == [{7, "r1"}]
+
+      # A word that `late` stands against changes nothing.
+      settled(db, %{order("message", 3) | body: %{"uuid" => "r1"}}, "unknown")
+      assert {word(db, "r1"), Hosts.last_word(db)} == {[{"mac", "late"}], 7}
+      assert [%{n: 1, message: "m1"}] = Hosts.words_after(db, 0, 1)
+    end
+
+    defp news(db, n), do: for(w <- Hosts.words_after(db, n, 9), do: {w.n, w.message})
+
+    test "in a store from before the numbers gets one with its next word" do
+      path = Path.join(TestHost.test_dir(), "old.db")
+
+      {:ok, old} =
+        Store.open(path, """
+        CREATE TABLE host_messages (message TEXT NOT NULL, host TEXT NOT NULL,
+          agent TEXT NOT NULL, word TEXT, reason TEXT, at INTEGER NOT NULL, hand INTEGER,
+          carrier TEXT, run_over TEXT, way TEXT, PRIMARY KEY (message, host));
+        """)
+
+      for m <- ~w(m1 m2) do
+        row = [message: m, host: "mac", agent: "a", word: "unknown", at: 1, hand: 1]
+        Store.insert(old, "host_messages", row)
+      end
+
+      {:ok, db} = Hosts.open(path)
+      assert {Hosts.last_word(db), news(db, 0)} == {0, []}
+      ordered(db, order("start", 9))
+      told(db, "late", %{"message" => "m2"})
+      assert news(db, 1) == [{2, "m2"}]
+      assert word(db, "m1") == [{"mac", "unknown"}]
+    end
+
     test "gives its word to the messages in its text, until it goes without them", %{db: db} do
       ordered(db, order("start", 1))
       order = order("message", 2)
@@ -636,7 +683,9 @@ defmodule CodingAgentFramework.SessionsHostsTest do
           "SELECT * FROM host_turns WHERE host = 'mac' AND agent = 'a' AND id > 3 ORDER BY id",
           "SELECT * FROM host_messages WHERE host = 'mac' AND agent = 'a'",
           "SELECT * FROM host_messages WHERE message = 'm1'",
-          "SELECT * FROM host_messages WHERE host = 'mac' AND carrier = 'm1'"
+          "SELECT * FROM host_messages WHERE host = 'mac' AND carrier = 'm1'",
+          "SELECT MAX(n) FROM host_messages WHERE n IS NOT NULL",
+          "SELECT n, message FROM host_messages WHERE n > 3 ORDER BY n LIMIT 9"
         ] do
       plan = for [_, _, _, step] <- Store.query(db, "EXPLAIN QUERY PLAN " <> sql, []), do: step
       assert [step] = plan

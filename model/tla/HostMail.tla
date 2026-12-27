@@ -28,6 +28,17 @@
 (*    restart between the two tells it once.                               *)
 (* 8. A message to an agent with no process is given up at the bound: the  *)
 (*    row is undelivered, and the sender is told.                          *)
+(* 9. An order that the link can't take for its length is never written:   *)
+(*    the row is undelivered. No word can say then that the message went   *)
+(*    in (UnwrittenIsOut), so nobody has to look.                          *)
+(* 10. Each write of an order or a word gives it a number, one more than   *)
+(*    the highest (F-972). A pass looks at a row that is due or `sending`, *)
+(*    and at one with a word past the cursor. No other row costs a read.   *)
+(* 11. The cursor is in memory. At its start the mail takes the highest    *)
+(*    number first and then looks at every row once.                       *)
+(* 12. The cursor passes a word once its row was looked at, whatever the   *)
+(*    row became, or while a call for the row is under way: that row is    *)
+(*    `sending`, so it is looked at again. Only a busy store stops it.     *)
 (*                                                                         *)
 (* The code marks less than the model: a refused row goes only to another  *)
 (* run than the one that refused it. While that run lives, rule 8's bound  *)
@@ -47,6 +58,10 @@
 (* Link.tla's. A message that rides with another has the same hand and the *)
 (* same word, in the same commits. A new message with the same text is     *)
 (* another message.                                                        *)
+(*                                                                         *)
+(* The numbers are not here, only which words are past the cursor. That a  *)
+(* number is never used twice is the table's: see Sessions.Hosts. A busy   *)
+(* store is a step that does not come yet.                                 *)
 (*                                                                         *)
 (* A call to the link may be read long after it was made, and also after   *)
 (* one made later. A restart of the link or of the instance loses calls.   *)
@@ -78,7 +93,11 @@ Breaks == {
     "GivenBack",    \* a message whose order was written is due again at a give-up
     "GivenWaits",   \* a give-up settles no message
     "RowFirst",     \* the row is written before the notice
-    "LateDropped"   \* a row that is unknown reads no word any more
+    "LateDropped",  \* a row that is unknown reads no word any more
+    "NoNumber",     \* a word that replaces another one gets no new number
+    "StartsAtNewest", \* a start looks at no row, only at the words that come
+    "NumberLast",   \* a start looks at the rows first, and then takes the highest number
+    "BusyPasses"    \* the cursor passes a word although the store was busy
 }
 
 ASSUME Break \in Breaks /\ Away \in BOOLEAN
@@ -94,6 +113,11 @@ VARIABLES
     row, hand, mark,   \* mark: the fence of the last mark, 0 before the first
     told,              \* the notices that are stored: what the sender knows
     owes,              \* memory: notices to store after the row (for RowFirst)
+    \* Mailbox's memory of the words
+    news,              \* the hosts whose word on the message is past the cursor
+    took,              \* TRUE: such a word is taken, and its row not looked at yet
+    start,             \* "rows" while a start looks at every row, then "over"; "number" is for
+                       \*         NumberLast
     \* the link's store
     fence,             \* the agent's fence, which says its host
     has,               \* host -> [hand, word]: the last order for the message, and its word
@@ -109,13 +133,15 @@ VARIABLES
     crashes, losses, passes
 
 mail == <<row, hand, mark, told, owes>>
+words == <<news, took, start>>
 link == <<fence, has, calls>>
 nodes == <<ord, at, facts, limbo, turns>>
 counts == <<crashes, losses, passes>>
-vars == <<mail, link, nodes, counts>>
+vars == <<mail, words, link, nodes, counts>>
 
 Init ==
     /\ row = "queued" /\ hand = 0 /\ mark = 0 /\ told = {} /\ owes = {}
+    /\ news = {} /\ took = FALSE /\ start = "over"
     /\ fence = 1 /\ has = [h \in Hosts |-> [hand |-> 0, word |-> "none"]] /\ calls = {}
     /\ ord = [k \in 1..MaxHands |-> "none"] /\ at = [k \in 1..MaxHands |-> 0]
     /\ facts = [h \in Hosts |-> <<>>]
@@ -130,7 +156,7 @@ WentIn == \E h \in Hosts : has[h].word \in {"done", "late"}
 Marks ==
     /\ row = "queued" /\ hand < MaxHands /\ ~WentIn
     /\ row' = "sending" /\ hand' = hand + 1 /\ mark' = fence
-    /\ UNCHANGED <<told, owes, link, nodes, counts>>
+    /\ UNCHANGED <<told, owes, words, link, nodes, counts>>
 
 Here == has[HostOf(mark)]
 Written == Here.hand = hand
@@ -139,7 +165,7 @@ Written == Here.hand = hand
 Asks ==
     /\ row = "sending" /\ ~Written /\ <<hand, mark>> \notin calls
     /\ calls' = calls \union {<<hand, mark>>}
-    /\ UNCHANGED <<mail, fence, has, nodes, counts>>
+    /\ UNCHANGED <<mail, words, fence, has, nodes, counts>>
 
 GivenUp == mark # fence
 
@@ -172,31 +198,68 @@ Notice ==
       [] Next_ = "delivered" /\ row \in {"unknown", "undelivered"} -> {"in"}
       [] OTHER -> {}
 
+\* The row is one that this pass looks at.
+Looks == row \in {"queued", "sending"} \/ took \/ start = "rows"
+
 \* First the notice, then the row: two commits, and a restart may fall between them.
 Tells ==
-    /\ Next_ # row /\ Break # "RowFirst" /\ ~(Notice \subseteq told)
+    /\ Looks /\ Next_ # row /\ Break # "RowFirst" /\ ~(Notice \subseteq told)
     /\ told' = told \union Notice
-    /\ UNCHANGED <<row, hand, mark, owes, link, nodes, counts>>
+    /\ UNCHANGED <<row, hand, mark, owes, words, link, nodes, counts>>
 
 Follows ==
-    /\ Next_ # row /\ (Break = "RowFirst" \/ Notice \subseteq told)
+    /\ Looks /\ Next_ # row /\ (Break = "RowFirst" \/ Notice \subseteq told)
     /\ row' = Next_
     /\ owes' = IF Break = "RowFirst" THEN owes \union Notice ELSE owes
-    /\ UNCHANGED <<hand, mark, told, link, nodes, counts>>
+    /\ UNCHANGED <<hand, mark, told, words, link, nodes, counts>>
 
 TellsAfter ==
     /\ owes # {} /\ told' = told \union owes /\ owes' = {}
-    /\ UNCHANGED <<row, hand, mark, link, nodes, counts>>
+    /\ UNCHANGED <<row, hand, mark, words, link, nodes, counts>>
+
+\* The next word past the cursor.
+Takes(h) ==
+    /\ start = "over" /\ ~took /\ h \in news
+    /\ news' = news \ {h} /\ took' = TRUE
+    /\ UNCHANGED <<start, mail, link, nodes, counts>>
+
+\* The cursor passes the word that was taken.
+PassesWord ==
+    /\ took /\ took' = FALSE
+    /\ \/ Next_ = row
+       \/ row = "sending" /\ <<hand, mark>> \in calls
+       \/ Break = "BusyPasses"
+    /\ UNCHANGED <<news, start, mail, link, nodes, counts>>
+
+\* The start looked at every row.
+LookedAtAll ==
+    /\ start = "rows" /\ Next_ = row
+    /\ start' = IF Break = "NumberLast" THEN "number" ELSE "over"
+    /\ UNCHANGED <<news, took, mail, link, nodes, counts>>
+
+NumberAfter ==
+    /\ start = "number" /\ start' = "over" /\ news' = {}
+    /\ UNCHANGED <<took, mail, link, nodes, counts>>
+
+\* The link has no room for the order of this hand, and wrote nothing.
+TooLong(c) ==
+    /\ c \in calls /\ calls' = calls \ {c}
+    /\ row = "sending" /\ ~Written /\ c = <<hand, mark>>
+    /\ row' = "undelivered" /\ told' = told \union {"out"}
+    /\ UNCHANGED <<hand, mark, owes, words, fence, has, nodes, counts>>
 
 \* The bound. No process of the agent runs, which is not in this model: it may come at any time.
 Expires ==
     /\ row = "queued" /\ ~WentIn
     /\ row' = "undelivered" /\ told' = told \union {"out"}
-    /\ UNCHANGED <<hand, mark, owes, link, nodes, counts>>
+    /\ UNCHANGED <<hand, mark, owes, words, link, nodes, counts>>
 
+\* A start takes the highest number at once. A word that comes before it does is one that the look at
+\* every row finds.
 Crashes ==
     /\ crashes < MaxCrashes /\ crashes' = crashes + 1
-    /\ calls' = {} /\ owes' = {}
+    /\ calls' = {} /\ owes' = {} /\ news' = {} /\ took' = FALSE
+    /\ start' = IF Break = "StartsAtNewest" THEN "over" ELSE "rows"
     /\ UNCHANGED <<row, hand, mark, told, fence, has, nodes, losses, passes>>
 
 -----------------------------------------------------------------------------
@@ -215,35 +278,41 @@ Writes(c) ==
        /\ IF takes
             THEN /\ has' = [has EXCEPT ![h] = [hand |-> k, word |-> "open"]]
                  /\ ord' = [ord EXCEPT ![k] = "open"] /\ at' = [at EXCEPT ![k] = h]
-            ELSE UNCHANGED <<has, ord, at>>
-       /\ UNCHANGED <<mail, fence, facts, limbo, turns, counts>>
+                 /\ news' = news \union {h}
+            ELSE UNCHANGED <<has, ord, at, news>>
+       /\ UNCHANGED <<mail, took, start, fence, facts, limbo, turns, counts>>
 
 \* The word after the word `k`: `late` stays, as in PassedOver.tla.
 After(h, k) == IF has[h].word = "late" /\ k \in {"refused", "unknown"} THEN "late" ELSE k
 
+\* The word on `h` is `w` from now on, under a new number when it is another one.
+Says(h, w) ==
+    /\ has' = [has EXCEPT ![h].word = w]
+    /\ news' = IF w = has[h].word \/ (Break = "NoNumber" /\ has[h].word # "open")
+                 THEN news ELSE news \union {h}
+
 Applies(h) ==
     /\ facts[h] # <<>> /\ facts' = [facts EXCEPT ![h] = Tail(@)]
-    /\ has' = [has EXCEPT ![h].word = After(h, Head(facts[h])[1])]
-    /\ UNCHANGED <<mail, fence, calls, ord, at, limbo, turns, counts>>
+    /\ Says(h, After(h, Head(facts[h])[1]))
+    /\ UNCHANGED <<mail, took, start, fence, calls, ord, at, limbo, turns, counts>>
 
 \* A person passes over a fact: an outcome is unknown, and `late` is still late.
 Passes(h) ==
     /\ passes < MaxPasses /\ passes' = passes + 1
     /\ facts[h] # <<>> /\ facts' = [facts EXCEPT ![h] = Tail(@)]
-    /\ has' = [has EXCEPT ![h].word =
-                 After(h, IF Head(facts[h])[1] = "late" THEN "late" ELSE "unknown")]
-    /\ UNCHANGED <<mail, fence, calls, ord, at, limbo, turns, crashes, losses>>
+    /\ Says(h, After(h, IF Head(facts[h])[1] = "late" THEN "late" ELSE "unknown"))
+    /\ UNCHANGED <<mail, took, start, fence, calls, ord, at, limbo, turns, crashes, losses>>
 
 GivesUp ==
     /\ fence < MaxFences /\ fence' = fence + 1
-    /\ UNCHANGED <<mail, has, calls, nodes, counts>>
+    /\ UNCHANGED <<mail, words, has, calls, nodes, counts>>
 
 -----------------------------------------------------------------------------
 (* The hosts *)
 
 GoesIn(k) ==
     /\ ord[k] = "open" /\ ord' = [ord EXCEPT ![k] = "in"] /\ turns' = turns + 1
-    /\ UNCHANGED <<mail, link, at, facts, limbo, counts>>
+    /\ UNCHANGED <<mail, words, link, at, facts, limbo, counts>>
 
 \* The outcome: `done` once it is in, `refused` when it certainly is not, `unknown` for both.
 Settles(k, w) ==
@@ -252,25 +321,25 @@ Settles(k, w) ==
     /\ limbo' = IF ord[k] = "open" /\ w = "unknown" THEN limbo \union {k} ELSE limbo
     /\ facts' = [facts EXCEPT ![at[k]] = Append(@, <<w, k>>)]
     /\ ord' = [ord EXCEPT ![k] = "over"]
-    /\ UNCHANGED <<mail, link, at, turns, counts>>
+    /\ UNCHANGED <<mail, words, link, at, turns, counts>>
 
 \* A node with a new store does not know the message, so it tells nothing.
 TurnsUp(k) ==
     /\ k \in limbo /\ limbo' = limbo \ {k} /\ turns' = turns + 1
     /\ facts' = IF ord[k] = "lost" THEN facts
                   ELSE [facts EXCEPT ![at[k]] = Append(@, <<"late", k>>)]
-    /\ UNCHANGED <<mail, link, ord, at, counts>>
+    /\ UNCHANGED <<mail, words, link, ord, at, counts>>
 
 \* Its open orders and what was on its way are unknown.
 LosesStore(h) ==
     /\ losses < MaxLosses /\ losses' = losses + 1
     /\ LET open == \/ has[h].hand > 0 /\ ord[has[h].hand] \in {"open", "in"}
                    \/ \E i \in 1..Len(facts[h]) : facts[h][i][1] # "late"
-       IN has' = [has EXCEPT ![h].word = IF open THEN After(h, "unknown") ELSE @]
+       IN Says(h, IF open THEN After(h, "unknown") ELSE has[h].word)
     /\ ord' = [k \in 1..MaxHands |-> IF at[k] = h THEN "lost" ELSE ord[k]]
     /\ facts' = [facts EXCEPT ![h] = <<>>]
     /\ limbo' = limbo \union {k \in 1..MaxHands : at[k] = h /\ ord[k] = "open"}
-    /\ UNCHANGED <<mail, fence, calls, at, turns, crashes, passes>>
+    /\ UNCHANGED <<mail, took, start, fence, calls, at, turns, crashes, passes>>
 
 -----------------------------------------------------------------------------
 
@@ -278,12 +347,15 @@ Node(k) == GoesIn(k) \/ \E w \in {"done", "refused", "unknown"} : Settles(k, w)
 
 Next ==
     \/ Marks \/ Asks \/ Tells \/ Follows \/ TellsAfter \/ Expires \/ Crashes \/ GivesUp
-    \/ \E c \in calls : Writes(c)
-    \/ \E h \in Hosts : Applies(h) \/ Passes(h) \/ LosesStore(h)
+    \/ PassesWord \/ LookedAtAll \/ NumberAfter
+    \/ \E c \in calls : Writes(c) \/ TooLong(c)
+    \/ \E h \in Hosts : Takes(h) \/ Applies(h) \/ Passes(h) \/ LosesStore(h)
     \/ \E k \in 1..MaxHands : Node(k) \/ TurnsUp(k)
 
 Fairness ==
     /\ WF_vars(Asks) /\ WF_vars(Tells) /\ WF_vars(Follows) /\ WF_vars(TellsAfter)
+    /\ WF_vars(PassesWord) /\ WF_vars(LookedAtAll) /\ WF_vars(NumberAfter)
+    /\ \A h \in Hosts : WF_vars(Takes(h))
     /\ \A k \in 1..MaxHands, f \in Fences : WF_vars(<<k, f>> \in calls /\ Writes(<<k, f>>))
     /\ \A h \in Hosts : WF_vars(Applies(h))
     /\ ~Away => \A k \in 1..MaxHands : WF_vars(Node(k))
@@ -297,6 +369,7 @@ TypeOK ==
     /\ row \in {"queued", "sending", "unknown", "delivered", "undelivered"}
     /\ hand \in Hands /\ mark \in 0..MaxFences /\ fence \in Fences
     /\ told \subseteq {"unknown", "in", "out"} /\ owes \subseteq {"unknown", "in", "out"}
+    /\ news \subseteq Hosts /\ took \in BOOLEAN /\ start \in {"rows", "number", "over"}
     /\ has \in [Hosts -> [hand : Hands, word : Words]]
     /\ calls \subseteq (1..MaxHands) \X Fences
     /\ ord \in [1..MaxHands -> {"none", "open", "in", "over", "lost"}]
@@ -316,11 +389,18 @@ OutIsTrue ==
     row \in {"queued", "undelivered"} /\ ~WentIn =>
         /\ turns = 0 /\ limbo = {} /\ \A k \in 1..MaxHands : ord[k] \notin {"open", "in"}
 
+\* While the order of a hand is not written, no word says that the message went in.
+UnwrittenIsOut == row = "sending" /\ ~Written => ~WentIn
+
+\* A probe: no word comes for a row that is undelivered.
+ClosedStaysOut == row = "undelivered" => ~WentIn
+
 \* The sender of a message with no certain outcome was told.
 UnknownIsTold == row = "unknown" ~> "unknown" \in told
 
 \* ... and is told what became of it, when that is known after all.
-ChangeIsTold == (row = "unknown" /\ WentIn) ~> (row = "delivered" /\ "in" \in told)
+ChangeIsTold ==
+    (row \in {"unknown", "undelivered"} /\ WentIn) ~> (row = "delivered" /\ "in" \in told)
 
 \* No message stays `sending`, unless its host never answers and nobody gives the agent up.
 RowSettles == row = "sending" ~> (row # "sending" \/ (Away /\ ~GivenUp))

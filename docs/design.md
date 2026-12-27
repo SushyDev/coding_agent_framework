@@ -6619,6 +6619,11 @@ agent runs (`hosts:`); every agent is here until a start can go to a host.
   every host past a cursor, in the order they came. It stores the replies of one turn and the cursor in
   one commit. A turn that answers no message here moves the cursor and is told to nobody by it:
   `Delegates` reads the turns of an agent's own for itself.
+- Each write of an order or a word gives its row in `host_messages` a number that only grows (F-972). A
+  pass looks at the rows that are due or `sending`, and at those with a word past its cursor. So a
+  message that never reached its host costs nothing until its host says more. This cursor is in memory:
+  a start takes the highest number and then looks at every row once. A build from before the numbers may
+  have written words in between, which a stored cursor would miss. Only a busy store stops the cursor.
 - When the message's run is over with no answer, its sender is told once. If the process ended in the
   middle of the turn, that is certain and takes the reply's place. If the run is gone, was given up,
   or its host lost its store, or a fact was passed over, a reply may still come, and it lands.

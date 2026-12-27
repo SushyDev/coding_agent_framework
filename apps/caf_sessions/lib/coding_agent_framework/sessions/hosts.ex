@@ -43,7 +43,9 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   it is open. Of the outcomes, only `done` replaces `late`. `hand` is the number of the mark that the
   order was written for (`model/tla/HostMail.tla`): `CodingAgentFramework.Mailbox` reads a word for
   its own hand only. `carrier` is the message whose order had this one in its text. It has the same
-  word, from the same commits.
+  word, from the same commits. `n` is a number that only grows: each write of an order or a word gives
+  its row the highest one plus 1, so `words_after/3` reads what is new. A row from before F-972 has
+  none until then.
 
   A turn that names a message says that it went in, so it gives it the word `late` when no word says
   so (`model/tla/HostReply.tla`). `run_over` is why no answer is waited for any more, written once on
@@ -94,7 +96,7 @@ defmodule CodingAgentFramework.Sessions.Hosts do
 
   # `Mailbox` keeps the last id of `host_turns` that it read (F-931). The table has no AUTOINCREMENT,
   # so an id is used twice once the newest row is removed. Nothing removes a row. A sweep that comes
-  # later must leave the newest one.
+  # later must leave the newest one, and the row of `host_messages` with the highest `n`.
   @schema """
   CREATE TABLE IF NOT EXISTS host_agents (host TEXT NOT NULL, agent TEXT NOT NULL,
     fence INTEGER NOT NULL, status TEXT, reason TEXT, session TEXT, account TEXT, model TEXT,
@@ -114,11 +116,14 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   CREATE TABLE IF NOT EXISTS host_heads (host TEXT NOT NULL, agent TEXT NOT NULL, run TEXT NOT NULL,
     body TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (host, agent));
   """
-  # F-929, F-931 and F-937, for a store that has the table already.
-  @added [host_messages: ["hand INTEGER", "carrier TEXT", "run_over TEXT", "way TEXT"]]
+  # F-929, F-931, F-937 and F-972, for a store that has the table already.
+  @added [
+    host_messages: ["hand INTEGER", "carrier TEXT", "run_over TEXT", "way TEXT", "n INTEGER"]
+  ]
   @indexes """
   CREATE INDEX IF NOT EXISTS host_messages_carried ON host_messages (host, carrier)
     WHERE carrier IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS host_messages_new ON host_messages (n) WHERE n IS NOT NULL;
   """
 
   @doc "Opens the instance's store with the three tables, before a `Link` writes them."
@@ -208,8 +213,10 @@ defmodule CodingAgentFramework.Sessions.Hosts do
     Store.query(db, sql, [host, message])
 
     for {m, hand, carrier} <- [{message, hand, nil} | for({m, h} <- rides, do: {m, h, message})] do
+      # The write replaces the row, and the number it had goes with it. If that was the highest, the
+      # next word would get a number that a reader has passed. So an order takes a new one too.
       row = [message: m, host: host, agent: agent, at: now(), hand: hand, carrier: carrier]
-      Store.upsert(db, "host_messages", row)
+      Store.upsert(db, "host_messages", [n: last_word(db) + 1] ++ row)
     end
   end
 
@@ -419,7 +426,7 @@ defmodule CodingAgentFramework.Sessions.Hosts do
     stays = if word in ~w(refused unknown), do: " WHERE word IS NOT 'late'", else: ""
 
     for m <- [message | List.flatten(Store.query(db, carried, [host, message]))] do
-      said = [word: word, reason: reason, way: way]
+      said = [word: word, reason: reason, way: way, n: last_word(db) + 1]
       row = [message: m, host: host, agent: agent, at: now()] ++ said
 
       Store.insert(
@@ -427,7 +434,8 @@ defmodule CodingAgentFramework.Sessions.Hosts do
         "host_messages",
         row,
         "ON CONFLICT (message, host) DO UPDATE SET agent = excluded.agent, word = excluded.word, " <>
-          "reason = excluded.reason, way = excluded.way, at = excluded.at" <> stays
+          "reason = excluded.reason, way = excluded.way, at = excluded.at, n = excluded.n" <>
+          stays
       )
     end
   end
@@ -598,6 +606,25 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   @spec words(Store.db(), String.t()) :: [map]
   def words(db, message),
     do: Store.select(db, "host_messages", @message, "message = ?1 ORDER BY at, host", [message])
+
+  @doc """
+  The highest number of an order or a word on any host (`HostMail.tla`, rule 10), 0 with none.
+  """
+  @spec last_word(Store.db()) :: non_neg_integer
+  def last_word(db) do
+    [[n]] = Store.query(db, "SELECT MAX(n) FROM host_messages WHERE n IS NOT NULL", [])
+    n || 0
+  end
+
+  @doc """
+  The oldest `limit` changes past the number `n`, each `%{n: number, message: uuid}`: an order or a
+  word that was written. One writer at a time gives the numbers, so none comes later with a lower one.
+  A message that changed twice on a host is there once, under its last number.
+  """
+  @spec words_after(Store.db(), non_neg_integer, pos_integer) :: [map]
+  def words_after(db, n, limit),
+    do:
+      Store.select(db, "host_messages", [:n, :message], "n > ?1 ORDER BY n LIMIT ?2", [n, limit])
 
   defp row(row) do
     %{row | gone: row.gone == 1, lost: row.lost == 1, exited: JSON.decode!(row.exited || "[]")}
