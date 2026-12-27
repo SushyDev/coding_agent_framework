@@ -830,8 +830,10 @@ checks that every start has.
   with `unknown_project` and the name. The parent hears that by the notice of a refused start, which 7f-5 brings.
 - **A repeated start** is looked for first, before the host, the commit and the accounts. A caller whose first answer
   was `unknown` may ask again in quiet hours or at a limit, and must not read that nothing started.
-- **Messages that an earlier agent of the name never took** end, as at a start here. That comes once the start is known
-  to be taken, and never on a repeat: those messages are the running agent's.
+- **Messages that an earlier agent of the name never took** end, as at a start here. That comes once all
+  of `HostSeats.may/3` has passed, and never on a repeat: those messages are the running agent's. A start that is
+  refused after it, as another start holds the branch or an option does not fit an order, has ended them too. That
+  harms nothing, since that agent is over.
 - **A resume here** is refused with `{:taken, host}` while a host has the name. An agent whose row here ended frees its
   name, though its row in `Delegates` may still ask for a resume. All three paths of `Delegates` check it before they
   store the word to go on: the resume after a kill, the word after a limit, and the parent's resume after a lost
@@ -876,6 +878,57 @@ The new breaks each fail: `StopReports` (a stopped turn is the report), `StopSil
 `FirstStored` (with the first stored turn stopped there is no report) and `LaterUnread` (the turn of a later message is
 never the report). One later message stands for all of them, and it comes only after a turn that stopped.
 `bin/check-model HostReport`: 18 of 18.
+
+## 7f, sixth commit. What the parent is told
+
+`Delegates.HostReports` is one process for each instance, and its rules are pure (`HostReports.Rules`). It reads the
+turns and the seats that the link stored, and stores the report, a later reply or a notice in `Mailbox`. The table
+`host_reports` has what was told of each start. Nothing starts it yet: the wiring is a later commit.
+
+- It is in `caf_delegates`, since the chain's rules are there. The model's header names it so.
+- A step goes to `Mailbox` first, under a key of its own, and then to the start's row. A restart between the two
+  stores the same key again, which changes nothing.
+- **A start whose rows can't be read** holds up none behind it. Its step takes any exception, logs the start's id, the
+  exception's kind and the calls it came through, and is tried again in the next pass. Before, it ended the task, and
+  each later pass ended at the same start. The task's crash report was looked at too: it had the exception's message,
+  with the agent's own words in it. So neither the message nor a call's arguments are logged.
+- A start is read before its turns, since a run's turns are stored before its end.
+- A notice names the brief when no agent got it. Else it says that a report which still comes is given.
+- The notice of a stopped turn says what to do: send a message, once the limit is over. A node tells no time of its
+  own. The turn's text has it as a rule, and is quoted.
+- `host_seats` got `skipped`, a turn that a person passed over, since the `doubt` goes with the agent's next word. It
+  got `began` too, when the start was asked for. No row of the mail has the brief, whose time bounds a report here.
+- **One turn goes to one agent once.** After a turn that stopped, the report may be the turn of the parent's own later
+  message, which `Mailbox` answers too. Either may be stored first. The mail's row now has `host_turn`, the turn that it
+  was read from, and the second one is `carried` by the first. The turn is compared and not the text alone, since the
+  report's key is the brief, which that turn does not name. A report that says more, as what is still open, is given
+  whole. This is `Reply.tla`'s OneCopy in one process, so no new step was needed in a model.
+- The same holds for two messages of one agent in one turn: the second answer is carried.
+- `HomeMove.Encoded` lists the tables with a `host` column. `host_reports` has none: its key is the start's.
+
+Each guard was taken out, and its test failed:
+
+| Guard | What fails without it |
+|---|---|
+| a later turn of a first message is a reply of its own | rule 2's test, and the doctest |
+| a turn that stopped is no report | rule 9's test, and two more |
+| after a stopped turn, the turn of any message is the report | rule 9's test |
+| with none stopped, only a first message's turn is | the doctest of `Rules.turn/4` |
+| a passed-over turn makes it `unsure`, also once the run is over | both tests of rule 8 |
+| the mark `skipped` | the same |
+| a removed start that waited had no order | both tests of a removal |
+| a turn of an earlier start's fence is left out | the test of a second start |
+| the report's turn, for an answer that came first | the test of the parent's own message |
+| the answer's turn, for a report that came first | the mail's test of that order |
+| a message counts only since the start was asked for | the test of an earlier agent's message |
+| a look during a pass asks for one more | the test that holds a pass up |
+| one start's raise is its own | the test of a start that raises |
+
+`told` in `host_reports` has no such test. Without it `Mailbox` is asked again at each pass and stores nothing, since the
+key is the same.
+
+What is still held back is not here: a report is told though a run or a call of the agent is open. That is the next
+commit. No agent can start on a host before the wiring.
 
 ## What was checked
 

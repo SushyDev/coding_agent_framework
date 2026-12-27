@@ -169,8 +169,9 @@ defmodule CodingAgentFramework.Delegates.OnHost do
   @doc """
   Stores a start on the host `start.host` (`HostSeats.ask/3`), which waits there for its order. `here` is
   as in `fits/5`, and `taken?` answers whether an agent of this host has a name. `clear`, a function of no
-  arguments, ends the messages that an earlier agent of the name never took. It runs once the start is known
-  to be taken, and before its first message is stored. A repeated start is `already/4`'s, asked before this.
+  arguments, ends the messages that an earlier agent of the name never took. It runs once
+  `HostSeats.may/3` has passed, and before its first message is stored. A start that is refused after it, for
+  its branch or an option, has ended them too, which harms nothing: that agent is over. A repeated start is `already/4`'s, asked before this.
   """
   @spec ask(t, map, [HostSeats.holder()], (String.t() -> boolean), integer, (-> :ok
                                                                                 | {:refused, term})) ::

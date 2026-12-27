@@ -33,6 +33,8 @@ defmodule CodingAgentFramework.HostSeats do
     so one of an earlier run counts for nothing, and one of a start that was given up still finds its row. With
     nil no agent ever ran for the start.
   - `here`: the name was started on this host since (`here/2`).
+  - `began`: when the start was asked for.
+  - `skipped`: a person passed over a turn of the start. Its `doubt` goes with the agent's next word.
   - `headless`: no `head` of the start's last run comes by itself any more, since a person passed over it,
     the host lost its store, or its node said that no commit will come. So its end is a person's word (`word/2`).
   - `asked`: what the last fetch that the host answered was for (`due/2`).
@@ -75,9 +77,9 @@ defmodule CodingAgentFramework.HostSeats do
   alias CodingAgentFramework.Sessions.{Hosts, Orders}
   alias CodingAgentFramework.Store
 
-  @flags ~w(seat prepared resumed lost headless seen noted here)a
+  @flags ~w(seat prepared resumed lost headless seen noted here skipped)a
   @columns ~w(id host agent project branch parent state reason since fence ending doubt run_n
-              doubted held asked stuck stuck_since at clears tried cleared)a ++
+              doubted held asked stuck stuck_since at clears tried cleared began)a ++
              @flags
   @schema """
   CREATE TABLE IF NOT EXISTS host_seats (id INTEGER PRIMARY KEY, host TEXT NOT NULL,
@@ -89,7 +91,8 @@ defmodule CodingAgentFramework.HostSeats do
     asked TEXT NOT NULL DEFAULT '0:-:0', stuck TEXT, stuck_since INTEGER,
     doubted INTEGER, held TEXT, seen INTEGER NOT NULL DEFAULT 0,
     noted INTEGER NOT NULL DEFAULT 0, clears INTEGER, tried TEXT, cleared INTEGER,
-    here INTEGER NOT NULL DEFAULT 0,
+    here INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0,
+    began INTEGER,
     body TEXT NOT NULL, at INTEGER NOT NULL);
   CREATE UNIQUE INDEX IF NOT EXISTS host_seats_name ON host_seats (agent)
     WHERE state IN ('waiting', 'ordered');
@@ -141,6 +144,8 @@ defmodule CodingAgentFramework.HostSeats do
           tried: String.t() | nil,
           cleared: integer | nil,
           here: boolean,
+          skipped: boolean,
+          began: integer | nil,
           at: integer
         }
   @typedoc """
@@ -159,6 +164,13 @@ defmodule CodingAgentFramework.HostSeats do
   @doc "Start `id`'s row, or nil."
   @spec get(db, pos_integer) :: row | nil
   def get(db, id), do: db |> select("id = ?1", [id]) |> List.first()
+
+  @doc "The first message of start `id`, its brief: `%{\"uuid\" => _, \"text\" => _}`."
+  @spec first(db, pos_integer) :: %{String.t() => String.t()}
+  def first(db, id) do
+    [[body]] = Store.query(db, "SELECT body FROM host_seats WHERE id = ?1", [id])
+    JSON.decode!(body)["first"]
+  end
 
   @doc "The row of `agent`'s newest start on `host`, or nil."
   @spec newest(db, String.t(), String.t()) :: row | nil
@@ -306,6 +318,7 @@ defmodule CodingAgentFramework.HostSeats do
             state: "waiting",
             reason: "new",
             since: now,
+            began: now,
             at: now,
             fence: fence(db, ask.agent)
           ]
@@ -882,6 +895,7 @@ defmodule CodingAgentFramework.HostSeats do
       for row <- there(db, host, fact[:order] || fact) do
         if what == "start", do: {:ok, _} = ran(db, row, fact.order)
         set(db, row.id, doubt: ["passed", what])
+        if what == "turn", do: set(db, row.id, skipped: 1)
       end
     end
 

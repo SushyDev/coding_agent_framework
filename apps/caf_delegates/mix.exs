@@ -30,6 +30,8 @@ defmodule CafDelegates.MixProject do
       {:caf_inlet, in_umbrella: true},
       {:caf_intake, in_umbrella: true},
       {:caf_grants, in_umbrella: true, only: :test},
+      {:caf_host_git, in_umbrella: true, only: :test},
+      {:caf_link, in_umbrella: true, only: :test},
       {:caf_holder, in_umbrella: true, only: :test},
       {:caf_logins, in_umbrella: true, only: :test},
       {:caf_mover, in_umbrella: true, only: :test},
