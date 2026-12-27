@@ -425,6 +425,21 @@ defmodule CodingAgentFramework.HomeMove do
     end
   end
 
+  @doc """
+  How each tree of `move` moves, the home first: `{old, new, how}`, where `how` is `:rename`
+  on one filesystem, `:copy` across filesystems, or `:done` when the old place is gone. Answers
+  `{:ok, list}`, or `{:unknown, reason}` when a device cannot be read.
+  """
+  @spec ways(t) :: {:ok, [{String.t(), String.t(), :rename | :copy | :done}]} | {:unknown, term}
+  def ways(%__MODULE__{home: home, trees: trees} = move) do
+    Enum.reduce_while([home | trees], {:ok, []}, fn {old, new}, {:ok, acc} ->
+      case how(move, old, new) do
+        how when how in [:rename, :copy, :done] -> {:cont, {:ok, acc ++ [{old, new, how}]}}
+        other -> {:halt, other}
+      end
+    end)
+  end
+
   defp how(move, old, new) do
     with true <- Files.exists?(old) || :done,
          {:ok, from} <- device(old, move.programs.stat),

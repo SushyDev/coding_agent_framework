@@ -11,6 +11,7 @@ defmodule Mix.Tasks.Caf.Move do
       mix caf.move --old-home /home/me/agents --new-home /var/lib/caf/agents \\
         --tree /home/me/.claude-a=/var/lib/caf/accounts/a --rename checkouts=projects \\
         --user caf --group caf
+      nice -n 19 mix caf.move --config move.json --prepare
       mix caf.move --config move.json --apply
       mix caf.move --config move.json --apply --after --remove-old
 
@@ -32,6 +33,12 @@ defmodule Mix.Tasks.Caf.Move do
       "new": …, "group_read": false}], "renames": [{"from": "checkouts", "to": "projects"}], "user": "caf",
       "group": "caf", "left_out": ["/data/a/mnt"], "first": ["/var/lib/caf/accounts/a/settings.json"]}`;
       a flag given too is refused;
+    * `--prepare`: while agents run, before `--apply`, as root or as a user who may write
+      beside both places: clone each tree to copy into an early tree beside its new place, and
+      record each file (`CodingAgentFramework.HomeMove.Prepare`). Start it under `nice -n 19`:
+      it refuses to run at any other priority, `{:not_nice, n}`. It prints a progress line
+      every 10 s, and can be stopped at any moment: it writes nothing in the old trees. Run
+      again, it starts anew;
     * `--apply`: run the steps through `seal` under the hold; refused unless run as root. Then
       the app may start at the new home;
     * `--after`: with `--apply`, the second call, while agents run: the `verify`, refused unless
@@ -45,13 +52,15 @@ defmodule Mix.Tasks.Caf.Move do
   With `--apply`, each step prints a line at its begin and end, and one every 10 s while its
   walks go on: the step, its counts and the seconds since it began.
 
-  `git`, `id`, `ps`, `chown`, `sync` and `cp` are found on `PATH`. The task compiles nothing: compile the project as
+  `git`, `id`, `ps`, `chown`, `sync`, `cp`, `find`, `stat` and `mkdir` are found on
+  `PATH`, and `sh` with `--prepare`. The task compiles nothing: compile the project as
   its own user first, so the build stays that user's.
   """
 
   use Mix.Task
 
   alias CodingAgentFramework.HomeMove
+  alias CodingAgentFramework.HomeMove.Prepare
 
   @switches [
     old_home: :string,
@@ -65,6 +74,7 @@ defmodule Mix.Tasks.Caf.Move do
     group: :string,
     config: :string,
     apply: :boolean,
+    prepare: :boolean,
     remove_old: :boolean,
     after: :boolean,
     until: :string
@@ -79,18 +89,23 @@ defmodule Mix.Tasks.Caf.Move do
 
     if opts[:after] && !opts[:apply], do: Mix.raise("caf.move: --after needs --apply")
     if opts[:remove_old] && !opts[:after], do: Mix.raise("caf.move: --remove-old needs --after")
+    if opts[:prepare] && opts[:apply], do: Mix.raise("caf.move: --prepare goes before --apply")
 
     with {:ok, fields} <- fields(opts),
          {:ok, programs} <- programs(),
          {:ok, move} <- HomeMove.new(fields ++ [programs: programs]) do
-      if opts[:apply], do: apply_move(move, opts), else: dry_run(move)
+      cond do
+        opts[:prepare] -> prepare(move)
+        opts[:apply] -> apply_move(move, opts)
+        true -> dry_run(move)
+      end
     else
       other -> Mix.raise("caf.move: #{inspect(other)}")
     end
   end
 
   defp fields(opts) do
-    flags = Keyword.drop(opts, [:config, :apply, :after, :remove_old, :until])
+    flags = Keyword.drop(opts, [:config, :apply, :prepare, :after, :remove_old, :until])
 
     case opts[:config] do
       nil -> {:ok, from_flags(opts)}
@@ -145,7 +160,7 @@ defmodule Mix.Tasks.Caf.Move do
 
   defp programs do
     found =
-      for name <- [:git, :id, :ps, :chown, :sync, :cp, :find, :stat],
+      for name <- [:git, :id, :ps, :chown, :sync, :cp, :find, :stat, :mkdir],
           into: %{},
           do: {name, System.find_executable(to_string(name))}
 
@@ -164,6 +179,29 @@ defmodule Mix.Tasks.Caf.Move do
         Mix.shell().info("check: " <> inspect(check))
         Enum.each(not_drained(check), &Mix.shell().info(&1))
         Mix.shell().info("dry run: nothing changed; --apply runs it")
+
+      other ->
+        Mix.raise("caf.move: #{inspect(other)}")
+    end
+  end
+
+  # The prepare runs beside the agents, at the lowest priority. A `renice` of the VM's pid
+  # would change one thread, not the programs it starts, so the operator starts it under
+  # `nice -n 19`, and the task reads the priority of a program it starts.
+  defp prepare(move) do
+    with sh when is_binary(sh) <- System.find_executable("sh") || {:refused, {:no_program, :sh}},
+         {:ok, 19} <- Prepare.niceness(sh, move.programs.ps),
+         {:ok, trees} <- Prepare.run(move, progress: &progress/1) do
+      Enum.each(trees, fn {old, answer} ->
+        Mix.shell().info("prepare #{old}: #{inspect(answer)}")
+      end)
+    else
+      {:ok, nice} when is_integer(nice) ->
+        Mix.raise(
+          "caf.move: {:refused, {:not_nice, #{nice}}}: start the prepare as " <>
+            "`nice -n 19 mix caf.move --prepare …`, so it and every program it starts run " <>
+            "at the lowest priority"
+        )
 
       other ->
         Mix.raise("caf.move: #{inspect(other)}")
