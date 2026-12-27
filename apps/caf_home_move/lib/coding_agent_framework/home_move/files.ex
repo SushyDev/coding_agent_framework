@@ -1507,11 +1507,18 @@ defmodule CodingAgentFramework.HomeMove.Files do
     end)
   end
 
-  # Batches whose paths take at most @batch_bytes of arguments: far under Linux's 2 MB for
-  # arguments and environment together.
+  # Far under Linux's 2 MB for arguments and environment together.
   @batch_bytes 100_000
 
-  defp batches(files) do
+  @doc """
+  `files`, `[{path, any}]`, cut in order into batches whose paths take at most 100 KB of a
+  program's arguments, one `cp` each.
+
+      iex> CodingAgentFramework.HomeMove.Files.batches([{"/a", 1}, {"/b", 2}])
+      [[{"/a", 1}, {"/b", 2}]]
+  """
+  @spec batches([{String.t(), term}]) :: [[{String.t(), term}]]
+  def batches(files) do
     files
     |> Enum.chunk_while(
       {[], 0},

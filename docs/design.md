@@ -3992,6 +3992,21 @@ host lost while the run made it, before any step: the operator removes it and ru
 other is one edited by hand: the operator puts back its `plan` line, as the dry run of the same
 move would write it, and keeps its other lines.
 
+A move by copy is prepared first, while agents run (F-912, `mix caf.move --prepare`,
+`HomeMove.Prepare`, `HomePrepare.tla`). The prepare runs as the user, at the lowest priority,
+and writes nothing in the old trees. For each tree to copy it makes `<new>.caf-move-early`, mode
+`0700`, with its mark. It takes T0 from the ctime of a stamp it makes beside the old place, so
+from the filesystem's clock, and counts a ctime equal to T0 as changed. It lists the old tree,
+syncs its filesystem, and clones each folder, link and file, per name, but no SQLite file or its
+`-wal`, `-shm` and `-journal`. It reads the digest of each clone, then of its source, then each
+source's inode and ctime. A clone equal to its source counts as done. One that differs from a
+changed source is cloned again under the hold. One that differs from an unchanged source is a
+bad clone: the prepare refuses by name and leaves both trees, so a person can look. Last, it
+writes the record. A prepare run again starts anew. It removes an early tree that carries this
+move's mark and takes a new T0, as an old record's marks were taken against the old one. It
+refuses an early tree without the mark, by name. A prepare stopped at any moment leaves the old
+trees as they were.
+
 A pool host is beaten (F-368; `Pool.tla`'s `Register`, `Beat`, `Late` and `Expire`). The app
 marks an entry of `hosts:` with `pool: true`, and the tree starts one `Hosts.Beat` for it after
 `Hosts`. The framework pulls the beat: no listener runs on the host. Each `pool.interval` the
