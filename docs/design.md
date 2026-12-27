@@ -6388,6 +6388,12 @@ reading for delegates:
   The row counts the places lost (`cuts`); `agents` and `look` show them as `log_cuts`. The keys of the
   idle and stall notices have this count when it is above 0, since an offset can come a second time.
   Lines lost behind the offset can't be seen, and neither can another file with a newline at that byte.
+- **A stored row that can't be read is left alone** (F-978). Its offset and its messages are not known, and
+  a new fold in its place would send a message again. So `Stream` logs it once at its start and never
+  writes it. Each call for that session answers `{:unknown, {:row_unreadable, session}}`, and the other
+  sessions are read as before. `Mailbox` keeps the session's messages as they are. `agents` and `look`
+  show `row_unreadable`. The operator's forced stop alone ends the process, by SIGTERM, and answers
+  `{:stopped, :row_unreadable}`. Nothing removes such a row yet.
 - **Writes are lines, claimed once.** A message, an answer, an interrupt or an end is one JSON
   line. Its row is marked first (a message's in `Mailbox`, an answer's, an interrupt's or an
   end's in `Stream`), then the line goes to a spool file `out/<uuid>.json`, and the
@@ -8637,7 +8643,12 @@ links for cycles.
    A stored row's shape changes across builds: a load fills a field a newer build added with
    its default and answers a field it does not know as a problem, so a row an earlier build
    wrote is never taken for a new one (a fold loaded as new would read its log again from the
-   start).
+   start). An update that fails goes back, so a build also reads rows of a later one (F-978):
+   - A term from the framework's own store is decoded without `:safe`, which refuses the whole term
+     for one unknown name. Only what comes back from outside, or can be made again, keeps `:safe`.
+   - A known field can hold a state this build does not know. It decides nothing: it is no other
+     state, and not absence either.
+   - A row that is no term at all is not a new row. `Stream` neither loads nor writes it.
 5. **Liveness from hooks and processes**, never from what a pane shows. A process that left with
    no `SessionEnd` is found by its pid.
 6. **Topics.** Each message names its topic, and a view reloads only what it reads, at most once a
