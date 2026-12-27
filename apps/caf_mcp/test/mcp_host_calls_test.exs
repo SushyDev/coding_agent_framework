@@ -241,6 +241,32 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
     refute_received {:mail, _, _, _, _}
   end
 
+  test "CommandNotMailed: the outcome of a call that its node keeps is never a message", c do
+    for {word, id} <- [{"refused", @id}, {"unknown", @other}] do
+      told = fact("kb_put", id: id)
+      tell(c, put_in(told.body["kept"], true))
+      acts("kb_put", {:ok, word})
+      settle(c, ordered(), word)
+    end
+
+    when_state(c, "told")
+    idle()
+    refute_received {:mail, _, _, _, _}
+
+    # The node lost its store, and the caller asks again: the same outcome, and no second act.
+    told = fact("kb_put")
+
+    assert [%{body: %{"outcome" => %{"ok" => "refused"}}}] =
+             tell(c, put_in(told.body["kept"], true))
+
+    refute_received {:act, _, _, _}
+
+    bad = put_in(told.body["kept"], "yes")
+
+    assert written(c.link, &HostCalls.apply_fact(&1, "mac", 2, bad)) ==
+             {:refused, {:bad_fact, "call"}}
+  end
+
   test "a message that was not stored is stored later, under the same key", c do
     stop_supervised!(HostCaller)
     start_caller(c, again_after: 10)

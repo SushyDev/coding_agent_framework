@@ -45,7 +45,7 @@ defmodule CodingAgentFramework.MCP.HostCalls do
 
   alias CodingAgentFramework.Store
 
-  @columns ~w(host agent call fence tool args state outcome early at age head)a
+  @columns ~w(host agent call fence tool args state outcome early at age head kept)a
   # The earlier calls that hold this one up. Only a row that came before it can, so none waits for itself.
   @waits """
   (SELECT json_group_array(e.call) FROM json_each(host_calls.behind) b JOIN host_calls e
@@ -64,10 +64,11 @@ defmodule CodingAgentFramework.MCP.HostCalls do
   CREATE TABLE IF NOT EXISTS host_calls (id INTEGER PRIMARY KEY, host TEXT NOT NULL,
     agent TEXT NOT NULL, call TEXT NOT NULL, fence INTEGER NOT NULL, tool TEXT NOT NULL,
     args TEXT NOT NULL, state TEXT NOT NULL, outcome TEXT, early INTEGER NOT NULL DEFAULT 0,
-    at INTEGER NOT NULL, age INTEGER, behind TEXT, head TEXT, UNIQUE (host, agent, call));
+    at INTEGER NOT NULL, age INTEGER, behind TEXT, head TEXT, kept INTEGER,
+    UNIQUE (host, agent, call));
   CREATE INDEX IF NOT EXISTS host_calls_due ON host_calls (id) WHERE state IN ('owed', 'mail');
   """
-  @added [host_calls: ["age INTEGER", "behind TEXT", "head TEXT"]]
+  @added [host_calls: ["age INTEGER", "behind TEXT", "head TEXT", "kept INTEGER"]]
 
   @type row :: map
   @type outcome :: %{String.t() => term}
@@ -82,7 +83,8 @@ defmodule CodingAgentFramework.MCP.HostCalls do
   An id that is known makes no second call: its answer's order is written again when it has an outcome,
   since the node may have lost the first one with its store. A call under an older fence is refused
   `{:old_fence, now}` and never made. A body out of shape, or one with no `after`, is
-  `{:refused, {:bad_fact, "call"}}`.
+  `{:refused, {:bad_fact, "call"}}`. One whose body says `kept` has an id of the caller's own: its node
+  keeps the outcome for whoever asks, so no message ever has it.
   """
   @spec apply_fact(Store.db(), String.t(), integer, map) ::
           {:ok, [map], [map]} | {:refused, term}
@@ -95,9 +97,10 @@ defmodule CodingAgentFramework.MCP.HostCalls do
       when is_binary(tool) and is_map(args) and is_list(behind) and is_integer(age) do
     call = %{host: host, agent: agent, call: id, fence: fence, tool: tool, args: args}
     call = Map.merge(call, %{age: age, behind: JSON.encode!(behind), head: body["commit"]})
+    call = Map.put(call, :kept, if(body["kept"], do: 1))
 
     good? =
-      Enum.all?([id | behind], &text?(&1, @id)) and
+      Enum.all?([id | behind], &text?(&1, @id)) and body["kept"] in [nil, true] and
         (call.head == nil or text?(call.head, @commit))
 
     case good? and get(db, call) do
@@ -167,12 +170,12 @@ defmodule CodingAgentFramework.MCP.HostCalls do
 
   @doc """
   The order `answer` is over, as the word `done`, `refused` or `unknown` says. Any but `done` leaves
-  the outcome owed as a message. `order` is the row of the order.
+  the outcome owed as a message, but for a call that is `kept`. `order` is the row of the order.
   """
   @spec settle(Store.db(), String.t(), map, String.t()) :: {:ok, [], [map]}
   def settle(db, host, %{agent: agent, body: %{"call" => id}}, word) do
     sql =
-      "UPDATE host_calls SET state = CASE WHEN ?4 = 'done' OR early = 1 THEN 'told' " <>
+      "UPDATE host_calls SET state = CASE WHEN ?4 = 'done' OR early = 1 OR kept = 1 THEN 'told' " <>
         "ELSE 'mail' END WHERE #{@here} AND state = 'answered'"
 
     Store.query(db, sql, [host, agent, id, word])

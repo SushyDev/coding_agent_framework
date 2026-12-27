@@ -4,7 +4,7 @@ defmodule CodingAgentFramework.MCPNodeCallsTest do
   # A process plays each request, and the test says what its connection does.
   use ExUnit.Case, async: true
 
-  import CodingAgentFramework.TestHost, only: [scaled: 1, state_of: 1, test_dir: 0]
+  import CodingAgentFramework.TestHost, only: [await: 1, scaled: 1, state_of: 1, test_dir: 0]
   import ExUnit.CaptureLog
 
   alias CodingAgentFramework.MCP.{NodeCaller, NodeCalls}
@@ -265,6 +265,142 @@ defmodule CodingAgentFramework.MCPNodeCallsTest do
     orders(c, [order(1, last)])
     client(pid, :waiting)
     assert said(pid) == {:outcome, %{"ok" => 1}}
+  end
+
+  # Rule 8: a call with an id of the caller's own.
+  describe "a call that is taken up" do
+    @id "0c5ed4b1-7d0f-4b0e-9a53-3a1f0c0a7a11"
+
+    defp own(more \\ []) do
+      call = %{agent: "app-fix", fence: 2, tool: "land", args: %{"b" => 1}, commit: nil}
+      Map.merge(call, Map.new([when_down: :store] ++ more))
+    end
+
+    defp takes(c, call, bound \\ 60_000),
+      do: Task.async(fn -> NodeCaller.take(c.caller, "app-fix", @id, call, bound) end)
+
+    defp take(c, call, bound \\ 60_000), do: c |> takes(call, bound) |> Task.await(scaled(5_000))
+
+    defp taken_by(c, n) do
+      await(fn ->
+        now = map_size(state_of(c.caller).takers)
+        if now == n, do: {:ok, n}, else: {:not_yet, now}
+      end)
+    end
+
+    test "is made once, and each that asks has its outcome, which is stored first", c do
+      first = takes(c, own())
+      assert %{"call" => @id, "tool" => "land", "kept" => true} = fact("call").body
+
+      # Its shell is gone. Two ask again: with the call, and with the id alone.
+      Task.shutdown(first, :brutal_kill)
+      again = [takes(c, own(commit: "c2")), takes(c, nil)]
+      for task <- again, do: assert(Task.yield(task, 0) == nil)
+
+      taken_by(c, 2)
+      assert calls(c) == [[@id, "open"]]
+
+      # An outcome that can't be stored is told to nobody.
+      log =
+        capture_log(fn ->
+          Agent.update(c.link, &%{&1 | down: true})
+          orders(c, [order(4, @id)])
+          state_of(c.caller)
+          for task <- again, do: assert(Task.yield(task, 0) == nil)
+          Agent.update(c.link, &%{&1 | down: false})
+          NodeCaller.look(c.caller)
+
+          for task <- again,
+              do: assert(Task.await(task, scaled(5_000)) == {:outcome, %{"ok" => 4}})
+        end)
+
+      assert log =~ "a node's calls wait"
+      assert %{about: 4} = fact("done")
+
+      # The order is gone. It is read again, and nothing crosses.
+      orders(c, [])
+      assert take(c, nil) == {:outcome, %{"ok" => 4}}
+      assert take(c, own()) == {:outcome, %{"ok" => 4}}
+      taken_by(c, 0)
+      refute_received {:fact, _}
+    end
+
+    test "stays open over a restart, and its outcome is kept though nobody waits", c do
+      assert take(c, own(), 1) == {:open, @id, nil}
+      taken_by(c, 0)
+      fact("call")
+      stop_supervised!(NodeCaller)
+      c = %{c | caller: start(c)}
+      state_of(c.caller)
+      assert calls(c) == [[@id, "open"]]
+      # No later call waits for it.
+      {_pid, %{"after" => []}} = made(c)
+
+      orders(c, [order(1, @id)])
+      assert %{about: 1} = fact("done")
+      assert take(c, nil) == {:outcome, %{"ok" => 1}}
+    end
+
+    test "is refused under an id that is not known, not its own, or no uuid", c do
+      assert take(c, nil) == {:refused, {:unknown_call, @id}}
+      assert take(c, own(), 1) == {:open, @id, nil}
+      fact("call")
+      assert take(c, own(args: %{"b" => 2})) == {:refused, {:other_call, @id}}
+      assert take(c, own(tool: "merge")) == {:refused, {:other_call, @id}}
+      other = {:refused, {:other_call, @id}}
+      assert NodeCaller.take(c.caller, "app-two", @id, nil, 1) == other
+
+      # That of a call of the agent's own turn is no such id, and one that is none would stop the link.
+      {_pid, %{"call" => id}} = made(c)
+      assert NodeCaller.take(c.caller, "app-fix", id, nil, 1) == {:refused, {:other_call, id}}
+
+      for id <- ["", "x", String.upcase(@id), @id <> "\n"],
+          do:
+            assert(
+              {:refused, {:bad_id, ^id}} = NodeCaller.take(c.caller, "app-fix", id, own(), 1)
+            )
+
+      refute_received {:fact, _}
+    end
+
+    test "is stored while the link is down, and one of the moment is not", c do
+      stop_supervised!(NodeCaller)
+      c = %{c | caller: start(c, down_after: 0)}
+      link(c, false)
+      await(fn -> if state_of(c.caller).late, do: {:ok, :late}, else: :not_yet end)
+
+      assert {:refused, {:link_down, since}} = take(c, own(when_down: :refuse))
+      refute_received {:fact, _}
+      assert take(c, own(), 1) == {:open, @id, since}
+      # It is there now, so it is joined.
+      assert take(c, own(when_down: :refuse), 1) == {:open, @id, since}
+      fact("call")
+      refute_received {:fact, _}
+    end
+
+    test "is dropped some time after its outcome, and never before it has one", c do
+      assert take(c, own(), 1) == {:open, @id, nil}
+      Store.query(c.db, "UPDATE node_calls SET at = 0", [])
+      orders(c, [])
+      state_of(c.caller)
+      assert calls(c) == [[@id, "open"]]
+
+      day = 86_400_000
+      orders(c, [order(1, @id)])
+      fact("done")
+
+      aged = fn days ->
+        at = System.system_time(:millisecond) - days * day
+        Store.query(c.db, "UPDATE node_calls SET over_at = ?1", [at])
+        NodeCaller.look(c.caller)
+        state_of(c.caller)
+        calls(c)
+      end
+
+      assert aged.(6) == [[@id, "answered"]]
+      assert aged.(8) == []
+      assert take(c, nil) == {:refused, {:unknown_call, @id}}
+    end
   end
 
   test "a call that can't be stored is refused, and a fact that can't be is told once it can",
