@@ -192,23 +192,8 @@ defmodule CodingAgentFramework.SessionsNodeTest do
 
   # PassedOver.tla. The test plays `Stream` for two of the nodes, so a word they give is lost.
   test "a resume goes on past a message that was lost, also when a restart lost the word", ctx do
-    dies = Path.join(ctx.dir, "dies")
-    File.write!(dies, "#!#{program!(:sh)}\nexit 3\n")
-    File.chmod!(dies, 0o755)
-    [lost, next] = [Stream.uuid(), Stream.uuid()]
-    {claude, gate} = gated(ctx, dies)
-    node = start_node(ctx, launch: launches(ctx, claude))
-    order(ctx, 1, "start", start(lost))
-    # It dies only once its message is marked, else there is none to pass over.
-    cues_until(ctx, node, fn -> outcome(ctx, lost) == :writing end)
-    stop_supervised!(Sessions.Node)
-    File.write!(gate, "")
-    Agent.update(ctx.clock, &(&1 + 60_000))
-    # `Cues` hands `Sessions` the stream's cue in an app; it finds the program gone.
-    cue = fn -> Sessions.cue(ctx.sessions, %{topic: "stream:test"}) end
-    read = fn -> {:ok, {row(ctx).status, outcome(ctx, lost)}} end
-    {:ok, _} = await_cued(ctx.sessions, cue, read, &(&1 == {"stopped", :undelivered}))
-    session = row(ctx).session_id
+    {lost, session} = lost_message(ctx)
+    next = Stream.uuid()
 
     # No word goes while the outcome can't be stored.
     me = self()
@@ -276,11 +261,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     node = start_node(ctx, again_after: 60_000)
 
     for {n, name} <- [{1, "d1"}, {2, "d2"}] do
-      launch = headless(ctx, :on_message) ++ [order: Orders.key(ctx.store, %{n: n, fence: 1})]
-      {:ok, _} = Sessions.start(ctx.sessions, name, ctx.account, launch)
-      %{id: id} = Table.get(ctx.table, "test", name)
-      Table.update(ctx.table, id, status: "refused", reason: "interrupted", session_id: nil)
-      Store.insert(ctx.db, "node_acts", n: n, state: "begun", boot: "b1", deadline: 0)
+      refused_start(ctx, n, name)
     end
 
     File.rm!(Path.join(ctx.dir, "d/d2.pid"))
@@ -653,8 +634,10 @@ defmodule CodingAgentFramework.SessionsNodeTest do
         receive do: (:go -> {:ok, headless(ctx, :on_message)[:cwd]})
       end
 
+      for {n, agent} <- [{1, "d1"}, {2, "d2"}],
+          do: order_row(ctx, n, "start", start(Stream.uuid()), agent)
+
       node = start_node(ctx, tree: tree, behind: busy_once("d2"))
-      two_starts(ctx)
       assert_receive {:made, "d1", act}, scaled(5_000)
       assert_receive :busy, scaled(5_000)
       # The next look goes on with the agent that met it.
@@ -669,27 +652,98 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     end
 
     test "leaves the end of an old setup known", ctx do
-      Store.query(ctx.db, Setups.schema(), [])
-
-      Setups.keep(
-        ctx.db,
-        "d1",
-        Orders.key(ctx.store, %{n: 9, fence: 1}),
-        "b1",
-        {99_999_999, "never"}
-      )
-
-      {slow, gate} = gated(ctx, program!(:ps))
-      deaf = put_in(programs().host.kill, program!(true))
-      setup = %{setup_of(ctx, "") | programs: put_in(deaf.paths.ps, slow)}
-      node = start_node(ctx, setup: setup, behind: busy_once("d2"))
-      order(ctx, 2, "start", start(Stream.uuid()), "d2")
+      {setup, gate} = old_setup(ctx, "d1")
+      # One look reads both, and the next one comes only with a cue.
+      order_row(ctx, 2, "start", start(Stream.uuid()), "d2")
+      node = start_node(ctx, setup: setup, behind: busy_once("d2"), again_after: 60_000)
       assert_receive :busy, scaled(5_000)
       assert [{_ref, {"d1", nil, {:setup, 0}, _pid}}] = Map.to_list(state_of(node).jobs)
       File.write!(gate, "")
       facts_until(ctx, node, &(told?(&1, "gone", 1) && fact(&1, 2)))
       assert Process.alive?(node)
     end
+  end
+
+  # The test plays `Stream`, `Sessions` or the host, and never answers: so the act is held.
+  describe "an act dies with its node:" do
+    test "a start, a message, an unhook, an end and the read of a branch", ctx do
+      dies(ctx, :start, [tree: &hangs/2], fn _ -> order(ctx, 1, "start", start(Stream.uuid())) end)
+
+      runs(ctx)
+      uuid = Stream.uuid()
+      message = %{"uuid" => uuid, "text" => "hi"}
+
+      dies(ctx, :message, [stream: self()], fn _ -> order(ctx, 2, "message", message) end)
+      assert_received {:"$gen_call", _, {:write, _, {:message, ^uuid, "hi"}, _}}
+      drop(ctx, 2)
+
+      later = System.os_time(:millisecond) + 3_600_000
+      Store.insert(ctx.db, "node_acts", n: 2, state: "hooked", boot: "b1", deadline: later)
+      order(ctx, 2, "now", message)
+      put_back = &GenServer.cast(&1, {:hook_ended, [2], :back})
+      dies(ctx, :unhook, [stream: self()], put_back)
+      assert_received {:"$gen_call", _, {:unhook, _, [^uuid]}}
+      drop(ctx, 2)
+
+      dies(ctx, :end, [sessions: self()], fn _ -> order(ctx, 2, "end", %{"how" => "now"}) end)
+      facts_until(ctx, start_node(ctx), &told?(&1, "gone", 1))
+      stop_supervised!(Sessions.Node)
+      dies(ctx, :head, [head: &hangs/2], fn _ -> :ok end)
+    end
+
+    test "a take-back and a word", ctx do
+      {lost, _session} = lost_message(ctx)
+      dies(ctx, :word, [stream: self()], fn _ -> :ok end)
+      assert_received {:"$gen_call", _, {:pass_over, _, ^lost}}
+
+      drop(ctx, 1)
+      Store.insert(ctx.db, "node_acts", n: 2, state: "begun", boot: "b1", deadline: nil)
+      message = %{"uuid" => lost, "text" => "again"}
+      # The first look must find it, else a word is owed for the message.
+      order_row(ctx, 2, "message", message)
+      dies(ctx, :take_back, [stream: self()], fn _ -> :ok end)
+      assert_received {:"$gen_call", _, {:take_back, _, ^lost, _}}
+    end
+
+    test "the look for a process that ran, and the end of an old setup", ctx do
+      # A node makes the tables.
+      start_node(ctx)
+      stop_supervised!(Sessions.Node)
+      refused_start(ctx, 1, "d1")
+      begin = fn _ -> order(ctx, 1, "start", start(Stream.uuid())) end
+      dies(ctx, :ran, [sessions: self()], begin)
+      drop(ctx, 1)
+      dies(ctx, :setup, [setup: elem(old_setup(ctx, "d3"), 0)], fn _ -> :ok end)
+    end
+  end
+
+  # `StopClaim.tla`, EndsItsOwn.
+  test "an end is for the run it was marked for, and a late one leaves the next run alive", ctx do
+    runs(ctx)
+    %{id: id, pid: pid, started_at: run} = row(ctx)
+    held = [sessions: self(), again_after: 60_000]
+    start_node(ctx, held)
+    order(ctx, 2, "end", %{"how" => "now"})
+    assert_receive {:"$gen_call", _, {{:stop, "d1", :now, _, _, ^run, _}, _}}, scaled(5_000)
+    stop_supervised!(Sessions.Node)
+
+    # The agent runs again by the time the act is made again.
+    Table.update(ctx.table, id, started_at: run + 1)
+    start_node(ctx, held)
+    assert_receive {:"$gen_call", _, {{:stop, "d1", :now, _, _, ^run, _}, _}}, scaled(5_000)
+    stop_supervised!(Sessions.Node)
+
+    facts = facts_until(ctx, start_node(ctx), &fact(&1, 2))
+    assert %{outcome: {2, "done"}} = fact(facts, 2)
+    assert row(ctx).status == "running"
+    assert alive?(pid)
+    stop_supervised!(Sessions.Node)
+
+    # An older release stored no run with its mark.
+    Store.insert(ctx.db, "node_acts", n: 3, state: "begun", boot: "b1", deadline: nil)
+    start_node(ctx, held)
+    order(ctx, 3, "end", %{"how" => "now"})
+    assert_receive {:"$gen_call", _, {{:stop, "d1", :now, _, _, nil, _}, _}}, scaled(5_000)
   end
 
   # The stop answers at its deadline, and `Sessions` is killed before it wrote that the stop was
@@ -954,15 +1008,48 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     assert {:ok, _} = await(read, scaled(20_000))
   end
 
-  # Both are there before the node looks.
-  defp two_starts(ctx) do
-    for {n, agent} <- [{1, "d1"}, {2, "d2"}] do
-      body = JSON.encode!(start(Stream.uuid()))
-      row = [n: n, agent: agent, kind: "start", fence: 1, body: body, at: 0]
-      Store.insert(ctx.db, "node_orders", row)
+  # Starts a node, waits until its act of `kind` runs, kills the node, and sees the act killed.
+  defp dies(ctx, kind, more, begin) do
+    node = start_node(ctx, [again_after: 60_000] ++ more)
+    begin.(node)
+
+    act = fn ->
+      Enum.find_value(state_of(node).jobs, fn {_ref, {_agent, _n, job, pid}} ->
+        if elem(job, 0) == kind, do: {:ok, pid}
+      end)
     end
 
-    Sessions.Node.look(Process.get(:node))
+    {:ok, pid} = await(act, scaled(10_000))
+    ref = Process.monitor(pid)
+    Process.exit(node, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, scaled(5_000)
+  end
+
+  defp hangs(_agent, _what), do: receive(do: (:never -> :ok))
+
+  # The order `n` was never there.
+  defp drop(ctx, n) do
+    for table <- ~w(node_orders node_acts),
+        do: Store.query(ctx.db, "DELETE FROM #{table} WHERE n = ?1", [n])
+  end
+
+  # d1 runs by order 1, its first turn is told, and no node is there.
+  defp runs(ctx) do
+    node = start_node(ctx)
+    if marks(ctx) == [], do: order(ctx, 1, "start", start(Stream.uuid()))
+    facts_until(ctx, node, &(told?(&1, "turn", 1) && fact(&1, 1)))
+    stop_supervised!(Sessions.Node)
+  end
+
+  # The setup of a start that was settled left a group, and `ps` waits for the gate. No process can have
+  # its number, and this host's `kill` reaches nothing.
+  defp old_setup(ctx, agent) do
+    Store.query(ctx.db, Setups.schema(), [])
+    run = Orders.key(ctx.store, %{n: 9, fence: 1})
+    Setups.keep(ctx.db, agent, run, "b1", {99_999_999, "never"})
+    {slow, gate} = gated(ctx, program!(:ps))
+    deaf = put_in(programs().host.kill, program!(true))
+    {%{setup_of(ctx, "") | programs: put_in(deaf.paths.ps, slow)}, gate}
   end
 
   # The store is busy at the first read about `agent`.
@@ -978,6 +1065,37 @@ defmodule CodingAgentFramework.SessionsNodeTest do
 
       Link.Node.behind(db, order)
     end
+  end
+
+  # The start of order 1 dies once its message is marked, and the message reads undelivered. The order has
+  # no outcome yet, and no node is there.
+  defp lost_message(ctx) do
+    dies = Path.join(ctx.dir, "dies")
+    File.write!(dies, "#!#{program!(:sh)}\nexit 3\n")
+    File.chmod!(dies, 0o755)
+    lost = Stream.uuid()
+    {claude, gate} = gated(ctx, dies)
+    node = start_node(ctx, launch: launches(ctx, claude))
+    order(ctx, 1, "start", start(lost))
+    # It dies only once its message is marked, else there is none to pass over.
+    cues_until(ctx, node, fn -> outcome(ctx, lost) == :writing end)
+    stop_supervised!(Sessions.Node)
+    File.write!(gate, "")
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    # `Cues` hands `Sessions` the stream's cue in an app; it finds the program gone.
+    cue = fn -> Sessions.cue(ctx.sessions, %{topic: "stream:test"}) end
+    read = fn -> {:ok, {row(ctx).status, outcome(ctx, lost)}} end
+    {:ok, _} = await_cued(ctx.sessions, cue, read, &(&1 == {"stopped", :undelivered}))
+    {lost, row(ctx).session_id}
+  end
+
+  # The row as `Sessions` leaves it when it lost the start, and the order's mark.
+  defp refused_start(ctx, n, name) do
+    launch = headless(ctx, :on_message) ++ [order: Orders.key(ctx.store, %{n: n, fence: 1})]
+    {:ok, _} = Sessions.start(ctx.sessions, name, ctx.account, launch)
+    %{id: id} = Table.get(ctx.table, "test", name)
+    Table.update(ctx.table, id, status: "refused", reason: "interrupted", session_id: nil)
+    Store.insert(ctx.db, "node_acts", n: n, state: "begun", boot: "b1", deadline: 0)
   end
 
   # It looks only when the test says so.
@@ -1062,9 +1180,13 @@ defmodule CodingAgentFramework.SessionsNodeTest do
   end
 
   defp order(ctx, n, kind, body, agent \\ "d1", fence \\ 1) do
+    order_row(ctx, n, kind, body, agent, fence)
+    Sessions.Node.look(Process.get(:node))
+  end
+
+  defp order_row(ctx, n, kind, body, agent \\ "d1", fence \\ 1) do
     row = [n: n, agent: agent, kind: kind, fence: fence, body: JSON.encode!(body), at: 0]
     Store.insert(ctx.db, "node_orders", row)
-    Sessions.Node.look(Process.get(:node))
   end
 
   defp marks(ctx), do: Store.query(ctx.db, "SELECT n, state FROM node_acts ORDER BY n", [])

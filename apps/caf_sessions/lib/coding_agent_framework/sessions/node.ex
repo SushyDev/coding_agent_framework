@@ -22,6 +22,10 @@ defmodule CodingAgentFramework.Sessions.Node do
   **A busy store ends a look, and forgets nothing** (`model/tla/NodeLook.tla`). The look keeps each act
   that it began and the answer of the agent it was at. The next look, `again_after:` later, goes on.
 
+  **Every act dies with its node.** The next life makes an act again that has no outcome yet. A call
+  that the old act made before is read ahead of that. The kill takes a moment, so an `end` also names
+  the run that it is for (`Sessions.stop/3`'s `run:`). That run is stored with the end's mark.
+
   **The branch is read after the end** (`Sessions.Heads`, `model/tla/HostGit.tla`): once a run is over
   and nothing waits to be done, one act looks whether a process of its group is left, and then reads
   the branch. The groups come first, so no commit of theirs comes after the read. No start of the agent
@@ -78,6 +82,8 @@ defmodule CodingAgentFramework.Sessions.Node do
     boot TEXT NOT NULL, deadline INTEGER);
   CREATE TABLE IF NOT EXISTS agents_told (agent TEXT PRIMARY KEY, body TEXT NOT NULL);
   """
+  # The run that an `end` is for, by its row's `started_at` when the end was marked.
+  @added [node_acts: ["run INTEGER"]]
   @states %{"begun" => :begun, "handed" => :handed, "hooked" => :hooked, "settled" => :settled}
   @words %{delivered: :delivered, put_back: :back, unknown: :unknown}
   @outcomes %{"done" => :done, "refused" => :refused, "unknown" => :unknown}
@@ -262,7 +268,7 @@ defmodule CodingAgentFramework.Sessions.Node do
     with {:ok, boot} <- if(id = opts[:boot], do: {:ok, id}, else: boot(opts[:programs])),
          {:ok, _} <- Table.open(path),
          {:ok, _} <- Stream.Table.open(path),
-         {:ok, db} <- Store.open(path, @schema <> Setups.schema()) do
+         {:ok, db} <- Store.open(path, @schema <> Setups.schema(), added: @added) do
       given =
         for key <-
               ~w(host store commit orders write sessions stream launch press)a ++
@@ -560,8 +566,19 @@ defmodule CodingAgentFramework.Sessions.Node do
 
   defp setup_job(s, row, act) do
     programs = s.setup.programs
-    {pid, ref} = spawn_monitor(fn -> exit({:answer, act.(programs, {row.pid, row.start})}) end)
-    put_in(s.jobs[ref], {row.agent, nil, {:setup, row.asked}, pid})
+    job(s, row.agent, nil, {:setup, row.asked}, fn -> act.(programs, {row.pid, row.start}) end)
+  end
+
+  defp job(s, agent, n, job, act) do
+    node = self()
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        dies_with(node)
+        exit({:answer, act.()})
+      end)
+
+    put_in(s.jobs[ref], {agent, n, job, pid})
   end
 
   defp every(s), do: Map.get(s.setup || %{}, :every, 60_000)
@@ -735,7 +752,7 @@ defmodule CodingAgentFramework.Sessions.Node do
           # The orders read before may be older than this transaction, so it looks again.
           with :ok <- wanted(db, s, order, job),
                {:ok, deadline} <- deadline(s, job, view.now) do
-            act = %{state: :begun, boot: s.boot, deadline: deadline}
+            act = %{state: :begun, boot: s.boot, deadline: deadline, run: run_of(job, view.row)}
             %{p | mark: %{n => act}, job: {n, job, act}}
           else
             {:refused, reason} ->
@@ -744,6 +761,9 @@ defmodule CodingAgentFramework.Sessions.Node do
       end
     end
   end
+
+  defp run_of({:end, _how}, %{started_at: run}), do: run
+  defp run_of(_job, _row), do: nil
 
   # `NoDoomedStart`: its first turn would be paid for nothing.
   defp wanted(db, s, order, {:start, _}),
@@ -783,7 +803,7 @@ defmodule CodingAgentFramework.Sessions.Node do
   defp project(_s, _start), do: nil
 
   defp settle(p, order, outcome, reason, view) do
-    act = Map.merge(%{boot: view.boot, deadline: nil}, p.acts[order.n] || %{})
+    act = Map.merge(%{boot: view.boot, deadline: nil, run: nil}, p.acts[order.n] || %{})
     key = view.row && view.row.start_order
 
     # The run's `gone` asks what became of its start, and the order may be gone by then.
@@ -832,9 +852,10 @@ defmodule CodingAgentFramework.Sessions.Node do
     numbers = Store.text(Enum.map(orders, & &1.n))
     where = "n IN (SELECT value FROM json_each(?1))"
 
-    for act <- Store.select(db, "node_acts", [:n, :state, :boot, :deadline], where, [numbers]),
+    for act <-
+          Store.select(db, "node_acts", [:n, :state, :boot, :deadline, :run], where, [numbers]),
         into: %{},
-        do: {act.n, %{state: @states[act.state], boot: act.boot, deadline: act.deadline}}
+        do: {act.n, act |> Map.delete(:n) |> Map.put(:state, @states[act.state])}
   end
 
   defp told(db, agent) do
@@ -851,8 +872,7 @@ defmodule CodingAgentFramework.Sessions.Node do
     for n <- plan.opened, do: Store.query(db, "DELETE FROM node_acts WHERE n = ?1", [n])
 
     for {n, act} <- plan.changed do
-      row = [n: n, state: Atom.to_string(act.state), boot: act.boot, deadline: act.deadline]
-      Store.upsert(db, "node_acts", row)
+      Store.upsert(db, "node_acts", [n: n] ++ Map.to_list(%{act | state: "#{act.state}"}))
     end
 
     if plan.told?,
@@ -862,10 +882,12 @@ defmodule CodingAgentFramework.Sessions.Node do
   end
 
   defp run(s, agent, %{job: {n, job, act}, session: session} = plan) do
-    more = %{setup: Setups.get(s.db, agent), node: self()}
-    act = if match?({:start, _}, job), do: Map.merge(act, more), else: act
-    {pid, ref} = spawn_monitor(fn -> exit({:answer, make(s, agent, session, job, act)}) end)
-    s |> asks(agent, job, plan.ids) |> put_in([:jobs, ref], {agent, n, job, pid})
+    setup = Setups.get(s.db, agent)
+    act = if match?({:start, _}, job), do: Map.put(act, :setup, setup), else: act
+
+    s
+    |> asks(agent, job, plan.ids)
+    |> job(agent, n, job, fn -> make(s, agent, session, job, act) end)
   end
 
   defp asks(s, agent, {:head, run, _groups}, ids),
@@ -876,8 +898,6 @@ defmodule CodingAgentFramework.Sessions.Node do
   defp make(s, agent, _session, {:start, start}, act) do
     # The last call that is taken still answers by the deadline.
     by = act.deadline - Sessions.start_wait(s.timeout, nil)
-
-    dies_with(act.node)
 
     # What a cut setup left comes first: nothing is refused while it lives.
     with :ok <- swept(s, agent, act.setup),
@@ -905,9 +925,10 @@ defmodule CodingAgentFramework.Sessions.Node do
   defp make(s, _agent, session, {:word, uuid}, _act),
     do: Stream.pass_over(s.stream, session, uuid)
 
-  defp make(s, agent, _session, {:end, how}, _act) do
+  # An end that an older release marked has no run, and is for the agent whatever it runs.
+  defp make(s, agent, _session, {:end, how}, act) do
     how = if how == :now, do: :now, else: :end
-    Sessions.stop(s.sessions, agent, press: s.press, for: how)
+    Sessions.stop(s.sessions, agent, press: s.press, for: how, run: act.run)
   end
 
   defp make(s, agent, _session, {:ran, _key}, _act), do: Sessions.ran(s.sessions, agent)
@@ -915,7 +936,7 @@ defmodule CodingAgentFramework.Sessions.Node do
   defp make(s, agent, _session, {:head, run, groups}, _act),
     do: with({:ok, []} <- s.left.(groups), do: s.head.(agent, run))
 
-  # A node that starts again makes the start again, so the setup of the one before must not go on beside it.
+  # A node that starts again makes each open act again, so the one before must not go on beside it.
   defp dies_with(node) do
     act = self()
 
