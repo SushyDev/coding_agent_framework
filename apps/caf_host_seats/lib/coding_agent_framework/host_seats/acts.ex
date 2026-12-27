@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.HostSeats.Acts do
   - `ask_again/3`: the host is asked once more about a `host_work`;
   - `choose/5`: which commit is the end, where the branch moved after its end was told;
   - `seen/3`: a `host_tree_gone` was read;
-  - `give_up/4`: `HostSeats.give_up/2` on the host's link.
+  - `give_up/4`: `HostSeats.give_up/2` on the host's link, or `HostSeats.Removals.give_up/2`.
 
   The first two are refused `{:removed, host}` for a host that a person removed: nothing asks it any more.
 
@@ -123,12 +123,24 @@ defmodule CodingAgentFramework.HostSeats.Acts do
   @doc """
   `HostSeats.give_up/2` on `link`, that of the start's host, and the cue. After `:unknown` the start may be given
   up, so the cue goes out too, if there is such a start.
+
+  The link of a removed host takes nothing, so there it is `HostSeats.Removals.give_up/2`, whose answer names the
+  commits.
   """
   @spec give_up(Store.db(), GenServer.server(), pos_integer, notify) ::
-          {:ok, [pos_integer]} | {:refused, term} | {:unknown, term}
+          {:ok, [pos_integer] | %{told: String.t() | nil, fetched: String.t() | nil}}
+          | {:refused, term}
+          | {:unknown, term}
   def give_up(db, link, id, notify) do
-    answer = Link.write(link, &HostSeats.give_up(&1, id))
-    row = if elem(answer, 0) != :refused, do: HostSeats.get(db, id)
+    row = HostSeats.get(db, id)
+    removed? = row != nil and Removals.at(db, row.host) != nil
+
+    answer =
+      if removed?,
+        do: Removals.give_up(db, id),
+        else: Link.write(link, &HostSeats.give_up(&1, id))
+
+    row = if elem(answer, 0) != :refused, do: row
     if row, do: cue(notify, row)
     answer
   end

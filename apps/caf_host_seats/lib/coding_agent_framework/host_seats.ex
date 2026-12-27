@@ -502,7 +502,8 @@ defmodule CodingAgentFramework.HostSeats do
   A person gives the start up on its host, answering or not, so that the agent can go on elsewhere by a
   new `ask/3`. Its branch is free at once, unless its end was told: then `owed/1` names it. A start that
   waits is over. For another, an end `now` goes out, and the seat stays until that is told. One that is over
-  with no end frees its branch, and no order goes out.
+  with no end frees its branch, and no order goes out. One that is over, and whose told commit is not here yet,
+  throws `{:refused, :told}`: only of a removed host is that given up (`Removals.give_up/2`).
 
   The agent's fence moves on the host that it leaves too, in the same transaction. So a message on its
   way there is settled, and holds up none behind it. The caller hands on the cue `host_agents:<host>` of
@@ -527,9 +528,16 @@ defmodule CodingAgentFramework.HostSeats do
         orders
 
       %{state: "over"} = row ->
-        with %{ended: nil, given: false} <- Starts.get(db, id) do
-          {:ok, _} = Starts.give_up_within(db, id)
-          leaves(db, row)
+        case Starts.get(db, id) do
+          %{ended: nil, given: false} ->
+            {:ok, _} = Starts.give_up_within(db, id)
+            leaves(db, row)
+
+          %{ended: told, holds: true} = start when told != nil ->
+            if Starts.here(start) != :ok, do: throw({:refused, :told})
+
+          _start ->
+            :ok
         end
 
         []

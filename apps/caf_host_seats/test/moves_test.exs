@@ -780,6 +780,8 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     pass(moves)
     assert %{got: nil, holds: true, removal: nil} = Starts.get(c.db, id)
     assert HostSeats.get(c.db, id).stuck == nil
+    {:ok, _} = Removals.give_up(c.db, id)
+    pass(moves)
     assert File.exists?(tree(c, "mac", "a"))
   end
 

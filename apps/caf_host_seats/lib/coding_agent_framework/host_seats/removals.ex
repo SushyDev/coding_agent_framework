@@ -6,7 +6,8 @@ defmodule CodingAgentFramework.HostSeats.Removals do
   - `shown/3`: what a removal would close, for the person to read first;
   - `remove/3`: it is done, if that is still what they read;
   - `list/1` and `close/2`: the hosts that were removed, each with the agents that may still run there, until a
-    person closes that list.
+    person closes that list;
+  - `give_up/2`: a start whose last commit is on the removed host alone lets its branch go.
 
   A removal changes the instance's records and nothing else. The host may only be off: it goes on with each
   order that it has stored, and nobody here can say which those are. So an open order is `unknown`, an agent that
@@ -19,6 +20,7 @@ defmodule CodingAgentFramework.HostSeats.Removals do
   """
 
   alias CodingAgentFramework.{HostSeats, Link, Store}
+  alias CodingAgentFramework.HostGit.Starts
 
   @schema """
   CREATE TABLE IF NOT EXISTS host_removals (host TEXT PRIMARY KEY, who TEXT NOT NULL,
@@ -134,5 +136,25 @@ defmodule CodingAgentFramework.HostSeats.Removals do
       [_] -> :ok
       [] -> {:refused, :not_shown}
     end
+  end
+
+  @doc """
+  A person gives up start `id`, whose host was removed before its last commit was here. Its branch is free. The
+  answer names what is given up: the commit that its end `told`, nil when no end was told, and the newest one that
+  was `fetched`, which stays here under the start's own ref. Nothing on the host is deleted.
+
+  Refused `{:not_removed, host}`: on any other host the commit can still be fetched. `:here` when it is, since
+  the branch is let go then without this; `{:landing, id}` while its merge goes on; `:not_held` when it holds no
+  branch.
+  """
+  @spec give_up(Store.db(), pos_integer) ::
+          {:ok, %{told: String.t() | nil, fetched: String.t() | nil}} | {:refused, term}
+  def give_up(db, id) do
+    Store.transaction(db, fn ->
+      with %{host: host} <- HostSeats.get(db, id) || {:refused, {:no_start, id}},
+           true <- at(db, host) != nil || {:refused, {:not_removed, host}},
+           {:ok, start} <- Starts.drop_within(db, id),
+           do: {:ok, %{told: start.ended, fetched: start.got}}
+    end)
   end
 end

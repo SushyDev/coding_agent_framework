@@ -298,6 +298,26 @@ defmodule CodingAgentFramework.HostGit.Starts do
   end
 
   @doc """
+  `GiveUp` with `Drops`: a person gives up a start whose last commit is not here, also when its end was told. Only
+  for a host that was removed, which the caller checks in the same transaction: from any other the commit can still
+  be fetched. The row keeps the commits. Refused `:here` when nothing is missing, so `release/2` frees the branch;
+  `:not_held`; and `{:landing, id}`.
+  """
+  @spec drop_within(db, pos_integer) :: {:ok, row} | {:refused, term}
+  def drop_within(db, id) do
+    change_within(db, id, fn
+      %{holds: false} ->
+        {:refused, :not_held}
+
+      %{landing: true} ->
+        {:refused, {:landing, id}}
+
+      row ->
+        if here(row) == :ok, do: {:refused, :here}, else: {:ok, given: 1, holds: 0, again: nil}
+    end)
+  end
+
+  @doc """
   `Release`: lets the branch go with no landing. Only once the start's end was told and the commit
   it named is here, so another start can go on from it. Refused `:not_held` by a start that does
   not hold the branch, `{:landing, id}` while its merge goes on (`not_landed/2` ends that), `:again`

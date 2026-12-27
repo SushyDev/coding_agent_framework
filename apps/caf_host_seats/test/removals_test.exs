@@ -128,6 +128,9 @@ defmodule CodingAgentFramework.HostSeats.RemovalsTest do
     # Nobody can look there for the instance, so a word would wait for a fetch that never comes.
     assert HostSeats.word(c.db, id) == {:refused, {:removed, "mac"}}
 
+    assert Removals.give_up(c.db, id) == {:ok, %{told: nil, fetched: nil}}
+    assert %{holds: false, given: true} = Starts.get(c.db, id)
+    assert signs(c) == []
     assert noted(c) == ["a"]
   end
 
@@ -156,6 +159,34 @@ defmodule CodingAgentFramework.HostSeats.RemovalsTest do
     {:ok, _} = HostSeats.stuck(c.db, id, ["fetch", "unknown", "cut"])
     assert [%{evidence: %{told: @told}}] = Symptoms.read(c.db)
     assert {:refused, {:held, _}} = ask(c, "b", host: "box", branch: "fix/a")
+
+    test = self()
+    assert Acts.give_up(c.db, c.link, id, &send(test, &1)) == {:ok, %{told: @told, fetched: nil}}
+    assert_received %{topic: "host_agents:mac", ids: ["a"]}
+    assert signs(c) == []
+    assert {:ok, _} = ask(c, "b", host: "box", branch: "fix/a")
+    assert Removals.give_up(c.db, id) == {:refused, :not_held}
+  end
+
+  test "a give-up names both commits when another one than the told is here", c do
+    id = over(c, "a")
+    {:ok, _} = Starts.fetched(c.db, id, @other, Starts.get(c.db, id))
+    remove(c)
+    assert Removals.give_up(c.db, id) == {:ok, %{told: @told, fetched: @other}}
+  end
+
+  test "a host that is not removed is asked for the commit, so no give-up lets it go", c do
+    id = over(c, "a")
+    give_up = fn -> Acts.give_up(c.db, c.link, id, fn _ -> :ok end) end
+    assert give_up.() == {:refused, :told}
+    assert Removals.give_up(c.db, id) == {:refused, {:not_removed, "mac"}}
+    assert %{holds: true, given: false} = Starts.get(c.db, id)
+    # Once it is here, the branch goes free by itself.
+    {:ok, _} = Starts.fetched(c.db, id, @told, Starts.get(c.db, id))
+    assert give_up.() == {:ok, []}
+    remove(c)
+    assert Removals.give_up(c.db, id) == {:refused, :here}
+    assert {:release, _} = HostSeats.due(c.db, id)
   end
 
   test "an agent that was lost before stays lost, and is noted too", c do
