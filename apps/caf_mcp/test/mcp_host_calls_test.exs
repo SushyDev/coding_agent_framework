@@ -241,6 +241,47 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
     refute_received {:mail, _, _, _, _}
   end
 
+  test "CommandNotMailed: the outcome of a call that its node keeps is never a message", c do
+    for {word, id} <- [{"refused", @id}, {"unknown", @other}] do
+      told = fact("kb_put", id: id)
+      tell(c, put_in(told.body["kept"], true))
+      acts("kb_put", {:ok, word})
+      settle(c, ordered(), word)
+    end
+
+    when_state(c, "told")
+    idle()
+    refute_received {:mail, _, _, _, _}
+
+    # The node lost its store, and the caller asks again: the same outcome, and no second act.
+    told = fact("kb_put")
+
+    assert [%{body: %{"outcome" => %{"ok" => "refused"}}}] =
+             tell(c, put_in(told.body["kept"], true))
+
+    refute_received {:act, _, _, _}
+
+    bad = put_in(told.body["kept"], "yes")
+
+    assert written(c.link, &HostCalls.apply_fact(&1, "mac", 2, bad)) ==
+             {:refused, {:bad_fact, "call"}}
+  end
+
+  test "CommandNotMailed: nor is that of one whose fact a person passed over", c do
+    kept = put_in(fact("kb_put").body["kept"], true)
+    # Such a fact may be one that could not be read, so only `true` counts.
+    odd = put_in(fact("kb_put", id: @other).body["kept"], "yes")
+
+    for {told, state} <- [{kept, "told"}, {odd, "mail"}] do
+      {:ok, [order], [], _} = written(c.link, &HostCalls.passed(&1, "mac", told))
+      assert outcome(order) == %{"unknown" => "passed"}
+      # The node lost its store before the answer was settled.
+      written(c.link, &HostCalls.settle(&1, "mac", order, "unknown"))
+      call = %{host: "mac", agent: "app-fix", call: told.body["call"]}
+      assert HostCalls.get(c.db, call).state == state
+    end
+  end
+
   test "a message that was not stored is stored later, under the same key", c do
     stop_supervised!(HostCaller)
     start_caller(c, again_after: 10)

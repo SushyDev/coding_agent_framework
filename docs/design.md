@@ -6258,6 +6258,16 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   **`run_delegate` holds up no later call**: the node leaves it out of `after`,
   since its answer waits for another agent's work. The cost: a later call may begin before that delegate
   has started. One that names it can then be refused as an unknown agent, and the agent sends it again.
+- **A call that its caller takes up again** (F-891, `HostCall.tla`, rule 8, `MCP.NodeCaller.take/5`). A command
+  that waits gives its call an id of its own. When its connection breaks, it asks again under that id
+  and joins the call, also after a restart of the node. The outcome goes into the call's row in the
+  commit that settles the order `answer`, and only then is it told. **This is the exception to "never
+  not at all": such a call is told to whoever asks, and to nobody else.** The fact says `kept`, so the
+  instance sends no message, also when the node lost its store. The row goes 7 days after its outcome,
+  never before it has one. A call that is asked again after that has its first outcome from the
+  instance. The id alone makes nothing: when the node does not have it, that is refused
+  `{:unknown_call, id}`, which does not say that nothing was done. When a person removed the host, the
+  call stays open at the node, and the caller's own bound ends its wait.
 - **Where a call of a node's agent is made** (F-891, `MCP.OnNode`). A node has an MCP listener and an `MCP` of
   its own, whose tables are in the node's one file. An agent's config names that listener and has the token
   of its start. A start that is made twice keeps its token. The node itself makes `reload_tools`,
