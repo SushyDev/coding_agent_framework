@@ -96,4 +96,23 @@ defmodule CodingAgentFramework.ScriptedApiTest do
     assert answer =~ ~s("ephemeral_1h_input_tokens":150000)
     assert answer =~ ~s("input_tokens":10)
   end
+
+  test "a judged step carries the server's verdict on its call" do
+    call = {:tool, "Bash", %{"command" => "true"}}
+    steps = %{"bad" => [{:judged, :flagged, call}], "good" => [{:judged, :not_flagged, call}]}
+    ctx = start!(script: Map.put(steps, "plain", [call]))
+
+    for {name, outcome} <- [{"bad", "flagged"}, {"good", "not_flagged"}] do
+      answer = ctx |> ask("go #{name}") |> until("message_stop")
+      [_, id] = Regex.run(~r/"id":"(toolu_\d+)"/, answer)
+      [json] = Regex.run(~r/(?<=data: ).*"message_delta".*/, answer)
+      assert %{"delta" => %{"stop_reason" => "tool_use"} = delta} = JSON.decode!(json)
+
+      assert [%{"type" => "dangerous_tool_use", "status" => status}] = delta["safeguard_results"]
+      assert %{"type" => "available", "tool_uses" => %{^id => verdict}} = status
+      assert %{"type" => "evaluated", "outcome" => ^outcome} = verdict
+    end
+
+    refute ctx |> ask("go plain") |> until("message_stop") =~ "safeguard_results"
+  end
 end
