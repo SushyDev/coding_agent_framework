@@ -645,13 +645,13 @@ defmodule CodingAgentFramework.Sessions do
   has no default and no deadline. The answer is an act in `Acts` (with `acts:`), actor `by:`
   (default `"person"`), state the row's start and `at`, so it is answered once; it is marked
   `pressing` on the row, then the `Inlet`'s checked press goes in a task (`Inlet.choose/5` with
-  `{:menu, title, detail, options}`): the pane must show that menu, the keys move the marker, and only
-  with the marker read back on the label does Enter go; `"esc"` is Escape. Sent or unknown
-  stays marked, so it is never pressed twice; a refusal takes the mark back and frees the act's
+  `{:menu, title, detail, options, count}`): the pane must show that menu, the keys move the
+  marker, and only with the marker read back on the label does Enter go; `"esc"` is Escape. Sent or
+  unknown stays marked, so it is never pressed twice; a refusal takes the mark back and frees the act's
   claim, so the menu may be answered again (F-664). An unknown whose press never sent Enter or
   Escape (the marker never read back on the label) may be answered again (F-681,
-  `Sessions.Menu.again/2`): the pane, read now, must show that very menu, its title, detail and
-  options, with the marker on its first option; its act's state names the unknown act it
+  `Sessions.Menu.again/2`): the pane, read now, must show that very menu, its title, detail,
+  options and count, with the marker on its first option; its act's state names the unknown act it
   follows (`after`), so each try is claimed once. An unknown after Enter or Escape, or one a
   restart cut, is never answered again.
 
@@ -1582,7 +1582,7 @@ defmodule CodingAgentFramework.Sessions do
       fields = if prior, do: Map.put(fields, "after", prior), else: fields
       write(state, row, menu: Store.text(Menu.mark(field, "pressing", fields)))
       {inlet, release, press} = {state.inlet, row.release, state.press}
-      menu = {:menu, field["title"], field["detail"], field["options"]}
+      menu = {:menu, field["title"], field["detail"], field["options"], field["count"]}
       key = if choice == "esc", do: :esc, else: choice
 
       Task.async(fn ->

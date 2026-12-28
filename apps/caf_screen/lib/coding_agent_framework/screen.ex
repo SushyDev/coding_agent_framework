@@ -82,6 +82,8 @@ defmodule CodingAgentFramework.Screen do
       options in a row, numbered from 1 at one indent with the `❯` on one, and the footer
       "Enter to confirm · Esc to cancel", drawn in place of the box or above it. Only with that
       footer is it a menu, so a numbered list in the agent's own output never reads as one.
+      Claude Code draws a count at the right end of the title's line for calls that run side by
+      side; it is `count: "1 of 3"`, and no part of the title (F-1011).
       Claude Code's own question (`AskUserQuestion`, F-230) is one too: its question is the
       title, each option's description a `detail` line (`"<label>: <description>"`), its
       free-text option ("Type something.") left out of `options`, which no press answers, and
@@ -128,6 +130,7 @@ defmodule CodingAgentFramework.Screen do
               required(:selected) => String.t(),
               optional(:title) => String.t(),
               optional(:detail) => [String.t()],
+              optional(:count) => String.t(),
               optional(:paths) => [String.t()],
               optional(:numbers) => %{String.t() => pos_integer},
               optional(:shortened) => [String.t()]
@@ -1128,18 +1131,28 @@ defmodule CodingAgentFramework.Screen do
          true <- Enum.uniq(labels) == labels,
          [selected] <- for({_, "❯", _, label} <- parsed, do: label) do
       {:ok,
-       %{
+       title
+       |> title_and_count()
+       |> Map.merge(%{
          state: :dialog,
          kind: :menu,
-         title: String.trim(title),
          # A dialog's inner rules of `╌` (around the tool and its input) are no text of it, nor
          # the left edge of a boxed section between them (F-679's command and its note).
          detail: for(line <- detail, line != "", not rule?(line, "╌"), do: detail_line(line)),
          options: labels,
          selected: selected
-       }}
+       })}
     else
       _ -> :error
+    end
+  end
+
+  # The spaces between the title and its count change with the pane's width, so they are read as
+  # neither. A single space before it is the title's own text ("Step 1 of 3").
+  defp title_and_count(line) do
+    case Regex.run(~r/\A(.*\S) {2,}(\d+ of \d+)\z/u, String.trim(line)) do
+      [_, title, count] -> %{title: title, count: count}
+      nil -> %{title: String.trim(line)}
     end
   end
 

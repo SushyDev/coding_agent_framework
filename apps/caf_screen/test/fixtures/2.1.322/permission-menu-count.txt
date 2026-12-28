@@ -1,0 +1,50 @@
+
+  ⎿  Error: Unable to verify if domain example.invalid is safe to fetch. This may be due to network restrictions or enterprise security policies blocking claude.ai.
+
+● Calling WebFetch.
+
+● Fetch(https://example.invalid/long)
+  ⎿  Error: Unable to verify if domain example.invalid is safe to fetch. This may be due to network restrictions or enterprise security policies blocking claude.ai.
+
+● Calling WebFetch.
+
+● Fetch(https://example.invalid/lines)
+  ⎿  Error: Unable to verify if domain example.invalid is safe to fetch. This may be due to network restrictions or enterprise security policies blocking claude.ai.
+
+● Calling Write.
+
+● Write(]8;id=1jguv00;file:///dev/shm/caf-2293078/t23235/work/drawn/long.txt\long.txt]8;;\)
+  ⎿  Wrote 80 lines to ]8;id=1jguv00;file:///dev/shm/caf-2293078/t23235/work/drawn/long.txt\long.txt]8;;\
+       1 text line 1
+       2 text line 2
+       3 text line 3
+       4 text line 4
+       5 text line 5
+       6 text line 6
+       7 text line 7
+       8 text line 8
+       9 text line 9
+      10 text line 10
+     … +70 lines
+
+● Calling 3.
+
+  Listing 3 directories…
+  ⎿  $ ls
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Bash command                                                                                                                                                                1 of 3
+ Case count
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ ls
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ Hook PreToolUse:Bash requires confirmation for this command:
+ │ The operator allowed this call once. [settings]
+ settings.json to update hooks
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ Esc to cancel · Tab to amend
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── alpha ─

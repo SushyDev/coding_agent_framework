@@ -290,11 +290,11 @@ defmodule CodingAgentFramework.InletTest do
   test "answers a menu by its label, read back before Enter, or by Escape", ctx do
     [_, not_now, _] = options = ScreenStandIn.menu()
     detail = ["Auto mode works better when it knows your environment. Takes about a minute."]
-    menu = {:menu, "Teach auto mode about your environment?", detail, options}
+    menu = {:menu, "Teach auto mode about your environment?", detail, options, nil}
     inlet = ctx.inlet
 
     open(ctx, "alpha", ["--screen", "menu"], :dialog)
-    other = {:menu, "Another menu?", detail, options}
+    other = {:menu, "Another menu?", detail, options, nil}
 
     assert {:refused, {:screen, %{kind: :menu}}} =
              Inlet.choose(inlet, "alpha", other, not_now, press(inlet))
@@ -322,7 +322,7 @@ defmodule CodingAgentFramework.InletTest do
   # option the menu leaves out, so "Chat about this" is three Downs away, the fourth drawn.
   test "answers Claude Code's own question across the option it leaves out", ctx do
     detail = ["Yes: Continue the session.", "No: Stop here and wait."]
-    menu = {:menu, "Go on, yes or no?", detail, ["Yes", "No", "Chat about this"]}
+    menu = {:menu, "Go on, yes or no?", detail, ["Yes", "No", "Chat about this"], nil}
     inlet = ctx.inlet
 
     open(ctx, "alpha", ["--screen", "ask"], :dialog)
@@ -701,7 +701,7 @@ defmodule CodingAgentFramework.InletTest do
     # `look/4`, which the row's menu is written from, leaves the clock out.
     assert {:ok, %{detail: [_, still]}} = Inlet.look(ctx.inlet, "alpha", @release)
     assert still =~ "block this request in …, to avoid"
-    menu = {:menu, "Teach auto mode about your environment?", detail, options}
+    menu = {:menu, "Teach auto mode about your environment?", detail, options, nil}
     assert {:ok, :sent} = Inlet.choose(ctx.inlet, "alpha", menu, not_now, press(ctx.inlet))
     assert ScreenStandIn.menu_answer(ctx.dir) == not_now
     inlet = ctx.inlet

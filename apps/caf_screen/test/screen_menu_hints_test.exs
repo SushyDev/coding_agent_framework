@@ -124,6 +124,28 @@ defmodule CodingAgentFramework.ScreenMenuHintsTest do
     end
   end
 
+  # F-1011: the first of three equal calls that run side by side, recorded at 180 columns and
+  # again after the pane was made 110 wide. Only the spaces before the count differ.
+  for release <- @releases, what <- ["count", "count-110"] do
+    test "#{release}, #{what}: the count is read apart from the title" do
+      assert {:ok, %{kind: :menu} = menu} =
+               Screen.read(fixture(unquote(release), unquote(what)), unquote(release))
+
+      assert %{title: "Bash command", count: "1 of 3", options: ["Yes", "No"]} = menu
+      assert ["Case count", "ls" | _] = menu.detail
+    end
+
+    test "#{release}, #{what}: a menu with no count, or a title that says one, has none" do
+      screen = fixture(unquote(release), unquote(what))
+
+      for title <- ["Bash command", "Step 1 of 3"] do
+        made = String.replace(screen, ~r/Bash command +1 of 3/, title)
+        assert {:ok, %{kind: :menu, title: ^title} = menu} = Screen.read(made, unquote(release))
+        refute Map.has_key?(menu, :count)
+      end
+    end
+  end
+
   defp fixture(release, what) do
     name = "permission-menu-#{String.replace(what, "_", "-")}.txt"
     File.read!(Path.join([__DIR__, "fixtures", release, name]))
