@@ -267,11 +267,12 @@ defmodule CodingAgentFramework.Inlet do
   unknown press is never made again by the caller: its keys may still land.
 
   A menu no rule names (`Screen`'s kind `:menu`, F-198, `model/tla/Menu.tla`) is named
-  `{:menu, title, detail, options}`: the pane must show a menu with that title, those lines under
-  it and those options, and it is read back, the marker on the option, before Enter. The detail
-  names the call a permission menu is about: two calls' menus often share the rest (F-997). It
-  is compared with a countdown's clock left out (`Screen.still/2`); `nil`, a menu read before
-  its detail was kept, is no menu shown. `label` `:esc` presses Escape in
+  `{:menu, title, detail, options, count}`: the pane must show a menu with that title, those
+  lines under it, those options and that count, and it is read back, the marker on the option,
+  before Enter. The detail names the call a permission menu is about: two calls' menus often
+  share the rest (F-997). The count (`"1 of 2"`, `nil` for none) tells equal calls that run side
+  by side apart (F-1011). The detail is compared with a countdown's clock left out
+  (`Screen.still/2`); `nil`, a menu read before its detail was kept, is no menu shown. `label` `:esc` presses Escape in
   place of a choice, checked the same way: the pane shows that dialog and settles, Escape goes as its own
   command, and the dialog leaves; unknown `{:escape, reason}` or `{:still_shown, reading}`.
 
@@ -284,7 +285,7 @@ defmodule CodingAgentFramework.Inlet do
   @spec choose(
           GenServer.server(),
           String.t(),
-          atom | {:menu, String.t(), [String.t()] | nil, [String.t()]},
+          atom | {:menu, String.t(), [String.t()] | nil, [String.t()], String.t() | nil},
           String.t() | :esc,
           keyword
         ) :: outcome
@@ -1065,11 +1066,13 @@ defmodule CodingAgentFramework.Inlet do
     end
   end
 
-  # Whether a reading is the dialog named: a kind a rule names, or a menu by its title, detail
-  # and options (`Menu.tla`'s Shows, F-997).
-  defp shows?(%{state: :dialog, kind: :menu} = s, {:menu, title, detail, options}, release)
+  # Whether a reading is the dialog named: a kind a rule names, or a menu by its title, detail,
+  # options and count (`Menu.tla`'s Shows, F-997, F-1011).
+  defp shows?(%{state: :dialog, kind: :menu} = s, {:menu, title, detail, options, count}, release)
        when is_list(detail),
-       do: same?(s, %{s | title: title, detail: detail, options: options}, release)
+       do:
+         s[:count] == count and
+           same?(s, %{s | title: title, detail: detail, options: options}, release)
 
   defp shows?(%{state: :dialog, kind: kind}, kind, _release) when is_atom(kind), do: true
   defp shows?(_screen, _kind, _release), do: false

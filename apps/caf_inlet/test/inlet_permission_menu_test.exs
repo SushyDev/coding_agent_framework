@@ -151,6 +151,47 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
     refute_received {:write, _}
   end
 
+  # F-1011: two equal calls that run side by side draw equal menus but for the count.
+  test "a press for one of two equal calls' menus types nothing on the other's", ctx do
+    menu = menu(elem(counted("1 of 2"), 0))
+    assert {:menu, "Bash command", _, _, "1 of 2"} = menu
+
+    # Another count, a menu with none, and a card with none on a menu that has one.
+    for {named, drawn} <- [
+          {menu, counted("2 of 2")},
+          {menu, List.to_tuple(for n <- 1..3, do: made(n))},
+          {ctx.menu, counted("1 of 2")}
+        ],
+        label <- ["Yes", :esc] do
+      Agent.update(ctx.state, &%{&1 | screens: drawn})
+
+      assert {:refused, {:screen, %{kind: :menu, title: "Bash command"}}} =
+               Inlet.choose(ctx.inlet, "alpha", named, label, press(ctx.inlet))
+    end
+
+    refute_received {:write, _}
+  end
+
+  test "the other's menu drawn after the marker moved gets no Enter, and after Enter is sent",
+       ctx do
+    [yes, yes_always, _] = @options
+    menu = menu(elem(counted("1 of 2"), 0))
+    second = counted("2 of 2", 2)
+    Agent.update(ctx.state, &%{&1 | screens: counted("1 of 2"), next: {"Down", second}})
+
+    assert {:unknown, {:not_selected, {:ok, %{count: "2 of 2"}}}} =
+             Inlet.choose(ctx.inlet, "alpha", menu, yes_always, press(ctx.inlet))
+
+    assert_received {:write, {:keys, ["Down"]}}
+    refute_received {:write, _}
+
+    first = counted("1 of 2")
+    Agent.update(ctx.state, &%{&1 | screens: first, marker: 1, next: {"Enter", second}})
+    assert {:ok, :sent} = Inlet.choose(ctx.inlet, "alpha", menu, yes, press(ctx.inlet))
+    assert_received {:write, {:keys, ["Enter"]}}
+    refute_received {:write, _}
+  end
+
   # A row written before the detail was kept names a menu with none: nothing is pressed blindly.
   test "a menu named with no detail is refused", ctx do
     menu = put_elem(ctx.menu, 2, nil)
@@ -167,9 +208,19 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
   end
 
   defp menu(screen) do
-    {:ok, %{title: title, detail: detail, options: options}} = Screen.read(screen, @release)
-    {:menu, title, detail, options}
+    {:ok, %{title: title, detail: detail, options: options} = read} =
+      Screen.read(screen, @release)
+
+    {:menu, title, detail, options, read[:count]}
   end
+
+  # The menu of one of several calls that run side by side: its count at the title's right.
+  defp counted(count, first \\ 1) do
+    for(n <- [first, 2, 3], do: String.replace(made(n), ~r/Bash command *$/m, title(count)))
+    |> List.to_tuple()
+  end
+
+  defp title(count), do: "Bash command#{String.duplicate(" ", 80)}#{count}"
 
   defp press(inlet) do
     {:ok, bound} = Inlet.press_bound(inlet)

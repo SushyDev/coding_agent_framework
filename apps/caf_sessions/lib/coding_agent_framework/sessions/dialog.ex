@@ -95,7 +95,7 @@ defmodule CodingAgentFramework.Sessions.Dialog do
   @spec encode(map) :: map
   def encode(%{state: :dialog, kind: :menu} = screen) do
     %{screen | kind: :start_menu}
-    |> Map.take([:kind, :title, :detail, :options, :selected])
+    |> Map.take([:kind, :title, :detail, :count, :options, :selected])
     |> Map.merge(%{paths: [], shortened: []})
   end
 
@@ -108,8 +108,8 @@ defmodule CodingAgentFramework.Sessions.Dialog do
   @doc """
   The row's `dialog` column for a startup dialog `Screen` read at `now` (`Dialog.tla`'s Read):
   `encode/1`'s, and for a start's menu its read's `at`. The menu the row shows keeps its `at`
-  while the pane shows the same menu (its title, detail and options) and its answer was not sent; any
-  other menu is a new read, `at` now.
+  while the pane shows the same menu (its title, detail, options and count) and its answer was
+  not sent; any other menu is a new read, `at` now.
 
       iex> alias CodingAgentFramework.Sessions.Dialog
       iex> screen = %{state: :dialog, kind: :menu, title: "Pick a style", detail: [],
@@ -144,19 +144,20 @@ defmodule CodingAgentFramework.Sessions.Dialog do
 
   def seen(_row, screen, _now), do: encode(screen)
 
-  defp same?(a, b), do: Enum.all?([:title, :detail, :options], &(a[&1] == b[&1]))
+  defp same?(a, b), do: Enum.all?([:title, :detail, :options, :count], &(a[&1] == b[&1]))
 
   # A new read's key is later than the last one, even on a clock that has not moved.
   defp new_read(now, last), do: max(now, last + 1)
 
   @doc """
   What the Inlet's checked press names for `kind` on the row (`Inlet.choose/5`): the kind, or
-  for a start's menu `{:menu, title, detail, options}`, the menu the pane must still show.
+  for a start's menu `{:menu, title, detail, options, count}`, the menu the pane must still show.
   """
-  @spec press_kind(map, kind) :: kind | {:menu, String.t(), [String.t()] | nil, [String.t()]}
+  @spec press_kind(map, kind) ::
+          kind | {:menu, String.t(), [String.t()] | nil, [String.t()], String.t() | nil}
   def press_kind(row, :start_menu) do
-    %{title: title, detail: detail, options: options} = shown(row)
-    {:menu, title, detail, options}
+    %{title: title, detail: detail, options: options, count: count} = shown(row)
+    {:menu, title, detail, options, count}
   end
 
   def press_kind(_row, kind), do: kind
@@ -181,7 +182,13 @@ defmodule CodingAgentFramework.Sessions.Dialog do
           }
 
           if kind == :start_menu,
-            do: Map.merge(shown, %{title: d["title"], detail: d["detail"], at: d["at"]}),
+            do:
+              Map.merge(shown, %{
+                title: d["title"],
+                detail: d["detail"],
+                count: d["count"],
+                at: d["at"]
+              }),
             else: shown
         end
 

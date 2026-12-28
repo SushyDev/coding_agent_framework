@@ -8,14 +8,15 @@ defmodule CodingAgentFramework.Sessions.Menu do
 
   The field is a map with string keys, as JSON gives it back: `start` (the row's `started_at`
   when it was read, so a later start never shows it), `at` (wall-clock ms of the read that
-  found it: the prompt's key), `title`, `detail`, `options` (the labels, in order) and
-  `selected` (the label the marker is on, as last read), and once answered `label` (an option's
-  label, or `esc`), `by`, `act` (its row in `Acts`) and `mark`: `pressing` while its press is
+  found it: the prompt's key), `title`, `detail`, `count` (`"1 of 2"`, drawn for calls
+  that run side by side, or nil), `options` (the labels, in order) and `selected` (the label
+  the marker is on, as last read), and once answered `label` (an option's label, or `esc`), `by`, `act` (its row in `Acts`) and `mark`: `pressing` while its press is
   under way, then `sent` or `unknown`. An unknown press whose Enter never went keeps `keys:
   "marker"`, and may be answered again while the pane shows that menu with the marker on its
   first option (F-681, `again/2`); its press, while under way, keeps the unknown answer it
-  follows in `after`. A menu is one menu by its title, detail and options, as read: a
-  permission menu's detail alone may name its call (F-997). A resized pane wraps the detail
+  follows in `after`. A menu is one menu by its title, detail, options and count, as read:
+  a permission menu's detail alone may name its call (F-997), and the count alone tells equal
+  calls that run side by side apart (F-1011). A resized pane wraps the detail
   anew, so its menu is a new one. A field with no `detail` is no menu shown. No key goes after
   an Enter or Escape of its press, and a restart makes a `pressing` one `unknown`.
 
@@ -47,9 +48,9 @@ defmodule CodingAgentFramework.Sessions.Menu do
   @doc """
   What a read of the pane makes of the row's field (`Menu.tla`'s Read), for a row of start
   `start` read at `now`: `{:write, field}` for a menu that is another than the field's (by its
-  title, detail and options) or after the field's was sent, or the field's with the marker moved;
-  `{:write, nil}` for a screen with no menu; `:same` when nothing changes. A field whose press
-  is under way is not read: its press reads the pane itself.
+  title, detail, options and count) or after the field's was sent, or the field's with the marker
+  moved; `{:write, nil}` for a screen with no menu; `:same` when nothing changes. A field whose
+  press is under way is not read: its press reads the pane itself.
   """
   @spec seen(map | nil, map, integer, integer) :: {:write, map | nil} | :same
   def seen(%{"mark" => "pressing"}, _screen, _start, _now), do: :same
@@ -72,7 +73,7 @@ defmodule CodingAgentFramework.Sessions.Menu do
 
   defp same?(field, screen) do
     field["title"] == screen.title and field["options"] == screen.options and
-      field["detail"] == Map.get(screen, :detail, [])
+      field["detail"] == Map.get(screen, :detail, []) and field["count"] == screen[:count]
   end
 
   defp fresh(screen, start, now) do
@@ -81,6 +82,7 @@ defmodule CodingAgentFramework.Sessions.Menu do
       "at" => now,
       "title" => screen.title,
       "detail" => Map.get(screen, :detail, []),
+      "count" => screen[:count],
       "options" => screen.options,
       "selected" => screen.selected
     }
@@ -111,8 +113,8 @@ defmodule CodingAgentFramework.Sessions.Menu do
   Whether a menu whose answer settled unknown may be answered again (F-681, `Menu.tla`'s
   Again): its press went no further than the keys that move the marker (`"keys": "marker"`,
   so no Enter or Escape of it went), and `screen`, the pane read now, shows that very menu
-  (title, detail and options) with the marker on its first option. Answers `{:ok, act}`, the
-  unknown answer's act, which the answer again's claim names. Refusals: `{:answered,
+  (title, detail, options and count) with the marker on its first option. Answers
+  `{:ok, act}`, the unknown answer's act, which the answer again's claim names. Refusals: `{:answered,
   "unknown"}` when an Enter or Escape may have gone, `{:shown, screen}` for another screen or
   menu, `{:moved, label}` for the marker off the first option.
 
@@ -196,7 +198,16 @@ defmodule CodingAgentFramework.Sessions.Menu do
   def status(%{"mark" => "sent"}), do: nil
   def status(_), do: "open"
 
-  @doc "The text a person reads for the menu: its title and the lines under it."
+  @doc """
+  The text a person reads for the menu: its title, its count and the lines under it.
+
+      iex> field = %{"title" => "Bash command", "count" => "1 of 2", "detail" => ["ls"]}
+      iex> CodingAgentFramework.Sessions.Menu.text(field)
+      "Bash command (1 of 2) ls"
+  """
   @spec text(map) :: String.t()
-  def text(field), do: Enum.join([field["title"] | field["detail"] || []], " ")
+  def text(field) do
+    count = if field["count"], do: ["(#{field["count"]})"], else: []
+    Enum.join([field["title"] | count] ++ (field["detail"] || []), " ")
+  end
 end

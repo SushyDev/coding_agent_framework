@@ -17,6 +17,28 @@ defmodule CodingAgentFramework.Sessions.MenuTest do
     selected: "Yes"
   }
 
+  # F-1011: two equal calls that run side by side, whose menus differ in the count alone.
+  test "a menu with another count is another menu" do
+    first = Map.put(@screen, :count, "1 of 2")
+    {:write, field} = Menu.seen(nil, first, 7, 100)
+    # As the column gives it back.
+    field = field |> JSON.encode!() |> JSON.decode!()
+    assert Menu.seen(field, first, 7, 200) == :same
+
+    for screen <- [%{first | count: "2 of 2"}, @screen] do
+      assert {:write, %{"at" => 200}} = Menu.seen(field, screen, 7, 200)
+    end
+
+    # A card stored before the count was kept has none, and one with none matches none.
+    old = Map.delete(field, "count")
+    assert {:write, %{"at" => 200, "count" => "1 of 2"}} = Menu.seen(old, first, 7, 200)
+    assert Menu.seen(old, @screen, 7, 200) == :same
+
+    unknown = Map.merge(field, %{"mark" => "unknown", "keys" => "marker", "act" => 3})
+    assert Menu.again(unknown, first) == {:ok, 3}
+    assert {:refused, {:shown, _}} = Menu.again(unknown, %{first | count: "2 of 2"})
+  end
+
   test "a read keeps one menu by its title, detail and options, and its key with it" do
     {:write, field} = Menu.seen(nil, @screen, 7, 100)
     assert %{"start" => 7, "at" => 100, "selected" => "Yes"} = field

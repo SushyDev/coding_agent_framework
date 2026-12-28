@@ -5396,8 +5396,9 @@ A numbered menu no rule names that a start meets before its session file (an onb
 on a new account, F-203) is a startup dialog too, kind `start_menu`, which no callback answers.
 A new account's onboarding may show several such menus in one start, so a start's menu is
 keyed by its read, not its kind (F-206, `Dialog.tla`'s reads): the row keeps the read that
-found it (`at`) while the pane shows that menu, by its title, detail and options (F-997: two
-permission menus often differ in the detail alone, which names the call), and its answer is not
+found it (`at`) while the pane shows that menu, by its title, detail, options and count
+(F-997: two permission menus often differ in the detail alone, which names the call; F-1011: two
+equal calls that run side by side differ in the count alone), and its answer is not
 sent; any other menu, or one read after its answer was sent, is a new read. Each read is its
 own prompt and its own act, answered by a person and pressed at most once; an answer names its
 read (`answer_dialog/5`'s `at:`), so one meant for a menu that has gone never presses the next.
@@ -6825,7 +6826,10 @@ A dialog no rule names is still read when it is a numbered menu (F-198): two or 
 numbered from 1 in a row, the marker on one, under a title and a rule, and one of Claude Code's
 menu footers, "Enter to confirm · Esc to cancel" or a permission dialog's "Esc to cancel · Tab
 to amend" (F-228), drawn in place of the box or above it; drawn in its place, the box's named rule
-may be all that follows it, and the `╌` rules inside it are no text. So a permission dialog no
+may be all that follows it, and the `╌` rules inside it are no text. For calls that run side
+by side Claude Code draws a count at the right end of the title's line ("1 of 3"). It is read as
+the menu's `count`, apart from the title, since the spaces before it change with the pane's width
+(F-1011). So a permission dialog no
 reading names (a read outside the working directories, F-228) reaches a person as a menu, not an
 unread screen that leaves the agent idle. Claude Code's own question (`AskUserQuestion`,
 F-230) is one too, by its footer "Enter to select · ↑/↓ to navigate · Esc to cancel": under
