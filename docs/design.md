@@ -601,8 +601,8 @@ framework's hooks deciding:
     the next one is sent is the run's again (F-913, below). A pool run is never ended `host_away` at
     the plug's `away:`: it waits for its job's answer. A start with no reply within `start_timeout:`,
     whose fence `Jobs` took, never ran: the host is marked away and the run asks again (F-1015).
-    When the last grant failed at that bound, the end says so: `not run (pool_deadline last a not
-    found within 5000 ms)`, or `not started`. Past the wait it exits 75 `not run
+    The end names the newest failed grant of each host: `not run (pool_deadline last a no_facts, b
+    not found within 5000 ms)`, with four hosts at most, then `and 2 more`. Past the wait it exits 75 `not run
     (pool_deadline)`, or 69 `no end (lost)` once a job of it may still run. A job refused
     before its command ran on its granted host says why first (F-629, `StatedEnd`): `caf-run:
     <job> on <host>: <stage> failed (<reason>); <final | wait>`, the stage `ssh`, `sync`,
@@ -619,7 +619,8 @@ framework's hooks deciding:
     | the copy's turn: `{:turn_held, holder, until}`, `{:cut, until}`, `{:turn, …}`, `{:copy_busy, job}` | wait |
     | a host-side lock: `{:sync, {:lock, _}}`, `{:setup, tree, {:lock, _}}` | wait |
     | no answer: a sync or setup step's `{:timeout, _}` or status 255 (ssh's), `{:host, {:unknown, _}}` | wait |
-    | the pool: `{:placement, :host_away \| :copy_busy \| :held \| {:unknown, _}}`, `{:lease, _}`, `{:fence, _}`, `{:start, :not_held}` | wait |
+    | a placement that every host would refuse: `{:placement, {:no_checkout \| :bad_checkout \| :bad_name \| :bad_tree, …}}` (`Jobs.refused_by/1`) | final |
+    | the pool: any other `{:placement, _}`, `{:lease, _}`, `{:fence, _}`, `{:start, :not_held}` | wait |
     | a sibling's `{:beside, name, why}` | as its `why` |
     | a sync step's own failure: `{:sync, {:git, step, status, _}}`, `{:sync, {:status, status, _}}`, `{:sync, {:git_config, …}}` | final |
     | a setup step's: `{:setup, tree, {:exit \| :status, status, _}}`, `{:no_key, path}`, `{:marker, _}` | final |
@@ -3605,7 +3606,14 @@ any reply does (new-4).
     beat fails, so before it answers `host_away` the job marks the host away to the grant
     (`Scheduler.away/3`, by its lease id; no ssh), and the grant passes the host over until a
     beat of it written after the mark, as it passes a late one. A run asked again goes to
-    another host, or waits for that beat; a refusal for its copy busy marks nothing. The mark
+    another host, or waits for that beat. **A host that answered and refused is closed to that run
+    alone** (F-891, `Pool.tla`'s `tried` and `FreeHostTaken`): its facts can't be read, a program is
+    gone, the copy is busy, it is held, or the reason is not known. The cause may be the run's own,
+    such as a tree too large to copy in time, so every other run may still go there. The job says
+    so by `Scheduler.bar/3`, and the bar ends at the host's next beat too. **The workstation has no
+    beat** (`WsMarkEnds`): a mark or a bar on it holds for the pool's `interval:`, a beat's period.
+    A reason that every host would give, such as a project with no checkout, ends the run at once,
+    `refused <reason>` (`Jobs.refused_by/1` holds the names). The mark
     is in the `Scheduler`'s memory: a restart forgets it, and the host is granted at most once
     more before its next beat. **An operator can hold a pool host** (F-465, `Pool.tla`'s `Hold`,
     `NoGrantWhileHeld`): a beat vetoes a host only for its revision or its own pressure, so the
@@ -10054,7 +10062,8 @@ registers again, each beat measuring its free cores and a veto. A grant takes a 
 that is live, not vetoed and has room by its leases and by its measure, and writes the host and
 a fence (the lease id); a placement after the grant may be refused, which releases the lease
 with nothing sent, and one refused because the host did not answer marks the host away to the
-grant until its next beat (F-394; one refused with the host answering marks nothing); a run
+grant until its next beat (F-394); one that the host itself refused bars that run alone until then,
+and one that every host would refuse ends the run (F-891); a run
 is granted no host where its own lease is (F-399), nor, alone, one where a lease of its copy
 is, another run's alone (F-400) or not (F-402; every lease carries its copy); a host
 that expires after its job was sent loses that lease to the run, which
