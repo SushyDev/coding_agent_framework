@@ -7,4 +7,5 @@ defmodule CodingAgentFramework.ShellDoctestTest do
   doctest CodingAgentFramework.PhysicalPath
   doctest CodingAgentFramework.Programs
   doctest CodingAgentFramework.Shell
+  doctest CodingAgentFramework.WorktreeFile
 end

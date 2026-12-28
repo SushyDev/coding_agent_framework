@@ -55,6 +55,40 @@ defmodule CodingAgentFramework.AppPagesTest do
     drain(ctx, page.older, limit) ++ page.entries
   end
 
+  # F-891: another host's reader read the page, and the posts are added here.
+  test "posts added to a page after its read come out as if they were read with it", ctx do
+    File.write!(ctx.path, prompts(1..9))
+    for second <- [0.5, 2.5, 2.7, 5.5, 9.5], do: {:ok, :posted} = post(ctx, second)
+    {:ok, whole} = read(ctx, limit: 2)
+
+    after_it = fn opts ->
+      {:ok, page} = Transcripts.conversation(ctx.t, ctx.path, opts)
+      app = [app_widgets: &AppWidgets.read(ctx.db, ctx.agent, &1)]
+      Transcripts.with_widgets(page, app ++ opts)
+    end
+
+    assert after_it.(limit: 2) == {:ok, whole}
+    assert Enum.any?(whole.entries, &(&1.kind == "widget"))
+
+    back = fn back, older, pages ->
+      {:ok, page} = read(ctx, before: older, limit: 2)
+      assert after_it.(before: older, limit: 2) == {:ok, page}
+      if page.older, do: back.(back, page.older, [page | pages]), else: [page | pages]
+    end
+
+    entries = Enum.flat_map(back.(back, whole.older, []), & &1.entries) ++ whole.entries
+    assert shown(entries) == [0.5, 2.5, 2.7, 5.5, 9.5]
+    assert length(entries) == 14
+
+    # What came since, in the file and by a post.
+    File.write!(ctx.path, prompts(10..10), [:append])
+    {:ok, :posted} = post(ctx, 1.5)
+    {:ok, later} = read(ctx, from: whole.next)
+    assert length(later.entries) == 2
+    assert after_it.(from: whole.next) == {:ok, later}
+    assert Transcripts.with_widgets(later, from: "no cursor") == {:refused, {:bad, :from}}
+  end
+
   test "posts read back in order, merged by time with the transcript's entries", ctx do
     File.write!(ctx.path, prompts(1..3))
     assert {:ok, :posted} = post(ctx, 2.5, %{ref: "run-7", kind: "show.run_ended"})
