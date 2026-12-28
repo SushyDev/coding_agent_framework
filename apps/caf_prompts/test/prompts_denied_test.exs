@@ -191,9 +191,9 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
 
   # Claude Code's `PermissionDenied` post for a `Bash` call: answers the task that waits on the
   # hook's response and the `denied` prompt's id, once a cue names its hold.
-  defp deny(c, tool_use_id, command) do
+  defp deny(c, tool_use_id, command, more \\ %{}) do
     reason = %{"reason" => "It runs code the task did not ask for."}
-    task = post(c, "PermissionDenied", tool_use_id, command, reason)
+    task = post(c, "PermissionDenied", tool_use_id, command, Map.merge(reason, more))
     {task, "denied:#{held(c, tool_use_id)}"}
   end
 
@@ -339,6 +339,7 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
              Prompts.read(c.prompts, kind: "denied")
 
     assert p.rule == {:refused, {:no_narrow_rule, :star}}
+    assert %{subagent: nil, allow_reaches: "agent"} = p
     assert {:ok, :allowed_once} = Prompts.answer(c.prompts, id, "allow_once", "sam")
     assert output(task)["hookSpecificOutput"]["retry"] == true
     refute File.exists?(Settings.path(c.work))
@@ -358,6 +359,25 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
     run = post(c, "PermissionRequest", "toolu_7", "rm -f build/*.log")
     assert output(run)["hookSpecificOutput"]["decision"] == %{"behavior" => "allow"}
     assert %{choice: "allow_once"} = closed_grant(c, id, "ran")
+  end
+
+  @tag pre_tool_use: true
+  test "a subagent's card says that an allow reaches it, only while its hold is open", c do
+    {task, id} = deny(c, "toolu_12", "rm -f build/*.log", %{"agent_id" => "a1"})
+
+    assert {:ok, [%{id: ^id, status: "open", subagent: "a1", allow_reaches: "subagent"}]} =
+             Prompts.read(c.prompts, kind: "denied")
+
+    # The hold ends between that read and the press: the press is refused, and tells no one.
+    "denied:" <> hold = id
+    {:ok, :sent} = Intake.answer(c.intake, String.to_integer(hold), :no_retry, by: "test")
+    assert output(task)["hookSpecificOutput"]["retry"] == false
+    assert {:refused, _} = Prompts.answer(c.prompts, id, "allow_once", "sam")
+    refute_received {:notice, _, _, _}
+    assert {:ok, []} = Acts.rows(c.acts, act: "allow_once")
+
+    Prompts.cue(c.prompts, %{topic: "intake:h:work"})
+    assert {:ok, []} = Prompts.read(c.prompts, kind: "denied")
   end
 
   test "allow once is shown refused where no PreToolUse is held, and its answer says so", c do

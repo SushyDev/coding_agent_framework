@@ -101,7 +101,8 @@ defmodule CodingAgentFramework.RefusalsTest do
              reason: "Permission to use Bash with command rm -rf x has been denied.",
              kind: "permission-rule",
              at: 1_796_029_200_000,
-             rule: {:refused, :denied_by_rule}
+             rule: {:refused, :denied_by_rule},
+             allow_reaches: "agent"
            }
 
     assert %{tool_name: "Write", kind: "automode-blocked", tool_input_cut: false} = second
@@ -175,8 +176,11 @@ defmodule CodingAgentFramework.RefusalsTest do
     id = ScreenStandIn.refuse(c.transcript, :mode, session: "s1", tool: "Edit", agent: "a1")
     assert read(c, refusals) == ["refusal:work:s1:#{id}"]
 
-    assert {:ok, [%{subagent: "a1", agent: "app-unit", tool_name: "Edit"}]} =
+    assert {:ok, [%{subagent: "a1", agent: "app-unit", tool_name: "Edit"} = row]} =
              Refusals.read(refusals)
+
+    # F-995: its call is over, so an allow goes through the main agent.
+    assert row.allow_reaches == "through_main"
 
     assert {:refused, {:bad, :limit}} = Refusals.read(refusals, limit: 0)
     assert {:refused, {:bad, :kind}} = Refusals.read(refusals, kind: "x")
