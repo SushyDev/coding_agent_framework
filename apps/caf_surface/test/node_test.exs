@@ -689,9 +689,9 @@ defmodule CodingAgentFramework.NodeTest do
     Host.ssh(host, path, "caf@#{host}", program!(:kill))
   end
 
-  # The three processes of one host.
-  defp three(links, host) do
-    for part <- [:heard, :link, :carrier] do
+  # The processes of one host.
+  defp four(links, host) do
+    for part <- [:heard, :link, :reads, :carrier] do
       {:ok, pid} = Link.Hosts.part(links, host, part)
       pid
     end
@@ -759,14 +759,14 @@ defmodule CodingAgentFramework.NodeTest do
     for host <- ["linux", "mac"], do: row_when(c, host, dialed)
 
     parts = CodingAgentFramework.parts(sup)
-    linux = three(parts.links, "linux")
+    linux = four(parts.links, "linux")
     log = capture_log(fn -> spend(parts.links, "mac") end)
     assert log =~ "link: mac is down"
 
     ended = &match?(%{state: {:ended, _last, _at}, heard: nil, link: nil, dial: nil}, &1)
     row_when(c, "mac", ended)
     assert CodingAgentFramework.parts(sup) == parts
-    assert three(parts.links, "linux") == linux
+    assert four(parts.links, "linux") == linux
 
     start = &CodingAgentFramework.start_host_link(c.instance, &1, "sam")
     assert start.("mac") == {:ok, :running}

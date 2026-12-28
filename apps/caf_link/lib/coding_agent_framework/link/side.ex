@@ -46,6 +46,12 @@ defmodule CodingAgentFramework.Link.Side do
   ms after the question, the link is cut with `:no_answer`. It asks after a hello of its own version
   only. The node's side asks nothing: a dead carrier there goes when the next one comes.
 
+  **Questions** (`CodingAgentFramework.Link.Reads`) are lines that no side stores. This process only
+  passes them on, so it never waits for a read. The part that holds them names the kinds it answers,
+  and each hello has them. It is told `{:link_now, side, {:up, hello, kinds} | :down}`, `kinds` the
+  other side's, and `{:link_line, hello, message}`. It sends `{:read_out, hello, line}`, which is
+  dropped once `hello` is over.
+
   **Bounds**: a line is at most `Wire.longest/0`, at most 32 rows are out before the other side
   said it has them, and each row is taken in a transaction of its own. So a long backlog holds the
   store's write lock for one row at a time.
@@ -153,7 +159,7 @@ defmodule CodingAgentFramework.Link.Side do
     notify = Keyword.get(opts, :notify, fn _ -> :ok end)
     # Only `Link` gives the two bounds.
     quiet = %{ask: opts[:ask], answer: opts[:answer], timer: nil}
-    s = %{role: role, opts: opts, side: nil, failed: nil, notify: notify}
+    s = %{role: role, opts: opts, side: nil, failed: nil, notify: notify, reads: nil, kinds: []}
 
     case open(down(Map.merge(quiet, s))) do
       {:refused, reason} -> {:stop, reason}
@@ -179,7 +185,7 @@ defmodule CodingAgentFramework.Link.Side do
   # `held` is the row it is stuck at, as long as the carrier that brought it is there.
   defp down(s) do
     s = Map.merge(s, %{state: :down, carrier: nil, mon: nil, sent: 0, commit: nil})
-    Map.merge(s, %{hello: nil, held: nil})
+    Map.merge(s, %{hello: nil, held: nil, theirs: []})
   end
 
   @impl true
@@ -247,7 +253,7 @@ defmodule CodingAgentFramework.Link.Side do
   defp answer({:connect, carrier}, s) do
     s = if s.carrier, do: cut(s, :replaced), else: s
     s = %{s | carrier: carrier, mon: Process.monitor(carrier), state: :greeting}
-    if s.role.first?(), do: say(s, {:hello, s.role.hello(s.side, :greeting)})
+    if s.role.first?(), do: say(s, hello(s, :greeting))
     {:reply, :ok, s}
   end
 
@@ -312,11 +318,23 @@ defmodule CodingAgentFramework.Link.Side do
     Store.Busy -> {:reply, {:refused, {:sqlite, :busy}}, s}
   end
 
+  # It needs no store, so a closed side takes it too.
+  defp info({:reads, reads, kinds}, s) do
+    s = %{s | reads: reads, kinds: kinds}
+    tell(s, {:link_now, self(), now(s)})
+    {:noreply, s}
+  end
+
   defp info({:link_in, carrier, line}, %{carrier: carrier} = s) when carrier != nil do
     case Wire.decode(line) do
       {:ok, message} -> {:noreply, s |> or_cut(&read(&1, message)) |> word(), {:continue, :send}}
       {:refused, reason} -> {:noreply, cut(s, reason)}
     end
+  end
+
+  defp info({:read_out, hello, line}, %{hello: hello, state: state} = s) when carries(state) do
+    send(s.carrier, {:link_out, self(), line})
+    {:noreply, s}
   end
 
   # Carrier.tla's AskNode and GiveUp. Any other timer is of a time before the last line, or before
@@ -368,7 +386,10 @@ defmodule CodingAgentFramework.Link.Side do
       {state, side, cues} ->
         s = %{s | state: state, side: side, commit: commit, hello: make_ref()}
         s = %{s | sent: s.role.cursors(side).said}
-        unless s.role.first?(), do: say(s, {:hello, s.role.hello(side, state)})
+        # A side of a release before the questions names none.
+        s = %{s | theirs: if(is_list(hello["reads"]), do: hello["reads"], else: [])}
+        unless s.role.first?(), do: say(s, hello(s, state))
+        tell(s, {:link_now, self(), now(s)})
         s.notify.({:state, state})
         cue(s, cues)
         s
@@ -394,7 +415,13 @@ defmodule CodingAgentFramework.Link.Side do
     end
   end
 
-  # Without two hellos that agree the link carries nothing, and a stuck side takes nothing.
+  defp read(%{state: state} = s, message)
+       when carries(state) and is_tuple(message) and elem(message, 0) in [:q, :a] do
+    tell(s, {:link_line, s.hello, message})
+    s
+  end
+
+  # Without two hellos that agree the link carries nothing, and a stuck side takes no row.
   defp read(s, _), do: s
 
   defp took(s, n, row, {:refused, reason}) do
@@ -413,6 +440,13 @@ defmodule CodingAgentFramework.Link.Side do
   end
 
   defp cue(s, cues), do: Enum.each(cues, &s.notify.({:cue, &1}))
+
+  defp hello(s, state), do: {:hello, Map.put(s.role.hello(s.side, state), :reads, s.kinds)}
+
+  defp now(%{state: state} = s) when carries(state), do: {:up, s.hello, s.theirs}
+  defp now(_), do: :down
+
+  defp tell(s, message), do: if(s.reads, do: send(s.reads, message))
 
   defp pump(%{state: state} = s) when carries(state) do
     room = @window - (s.sent - s.role.cursors(s.side).said)
@@ -437,6 +471,7 @@ defmodule CodingAgentFramework.Link.Side do
     Process.demonitor(s.mon, [:flush])
     send(s.carrier, {:link_close, self(), reason})
     s.notify.({:cut, reason})
+    tell(s, {:link_now, self(), :down})
     s |> still() |> down()
   end
 end

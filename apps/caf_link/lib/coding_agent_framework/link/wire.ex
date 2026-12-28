@@ -7,6 +7,9 @@ defmodule CodingAgentFramework.Link.Wire do
   - `{:row, n, map}`: the sender's row number `n`, an order down or a fact up.
   - `{:got, n}`: every row up to `n` is on the reader's disk.
   - `:ask`: the instance heard nothing for a while. `:here`: the node's answer.
+  - `{:q, ref, kind, of, left}`: a question, which no side stores, and the ms its asker still waits.
+    `{:a, ref, {:ok | :refused, map}}`: its answer. A side sends a question only of a kind that the
+    other side's hello names in `"reads"` (`CodingAgentFramework.Link.Reads`).
 
       iex> alias CodingAgentFramework.Link.Wire
       iex> Wire.encode({:got, 7})
@@ -25,11 +28,18 @@ defmodule CodingAgentFramework.Link.Wire do
   @longest 1_048_576
 
   @type message ::
-          {:hello, map} | {:row, pos_integer, map} | {:got, non_neg_integer} | :ask | :here
+          {:hello, map}
+          | {:row, pos_integer, map}
+          | {:got, non_neg_integer}
+          | :ask
+          | :here
+          | {:q, String.t(), String.t(), map, pos_integer}
+          | {:a, String.t(), {:ok | :refused, map}}
 
   @doc """
   The protocol's version. Two sides with different ones exchange nothing but their hellos. A side
-  cuts at a line it does not know, so a new kind of line needs a new version.
+  cuts at a line it does not know. So a new kind of line needs a new version, or a word in the
+  hello by which each side tells that it takes such lines, as `"reads"` is.
   """
   @spec version() :: pos_integer
   def version, do: @version
@@ -73,6 +83,12 @@ defmodule CodingAgentFramework.Link.Wire do
   def encode({:got, n}), do: JSON.encode!(%{got: n})
   def encode(:ask), do: ~s({"ask":true})
   def encode(:here), do: ~s({"here":true})
+
+  def encode({:q, ref, kind, of, left}),
+    do: JSON.encode!(%{q: ref, read: kind, of: of, left: left})
+
+  def encode({:a, ref, {:ok, answer}}), do: JSON.encode!(%{a: ref, ok: answer})
+  def encode({:a, ref, {:refused, why}}), do: JSON.encode!(%{a: ref, no: why})
 
   @doc """
   What a crash report may say of a process that holds lines: its `format_status/1`. A line may hold
@@ -123,6 +139,16 @@ defmodule CodingAgentFramework.Link.Wire do
 
       {:ok, %{"here" => true}} ->
         {:ok, :here}
+
+      {:ok, %{"q" => ref, "read" => kind, "of" => %{} = of, "left" => left}}
+      when is_binary(ref) and is_binary(kind) and is_integer(left) and left > 0 ->
+        {:ok, {:q, ref, kind, of, left}}
+
+      {:ok, %{"a" => ref, "ok" => %{} = answer}} when is_binary(ref) ->
+        {:ok, {:a, ref, {:ok, answer}}}
+
+      {:ok, %{"a" => ref, "no" => %{} = why}} when is_binary(ref) ->
+        {:ok, {:a, ref, {:refused, why}}}
 
       _ ->
         {:refused, :bad_line}

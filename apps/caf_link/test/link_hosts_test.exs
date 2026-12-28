@@ -51,7 +51,7 @@ defmodule CodingAgentFramework.LinkHostsTest do
   end
 
   defp parts(hosts, host) do
-    for part <- [:heard, :link, :carrier] do
+    for part <- [:heard, :link, :reads, :carrier] do
       {:ok, pid} = TestHost.await(fn -> Hosts.part(hosts, host, part) end)
       pid
     end
@@ -61,7 +61,7 @@ defmodule CodingAgentFramework.LinkHostsTest do
 
   # Ends a host's Link and waits until the next one is there, or the host is down.
   defp crash(hosts, host, reason) do
-    [_, link, _] = parts(hosts, host)
+    [_, link, _, _] = parts(hosts, host)
     Process.exit(link, reason)
 
     TestHost.await(fn ->
@@ -79,7 +79,7 @@ defmodule CodingAgentFramework.LinkHostsTest do
     timer = fn message, _ms -> send(me, {:timer, message}) end
     ssh = [host: c.ssh, nc: "/nc", socket: "/s", reaper: nil, timer: timer]
     links = hosts([host(c, "mac", carrier: ssh)])
-    [_, link, carrier] = parts(links, "mac")
+    [_, link, _, carrier] = parts(links, "mac")
     wait = TestHost.scaled(5_000)
     assert_receive {:timer, {:dial, _} = dial}, wait
     {:ok, []} = Link.remove(link, fn _db, orders -> {:ok, orders, []} end)
@@ -133,7 +133,7 @@ defmodule CodingAgentFramework.LinkHostsTest do
     assert Hosts.start(links, "box", 7) == {:refused, :unknown_host}
     assert Hosts.start(links, "linux", 7) == {:refused, :running}
     assert Hosts.start(links, "mac", 7) == :ok
-    [_, link, _] = parts(links, "mac")
+    [_, link, _, _] = parts(links, "mac")
     assert {:ok, %{waiting: %{rows: 1}}} = Link.status(link)
   end
 
@@ -180,7 +180,7 @@ defmodule CodingAgentFramework.LinkHostsTest do
     host = Keyword.update!(host, :carrier, &Keyword.put(&1, :timer, again))
     links = hosts([host], 1)
     up("mac")
-    three = parts(links, "mac")
+    before = parts(links, "mac")
 
     # Each failed dial asks for the next one, which is let go at once.
     began = System.monotonic_time(:millisecond)
@@ -194,7 +194,7 @@ defmodule CodingAgentFramework.LinkHostsTest do
       end)
 
     assert dials > 10
-    assert parts(links, "mac") == three
+    assert parts(links, "mac") == before
     assert {:ok, %{"mac" => :running}} = Hosts.read(links)
     refute_received {:hosts, {"mac", :ended}}
   end
@@ -232,7 +232,7 @@ defmodule CodingAgentFramework.LinkHostsTest do
   # no test can order them. The host's processes run on.
   defp ends(links, order) do
     mons = Map.new(TestHost.state_of(links).mons, fn {mon, watched} -> {watched, mon} end)
-    [_, link, _] = parts(links, "mac")
+    [_, link, _, _] = parts(links, "mac")
     of = %{group: {"mac", :group}, link: {"mac", :link, link}}
     # So all of them are there before it reads the first.
     :sys.suspend(links)

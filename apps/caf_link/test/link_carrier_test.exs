@@ -271,19 +271,20 @@ defmodule CodingAgentFramework.LinkCarrierTest do
     assert_receive {:carrier, {:hello, 2}}, TestHost.scaled(5_000)
   end
 
-  test "a host's three parts start again together, and what was written crosses", c do
+  # A host's parts, with a Link of their own on the store of the pair's.
+  defp group(c, started) do
     me = self()
     mode(c, :join)
     listen(c)
-    # The group has a Link of its own, on the store of the pair's.
     :ok = stop_supervised!(:link)
 
     start_supervised!(
       {Link.Host,
        host: "mac",
        notify: &send(me, {:host, &1}),
-       started: &send(me, {:started, &1, &2}),
+       started: started,
        link: Keyword.drop(c.pair.opts.link, [:host, :notify]),
+       reads: [answers: %{"rule" => &{:ok, &1}}],
        carrier: [
          host: c.host,
          nc: TestHost.program!(:nc),
@@ -292,12 +293,33 @@ defmodule CodingAgentFramework.LinkCarrierTest do
          hello: TestHost.scaled(10_000)
        ]}
     )
+  end
+
+  test "a link that is held fails no start of its host, and its first hello names the reads", c do
+    me = self()
+
+    group(c, fn part, pid ->
+      if part == :link, do: :sys.suspend(pid)
+      send(me, {:started, part, pid})
+    end)
+
+    assert_received {:started, :link, link}
+    assert_received {:started, :carrier, _}
+    :ok = :sys.resume(link)
+    # The node is up once it has read the instance's hello.
+    assert_receive {:node, {:state, :up}}, TestHost.scaled(10_000)
+    assert TestHost.state_of(c.pair.node).theirs == ["rule"]
+  end
+
+  test "a host's parts start again together, and what was written crosses", c do
+    me = self()
+    group(c, &send(me, {:started, &1, &2}))
 
     up = fn ->
       assert_receive {:host, {:link, {:state, :up}}}, TestHost.scaled(5_000)
 
       parts =
-        for part <- [:heard, :link, :carrier], into: %{} do
+        for part <- [:heard, :link, :reads, :carrier], into: %{} do
           assert_receive {:started, ^part, pid}
           {part, pid}
         end
@@ -306,8 +328,8 @@ defmodule CodingAgentFramework.LinkCarrierTest do
       parts
     end
 
-    # Either one that ends takes the two others with it, and the ssh of the one that dials.
-    Enum.reduce([heard: 1, link: 2], up.(), fn {part, n}, before ->
+    # Each one that ends takes the others with it, and the ssh of the one that dials.
+    Enum.reduce([heard: 1, link: 2, reads: 3], up.(), fn {part, n}, before ->
       ssh = pid(c)
       Process.exit(before[part], :kill)
       now = up.()

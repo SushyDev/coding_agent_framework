@@ -43,7 +43,7 @@ defmodule CodingAgentFramework.Link.Hosts do
   # How long it waits for the next end of a part whose supervisor has ended. A call has 5 s.
   @last_end 1_000
 
-  @type last :: {:heard | :link | :carrier | :group, atom} | :not_known
+  @type last :: {:heard | :link | :reads | :carrier | :group, atom} | :not_known
   @type state :: :starting | :running | {:ended, last, at :: integer}
 
   @doc "Starts it. The hosts follow."
@@ -56,11 +56,11 @@ defmodule CodingAgentFramework.Link.Hosts do
   def read(hosts), do: call(hosts, :read)
 
   @doc """
-  The process that is a host's `:heard`, `:link` or `:carrier` now. It may end at any time, and
+  The process that is a host's `:heard`, `:link`, `:reads` or `:carrier` now. It may end at any time, and
   another takes its place. So ask at each use and never keep it. When the answer is a refusal, or
   the process is gone, ask again at the next cue.
   """
-  @spec part(GenServer.server(), String.t(), :heard | :link | :carrier) ::
+  @spec part(GenServer.server(), String.t(), :heard | :link | :reads | :carrier) ::
           {:ok, pid} | {:refused, :unknown_host | state} | {:unknown, term}
   def part(hosts, host, part), do: call(hosts, {:part, host, part})
 
