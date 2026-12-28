@@ -76,8 +76,12 @@
 (* or Escape; that check and its key are one step here, and a few ms apart *)
 (* in the code. A call that posts nothing has no sign and is not modeled.  *)
 (*                                                                         *)
-(* A menu whose call was posted during the read, after an equal one that   *)
-(* never ran, is read again as a new one, so one draw may have two cards.  *)
+(* A call posted during a read, after an equal one that never ran, would   *)
+(* count against the read's own card, though the menu may be its own. So   *)
+(* such a read opens no card, and the calls and the pane are read once     *)
+(* more, at once: the card has the second read's pane and calls. When the  *)
+(* second meets such a call too, its card opens all the same. The next     *)
+(* read then finds a new menu, so one draw may have two cards.             *)
 (* Each has a claim of its own: the code keys it by the time of the read   *)
 (* (`Sessions.menu_act/5` claims `menu: at`, the `at` that                 *)
 (* `Sessions.Menu.seen/4` wrote), and the model by the draw and the place. *)
@@ -87,10 +91,9 @@
 (* these between two steps of a read. `slow/Menu_EqualRestart`, run by     *)
 (* hand, does so with a restart; no configuration does with a deadline.    *)
 (*                                                                         *)
-(* The code of the sign follows in the next unit of F-1011. Until then the *)
-(* code compares a menu by its content and its count, and keeps no         *)
-(* `place`. So it does not hold these yet, for equal calls one after       *)
-(* another: `OnRead`, `ToldTrue` and `FreshCard`.                          *)
+(* The code's sign is `Sessions.Calls.another/4`, which `Inlet.choose/5`   *)
+(* asks as `another:`. A subagent's call equal to the menu's, posted while *)
+(* the menu stands, is not modeled: the code takes it for the sign.        *)
 (*                                                                         *)
 (* With `MaxAsks` > 0 it also models `Prompts.answer/5`'s steps: its read, *)
 (* the answer's claim (`Acts.claim/6` with `caller_deadline:`), the read  *)
@@ -143,7 +146,10 @@ Breaks == {
     "OneId",        \* the calls posted are read before the pane alone, not after it
     "RanAfter",     \* the calls that had run are read after the pane, not before it
     "EveryCall",    \* any call posted since is taken for the sign, a subagent's among them
-    "KeepRefused"   \* a card refused for the sign stays open until the next read
+    "KeepRefused",  \* a card refused for the sign stays open until the next read
+    "NoRepeat",     \* a read that meets a call that counts against its card opens it all the same
+    "FirstPane",    \* the read once more reads the calls alone, and keeps the pane of the first
+    "Loop"          \* the pane is read again for as long as a read meets such a call
 }
 
 ASSUME Break \in Breaks /\ MaxAsks \in Nat /\ Races \in BOOLEAN
@@ -155,6 +161,8 @@ Steps == {"read", "claim", "resolve", "press"}
 
 \* Two options, for the configurations: one move of the marker, and Esc.
 AB == <<"a", "b">>
+\* One option, for the configuration with three equal menus.
+A == <<"a">>
 
 Ls == {Labels[i] : i \in 1..Len(Labels)}
 First == Labels[1]
@@ -163,7 +171,7 @@ Marks == {"none", "pressing", "sent", "unknown"}
 Keys == {"none", "marker", "end"}
 NoCount == <<0, 0>>
 None == [m |-> "none", c |-> NoCount, mark |-> "none", label |-> "none", at |-> 0, place |-> 0,
-         asked |-> {}, o |-> FALSE, keys |-> "none", try |-> 0]
+         asked |-> {}, o |-> FALSE, met |-> FALSE, keys |-> "none", try |-> 0]
 NoMenu == [m |-> "none", c |-> NoCount, sel |-> "none", n |-> 0]
 
 VARIABLES
@@ -172,7 +180,8 @@ VARIABLES
     draws,     \* the menus drawn so far
     row,       \* the agent row's menu: None, or [m, c, mark, label (the answer marked), at (the
                \* draw its read found), place (the equal calls posted before that read), asked
-               \* (the equal calls the menu may be of, by number: see Asked), keys (an
+               \* (the equal calls the menu may be of, by number: see Asked), met (ghost: both
+               \* reads met a call that counts against the card: see Meets), keys (an
                \* unknown press's: "marker" when only the keys that move the marker may have
                \* gone, "end" when an Enter or Escape may have),
                \* try (the answers again after an unknown; KeyOf is its claim's key)]
@@ -180,7 +189,7 @@ VARIABLES
     restarts,
     call,      \* a person's answer on its way to Sessions: {} or {[m, label, at]}, at the draw of
                \* the card answered
-    task,      \* the press in flight: {} or {[m, c, place, asked, label, by, step, at]}, step
+    task,      \* the press in flight: {} or {[m, c, place, asked, met, label, by, step, at]}, step
                \* "check", "back" or "left" (Enter or Escape went), at its claim's key
     results,   \* the task's answer not yet taken: {} or {[m, mark, keys, at]}
     claims,    \* the keys whose claim `Acts` holds: open, or settled and not freed
@@ -201,7 +210,8 @@ VARIABLES
     ran,       \* m -> the numbers of its calls that ran once their menu was answered; one denied
                \* never runs
     look,      \* the read of the pane under way: {} or {[p (posts, read first), r (ran, read
-               \* first), o (other), s (the pane, read next), seen (whether it was)]}
+               \* first), o (other), s (the pane, read next), seen (whether it was), nth (1, or 2
+               \* for the read once more)]}
     again,     \* ghost: draws that stood while a press was refused for the sign: n -> times
     strays,    \* ghost: draws an Enter or Escape went on that the card was not read from
     lies       \* ghost: draws whose press was answered against what the pane had shown
@@ -233,6 +243,11 @@ Sign(r) ==
 Asked(l, m) ==
     (1..(IF Break = "OneId" THEN l.p[m] ELSE posts[m]))
         \ (IF Break = "RanAfter" THEN ran[m] ELSE l.r[m])
+\* Whether a call posted during the read, past its first look at the calls, counts against the card
+\* it would open.
+Meets(l) ==
+    /\ l.s.m # "none"
+    /\ Past([place |-> l.p[l.s.m], asked |-> Asked(l, l.s.m)], posts[l.s.m])
 \* The menu on the pane is answered: its call runs, or never does. It is the last one drawn, so its
 \* number is that of the calls posted but for those not yet drawn.
 Runs ==
@@ -321,7 +336,7 @@ ViewerAnswer ==
 Look ==
     /\ Races /\ up /\ row.mark # "pressing" /\ look = {}
     /\ look' = {[p |-> posts, r |-> ran, o |-> Break = "EveryCall" /\ other, s |-> NoMenu,
-                 seen |-> FALSE]}
+                 seen |-> FALSE, nth |-> 1]}
     /\ UNCHANGED <<screen, draws, row, up, restarts, call, task, results, claims, sent, late,
                    confirmed, wrongs, posts, wait, other, ran, again, strays, lies, pvars>>
 
@@ -344,15 +359,26 @@ Seen(l) ==
                       \/ Break \notin {"NoSign", "NoSignSeen"} /\ Past(row, p[s.m])
                       \/ l.o # row.o
               THEN [None EXCEPT !.m = s.m, !.c = s.c, !.at = s.n, !.place = p[s.m],
-                                 !.asked = Asked(l, s.m), !.o = l.o]
+                                 !.asked = Asked(l, s.m), !.o = l.o, !.met = l.nth = 2 /\ Meets(l)]
               ELSE row
+
+\* The first read met a call that counts against its card: nothing of it is kept, and the calls and
+\* the pane are read once more. The calls read last here and first there are one step: one posted
+\* between the two is as one posted before both. Under FirstPane the first read's pane is kept.
+Twice(l) ==
+    /\ look' = {[p |-> posts, r |-> ran, o |-> Break = "EveryCall" /\ other, nth |-> l.nth + 1,
+                 s |-> IF Break = "FirstPane" THEN l.s ELSE NoMenu, seen |-> Break = "FirstPane"]}
+    /\ UNCHANGED row
 
 Read ==
     /\ up
-    /\ \/ \E l \in look : l.seen /\ Seen(l)
+    /\ \/ \E l \in look : /\ l.seen
+                          /\ IF Meets(l) /\ (l.nth = 1 \/ Break = "Loop") /\ Break # "NoRepeat"
+                             THEN Twice(l)
+                             ELSE Seen(l) /\ look' = {}
        \/ /\ ~Races /\ row.mark # "pressing"
-          /\ Seen([p |-> posts, r |-> ran, o |-> FALSE, s |-> screen])
-    /\ look' = {}
+          /\ Seen([p |-> posts, r |-> ran, o |-> FALSE, s |-> screen, nth |-> 1])
+          /\ look' = {}
     /\ UNCHANGED <<screen, draws, up, restarts, call, task, results, claims, sent, late,
                    confirmed, wrongs, posts, wait, other, ran, again, strays, lies, pvars>>
 
@@ -388,7 +414,7 @@ Answer(l) ==
 Mark(m, l, by, try, n) ==
     /\ row' = [row EXCEPT !.mark = "pressing", !.label = l, !.keys = "none", !.try = try]
     /\ task' = {[m |-> m, c |-> row.c, place |-> row.place, asked |-> row.asked, o |-> row.o,
-                 label |-> l, by |-> by, step |-> "check", at |-> KeyOf(try), n |-> n]}
+                 met |-> row.met, label |-> l, by |-> by, step |-> "check", at |-> KeyOf(try), n |-> n]}
     /\ look' = {}
 
 \* Sessions takes the answer when the row shows that menu, it may be taken, and its key's claim
@@ -653,7 +679,8 @@ TypeOK ==
     /\ draws \in 0..MaxDraws
     /\ row = None \/ (row.m \in Menus /\ row.mark \in Marks /\ row.label \in Choices \cup {"none"}
                       /\ row.at \in Draws /\ row.keys \in Keys /\ row.try \in Tries
-                      /\ row.place \in 0..MaxDraws /\ row.asked \subseteq Draws)
+                      /\ row.place \in 0..MaxDraws /\ row.asked \subseteq Draws
+                      /\ row.met \in BOOLEAN)
     /\ ran \in [Menus -> SUBSET Draws]
     /\ Batches \subseteq Draws /\ posts \in [Menus -> 0..MaxDraws] /\ Cardinality(look) <= 1
     /\ draws + Len(wait) <= MaxDraws
@@ -680,9 +707,17 @@ OnRead == strays = {}
 \* standing is not told sent (NoSignLeft).
 ToldTrue == lies = {}
 
-\* F-1011: a person's press on the menu that stands is refused once at most, when its call was
-\* posted during its card's read, after an equal one that never ran (EveryCall, KeepRefused).
+\* F-1011: a person's press on the menu that stands is refused once at most, when both reads for
+\* its card met a call that counts against it (EveryCall, KeepRefused).
 RefusedOnce == \A n \in Draws : again[n] <= 1
+
+\* F-1011: a card opens after two reads at most, whatever they met (Loop).
+TwoReads == \A l \in look : l.nth <= 2
+
+\* F-1011: a press on the menu that stands is never refused when one of the two reads met no such
+\* call (NoRepeat).
+RefusedMet ==
+    \A t \in task : t.step = "check" /\ screen.n = t.at[1] /\ ~Stands(t) => t.met
 
 \* A menu's draw is answered at most once, whatever the outcome: one Enter or Escape of the
 \* framework's goes on it at most, and no key of the framework's goes on it after one (F-681:

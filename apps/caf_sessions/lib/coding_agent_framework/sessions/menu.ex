@@ -16,7 +16,10 @@ defmodule CodingAgentFramework.Sessions.Menu do
   first option (F-681, `again/2`); its press, while under way, keeps the unknown answer it
   follows in `after`. `withheld` is there when Claude Code says that it does not show all of the
   call's text (F-1014): `all` when it shows none of it, `part` when it cut a line. Such a menu
-  takes no Yes (`choices/1`, `check/3`). `maybe` is a text that may go on: it takes every option. A menu is one menu by its title, detail, options and count, as read:
+  takes no Yes (`choices/1`, `check/3`). `maybe` is a text that may go on: it takes every option.
+  `place` is where its read stands among `Intake`'s rows (`place/1`), so a
+  call posted since can tell that an equal menu is another call's (F-1011, `Sessions.Calls`).
+  A menu is one menu by its title, detail, options and count, as read:
   a permission menu's detail alone may name its call (F-997), and the count alone tells equal
   calls that run side by side apart (F-1011). A resized pane wraps the detail
   anew, so its menu is a new one. A field with no `detail` is no menu shown. No key goes after
@@ -24,7 +27,7 @@ defmodule CodingAgentFramework.Sessions.Menu do
 
       iex> alias CodingAgentFramework.Sessions.Menu
       iex> screen = %{state: :dialog, kind: :menu, title: "Pick one", detail: [],
-      ...>   options: ["Yes", "No"], selected: "Yes"}
+      ...>   options: ["Yes", "No"], selected: "Yes", calls: %{place: {4, 5}, another: false}}
       iex> {:write, field} = Menu.seen(nil, screen, 7, 100)
       iex> {field["at"], Menu.choices(field), Menu.status(field)}
       {100, ["Yes", "No", "esc"], "open"}
@@ -57,13 +60,21 @@ defmodule CodingAgentFramework.Sessions.Menu do
   title, detail, options and count) or after the field's was sent, or the field's with the marker
   moved; `{:write, nil}` for a screen with no menu; `:same` when nothing changes. A field whose
   press is under way is not read: its press reads the pane itself.
+
+  A menu's screen carries `calls`, what the look read of `Intake`'s rows (F-1011): `%{place:
+  place, another: another?}`, or `{:unread, reason}`, which leaves the field as it is until the
+  next look. With `another` true the menu is a new one, though it reads the same.
   """
   @spec seen(map | nil, map, integer, integer) :: {:write, map | nil} | :same
   def seen(%{"mark" => "pressing"}, _screen, _start, _now), do: :same
 
   def seen(field, %{state: :dialog, kind: :menu} = screen, start, now) do
     cond do
-      field == nil or field["mark"] == "sent" or not same?(field, screen) ->
+      match?({:unread, _}, screen.calls) ->
+        :same
+
+      field == nil or field["mark"] == "sent" or not same?(field, screen) or
+        screen.calls.another or unplaced?(field) ->
         {:write, fresh(screen, start, now)}
 
       field["selected"] != screen.selected or unmarked?(field, screen) ->
@@ -97,10 +108,27 @@ defmodule CodingAgentFramework.Sessions.Menu do
       "detail" => Map.get(screen, :detail, []),
       "count" => screen[:count],
       "options" => screen.options,
-      "selected" => screen.selected
+      "selected" => screen.selected,
+      "place" => Tuple.to_list(screen.calls.place)
     }
     |> Map.merge(withheld(screen))
   end
+
+  # A field written before its place was kept, and not answered: no menu shown.
+  defp unplaced?(field), do: field["mark"] == nil and place(field) == nil
+
+  @doc """
+  The field's place among `Intake`'s rows, as `Sessions.Calls.another/4` takes it, or nil for a
+  field written before it was kept.
+
+      iex> CodingAgentFramework.Sessions.Menu.place(%{"at" => 1, "place" => [4, 5]})
+      {4, 5}
+      iex> CodingAgentFramework.Sessions.Menu.place(%{"at" => 1})
+      nil
+  """
+  @spec place(map | nil) :: {integer, integer} | nil
+  def place(%{"place" => [from, read]}), do: {from, read}
+  def place(_field), do: nil
 
   @doc """
   What an answer may be: one of the options' labels, or `esc` (Escape). A menu whose text Claude
@@ -162,7 +190,7 @@ defmodule CodingAgentFramework.Sessions.Menu do
   @spec check(map | nil, integer, term) :: :ok | :again | {:refused, term}
   def check(field, at, choice) do
     cond do
-      field == nil or field["at"] != at -> {:refused, :settled}
+      field == nil or field["at"] != at or unplaced?(field) -> {:refused, :settled}
       why = not_taken(field, choice) -> {:refused, why}
       field["mark"] == "unknown" and choice in choices(field) -> :again
       field["mark"] != nil -> {:refused, {:answered, field["mark"]}}

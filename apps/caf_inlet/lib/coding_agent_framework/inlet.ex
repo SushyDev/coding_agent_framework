@@ -276,6 +276,15 @@ defmodule CodingAgentFramework.Inlet do
   place of a choice, checked the same way: the pane shows that dialog and settles, Escape goes as its own
   command, and the dialog leaves; unknown `{:escape, reason}` or `{:still_shown, reading}`.
 
+  Two calls one after another may draw menus that read the same (F-1011). `another:` is a
+  function of the caller's that tells them apart: `{:ok, true}` once the menu it named has given
+  way to another, `{:ok, false}`, or `{:unread, reason}`. It runs in the press's process, so it
+  must not raise. It is asked before the first key, where it refuses `:another_menu` or
+  `{:unread_calls, reason}`; right before the Enter, where the answer is `{:unknown,
+  {:not_selected, reason}}` with the same reasons; and after the Enter or Escape, where a menu
+  that still reads the same has left once it says `{:ok, true}`. Without it, a menu is told by
+  its text alone.
+
       iex> {:ok, fake} = CodingAgentFramework.Tmux.Fake.start_link(key: {"laptop", "fake"})
       iex> server = CodingAgentFramework.Tmux.Fake.new(fake, {"laptop", "fake"})
       iex> {:ok, inlet} = CodingAgentFramework.Inlet.start_link(tmux: server)
@@ -290,7 +299,8 @@ defmodule CodingAgentFramework.Inlet do
           keyword
         ) :: outcome
   def choose(inlet, session, kind, label, opts) do
-    request = {:choose, session, kind, label, Keyword.fetch!(opts, :release)}
+    another = Keyword.get(opts, :another, &same/0)
+    request = {:choose, session, kind, label, Keyword.fetch!(opts, :release), another}
     call(inlet, request, nil, timeout: Keyword.fetch!(opts, :timeout))
   end
 
@@ -667,7 +677,7 @@ defmodule CodingAgentFramework.Inlet do
 
   # A call's own bound: a press's is counted (F-245); the others' are not, so they start
   # while their deadline has not passed.
-  defp bound({:choose, _session, _kind, _label, _release}, state),
+  defp bound({:choose, _session, _kind, _label, _release, _another}, state),
     do: press_bound_at(state.see, Tmux.bound(state.tmux))
 
   defp bound(_request, _state), do: 0
@@ -910,14 +920,15 @@ defmodule CodingAgentFramework.Inlet do
   end
 
   # Escape on the dialog named: checked shown, then left.
-  defp act({:choose, session, kind, :esc, release}, see, tmux) do
+  defp act({:choose, session, kind, :esc, release, another}, see, tmux) do
     with :ok <- if(is_binary(release), do: :ok, else: {:refused, :no_release}),
          {:ok, pane} <- pane(tmux, session),
          {:ok, screen} <- dialog(tmux, pane, session, release, kind),
-         {:ok, _screen} <- settled(tmux, pane, session, release, kind, screen, see) do
+         {:ok, _screen} <- settled(tmux, pane, session, release, kind, screen, see),
+         :ok <- standing(another) do
       case Tmux.write(tmux, pane, session, {:keys, ["Escape"]}) do
         {:ok, :sent} ->
-          left(tmux, pane, session, release, kind, now() + see)
+          left(tmux, pane, session, release, {kind, another}, now() + see)
 
         {:refused, _} = refused ->
           refused
@@ -928,22 +939,38 @@ defmodule CodingAgentFramework.Inlet do
     end
   end
 
-  defp act({:choose, session, kind, label, release}, see, tmux) do
+  defp act({:choose, session, kind, label, release, another}, see, tmux) do
     with :ok <- if(is_binary(release), do: :ok, else: {:refused, :no_release}),
          {:ok, pane} <- pane(tmux, session),
          {:ok, first} <- dialog(tmux, pane, session, release, kind),
          {:ok, screen} <- settled(tmux, pane, session, release, kind, first, see),
          {:ok, keys} <- Screen.option_keys(screen, label),
+         :ok <- standing(another),
          {:ok, :sent} <- move(tmux, pane, session, keys) do
       deadline = now() + see
 
       with :selected <- selected(tmux, pane, session, release, kind, label, deadline),
+           {:back, :ok} <- {:back, standing(another)},
            {:ok, :sent} <- enter(tmux, pane, session) do
-        left(tmux, pane, session, release, kind, now() + see)
+        left(tmux, pane, session, release, {kind, another}, now() + see)
       else
         {:not_selected, reading} -> {:unknown, {:not_selected, reading}}
+        {:back, {:refused, why}} -> {:unknown, {:not_selected, why}}
         unknown -> unknown
       end
+    end
+  end
+
+  # What a press with no `another:` is told: its dialog is told by its text alone.
+  defp same, do: {:ok, false}
+
+  # Whether the dialog named is still the one its caller read, as far as the caller can tell
+  # (`Menu.tla`'s Sign): asked before the first key, and again right before the Enter.
+  defp standing(another) do
+    case another.() do
+      {:ok, false} -> :ok
+      {:ok, true} -> {:refused, :another_menu}
+      {:unread, reason} -> {:refused, {:unread_calls, reason}}
     end
   end
 
@@ -951,15 +978,16 @@ defmodule CodingAgentFramework.Inlet do
   # another dialog, or is gone: tmux never gives a pane's id to another, so a pane gone is not
   # one that may still show the dialog. A screen being drawn (unrecognized) says nothing: a
   # program that dropped the Enter draws the same dialog again, and a loaded host shows that
-  # draw half done (F-701). Nor does any other failed capture.
-  defp left(tmux, pane, session, release, kind, deadline) do
+  # draw half done (F-701). Nor does any other failed capture. A dialog that reads the same is
+  # another one once `another` says so (`Menu.tla`'s Left, F-1011).
+  defp left(tmux, pane, session, release, {kind, another}, deadline) do
     reading =
       with {:ok, %{text: screen}} <- Tmux.capture(tmux, pane, session),
            do: Screen.read(screen, release)
 
     gone? =
       case reading do
-        {:ok, screen} -> not shows?(screen, kind, release)
+        {:ok, screen} -> not shows?(screen, kind, release) or another.() == {:ok, true}
         {:refused, why} when why in [:no_pane, :no_server] -> true
         _ -> false
       end
@@ -974,7 +1002,7 @@ defmodule CodingAgentFramework.Inlet do
       true ->
         receive do
         after
-          @look -> left(tmux, pane, session, release, kind, deadline)
+          @look -> left(tmux, pane, session, release, {kind, another}, deadline)
         end
     end
   end
@@ -1264,7 +1292,8 @@ defmodule CodingAgentFramework.Inlet do
          {:ok, screen} <- settled(tmux, pane, session, release, :model_switch, dialog, see),
          {:ok, _name} <- switch_to(screen, model),
          {:ok, :sent} <- enter(tmux, pane, session),
-         {:ok, :sent} <- left(tmux, pane, session, release, :model_switch, now() + see) do
+         kind = {:model_switch, &same/0},
+         {:ok, :sent} <- left(tmux, pane, session, release, kind, now() + see) do
       {:ok, :pressed}
     else
       {:refused, why} -> {:unknown, {:press, why}}

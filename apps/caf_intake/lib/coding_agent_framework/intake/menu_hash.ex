@@ -12,7 +12,7 @@ defmodule CodingAgentFramework.Intake.MenuHash do
   """
 
   # Raise it when what is hashed changes: hashes of two versions are never compared.
-  @version "1"
+  @version "2"
 
   # How long a text may be, in code points, to be hashed: as long as a recording shows drawn
   # (`docs/build-notes/F-1011.md`, step 3). Both releases drew a command of 11,399 in short lines
@@ -43,7 +43,8 @@ defmodule CodingAgentFramework.Intake.MenuHash do
   | any other | the tool's name alone |
 
   A text longer than recordings show drawn is left out, so it is equal to any other such text. A
-  menu draws nothing of a command with a very long line, and cuts a long description.
+  menu draws nothing of a command with a very long line, and cuts a long description. An empty text
+  is left out as well, since a menu that draws nothing of a text reads the same as one without it.
 
   An `Edit`'s menu draws a diff, and two inputs can give one diff. So can a `Write` over a file, and
   no recording shows that one. A path's folder is left out, since a menu may draw it from the
@@ -96,6 +97,10 @@ defmodule CodingAgentFramework.Intake.MenuHash do
       iex> lines = &String.duplicate("echo 1234\\n", &1)
       iex> {differ?.(lines.(1_099)), differ?.(lines.(1_100))}
       {true, false}
+      iex> # An empty command is equal to one too long to be drawn.
+      iex> undrawn = bash.(%{"command" => line.(5_002)})
+      iex> {bash.(%{"command" => ""}) == undrawn, bash.(%{"command" => " \\n"}) == undrawn}
+      {true, true}
       iex> of.(%{"tool_name" => "Bash"})
       nil
   """
@@ -128,8 +133,7 @@ defmodule CodingAgentFramework.Intake.MenuHash do
 
   defp shown("Bash", input) do
     description = text(input["description"], @description)
-    description = if description in [nil, ""], do: @no_description, else: description
-    ["Bash", command(input["command"]), description]
+    ["Bash", command(input["command"]), description || @no_description]
   end
 
   defp shown("WebFetch", input),
@@ -152,8 +156,10 @@ defmodule CodingAgentFramework.Intake.MenuHash do
   defp command(_other), do: nil
 
   # The length is the text's own, before its white space is collapsed.
-  defp text(text, max) when is_binary(text),
-    do: if(fits?(text, max), do: text |> String.split() |> Enum.join(" "))
+  defp text(text, max) when is_binary(text) do
+    words = if fits?(text, max), do: String.split(text), else: []
+    if words != [], do: Enum.join(words, " ")
+  end
 
   defp text(_other, _max), do: nil
 

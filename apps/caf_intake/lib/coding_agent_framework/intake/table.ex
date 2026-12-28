@@ -33,9 +33,9 @@ defmodule CodingAgentFramework.Intake.Table do
   made before gains them once, at the open that adds the columns.
 
   A `PreToolUse`'s row has `menu_hash`, a hash of what the call's menu draws, written with the row
-  (F-1011, `CodingAgentFramework.Intake.MenuHash`). No read here returns it, so that no view or log
-  shows it. A decision that gives the call another input writes the hash of that one with it. A row
-  written before F-1011 has none.
+  (F-1011, `CodingAgentFramework.Intake.MenuHash`). Only `calls/6` returns it, for the comparison, so
+  that no view or log shows it. A decision that gives the call another input writes the hash of that
+  one with it. A row written before F-1011 has none.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "intake.db")
       iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
@@ -834,6 +834,48 @@ defmodule CodingAgentFramework.Intake.Table do
   # A field Claude Code posts as text; a post of another shape reads nil, never a guess.
   defp text(value) when is_binary(value), do: value
   defp text(_), do: nil
+
+  @doc """
+  The tool calls of `account`'s session `session_id` around a read of its pane (F-1011,
+  `Menu.tla`'s Sign), each `{id, menu_hash}`, oldest first. The read began once row `from` was the
+  table's last and ended when row `read` was. `posted` are the calls posted past `from`, up to `upto`. `asked` are those posted by `read`
+  that had not run by `from`: a menu the pane showed is of one of them. With nothing posted,
+  `asked` is not read.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "calls.db")
+      iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
+      iex> CodingAgentFramework.Intake.Table.calls(db, "laptop", "work", "s1", {4, 5}, 9)
+      %{posted: [], asked: []}
+  """
+  @spec calls(db, String.t(), String.t(), String.t(), {integer, integer}, integer) ::
+          %{posted: [{integer, String.t() | nil}], asked: [{integer, String.t() | nil}]}
+  def calls(db, host, account, session_id, {from, read}, upto) do
+    session = [host, account, session_id]
+
+    of =
+      "SELECT e.id, e.menu_hash FROM intake_events e WHERE e.host = ?1 AND e.account = ?2 " <>
+        "AND e.session_id = ?3 AND e.event = 'PreToolUse' AND e.id "
+
+    posted = Store.query(db, of <> "> ?4 AND e.id <= ?5 ORDER BY e.id", session ++ [from, upto])
+
+    # A call's rows share the end of their key, `:<session>:<tool_use_id>` (`Intake.Event`).
+    ran =
+      "SELECT 1 FROM intake_events d WHERE d.host = e.host AND d.account = e.account AND " <>
+        "d.key IN ('PostToolUse' || substr(e.key, 11), " <>
+        "'PostToolUseFailure' || substr(e.key, 11)) AND d.id <= ?5"
+
+    asked =
+      if posted == [],
+        do: [],
+        else:
+          Store.query(
+            db,
+            of <> "<= ?4 AND NOT EXISTS (#{ran}) ORDER BY e.id",
+            session ++ [read, from]
+          )
+
+    %{posted: Enum.map(posted, &List.to_tuple/1), asked: Enum.map(asked, &List.to_tuple/1)}
+  end
 
   @doc "The rows with these ids; an id with no row is absent."
   @spec rows_by_id(db, [integer]) :: [map]

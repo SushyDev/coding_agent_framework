@@ -2011,7 +2011,28 @@ never pressed again. F-681 lets an unknown whose press went no further than the 
 the marker (the marker never read back on the label, so no Enter went: the row's menu keeps
 `keys: "marker"`) be answered again, but only while the pane, read at that answer, shows that
 very menu (title, detail and options) with the marker on its first option; the answer's act
-names the unknown act it follows, so each try is claimed once. F-203 (F-198's new-4) added
+names the unknown act it follows, so each try is claimed once.
+
+Two calls may draw menus that read the same, and a press answers only the menu its card was read
+from (F-1011). Calls that run side by side carry a count ("1 of 2"), which the card keeps and the
+press compares. For calls one after another, the card keeps its `place`: the ids of `Intake`'s last
+row before the read of the pane and after it. `Sessions.Calls` then looks for a `PreToolUse` past
+the first id that is equal to an earlier one the menu may be of. Those are the calls posted by the
+second id that had not run by the first. A call is posted before its menu is drawn, so such a post
+says that the menu may be another one. When such a call is posted between the two ids, it may be the
+menu's own, so the look reads the ids and the pane once more, at once, and only that read counts.
+`Inlet.choose/5` asks this as `another:`, before its first
+key and right before Enter or Escape. Before the first key, `answer_menu/5` then refuses with
+`:another_menu`, takes the card off the row and reads the pane at once, so a fresh card comes.
+Right before Enter the marker has moved, so the press is unknown (`:not_selected`), and the next
+read brings the fresh card. After the Enter, the same sign
+says that the press was taken. Not every `PreToolUse` counts: a subagent posts its calls under the
+same session's id, so while one works each press would be refused. Two calls are equal when their
+menus may read the same: a wrong refusal costs one press, a wrong press runs a call nobody saw.
+The posts are kept only for an app with a `pre_tool_use:` callback. Without one, only the count
+and the content tell menus apart.
+
+F-203 (F-198's new-4) added
 such a menu that a start meets before its session file as a startup dialog, kind `start_menu`
 (`Sessions.Dialog`), its options with no
 `esc`, no default (the app's `dialog:` callback is never asked, and `dialogs:` refuses the
@@ -8405,7 +8426,7 @@ section.
   written only when the app gives `Intake` a callback for them, and are not stored as they come:
   they carry every tool input and output, and `Transcripts` reads those. A `PreToolUse`'s row has
   `menu_hash` from the post on (F-1011, `Intake.MenuHash`): a SHA-256 of the tool's name and of
-  what recordings show that its permission menu draws, after the version of that rule (`1:`). It
+  what recordings show that its permission menu draws, after the version of that rule (`2:`). It
   tells whether two calls may draw equal menus, also for a call that is passed, whose input is not
   kept. A tool with no recording, each MCP tool included, counts by its name alone, so two of its
   calls are equal. A decision that gives the call another input writes that input's hash with it.
@@ -9620,11 +9641,17 @@ equal call counts, because a subagent posts its own calls under the same session
 call counted, a working subagent would get each press refused (`Break_Menu_EveryCall`).
 Invariants: `OnRead` (an Enter or Escape goes only on the menu the card was read from),
 `ToldTrue` (the answer to a press agrees with what the pane showed) and `RefusedOnce` (a press
-on the menu that stands is refused for the sign once at most). Liveness: `FreshCard` (the row
-comes to hold the menu that stands). `Menu_Equal` checks them with two menus,
+on the menu that stands is refused for the sign once at most). A call posted between the two reads
+of the calls, after an equal one that never ran, would count against the card, though the menu may
+be its own. Such a read opens no card: the calls and the pane are read once more, at once, and the
+card has the second read's pane and calls (`Break_Menu_FirstPane` keeps the first pane, and fails
+`OnRead`). `TwoReads`: a card opens after two reads at most, whatever they met (`Break_Menu_Loop`).
+`RefusedMet`: a press on the menu that stands is refused only when both reads met such a call
+(`Break_Menu_NoRepeat`). Liveness: `FreshCard` (the row comes to hold the menu that stands).
+`Menu_Equal` checks them with two menus, `Menu_EqualTwice` the invariants with three, one option and
+no subagent, which it takes for both reads to meet such a call,
 `slow/Menu_EqualAgain` with an answer given again, `slow/Menu_EqualRestart` with a restart, and
-`slow/Menu_EqualThree` with three menus. The code of the sign is F-1011's next unit; until then the
-code does not hold `OnRead`, `ToldTrue` and `FreshCard` for equal calls one after another.
+`slow/Menu_EqualThree` with three menus.
 
 `Checkout.tla` (F-141) models a project's checkout ("Main sessions"): the clone made once under
 a temporary name and renamed whole, the pull owed after a landing and at each start of `Mains`,

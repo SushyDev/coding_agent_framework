@@ -14,7 +14,8 @@ defmodule CodingAgentFramework.Sessions.MenuTest do
     title: "Teach auto mode about your environment?",
     detail: ["Auto mode works better when it knows your environment."],
     options: ["Yes", "Not now", "Don't show again"],
-    selected: "Yes"
+    selected: "Yes",
+    calls: %{place: {4, 5}, another: false}
   }
 
   # F-1007: only a subagent's menu names its agent, and its No does not end the turn.
@@ -29,6 +30,39 @@ defmodule CodingAgentFramework.Sessions.MenuTest do
 
     # The numbered menu, Yes first, is another one: nothing was recorded of its No.
     assert Menu.text(%{field | "options" => ["Yes", "No"]}) == "Bash command ls"
+  end
+
+  # F-1011: equal calls one after another, whose menus read the same.
+  test "an equal menu is another one once a call posted since says so" do
+    {:write, field} = Menu.seen(nil, @screen, 7, 100)
+    # As the column gives it back.
+    field = field |> JSON.encode!() |> JSON.decode!()
+    assert Menu.place(field) == {4, 5}
+    next = %{@screen | calls: %{place: {8, 9}, another: true}}
+
+    for field <- [field, Map.merge(field, %{"mark" => "unknown", "act" => 3})] do
+      assert {:write, %{"at" => 200, "place" => [8, 9]} = fresh} = Menu.seen(field, next, 7, 200)
+      refute Map.has_key?(fresh, "mark")
+    end
+
+    # A later look of the same menu keeps its place: a call posted between the two would be lost.
+    later = %{@screen | calls: %{place: {8, 9}, another: false}}
+    assert Menu.seen(field, later, 7, 200) == :same
+
+    # The posts could not be read: nothing is known, so nothing changes until the next look.
+    unread = %{@screen | calls: {:unread, :busy}}
+    assert Menu.seen(nil, unread, 7, 200) == :same
+    assert Menu.seen(field, %{unread | title: "Another?"}, 7, 200) == :same
+  end
+
+  test "a card stored without a place is no menu shown, and an answered one keeps its mark" do
+    {:write, field} = Menu.seen(nil, @screen, 7, 100)
+    old = Map.delete(field, "place")
+    assert Menu.check(old, 100, "Yes") == {:refused, :settled}
+    assert {:write, %{"at" => 200, "place" => [4, 5]}} = Menu.seen(old, @screen, 7, 200)
+
+    # Its Enter may have gone, so it does not open again.
+    assert Menu.seen(Map.put(old, "mark", "unknown"), @screen, 7, 200) == :same
   end
 
   # F-1011: two equal calls that run side by side, whose menus differ in the count alone.
