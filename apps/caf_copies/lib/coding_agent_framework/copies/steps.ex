@@ -2,11 +2,12 @@ defmodule CodingAgentFramework.Copies.Steps do
   @moduledoc """
   The steps of one sync under its one bound (F-1009). Each step runs in turn and gets what is left
   of the bound. A step that is cut at the bound is named in the reason, with how long each step
-  before it took, so a refusal says where the time went. Pure but for the clock.
+  before it took, so a refusal says where the time went. A step sent to the host goes through
+  `host/3`, which sends nothing once the bound has passed. Pure but for the clock.
 
       steps = Steps.start(60_000, reaper: reaper)
-      {:ok, _, steps} = Steps.run(steps, :push, fn opts -> push(opts) end)
-      Steps.run(steps, :reset, fn opts -> reset(opts) end)
+      {:ok, _, steps} = Steps.host(steps, :push, fn opts -> push(opts) end)
+      Steps.host(steps, :reset, fn opts -> reset(opts) end)
       #=> {:cut, {:timeout, %{ms: 59_613, step: :reset, took: [push: 387]}}}
   """
 
@@ -37,6 +38,25 @@ defmodule CodingAgentFramework.Copies.Steps do
       {:ok, value} -> {:ok, value, noted(steps, name, began)}
       ended -> named(ended, %{step: name, took: took})
     end
+  end
+
+  @doc """
+  Runs a step that is sent to the host, as `run/3` does, but only while the bound has time left
+  (F-1012). With none, nothing is sent and the answer is a timeout of 0 ms. It is `:free`: each
+  step before it answered, so no host side of the sync is left to take the copy's lock. A step
+  sent then could still take it after the turn is given back.
+
+      iex> alias CodingAgentFramework.Copies.Steps
+      iex> steps = %{Steps.start(1_000, []) | took: [head: 1_200]}
+      iex> late = %{steps | deadline: steps.deadline - 1_000}
+      iex> Steps.host(late, :push, fn _opts -> raise "sent" end)
+      {:free, {:timeout, %{ms: 0, step: :push, took: [head: 1_200]}}}
+  """
+  @spec host(t, atom, (keyword -> term)) :: {:ok, term, t} | term
+  def host(steps, name, fun) do
+    if clock() < steps.deadline,
+      do: run(steps, name, fun),
+      else: {:free, {:timeout, %{ms: 0, step: name, took: steps.took}}}
   end
 
   # The timeout may be the innermost of nested pairs, as a local read's is:

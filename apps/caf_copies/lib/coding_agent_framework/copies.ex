@@ -188,14 +188,19 @@ defmodule CodingAgentFramework.Copies do
   # commit lacks, not the whole history over a slow link. The fetch copies the objects, never
   # names the sibling as an alternate, since the sibling may be removed. A seed that fails, or
   # finds no sibling, leaves the copy as it was and the push sends everything, as before.
+  # Git's upkeep of the copy runs inside the push (F-1012): one in the background would inherit
+  # the lock's file and keep the lock after the push has answered. It leaves each pack over
+  # 256 MB as it is, since a rewrite of a large copy could pass the sync's bound, and a cut one
+  # begins again at the next push. The seed's fetch starts none, as the push follows it.
   @receive "g=$1 d=$2 p=$3 t=$4; \"$g\" init -q \"$d\" >&2 || exit 1; " <>
              @second <>
              @keep_second <>
              "if ! \"$g\" -C \"$d\" rev-parse -q --verify refs/heads/caf-sync >/dev/null; then " <>
              "for s in \"$p\"/*/\"$t\"; do [ \"$s\" = \"$d\" ] && continue; " <>
-             "\"$g\" -C \"$d\" fetch -q --no-tags --no-recurse-submodules \"$s\" " <>
+             "\"$g\" -C \"$d\" fetch -q --no-tags --no-auto-maintenance " <>
+             "--no-recurse-submodules \"$s\" " <>
              "refs/heads/caf-sync:refs/heads/caf-sync >/dev/null 2>&1 && break; done; fi; " <>
-             "exec \"$g\" receive-pack \"$d\""
+             "exec \"$g\" -c gc.autoDetach=false -c gc.bigPackThreshold=256m receive-pack \"$d\""
   # The reset: HEAD detached at the commit and the index at its tree, the files left alone;
   # with no commit (a worktree's unborn head), HEAD unborn and the index empty. Then, given the
   # index's commit (F-343), the index at that commit's tree; without one, the index ref an
@@ -545,7 +550,8 @@ defmodule CodingAgentFramework.Copies do
   are not the worktree's (at most 50 paths), and `{:check, reason}` when the workstation's git
   could not write the tree the check expects. At the bound the reason is `{:timeout, %{ms: ms, step:
   step, took: took}}` (F-1009): the step that ran then, the `ms` it had, and how long each step
-  before it took, in order. The steps are `config`, `head`, `index`, `list`, `begin`, `push`,
+  before it took, in order. A step on the host that has no time left is not sent: its `ms` is 0,
+  and the turn goes back at once (F-1012). The steps are `config`, `head`, `index`, `list`, `begin`, `push`,
   `reset`, `git_config`, `clean`, `compare`, `send`, `expect`, `check` and `differ`. A host
   whose programs lack `git` is refused `{:no_program, [:git]}` before anything is sent. A
   worktree whose index git cannot write as a tree, as during a merge with conflicts, is refused
@@ -556,8 +562,9 @@ defmodule CodingAgentFramework.Copies do
   def sync(copies, copy, run, worktree, opts) do
     timeout = Keyword.fetch!(opts, :timeout)
     wait = Keyword.fetch!(opts, :lock_wait)
-    # The three commands share the one timeout, so every host side is sent before `until` less
-    # the wait, and none can take the lock after `until` (Copy.tla's LockSettled).
+    # The steps share the one timeout, and `Steps.host/3` sends none once it has passed. So every
+    # host side is sent before `until` less the wait, and none can take the lock after `until`
+    # (Copy.tla's LockSettled).
     until = System.os_time(:millisecond) + timeout + wait
     steps = Steps.start(timeout, opts)
     read = Keyword.get(opts, :read_timeout, @read)
@@ -588,10 +595,14 @@ defmodule CodingAgentFramework.Copies do
 
       outcome =
         with {:ok, _, steps} <-
-               Steps.run(steps, :push, &push(local, copy.programs, worktree, head, index, at, &1)),
-             {:ok, _, steps} <- Steps.run(steps, :reset, reset),
+               Steps.host(
+                 steps,
+                 :push,
+                 &push(local, copy.programs, worktree, head, index, at, &1)
+               ),
+             {:ok, _, steps} <- Steps.host(steps, :reset, reset),
              {:ok, _, steps} <-
-               Steps.run(steps, :git_config, &put_git_config(copy, git_config, &1)),
+               Steps.host(steps, :git_config, &put_git_config(copy, git_config, &1)),
              {:ok, _, steps} <- clean(copy.programs, at, steps, cleans || []),
              list = {dir, current, gone},
              {:ok, paths, steps} <-
@@ -627,6 +638,7 @@ defmodule CodingAgentFramework.Copies do
     timeout = Keyword.fetch!(opts, :timeout)
     wait = Keyword.fetch!(opts, :lock_wait)
     until = System.os_time(:millisecond) + timeout + wait
+    steps = Steps.start(timeout, opts)
 
     with true <- Keep.numbered?(copy.name) or {:ok, []},
          {:ok, {path, lock}} <- tree(copy),
@@ -639,7 +651,7 @@ defmodule CodingAgentFramework.Copies do
       side = &(copy.programs.host |> Shell.run(env, words, &1) |> step(:trees, wait))
 
       {how, answer} =
-        case Steps.run(Steps.start(timeout, opts), :trees, side) do
+        case Steps.host(steps, :trees, side) do
           {:ok, _, _steps} -> {:synced, {:ok, gone}}
           {how, reason} -> {cut(how, :sync, reason), {:refused, {:sync, reason}}}
         end
@@ -845,7 +857,7 @@ defmodule CodingAgentFramework.Copies do
     all = current ++ gone
     compare = &rsync(local, programs, worktree, {dir, all}, at, &1, :compare)
 
-    with {:ok, out, steps} <- Steps.run(steps, :compare, compare) do
+    with {:ok, out, steps} <- Steps.host(steps, :compare, compare) do
       lines = for l <- String.split(out, "\n", trim: true), do: String.split(l, " ", parts: 2)
 
       if clean? and Enum.any?(lines, &match?(["cL" <> _, _], &1)) do
@@ -881,7 +893,7 @@ defmodule CodingAgentFramework.Copies do
 
       side = &(programs.host |> Shell.run(env, args, &1) |> step(:clean, at.wait))
 
-      case Steps.run(steps, :clean, side) do
+      case Steps.host(steps, :clean, side) do
         {:ok, _, _} = cleaned -> {:cont, cleaned}
         cut -> {:halt, cut}
       end
@@ -891,7 +903,7 @@ defmodule CodingAgentFramework.Copies do
   defp send_paths(_local, _programs, _worktree, {_dir, []}, _at, steps), do: {:ok, nil, steps}
 
   defp send_paths(local, programs, worktree, list, at, steps),
-    do: Steps.run(steps, :send, &rsync(local, programs, worktree, list, at, &1, :send))
+    do: Steps.host(steps, :send, &rsync(local, programs, worktree, list, at, &1, :send))
 
   # `mode` is `:send`, or `:compare`, which writes nothing and answers a line per difference.
   defp rsync(local, programs, worktree, {dir, paths}, at, opts, mode) do
@@ -934,7 +946,7 @@ defmodule CodingAgentFramework.Copies do
       with {:ok, want, steps} <- Steps.run(steps, :expect, expect),
            [env | args] = git_side_words(programs, at, @check, [base, want, programs.paths.rm]),
            side = &(programs.host |> Shell.run(env, args, &1) |> step(:check, at.wait)),
-           {:ok, out, steps} <- Steps.run(steps, :check, side),
+           {:ok, out, steps} <- Steps.host(steps, :check, side),
            do:
              Steps.run(steps, :differ, fn _ ->
                compare(local, worktree, base, temp, want, out, at.read)
