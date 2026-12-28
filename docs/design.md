@@ -2051,8 +2051,10 @@ agent ends, or when a way out is picked:
   (`NoKeyOverText`), then reads again. `{:ok, :readable}` (no key went) or `{:ok, :mended}`
   closes the prompt; `{:unknown, {:screen, :unrecognized}}` means the key began a new spell, and
   that spell's prompt opens in the old one's place.
-- `interrupt`, the parent's or a person's: Escape the same way. Still unrecognized, it ends the
-  spell and closes the prompt, so the next typed write sends its own key.
+- `interrupt`, a person's alone: Escape the same way. Still unrecognized, it ends the
+  spell and closes the prompt, so the next typed write sends its own key. The screen may be a
+  dialog no reading knows, whose question only a person may answer, and Escape could refuse it.
+  So a parent's `answer` with it is refused `{:operator_only, :interrupt}`, with no claim (F-996).
 - `end`: a delegate's is its parent's `end`. A person's through the inbox is the same act
   (F-561): the state read, checked and claimed in `Acts` (act `end`, actor the person), then
   `Delegates.fix/5` as the parent, settled as MCP settles a fix. While another end or fix holds
@@ -6847,7 +6849,12 @@ by side Claude Code draws a count at the right end of the title's line ("1 of 3"
 the menu's `count`, apart from the title, since the spaces before it change with the pane's width
 (F-1011). So a permission dialog no
 reading names (a read outside the working directories, F-228) reaches a person as a menu, not an
-unread screen that leaves the agent idle. Claude Code's own question (`AskUserQuestion`,
+unread screen that leaves the agent idle. One permission menu has no numbers (F-996): that
+for a call auto mode can't check, "No" first, then "Yes", with no `PermissionRequest`. It is read under
+a permission menu's footer alone, and only with exactly those labels in that order, the marker
+on one and no other line at their indent above them. It is a menu as any other, so only a person
+answers it. On the main agent's own call, No and Esc also end the turn, with no `Stop` hook; on a
+subagent's they refuse the call only. 2.1.322 denies a subagent's call with no menu. Claude Code's own question (`AskUserQuestion`,
 F-230) is one too, by its footer "Enter to select · ↑/↓ to navigate · Esc to cancel": under
 its rule a header (`☐ <header>`), the question, its numbered options each with a description
 line, a rule inside the dialog and "Chat about this" after it. The inbox shows the question and

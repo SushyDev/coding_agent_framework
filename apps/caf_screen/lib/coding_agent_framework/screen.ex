@@ -87,7 +87,9 @@ defmodule CodingAgentFramework.Screen do
       Claude Code's own question (`AskUserQuestion`, F-230) is one too: its question is the
       title, each option's description a `detail` line (`"<label>: <description>"`), its
       free-text option ("Type something.") left out of `options`, which no press answers, and
-      `numbers:` each option's number as drawn, so `option_keys/2` counts the one left out;
+      `numbers:` each option's number as drawn, so `option_keys/2` counts the one left out.
+      2.1.354's permission menu for a call auto mode can't check is one too (F-996): its
+      options, "No" then "Yes", have no numbers, so they are read by those labels alone;
     * `%{state: :exited}`: Claude Code has exited.
 
   A screen the release's reading cannot place, or places only by a guess, is unrecognized: a
@@ -1034,7 +1036,8 @@ defmodule CodingAgentFramework.Screen do
   # numbered options in a row at one indent, one marked, then the release's menu footer, with
   # nothing but blank lines under it before the box's upper rule or the screen's end. The footer
   # makes it a menu, so a numbered list in the agent's own output is never one; with the footer
-  # and anything else in that shape, the screen is unrecognized.
+  # and anything else in that shape, the screen is unrecognized, but for the one menu with no
+  # numbers the release's reading names (F-996).
   defp menu(lines, %{menu: menu} = reading) do
     top = box_top(lines, reading)
 
@@ -1048,10 +1051,9 @@ defmodule CodingAgentFramework.Screen do
 
     with at when is_integer(at) <- at || :none,
          {:ok, _, region} <- split_at_last_rule(Enum.take(lines, at)) do
-      case ask(Enum.take(lines, at), reading) do
-        :none -> menu_options(region)
-        read -> read
-      end
+      with :none <- ask(Enum.take(lines, at), reading),
+           :error <- menu_options(region),
+           do: unnumbered_options(region, Enum.at(lines, at), menu)
     else
       :none -> :none
       :error -> :none
@@ -1130,21 +1132,56 @@ defmodule CodingAgentFramework.Screen do
          labels = Enum.map(parsed, &elem(&1, 3)),
          true <- Enum.uniq(labels) == labels,
          [selected] <- for({_, "❯", _, label} <- parsed, do: label) do
-      {:ok,
-       title
-       |> title_and_count()
-       |> Map.merge(%{
-         state: :dialog,
-         kind: :menu,
-         # A dialog's inner rules of `╌` (around the tool and its input) are no text of it, nor
-         # the left edge of a boxed section between them (F-679's command and its note).
-         detail: for(line <- detail, line != "", not rule?(line, "╌"), do: detail_line(line)),
-         options: labels,
-         selected: selected
-       })}
+      {:ok, menu_reading(title, detail, labels, selected)}
     else
       _ -> :error
     end
+  end
+
+  @unnumbered ~r/\A( *)([❯ ]) (\S.*)\z/u
+
+  # The permission menu whose options have no numbers (F-996): above its hints, exactly the
+  # labels the release's reading names, in order, at one indent, the marker on one. A line at
+  # their indent just above them could be an option the reading does not know, so that menu is
+  # not read. Only under a permission menu's hints: nothing else tells the options from text.
+  defp unnumbered_options(region, footer, %{unnumbered: labels, hints: hints}) do
+    body = region |> Enum.drop_while(&(&1 == "")) |> drop_trailing_blanks()
+    {head, drawn} = Enum.split(body, -length(labels))
+    parsed = Enum.map(drawn, &unnumbered/1)
+
+    with true <- hints?(footer, hints),
+         [title | detail] <- head,
+         ^labels <- Enum.map(parsed, &elem(&1, 2)),
+         [pad] <- parsed |> Enum.map(&elem(&1, 0)) |> Enum.uniq(),
+         false <- match?({^pad, _, _}, unnumbered(List.last(head))),
+         [selected] <- for({_, "❯", label} <- parsed, do: label) do
+      {:ok, menu_reading(title, detail, labels, selected)}
+    else
+      _ -> :error
+    end
+  end
+
+  defp unnumbered_options(_region, _footer, _menu), do: :error
+
+  defp unnumbered(line) do
+    case Regex.run(@unnumbered, line) do
+      [_, pad, mark, label] -> {pad, mark, label}
+      nil -> {nil, nil, nil}
+    end
+  end
+
+  defp menu_reading(title, detail, labels, selected) do
+    title
+    |> title_and_count()
+    |> Map.merge(%{
+      state: :dialog,
+      kind: :menu,
+      # A dialog's inner rules of `╌` (around the tool and its input) are no text of it, nor
+      # the left edge of a boxed section between them (F-679's command and its note).
+      detail: for(line <- detail, line != "", not rule?(line, "╌"), do: detail_line(line)),
+      options: labels,
+      selected: selected
+    })
   end
 
   # The spaces between the title and its count change with the pane's width, so they are read as

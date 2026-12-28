@@ -80,6 +80,8 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
           "↑/↓ to navigate · enter to select · esc to cancel"
         ],
         hints: @permission_hints,
+        # The menu for a call auto mode can't check (F-996's capture): No first, no numbers.
+        unnumbered: ["No", "Yes"],
         # One question has one header; a form of several is not read, as on 2.1.322.
         ask: %{
           header: ~r/\A *Ask · [^·☐☒✔←→]+\z/u,

@@ -126,7 +126,8 @@ defmodule CodingAgentFramework.PromptsUnreadableTest do
     assert %{from_agent: "d1", to_agent: "main", text: text} = notice
     assert text =~ "waiting on unreadable: screen unreadable"
     assert text =~ "(prompt #{id})"
-    assert text =~ "answer(agent: d1, request: #{id}, label: redraw or interrupt)"
+    assert text =~ "interrupt (Escape, a person's only)"
+    assert text =~ "answer(agent: d1, request: #{id}, label: redraw)"
     assert text =~ "end(agent: d1)"
   end
 

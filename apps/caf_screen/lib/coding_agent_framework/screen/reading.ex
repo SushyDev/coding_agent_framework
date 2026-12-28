@@ -49,7 +49,9 @@ defmodule CodingAgentFramework.Screen.Reading do
       last line, and its `hints`, a permission menu's (below); `Screen` reads any numbered
       menu with them, by its shape alone. Its `ask` is Claude
       Code's own question: its `header` line, its `free_text` option, and whether a rule inside
-      the dialog parts its options (`inner_rule`, true when not given);
+      the dialog parts its options (`inner_rule`, true when not given). Its `unnumbered`, only
+      on a release whose screen was captured, is the labels in order of the permission menu
+      that draws no numbers (F-996);
     * `countdown`: a clock a dialog's detail line counts down on, drawn again every second
       (F-664): its first capture is what comes before the clock, its second the clock.
       `Screen.still/2` leaves the clock out, so a settle does not count its draw as a change;
@@ -139,6 +141,7 @@ defmodule CodingAgentFramework.Screen.Reading do
           menu: %{
             required(:footers) => [String.t()],
             required(:hints) => hints,
+            optional(:unnumbered) => [String.t()],
             optional(:ask) => %{
               required(:header) => Regex.t(),
               required(:free_text) => String.t(),

@@ -1,0 +1,50 @@
+
+ ▐▛███▛█   Claude Code v2.1.322
+▝▜██████▀  Opus 5.5 · Claude Max
+ ▝▝   ▝▝   /dev/shm/caf-587497/t260/work/lines-unchecked
+
+
+❯ go lines-unchecked
+
+● Calling Bash.
+
+  Running S=/dev/shm/caf-587497/t260/a/long/path/of/the/tes…
+  ⎿  $ S=/dev/shm/caf-587497/t260/a/long/path/of/the/test/for/the/first/assignment/of/the/call; . $S/env.sh; cd $S/x; make >/dev/null 2>&1; ss -ltnH | grep -E ':(4036|4136) '
+     exec </dev/null; A=b ./serve > run/out.txt 2>&1 & echo $! > $S/x.pid
+     sleep 3; cat run/out.txt; ss -ltnpH | grep ':4136 '
+
+● Auto mode can't check actions in this session. Its safety check runs on the server, and your requests go through 127.0.0.1:32504, which doesn't pass it through. Actions
+  that need the check now ask for your approval. To work without these prompts, switch permission mode with Shift+Tab. To use auto mode, ask whoever runs 127.0.0.1:32504 to
+  pass Claude Code's server-side safety check through: https://code.claude.com/docs/en/permission-modes#server-side-classifier-review
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Bash command
+ Run shell command
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ S=/dev/shm/caf-587497/t260/a/long/path/of/the/test/for/the/first/assignment/of/the/call; . $S/env.sh; cd $S/x; make >/dev/null 2>&1; ss -ltnH | grep -E ':(4036|4136) '
+ │ exec </dev/null; A=b ./serve > run/out.txt 2>&1 & echo $! > $S/x.pid
+ │ sleep 3; cat run/out.txt; ss -ltnpH | grep ':4136 '
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Auto mode can't check actions in this session, so this one needs your approval
+
+ Do you want to proceed?
+ ❯ No
+   Yes
+
+ Esc to cancel · Tab to amend
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
