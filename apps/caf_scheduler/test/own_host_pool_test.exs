@@ -2,8 +2,9 @@ defmodule CodingAgentFramework.OwnHostPoolTest do
   @moduledoc """
   A run whose wrapper is on a pool host (F-891, `Pool.tla`'s shape "elsewhere"), against a real
   `Scheduler`. The wrapper is on host_a; host_b is the other pool host, and the workstation is a
-  member too. The tests set the beats, the links and the clock. Each test is named for the rule of
-  the model that it checks.
+  member too, whose entry lets it take such a run in the tests tagged `other_hosts` (the shape
+  "elsewherews"). The tests set the beats, the links, the clock and which holders ended. Each test
+  is named for the rule of the model that it checks.
   """
   use ExUnit.Case, async: true
 
@@ -13,16 +14,21 @@ defmodule CodingAgentFramework.OwnHostPoolTest do
 
   @gb 1_000_000_000
 
-  setup do
+  setup tags do
     {:ok, world} =
-      Agent.start_link(fn -> %{beats: %{}, links: ["host_a"], now: 1_000_000} end)
+      Agent.start_link(fn ->
+        %{beats: %{}, links: ["host_a"], now: 1_000_000, ended: MapSet.new()}
+      end)
 
-    live = each_key(fn _key -> :live end)
+    state = fn key -> if key in Agent.get(world, & &1.ended), do: :ended, else: :live end
+    live = each_key(state)
+    ws = %{os: "linux", cores: 16, mem: 64 * @gb, has: [], units: %{"slot" => 1}}
+    ws = if tags[:other_hosts], do: Map.put(ws, :other_hosts, true), else: ws
 
     opts = [
       db: Path.join(test_dir(), "leases.db"),
       host: "ws",
-      resources: %{"slot" => 1},
+      resources: %{"slot" => Map.get(tags, :slots, 1)},
       holders: %{"work" => live, "host_run" => live},
       clock: fn -> Agent.get(world, & &1.now) end,
       max_wait: 60_000,
@@ -30,14 +36,10 @@ defmodule CodingAgentFramework.OwnHostPoolTest do
         hosts: ["host_a", "host_b"],
         beats: fn -> Agent.get(world, &Map.values(&1.beats)) end,
         links: fn -> Agent.get(world, & &1.links) end,
+        # host_b is the faster one for the key "suite".
+        history: fn "suite" -> [%{host: "host_b", duration: 1_000}] end,
         lost: 10_000,
-        workstation: %{
-          os: "linux",
-          cores: 16,
-          mem: 64 * @gb,
-          has: [],
-          units: %{"slot" => 1}
-        }
+        workstation: ws
       ]
     ]
 
@@ -81,6 +83,15 @@ defmodule CodingAgentFramework.OwnHostPoolTest do
     }
   end
 
+  defp ended(ctx, key) do
+    Agent.update(ctx.world, &%{&1 | ended: MapSet.put(&1.ended, key)})
+    Scheduler.cue(ctx.s, %{topic: "jobs:ws"})
+  end
+
+  # A request of the workstation's own.
+  defp local(id, class),
+    do: %{id: id, class: class, module: "m", units: %{"slot" => 1}, holder: {"work", id}}
+
   test "OwnIsHome: the wrapper holds its own host's lease, and a job any other's", ctx do
     beat(ctx, "host_a", 8)
     beat(ctx, "host_b", 4)
@@ -95,11 +106,85 @@ defmodule CodingAgentFramework.OwnHostPoolTest do
     assert [_, _] = Scheduler.leases(ctx.s)
   end
 
-  test "the workstation is never granted to a wrapper on another host", ctx do
+  test "WsAsked: without the entry's yes the workstation takes no run of another host", ctx do
     assert {:queued, %{members: members}} = Scheduler.request(ctx.s, run("r1"))
 
     assert Map.new(members) ==
              %{"host_a" => :no_beat, "host_b" => :no_beat, "ws" => {:lacks, [:local]}}
+  end
+
+  @tag other_hosts: true
+  test "WsIsAJob, WsIsLast: the workstation takes the run as a job, and only after every other",
+       ctx do
+    beat(ctx, "host_b", 1)
+
+    # The workstation has more cores, and comes last all the same.
+    assert {:ok, %{host: "host_b"}} = Scheduler.request(ctx.s, run("r1", %{cores: 1}))
+
+    assert {:ok, %{host: "ws", holder: {"work", "job-r2"}, units: %{"slot" => 1}}} =
+             Scheduler.request(ctx.s, run("r2", %{cores: 1}))
+  end
+
+  @tag other_hosts: true
+  test "WsIsLast: a link that is down holds up no grant there", ctx do
+    links(ctx, [])
+    beat(ctx, "host_a", 8)
+    assert {:ok, %{host: "ws"}} = Scheduler.request(ctx.s, run("r1"))
+  end
+
+  @tag other_hosts: true
+  test "FreeWsTaken: the run waits for no host that is full, though it is faster", ctx do
+    suite = &%{&1 | key: "suite"}
+
+    # The workstation has a time of its own for the key, 5 s.
+    assert {:ok, %{host: "ws"}} = Scheduler.request(ctx.s, suite.(run("past")))
+    Agent.update(ctx.world, &%{&1 | now: &1.now + 5_000})
+    ended(ctx, "job-past")
+
+    beat(ctx, "host_b", 1)
+    assert {:ok, %{host: "host_b"}} = Scheduler.request(ctx.s, suite.(run("r1", %{cores: 1})))
+    assert {:ok, %{host: "ws"}} = Scheduler.request(ctx.s, suite.(run("r2", %{cores: 1})))
+  end
+
+  @tag other_hosts: true
+  test "LandingNotPassed: a landing that waits goes before a run of another host", ctx do
+    assert {:ok, %{}} = Scheduler.request(ctx.s, local("l1", :heavy))
+    assert {:queued, %{members: members}} = Scheduler.request(ctx.s, run("r1"))
+    assert {"ws", :full} in members
+    assert {:queued, _} = Scheduler.request(ctx.s, local("land", :landing))
+
+    ended(ctx, "l1")
+    assert_receive {:lease, "land", {:ok, %{host: nil}}}
+    assert [_] = for(%{released_at: nil} = l <- Scheduler.leases(ctx.s), do: l)
+    refute_received {:lease, "r1", _}
+
+    ended(ctx, "land")
+    assert_receive {:lease, "r1", {:ok, %{host: "ws", holder: {"work", "job-r1"}}}}
+  end
+
+  # Pool.tla's shape has one run, so no state of the model shows this.
+  @tag other_hosts: true, slots: 3
+  test "NoGrantBesideOwn: a run of another host waits for its copy on the workstation", ctx do
+    own = &Map.merge(run(&1), %{run: &2, copy: "web/fix", alone: true})
+    assert {:ok, %{host: "ws"}} = Scheduler.request(ctx.s, own.("r1", "r1"))
+
+    # Another run of the agent, and the run itself, asked again while its older job has the copy.
+    assert {:queued, %{members: whys}} = Scheduler.request(ctx.s, own.("r2", "r2"))
+    assert {"ws", :busy} in whys
+    assert {:queued, %{members: whys}} = Scheduler.request(ctx.s, own.("r1-2", "r1"))
+    assert {"ws", :busy} in whys
+
+    # Another copy's run has room there.
+    assert {:ok, %{host: "ws"}} = Scheduler.request(ctx.s, %{own.("r3", "r3") | copy: "web/new"})
+    for _ <- 1..5, do: Scheduler.cue(ctx.s, %{topic: "beats"})
+    assert length(Scheduler.leases(ctx.s)) == 2
+
+    ended(ctx, "job-r1")
+    assert_receive {:lease, "r2", {:ok, %{host: "ws"}}}
+    refute_received {:lease, "r1-2", _}
+    ended(ctx, "job-r2")
+    assert_receive {:lease, "r1-2", {:ok, %{host: "ws"}}}
+    assert length(Scheduler.leases(ctx.s)) == 4
   end
 
   test "OwnNeedsLink: with its link down the own host is passed over, whatever its beat", ctx do

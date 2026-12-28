@@ -57,12 +57,39 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
     # One process writes, as a host's `Link` does.
     link = start_supervised!({Agent, fn -> db end}, id: :link)
 
+    boot(%{
+      dir: dir,
+      repo: repo,
+      tree: tree,
+      bin: bin,
+      a: a,
+      hosts: hosts,
+      path: path,
+      asked: asked,
+      work: work,
+      world: world,
+      link: link,
+      tags: tags
+    })
+  end
+
+  # The parts that a restart of the instance starts again. The link's table and the hosts stay.
+  defp boot(%{dir: dir, repo: repo, world: world, tags: tags} = c) do
+    %{work: work, asked: asked, link: link} = c
+
+    # What the workstation is to a run of another host: no member, or one with the yes or without.
+    workstation =
+      if is_map_key(tags, :other_hosts) do
+        ws = %{os: "linux", cores: 8, mem: 16 * @gb, has: [], units: %{"slot" => 1}}
+        Map.put(ws, :other_hosts, tags.other_hosts)
+      end
+
     scheduler =
       start_supervised!(
         {Scheduler,
          db: Path.join(dir, "leases.db"),
          host: "ws",
-         resources: %{"slot" => 1},
+         resources: %{"slot" => 2},
          holders: %{
            "job" => &Jobs.Work.states(work, &1),
            "host_run" => &HostRuns.states(asked, &1)
@@ -72,7 +99,8 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
            hosts: ["mac", "a"],
            beats: fn -> world |> Agent.get(& &1.on) |> Enum.map(&beat/1) end,
            links: fn -> if up?(world), do: ["mac"], else: [] end,
-           lost: 600_000
+           lost: 600_000,
+           workstation: workstation
          ]}
       )
 
@@ -81,12 +109,14 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
         {Copies, dir: Path.join(dir, "copies"), programs: programs(), checkouts: %{"p" => repo}}
       )
 
+    ws = %{programs: programs(), dir: Path.join(dir, "ws"), env: [{"PATH", c.bin}]}
+
     jobs =
       start_supervised!(
         {Jobs,
          dir: Path.join(dir, "jobs"),
          copies: copies,
-         hosts: %{"a" => %{hosts: hosts, dir: a.dir}},
+         hosts: %{"a" => %{hosts: c.hosts, dir: c.a.dir}, "ws" => ws},
          on_late_end: fn _ -> :ok end,
          scheduler: scheduler,
          notify: &Scheduler.cue(scheduler, &1),
@@ -94,7 +124,10 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
          pool_lost: 600_000}
       )
 
-    follow = start_supervised!({Follow, dir: Path.join(dir, "follow"), jobs: jobs})
+    follow =
+      start_supervised!(
+        {Follow, dir: Path.join(dir, "follow"), jobs: jobs, grace: Map.get(tags, :grace, 60_000)}
+      )
 
     heavy = [
       %{match: ~r/^: suite\b/, class: :heavy, pool: true},
@@ -146,10 +179,8 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
       late: @subject_late
     }
 
-    c = %{dir: dir, repo: repo, tree: tree, trees: trees, logs: logs, out: out, world: world}
-
     asker = [
-      path: path,
+      path: c.path,
       hosts: ["mac"],
       scheduler: fn -> scheduler end,
       entry: fn row ->
@@ -164,7 +195,17 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
       }
     ]
 
-    Map.merge(c, %{link: link, asker: asker, jobs: jobs, follow: follow, scheduler: scheduler})
+    parts = %{asker: asker, jobs: jobs, follow: follow, scheduler: scheduler}
+    c |> Map.merge(parts) |> Map.merge(%{trees: trees, logs: logs, out: out})
+  end
+
+  # Ends the instance, and `down` works before the next one starts.
+  defp restart(c, down \\ fn -> :ok end) do
+    for part <- [:asker, Follow, Jobs, Copies, Scheduler], do: :ok = stop_supervised!(part)
+    down.()
+    c = boot(c)
+    asker!(c)
+    c
   end
 
   # The orders reach the node: it makes a job's file, and its answer comes back.
@@ -245,8 +286,8 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
   defp held(c), do: "cat a.txt; #{shell_until_file(c.dir <> "/go")}; echo two; exit 3"
   defp go(c), do: File.write!(Path.join(c.dir, "go"), "")
 
-  defp started(run) do
-    assert_receive {:order, %{"run" => ^run, "job" => job, "host" => "a", "line" => nil}}
+  defp started(run, host \\ "a") do
+    assert_receive {:order, %{"run" => ^run, "job" => job, "host" => ^host, "line" => nil}}
                    when job != nil,
                    scaled(60_000)
 
@@ -418,6 +459,135 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
     id = String.to_integer(id)
     assert [%{id: ^id, host: "mac"}] = Scheduler.leases(c.scheduler)
     assert row(c, "r1").job == nil
+  end
+
+  # What the workstation granted to runs of other hosts, released or not.
+  defp on_ws(c), do: for(%{host: "ws"} = l <- Scheduler.leases(c.scheduler), do: l)
+
+  # The command says which process group it is, which its wrapper leads.
+  defp grouped(c), do: "ps -o pgid= -p $$ >" <> c.dir <> "/group; " <> held(c)
+
+  # What a restart of the machine does to a job: its processes are gone, with no exit file.
+  defp cut_off(c) do
+    group = c.dir |> Path.join("group") |> File.read!() |> String.trim()
+    {_, 0} = System.cmd(program!(:kill), ["-KILL", "--", "-" <> group])
+  end
+
+  # The run has one end, `unknown`, and it is told once, also by the next instance.
+  defp unknown_once(c, run) do
+    assert %{"line" => "ended unknown lost" <> _} = ended(run)
+    c = restart(c)
+    refute_receive {:order, %{"run" => ^run}}, 3 * @subject_late
+    assert [%{released_at: at}] = on_ws(c)
+    assert at != nil
+  end
+
+  @tag other_hosts: true
+  test "the workstation takes a run that no other host can, as a job in a copy of its own", c do
+    set(c, :on, [])
+    ask(c, "r1", ~s(cat a.txt; echo new >b.txt; echo "$PATH"; exit 3))
+    asker!(c)
+    job = started("r1", "ws")
+    assert %{"host" => "ws", "gap" => nil, "line" => "ended exit 3" <> _} = ended("r1")
+    # Its `PATH` is the one that the workstation's entry gives.
+    assert log(c, "r1", job) == "changed\n" <> c.bin <> "\n"
+    refute File.exists?(Path.join(c.tree, "b.txt"))
+    assert [%{holder: {"job", ^job}}] = on_ws(c)
+  end
+
+  @tag other_hosts: false
+  test "without the yes such a run waits, and the queue says why", c do
+    set(c, :on, [])
+    ask(c, "r1", "echo one")
+    asker!(c)
+    assert_receive {:order, %{"run" => "r1", "line" => "note " <> _}}, scaled(60_000)
+
+    assert {:ok, _} =
+             await(fn ->
+               case Scheduler.said(c.scheduler, "job:run-r1-1") do
+                 {:ok, {:members, whys}} -> {"ws", {:lacks, [:local]}} in whys && {:ok, whys}
+                 _ -> :not_yet
+               end
+             end)
+
+    assert on_ws(c) == []
+    set(c, :on, ["a"])
+    started("r1")
+  end
+
+  # A heavy run takes a numbered copy of its own, there as elsewhere, so none waits for the other's.
+  @tag other_hosts: true
+  test "two runs of one agent on the workstation have a copy and one grant each", c do
+    set(c, :on, [])
+    ask(c, "r1", held(c))
+    asker = asker!(c)
+    job = started("r1", "ws")
+    ask(c, "r2", "echo three")
+    HostAsker.cue(asker)
+    other = started("r2", "ws")
+    ended("r2")
+
+    copies = for id <- [job, other], {:ok, %{copy: copy}} = Jobs.row(c.jobs, id), do: copy
+    assert [one, two] = copies
+    assert one != two
+    go(c)
+    assert %{"line" => "ended exit 3" <> _} = ended("r1")
+    assert [_, _] = on_ws(c)
+  end
+
+  # Its copy can't be made on either host: a file is where the folder of the copies goes.
+  @tag other_hosts: true
+  test "a refusal that stays ends the run after one grant, on the workstation as elsewhere", c do
+    asker = asker!(c)
+
+    for {host, on, run} <- [{"ws", [], "r1"}, {"a", ["a"], "r2"}] do
+      File.mkdir_p!(Path.join(c.dir, host))
+      File.write!(Path.join([c.dir, host, "copies"]), "")
+      set(c, :on, on)
+      ask(c, run, "echo one")
+      HostAsker.cue(asker)
+      assert_receive {:order, %{"run" => ^run, "line" => "refused sync:" <> _}}, scaled(60_000)
+      assert [%{}] = for(%{host: ^host} = l <- Scheduler.leases(c.scheduler), do: l)
+    end
+  end
+
+  @tag other_hosts: true
+  test "a restart of the instance ends no job on the workstation, and tells no end", c do
+    set(c, :on, [])
+    ask(c, "r1", held(c))
+    asker!(c)
+    job = started("r1", "ws")
+    logged(c, "r1", job, "changed\n")
+    c = restart(c)
+    refute_receive {:order, %{"line" => "ended" <> _}}, 3 * @subject_late
+    assert [%{released_at: nil}] = on_ws(c)
+    go(c)
+    assert %{"job" => ^job, "line" => "ended exit 3" <> _} = ended("r1")
+    assert log(c, "r1", job) == "changed\ntwo\n"
+  end
+
+  @tag other_hosts: true, grace: 1_000
+  test "WsRestartIsEnd: a restart of the workstation ends its job as unknown, told once", c do
+    set(c, :on, [])
+    ask(c, "r1", grouped(c))
+    asker!(c)
+    logged(c, "r1", started("r1", "ws"), "changed\n")
+    c = restart(c, fn -> cut_off(c) end)
+    unknown_once(c, "r1")
+  end
+
+  @tag other_hosts: true, grace: 1_000
+  test "that end waits for a link that was down, and is then told once", c do
+    set(c, :on, [])
+    ask(c, "r1", grouped(c))
+    asker!(c)
+    logged(c, "r1", started("r1", "ws"), "changed\n")
+    set(c, :link, false)
+    c = restart(c, fn -> cut_off(c) end)
+    assert {:ok, %{state: "lost"}} = Follow.wait(c.follow, "run-r1", scaled(60_000))
+    refute_receive {:order, %{"line" => "ended" <> _}}, 3 * @subject_late
+    set(c, :link, true)
+    unknown_once(c, "r1")
   end
 
   test "a run whose snapshot is gone waits for its own host alone, and says so once", c do

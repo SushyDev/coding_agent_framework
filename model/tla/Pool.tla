@@ -336,6 +336,11 @@
 (* is never lost. A restart of the workstation ends the job with no exit   *)
 (* file: the lease goes, and the run is told `unknown`, once, and is never *)
 (* granted again (`WsRestartIsEnd`, `UnknownIsLast`; Break WsRunAgain).    *)
+(* The grant there reads the copy's leases as one elsewhere does           *)
+(* (`WsCopyFree`). With one run no state shows that guard, and a second    *)
+(* one is too large to check. The test "NoGrantBesideOwn: a run of another *)
+(* host waits for its copy on the workstation" in own_host_pool_test.exs   *)
+(* has two runs of one agent.                                              *)
 (* Models CodingAgentFramework.Scheduler (`ranked`, `member`) and          *)
 (* CodingAgentFramework.Jobs (a pool job on its own host).                 *)
 (*                                                                         *)
@@ -623,6 +628,9 @@ LeaseCopy(l) == IF IsAlone[l.r] \/ Break # "CopyUnwritten" THEN CopyOf[l.r] ELSE
 CopyFree(r, h) ==
     /\ \A l \in On(h) : l.r # r
     /\ IsAlone[r] /\ Break # "RunOnly" => \A l \in On(h) : LeaseCopy(l) # CopyOf[r]
+
+\* The same on the workstation, where the leases are those of the runs in `wsp`.
+WsCopyFree(r) == \A q \in wsp : q # r /\ (IsAlone[r] => CopyOf[q] # CopyOf[r])
 
 \* Member h may still take run r before r's deadline (F-635): it fits, and is out, if at all,
 \* only for its room or measure, a lease of the run's copy, its pressure veto, no fresh beat
@@ -1143,6 +1151,7 @@ GrantWs(r) ==
     /\ next <= MaxGrants
     /\ NeedHas[r] \subseteq WsHas \/ Break \in {"NeedsIgnored", "LabelsIgnored"}
     /\ ~wsveto \/ Break = "VetoIgnored"
+    /\ WsCopyFree(r)
     \* F-959: a whole run takes a remote member that can take it now before the workstation.
     /\ (Whole[r] \/ WsJobShape) /\ Break # "WsFirst" => ~\E h \in Hosts : Able(r, h)
     /\ Break = "WsWaitsFull" => ~\E h \in Hosts : hs[h] = "live" /\ Fits(r, h)
