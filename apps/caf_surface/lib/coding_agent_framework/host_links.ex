@@ -235,6 +235,23 @@ defmodule CodingAgentFramework.HostLinks do
   defp changed(host), do: %{topic: "links", ids: [host]}
 
   @doc """
+  The host whose starts an event may move on, or nil: its node told something of an agent, or is heard with a
+  new hello (`CodingAgentFramework.HostSeats.Moves.look/2`). The cues of `Moves` itself do not come this way.
+
+      iex> alias CodingAgentFramework.HostLinks
+      iex> HostLinks.moves({"box", {:link, {:cue, %{topic: "host_agents:box", ids: ["app-fix"]}}}})
+      "box"
+      iex> HostLinks.moves({"box", {:link, {:state, :up}}})
+      "box"
+      iex> HostLinks.moves({"box", {:link, {:cue, %{topic: "logins:box"}}}})
+      nil
+  """
+  @spec moves({String.t(), term}) :: String.t() | nil
+  def moves({host, {:link, {:cue, %{topic: "host_agents:" <> _}}}}), do: host
+  def moves({host, {:link, {:state, :up}}}), do: host
+  def moves(_event), do: nil
+
+  @doc """
   Each host's link, by name, as `CodingAgentFramework.host_links/1` answers it. It asks the hosts'
   processes one after the other, in the caller, and each has 5 s.
   """

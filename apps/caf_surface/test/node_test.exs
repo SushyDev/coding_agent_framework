@@ -33,7 +33,8 @@ defmodule CodingAgentFramework.NodeTest do
   }
 
   alias CodingAgentFramework.{Intake, LoginEvents, Sessions, Store, Stream, Tmux, Transcripts}
-  alias CodingAgentFramework.{Mailbox, MCP, Operator, Runs, Scheduler, TestDbs, Tracker, Watch}
+  alias CodingAgentFramework.{Mailbox, Mains, MCP, Operator, Runs, Scheduler}
+  alias CodingAgentFramework.{TestDbs, Tracker, Watch}
 
   # The project of `start_order/2`, as a node's config names it.
   @app %{"app" => %{setup: [], setup_timeout: 10_000, env: %{}}}
@@ -554,7 +555,7 @@ defmodule CodingAgentFramework.NodeTest do
   # What an instance needs beside its hosts, once one of them has a node.
   defp noded(hosts), do: [hosts: hosts, pool: %{revision: "abc"}, commit: "c1"]
 
-  test "an instance that lends a login has six parts more, and is refused a loan of none",
+  test "an instance that lends a login has seven parts more, and is refused a loan of none",
        ctx do
     lend = ["work"]
     c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), noded(lending(lend)))
@@ -563,6 +564,7 @@ defmodule CodingAgentFramework.NodeTest do
     more = [
       :host_asker,
       :host_caller,
+      :host_moves,
       :host_reports,
       :lender,
       :links,
@@ -572,12 +574,13 @@ defmodule CodingAgentFramework.NodeTest do
 
     assert Enum.sort(parts -- @before_split) == more
     # Last but for what makes their calls and their detector, so their end restarts no other part.
-    assert Enum.take(parts, -5) == [
+    assert Enum.take(parts, -6) == [
              :links,
              :host_caller,
              :host_asker,
              :host_reports,
-             :stuck_links
+             :stuck_links,
+             :host_moves
            ]
 
     fields = Map.from_struct(c)
@@ -915,14 +918,16 @@ defmodule CodingAgentFramework.NodeTest do
 
   # Both homes are here, and only the ssh between them is a stand-in: it runs the real netcat on
   # the socket that the node opened.
-  defp linked(ctx, of_node \\ [], of_instance \\ []) do
+  defp linked(ctx, of_node \\ [], of_instance \\ [], of_host \\ %{}) do
     node = node_config(ctx.dir, "mac", nil, of_node)
     tree = start(node)
     socket = Link.Listener.path(node.home)
     # The command that ssh was given names the same socket.
     line = "case $last in *#{socket}*) exec #{program!(:nc)} -N -U #{socket} ;; esac"
     entry = %{host: ssh(ctx.dir, "mac", line), dir: "/var/lib/caf/fw", pool: true}
-    hosts = %{"mac" => Map.put(entry, :node, %{home: node.home})}
+    own = Map.merge(%{home: node.home}, Map.take(of_host, [:cap]))
+    entry = Map.merge(entry, Map.take(of_host, [:lend]))
+    hosts = %{"mac" => Map.put(entry, :node, own)}
     more = Keyword.merge(noded(hosts), of_instance)
     c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), more)
     parts = CodingAgentFramework.parts(start(c))
@@ -1170,6 +1175,59 @@ defmodule CodingAgentFramework.NodeTest do
   end
 
   # F-891, unit 11.
+  test "a start on a held host waits in the instance's own parts, and goes on at the release",
+       ctx do
+    git = fn args ->
+      {out, 0} = System.cmd(program!(:git), args, cd: ctx.dir, stderr_to_stdout: true)
+      String.trim(out)
+    end
+
+    origin = Path.join(ctx.dir, "app.git")
+    git.(["init", "-q", "-b", "main", origin])
+    author = ["-c", "user.name=t", "-c", "user.email=t@t"]
+    commit = ["-C", origin] ++ author ++ ["commit", "-q", "--allow-empty", "-m"]
+    git.(commit ++ ["first"])
+    app = %{origin: origin, trunk: "main", setup: [], setup_timeout: scaled(10_000), env: %{}}
+    app = Map.merge(app, %{branches: ~r{^unit/}, cap: 2})
+    logged_in = Path.join(ctx.dir, "claude-in")
+    word = ~s({"loggedIn": true, "authMethod": "claude.ai"})
+    File.write!(logged_in, "#!#{program!(:sh)}\nprintf '%s\\n' '#{word}'\n")
+    File.chmod!(logged_in, 0o755)
+
+    more = [projects: %{"app" => app}]
+    of_host = %{cap: 2, lend: ["work"]}
+    %{c: c, parts: parts} = linked(ctx, [claude: logged_in], more, of_host)
+    {:ok, db} = Delegates.HostReports.open(Path.join(c.home, "caf.db"))
+    ready = fn -> {:ok, Logins.Hosts.rows(db)[{"mac", "work"}]} end
+    {:ok, _} = await(ready, &match?(%{state: "logged_in"}, &1), scaled(20_000))
+    made = fn -> {:ok, Mains.checkout(parts.mains, "app")} end
+    {:ok, _} = await(made, &match?({:ok, %{clean: "true"}}, &1), scaled(20_000))
+
+    # The trunk went on after the clone.
+    git.(commit ++ ["second"])
+    {:ok, :held} = Scheduler.hold_host(parts.scheduler, "mac", "power off")
+    start = [parts.delegates, "main", "app", "unit/one", "opus", "Go.", [host: "mac"]]
+
+    assert {:ok, %{start_id: id, waits: {:held, "power off"}}} =
+             apply(Delegates, :start_delegate, start)
+
+    row = fn -> {:ok, HostSeats.get(db, id)} end
+    held = ~s(["held","power off"])
+    {:ok, _} = await(row, &(&1.reason == held), scaled(20_000))
+    base = git.(["-C", origin, "rev-parse", "HEAD"])
+    assert %{base: ^base} = HostGit.Starts.get(db, id)
+
+    # The commit of a call from there is asked for, and nothing was fetched yet.
+    look = state_of(parts.host_caller).commit
+    assert {:waits, _, true} = look.("mac", "app-unit-one", base, false)
+    assert look.("mac", "none", base, false) == {:waits, :no_start, false}
+
+    {:ok, _} = Scheduler.release_host(parts.scheduler, "mac")
+    # Its host answers no read of its programs here, so that is what it waits for now.
+    {:ok, %{reason: next}} = await(row, &(&1.reason != held), scaled(20_000))
+    assert ["host", _, _] = JSON.decode!(next)
+  end
+
   test "an instance reads the hosts' starts only once there were any, also with no host left",
        ctx do
     c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"))

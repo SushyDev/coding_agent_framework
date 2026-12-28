@@ -25,7 +25,7 @@ defmodule CodingAgentFramework.HostSeats.Commits do
   It begins after this call, so what it brings settles the question.
 
   Options, all required: `place:`, a function of a host and a project's name that answers `{:ok, at}`
-  (`t:CodingAgentFramework.HostGit.at/0`) or why there is none; `look:`, a function of a host that begins
+  (of `t:CodingAgentFramework.HostGit.at/0` only `local` and `project` are read) or why there is none; `look:`, a function of a host that begins
   a pass (`HostSeats.Moves.look/2`); and `timeout:`, the bound of the git here.
   """
   @spec look(Store.db(), String.t(), String.t(), String.t(), boolean, keyword) :: answer

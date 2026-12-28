@@ -24,15 +24,15 @@ defmodule CodingAgentFramework.Delegates.OnHost do
 
   @typedoc """
   A host as it is now: its `cap`, or nil when its config gives none; the accounts it is lent, and those of
-  them that its own check read as `logged_in`; why a person holds it, or nil; whether it has quiet hours,
-  with the time they end in ms, or nil when that is not known; and what each launch there begins with.
+  them that its own check read as `logged_in`; why it is `closed` to new work, or nil: a person holds it, it has
+  quiet hours until a time in ms or without an end, or neither could be read; and what each launch there
+  begins with.
   """
   @type host :: %{
           cap: pos_integer | nil,
           lend: [String.t()],
           logged_in: [String.t()],
-          held: String.t() | nil,
-          quiet: nil | {:until, integer | nil},
+          closed: nil | {:held, term} | {:quiet, integer | nil} | {:unknown, term},
           permission_mode: String.t(),
           viewer: {pos_integer, pos_integer}
         }
@@ -73,26 +73,23 @@ defmodule CodingAgentFramework.Delegates.OnHost do
     do: Enum.each(HostSeats.hosts(db), &notify.(%{topic: "host_agents:#{&1}"}))
 
   @doc """
-  The host `name`, when it takes a start now. Refused: `{:no_node, name}`, `{:no_cap, name}`,
-  `{:host_held, name, why}` until a person releases it, and `{:host_quiet, name, until}`.
+  The host `name`, when it takes agents. Refused: `{:no_node, name}` and `{:no_cap, name}`. A host that is
+  `closed` now takes a start all the same: it waits there, and `ask/6` says why.
 
       iex> alias CodingAgentFramework.Delegates.OnHost
       iex> OnHost.host(nil, "mac")
       {:refused, {:no_node, "mac"}}
-      iex> night = %{cap: 2, held: nil, quiet: {:until, 1_796_000_000_000}}
+      iex> OnHost.host(%{host: fn "mac" -> {:ok, %{cap: nil, closed: nil}} end}, "mac")
+      {:refused, {:no_cap, "mac"}}
+      iex> night = %{cap: 2, closed: {:quiet, 1_796_000_000_000}}
       iex> OnHost.host(%{host: fn "mac" -> {:ok, night} end}, "mac")
-      {:refused, {:host_quiet, "mac", 1_796_000_000_000}}
+      {:ok, night}
   """
   @spec host(t, term) :: {:ok, host} | {:refused, term} | {:unknown, term}
   def host(nil, name), do: {:refused, {:no_node, name}}
 
   def host(%{host: read}, name) do
-    case read.(name) do
-      {:ok, %{cap: nil}} -> {:refused, {:no_cap, name}}
-      {:ok, %{held: why}} when why != nil -> {:refused, {:host_held, name, why}}
-      {:ok, %{quiet: {:until, at}}} -> {:refused, {:host_quiet, name, at}}
-      other -> other
-    end
+    with {:ok, %{cap: nil}} <- read.(name), do: {:refused, {:no_cap, name}}
   end
 
   @doc """
@@ -203,7 +200,11 @@ defmodule CodingAgentFramework.Delegates.OnHost do
   as in `fits/5`, and `taken?` answers whether an agent of this host has a name. `clear`, a function of no
   arguments, ends the messages that an earlier agent of the name never took. It runs once
   `HostSeats.may/3` has passed, and before its first message is stored. A start that is refused after it, for
-  its branch or an option, has ended them too, which harms nothing: that agent is over. A repeated start is `already/4`'s, asked before this.
+  its branch or an option, has ended them too, which harms nothing: that agent is over. A repeated start is
+  `already/4`'s, asked before this.
+
+  The answer has `waits:`, the reason, for a host that is `closed` now. The start goes on by itself once the
+  host is open.
   """
   @spec ask(t, map, [HostSeats.holder()], (String.t() -> boolean), integer, (-> :ok
                                                                                 | {:refused, term})) ::
@@ -242,6 +243,7 @@ defmodule CodingAgentFramework.Delegates.OnHost do
       on_host.asked.(host)
       tell(on_host, name)
       own = Map.take(start, [:name, :host, :account, :brief_uuid])
+      own = if start.closed, do: Map.put(own, :waits, start.closed), else: own
       {:ok, Map.merge(own, %{start_id: row.id, session_id: nil})}
     else
       {:refused, {:cap, cap, holders}} -> {:refused, {:cap, cap, named(holders, db)}}

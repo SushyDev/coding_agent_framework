@@ -43,6 +43,9 @@ defmodule CodingAgentFramework.HostSeats.Moves do
     * `host:`, `fun.(name)`, what is known of a host now. It runs in the pass, twice for each start: first,
       and again right before the order. It answers `{:ok, t:host/0}`, or a refusal or an unknown, which the
       start then waits for;
+    * `closed:`, `fun.(name)`, why the host takes no new work now (`t:closed/0`), or nil. It is asked before each
+      `host:` for a start, so nothing goes to a host that is off or sleeps. The start waits with that reason. The
+      steps after a turn or an end do not ask it;
     * `first:`, `fun.(row)`, the message a resume begins with, as `%{"uuid" => …, "text" => …}`. It runs in the
       pass, and is the framework's own word to go on. It should hold nothing that a log may not;
     * `notify:`, `fun.(cue)`, gets `host_agents:<host>` for each start whose row changed. It gets
@@ -66,16 +69,18 @@ defmodule CodingAgentFramework.HostSeats.Moves do
   @words 500
 
   @typedoc """
-  A host as it is now: its `cap`, the commit its `node` runs or nil when it is not heard, whether it has
-  `quiet` hours, its `link`, and each project's place there, by the project's name.
+  A host as it is now: its `cap`, the commit its `node` runs or nil when it is not heard, its `link`, and each
+  project's place there, by the project's name.
   """
   @type host :: %{
           cap: pos_integer,
           node: String.t() | nil,
-          quiet: boolean,
           link: GenServer.server(),
           projects: %{String.t() => HostGit.at()}
         }
+
+  @typedoc "Why a host takes no new work now: a person holds it, its quiet hours until a time in ms, or neither was read."
+  @type closed :: {:held, term} | {:quiet, integer | nil} | {:unknown, term}
 
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -88,10 +93,16 @@ defmodule CodingAgentFramework.HostSeats.Moves do
   @spec look(GenServer.server(), String.t()) :: :ok
   def look(server, host), do: GenServer.cast(server, {:look, host})
 
+  @doc """
+  What it reads, for `Cues`: a host that a person holds or releases, and a quiet window lifted or resumed.
+  """
+  @spec reads() :: %{topics: [String.t()], cue: (pid, map -> :ok)}
+  def reads, do: %{topics: ["scheduler"], cue: &GenServer.cast(&1, {:scheduler, &2})}
+
   @impl true
   def init(opts) do
     every = Keyword.fetch!(opts, :every)
-    keys = [:path, :commit, :host, :first, :notify, :timeout, :watch]
+    keys = [:path, :commit, :closed, :host, :first, :notify, :timeout, :watch]
     given = for key <- keys, into: %{}, do: {key, Keyword.fetch!(opts, key)}
     {:ok, tasks} = Task.Supervisor.start_link()
     # `list` is the task that reads which hosts have a start that waits or is due a step.
@@ -105,6 +116,9 @@ defmodule CodingAgentFramework.HostSeats.Moves do
 
   @impl true
   def handle_cast({:look, host}, s), do: {:noreply, pass(s, host)}
+  def handle_cast({:scheduler, %{host: host}}, s), do: {:noreply, pass(s, host)}
+  # A lease or the pressure changed.
+  def handle_cast({:scheduler, _cue}, s), do: {:noreply, s}
 
   @impl true
   def handle_info(:all, s), do: {:noreply, all(s)}
@@ -362,9 +376,10 @@ defmodule CodingAgentFramework.HostSeats.Moves do
   end
 
   defp host(s, row) do
-    case step(:host, s.host.(row.host)) do
-      {:ok, %{quiet: true}} -> {:refused, {:waits, :quiet}}
-      answer -> answer
+    case s.closed.(row.host) do
+      nil -> step(:host, s.host.(row.host))
+      {:unknown, _} = unread -> step(:open, unread)
+      why -> {:refused, {:waits, why}}
     end
   end
 

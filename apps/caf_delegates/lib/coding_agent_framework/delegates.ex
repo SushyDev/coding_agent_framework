@@ -1541,7 +1541,7 @@ defmodule CodingAgentFramework.Delegates do
         start = %{host: host, base: commit, name: name, parent: parent, project: project}
         start = Map.merge(start, %{branch: branch, model: model, brief: brief, effort: effort})
         start = Map.merge(start, %{meta: meta, account: account, variables: variables})
-        start = Map.merge(start, Map.take(there, [:permission_mode, :viewer]))
+        start = Map.merge(start, Map.take(there, [:permission_mode, :viewer, :closed]))
         start = Map.put(start, :brief_uuid, Stream.uuid())
         clear = fn -> leftovers(s, name) end
         OnHost.ask(s.on_host, start, holding(s, parent, name), &has?(s, &1), p.cap, clear)
