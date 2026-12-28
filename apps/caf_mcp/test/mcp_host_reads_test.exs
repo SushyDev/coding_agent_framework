@@ -35,7 +35,8 @@ defmodule CodingAgentFramework.MCPHostReadsTest do
       [
         %{name: "app-main", project: "app", parent: nil},
         %{name: "app-other", project: "app", parent: "app-main"},
-        %{name: "app-far", project: "app", parent: "app-main", on_host: "box"}
+        %{name: "app-far", project: "app", parent: "app-main", on_host: "box"},
+        %{name: "app-near", project: "app", parent: "app-far", on_host: "box"}
       ]
     end
 
@@ -191,27 +192,26 @@ defmodule CodingAgentFramework.MCPHostReadsTest do
     for call <- calls, do: assert(inspect(call) =~ "(not kept)")
   end
 
-  # A step of `HostCaller` that could not be stored is made again, under the call's own id.
-  test "a call that is asked again by its id is told that its answer is not kept" do
+  # `HostCaller` makes the calls of agents on hosts, and stores each outcome.
+  test "an agent on a host reads no agent on a host, nor itself, and no host is asked" do
     mcp = start()
-    Process.put(:page, {:ok, %{entries: [entry("one")]}})
-    args = %{"agent" => "app-far"}
+    Process.put(:page, {:ok, %{entries: [entry("a secret")]}})
+    refused = {:ok, %{"refused" => ["read_from_host", "box"]}, false}
 
-    for tool <- ["look", "transcript"] do
-      once = fn -> MCP.call_once(mcp, "app-main", "id-#{tool}", tool, args, age: fn -> 0 end) end
-      assert {:ok, %{"ok" => %{"entries" => [%{"text" => "one"}]}}, false} = once.()
-      assert {tool, once.()} == {tool, {:ok, %{"refused" => "not_kept"}, false}}
+    for tool <- ["look", "transcript"], agent <- ["app-far", "app-near"] do
+      once = fn ->
+        args = %{"agent" => agent}
+        MCP.call_once(mcp, "app-far", "id-#{tool}-#{agent}", tool, args, age: fn -> 0 end)
+      end
+
+      assert {tool, agent, once.()} == {tool, agent, refused}
+      # From its row, when it is asked again.
+      assert {tool, agent, once.()} == {tool, agent, refused}
     end
 
-    # It was read once each.
-    assert_received {:asked, _, _, _}
-    assert_received {:asked, _, _, _}
     refute_received {:asked, _, _, _}
-
-    words = MCP.text({:refused, :not_kept})
-    assert words =~ "ask again"
-    # As the agent's own host has it.
-    assert MCP.text({:refused, "not_kept"}) == words
+    outcomes = for call <- MCP.calls(mcp), do: JSON.decode!(call.outcome)
+    assert outcomes == List.duplicate(elem(refused, 1), 4)
   end
 
   test "the words for an answer that a host did not give come after it" do

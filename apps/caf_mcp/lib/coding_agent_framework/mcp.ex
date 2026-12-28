@@ -372,7 +372,6 @@ defmodule CodingAgentFramework.MCP do
   @conversation_bytes 262_144
   # The tools that read an agent on another host too.
   @host_reads ~w(look transcript)
-  @not_kept "(not kept)"
   # A screen's text (F-447): its last lines, at most this many and this many bytes. A pane is
   # rarely taller, and the bytes keep one answer near a look's size.
   @screen_lines 60
@@ -1616,8 +1615,8 @@ defmodule CodingAgentFramework.MCP do
   @doc """
   Makes the call `key` of `agent`, an agent on another host, at most once (F-891, `HostCall.tla`, rule
   3). Its row in the call log has the key and is written before the act. A call whose row is there is
-  answered from it: with its outcome, or `unknown`, `cut`, when a restart came before the outcome. One
-  whose answer was read on another host is `refused`, `not_kept`, since no row holds what was read.
+  answered from it: with its outcome, or `unknown`, `cut`, when a restart came before the outcome. A `look`
+  or `transcript` of an agent on a host is refused `{:read_from_host, host}`, since its outcome is stored.
 
   Options: `age:`, a function that answers how many ms ago the agent made the call. It is read just
   before the act. A call of the moment that is older than 60 s, or whose age is negative, is refused
@@ -1643,16 +1642,12 @@ defmodule CodingAgentFramework.MCP do
 
     case answer(mcp, agent, tool, args, write, client, call) do
       {:ok, {:not_called, why}} -> why
-      {:ok, {:had, "answered", outcome}} -> {:ok, had(JSON.decode!(outcome)), false}
+      {:ok, {:had, "answered", outcome}} -> {:ok, JSON.decode!(outcome), false}
       {:ok, {:had, "later", outcome}} -> {:ok, JSON.decode!(outcome), true}
       {:ok, {:had, _called_or_cut, _}} -> {:ok, json({:unknown, :cut}), false}
       {:ok, {how, outcome}} -> {:ok, json(outcome), how == :early}
     end
   end
-
-  # What it read on another host is not in its row (`kept/2`), so it is never answered as if that was empty.
-  defp had(%{"ok" => %{"read" => @not_kept}}), do: json({:refused, :not_kept})
-  defp had(outcome), do: outcome
 
   # What `write` gets of a call with a key says how it came to it.
   defp said(nil, _how, outcome), do: outcome
@@ -1781,12 +1776,17 @@ defmodule CodingAgentFramework.MCP do
 
     case Grants.on_host(ctx.grants, agent) do
       nil -> {:ok, ctx}
-      _host when tool in @host_reads and ctx.host_reads != nil -> {:ok, ctx}
+      host when tool in @host_reads and ctx.host_reads != nil -> read_from(ctx, host)
       host -> {:refused, {:on_host, host}}
     end
   end
 
   defp of_this_host(ctx, _tool, _args), do: {:ok, ctx}
+
+  # Only a call from another host has a key. Its outcome is stored here and there until the agent has it, and
+  # what is read over the link is stored nowhere.
+  defp read_from(%{key: nil} = ctx, _host), do: {:ok, ctx}
+  defp read_from(_ctx, host), do: {:refused, {:read_from_host, host}}
 
   defp in_time(%{age: nil}, _tool, _args), do: :ok
 
@@ -1840,7 +1840,7 @@ defmodule CodingAgentFramework.MCP do
   # What was read on another host is stored nowhere (`LinkRead.tla`), so the row says only that it was.
   defp kept(tool, {:ok, %{host: _} = read}) when tool in @host_reads do
     kept = Map.take(read, [:host, :state, :host_state])
-    {:ok, Map.put(kept, :read, @not_kept)}
+    {:ok, Map.put(kept, :read, "(not kept)")}
   end
 
   defp kept(_tool, outcome), do: outcome
@@ -1911,10 +1911,13 @@ defmodule CodingAgentFramework.MCP do
   # As it comes back to a node: `json/1` made it a list at the instance.
   def text({:refused, ["on_host", host]}), do: text({:refused, {:on_host, host}})
 
-  def text({:refused, not_kept}) when not_kept in [:not_kept, "not_kept"] do
-    "This call was answered once and that answer was lost. What it read is on another host and is kept " <>
-      "nowhere else. Nothing is wrong with the agent: ask again, as a new call."
+  def text({:refused, {:read_from_host, host}}) do
+    "The agent that you asked to read is on the host #{host}, and you are on a host too. An agent on a host " <>
+      "can't read one on a host yet, itself included. Nothing was read. Ask your parent to read it. Your own " <>
+      "transcript is a file on your host, and you can read it there."
   end
+
+  def text({:refused, ["read_from_host", host]}), do: text({:refused, {:read_from_host, host}})
 
   def text(_answer), do: nil
 

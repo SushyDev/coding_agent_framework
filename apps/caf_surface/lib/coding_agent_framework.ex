@@ -2727,7 +2727,7 @@ defmodule CodingAgentFramework do
               :ok <- MCP.Command.prepare(c.home, w.programs, c.ports.mcp) do
            call = &MCP.OnNode.call(on, &1, &2, &3, &4, &5)
            take = &MCP.OnNode.take(on, &1, &2, &3, &4, &5)
-           plug = {MCP.Plug, mcp: on.mcp, call: call, take: take, words: &host_words/1}
+           plug = {MCP.Plug, mcp: on.mcp, call: call, take: take}
            listener(c, :mcp_http, plug: plug, port: c.ports.mcp)
          end
        end},
