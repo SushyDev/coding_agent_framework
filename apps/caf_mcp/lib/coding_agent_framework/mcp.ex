@@ -637,7 +637,8 @@ defmodule CodingAgentFramework.MCP do
       name: "leases",
       description:
         "Why the lease queue stands, read only. Each host: its state (ready, held, quiet, " <>
-          "away, lost), its hold or quiet window, its pressure and what it vetoes, and its " <>
+          "away, lost), its hold (why, by whom, since when) or quiet window, its pressure " <>
+          "and what it vetoes, and its " <>
           "units declared and taken. Each unreleased lease: fence, request, run, class, " <>
           "owner, pid, host, units and age. Each waiting request: class, owner, place, age, " <>
           "the hosts it may go to, and why, the grant's own reason (full, turn, pressure, " <>
@@ -2360,7 +2361,7 @@ defmodule CodingAgentFramework.MCP do
     with true <- caller == Grants.operator(ctx.grants) or {:refused, :operator_only},
          true <- ctx.scheduler != nil or {:refused, :no_scheduler} do
       {mod, server} = ctx.scheduler
-      hold(mod, server, tool, args)
+      hold(mod, server, caller, tool, args)
     end
   end
 
@@ -2902,11 +2903,12 @@ defmodule CodingAgentFramework.MCP do
 
   defp allow(_mod, _server, _caller, _tool, _args), do: {:refused, {:bad, :args}}
 
-  defp hold(mod, server, "hold_host", %{"host" => host, "why" => why} = args)
+  # F-1022: `by:` is the operator's name, for the `Scheduler`'s log line and the hold's row.
+  defp hold(mod, server, by, "hold_host", %{"host" => host, "why" => why} = args)
        when is_binary(host) and is_binary(why) do
     case Map.get(args, "end", false) do
       end_work when is_boolean(end_work) ->
-        with {:ok, hold} <- mod.hold_host(server, host, why, end: end_work),
+        with {:ok, hold} <- mod.hold_host(server, host, why, end: end_work, by: by),
              do: {:ok, Map.put(drain(mod, server, host), :hold, hold)}
 
       _ ->
@@ -2914,13 +2916,13 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
-  defp hold(mod, server, "release_host", %{"host" => host}) when is_binary(host),
-    do: mod.release_host(server, host, [])
+  defp hold(mod, server, by, "release_host", %{"host" => host}) when is_binary(host),
+    do: mod.release_host(server, host, by: by)
 
-  defp hold(mod, server, "resume_quiet", %{"host" => host}) when is_binary(host),
-    do: mod.resume_quiet(server, host, [])
+  defp hold(mod, server, by, "resume_quiet", %{"host" => host}) when is_binary(host),
+    do: mod.resume_quiet(server, host, by: by)
 
-  defp hold(_mod, _server, _tool, _args), do: {:refused, {:bad, :args}}
+  defp hold(_mod, _server, _by, _tool, _args), do: {:refused, {:bad, :args}}
 
   defp main?(ctx, caller), do: match?({:ok, _}, Grants.main_project(ctx.grants, caller))
 
