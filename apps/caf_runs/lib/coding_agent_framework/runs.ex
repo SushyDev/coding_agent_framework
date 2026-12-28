@@ -373,6 +373,8 @@ defmodule CodingAgentFramework.Runs do
     elif [ -n "$host" ]; then printf 'a run on a named host keeps none'
     else printf 'none kept for --place %s' "$given"; fi
   }
+  # F-891: a node's run goes where the pool's grant sends it.
+  [ -z "$tell$host" ] || on=${host:-pool}
   if [ -n "$host" ] || [ -n "$pool" ]; then
     asked=$((${w:-$waits} + 5 + remote))
     set -- --data-urlencode "host=$host" --data-urlencode "pool=$pool" --data-urlencode "cmd=$cmd" \
@@ -427,7 +429,7 @@ defmodule CodingAgentFramework.Runs do
   spoke=0 prior=
   # The last line of a wait that ended: how long it was, and its last reason.
   over() { printf 'caf-run: waited %s s; the last reason: %s\n' "$(waited || echo '?')" "$1" >&2; }
-  again=0 d= first= until= p=1 ordered= count= following=
+  again=0 d= first= until= p=1 ordered= count= following= got=0 job=
   timer() { [ -n "$d" ] && kill -0 "$d" 2>/dev/null; }
   # F-312: the command starts at its class's niceness. `nice -n` adds to the wrapper's own (the
   # agent's), so it is given the difference; a wrapper already at or past it keeps its own.
@@ -478,19 +480,20 @@ defmodule CodingAgentFramework.Runs do
         --data-urlencode "timeout=$t" --data-urlencode "as=$as" \
         --data-urlencode "first=$first" --data-urlencode "place=$place" \
         --data-urlencode "at=$ordered" --data-urlencode "kept=$count" "$@" "$url" 2>/dev/null |
-      { s= f=
+      # F-891: `n` counts what was printed of job `j`. A node sends the rest when it is asked again.
+      { s=${tell:+$following} f=${tell:+$following} n=$got j=$job
         while IFS= read -r line; do
           case $line in
             queued*) printf 'caf-run: %s\n' "$line" >&2 ;;
             'note '*) printf 'caf-run: %s\n' "${line#note }" >&2 ;;
-            'o '*) printf '%s\n' "${line#o }" >&3 ;;
-            'p '*) printf '%s' "${line#p }" >&3 ;;
-            started*) s=1; printf 'caf-run: %s\n' "$line" >&2 ;;
+            'o '*) printf '%s\n' "${line#o }" >&3; n=$((n + 1)) ;;
+            'p '*) printf '%s' "${line#p }" >&3; n=$((n + 1)) ;;
+            started*) s=1 n=0 j=${line##*job } j=${j%)}; printf 'caf-run: %s\n' "$line" >&2 ;;
             followed) f=1 ;;
             granted*|here*|refused*|unknown*|ended*|retry*|follow) printf '%s\n' "$line"; exit 0 ;;
           esac
         done
-        [ -z "$s" ] || { [ -z "$f" ] && echo cut || echo follow; }; })
+        [ -z "$s" ] || { [ -z "$f" ] && echo cut || echo "follow $n $j"; }; })
     case $last in
       granted*) run ;;
       # F-894: a light run no host takes now, or one asked to run here.
@@ -603,14 +606,18 @@ defmodule CodingAgentFramework.Runs do
         [ -n "$host$pool" ] || asked=$((left + 5)) ;;
       # F-456: `follow`, its stream ended before its run (a stop, or a cut once told `followed`):
       # it reads its run's row by run id until the row ends, within its own wait from here.
-      follow)
+      follow*)
+        case $last in 'follow '*) got=${last#follow } job=${got#* } got=${got%% *} ;; esac
         if [ -z "$following" ]; then
           printf 'caf-run: following run-%s on %s to its end\n' "$id" "$on" >&2
           following=1
           ! timer || kill "$d" 2>/dev/null
+          [ -z "$tell" ] || asked=$((${w:-$waits} + 5 + remote))
           "$sleep" "$asked" </dev/null >/dev/null 2>&1 3>&- & d=$!
           set -- --data-urlencode "follow=run-$id"
         fi
+        [ -z "$tell" ] || set -- --data-urlencode "follow=run-$id" \
+          --data-urlencode "got=$got" --data-urlencode "job=$job"
         why='no end within its wait' p=1 ;;
       unknown*) why=${last#unknown } ;;
       *) why='the framework did not answer' ;;

@@ -6363,6 +6363,11 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   connection says nothing, as it ends when the command begins. With the link down the run waits, says so,
   and is refused `caller_gone` at its own wait's end. An agent runs only heavy commands there, on its own
   host. `--host`, `--pool` and any other class are refused `not_on_this_host`, with the name.
+- **The log of a run on another host** (F-891, `HostLog.tla`, `Runs.RunLog`, `Runs.LogLines`). The instance appends it
+  to a file on the agent's host, over ssh, and the node gives it to the wrapper. The file's length is the offset of the
+  next append. The end comes after the last byte, or says what is missing. A cut connection, a restart of either side and
+  a link that is down end nothing: the wrapper asks again with the count of the lines it printed. No instance sends a run
+  elsewhere yet.
 - **The tree of a run that goes to another host** (F-891, `RunTree.tla`, `Runs.RunTree`). The agent's host writes the
   worktree into a commit, and the instance fetches it. **What git does not ignore goes to the other host with a run**, a
   stray `.env` too, as `Copies` sends it. The commit lies in a bare repository of the run's own, a folder under

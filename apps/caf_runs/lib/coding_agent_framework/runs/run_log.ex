@@ -13,7 +13,8 @@ defmodule CodingAgentFramework.Runs.RunLog do
     comes late writes nothing twice. Appends to one run's logs go one after the other, under a lock.
   - An append may be written in part, when its connection fails. The length says how far it came.
   - The bytes of an append come to a file of their own first, `in.<pid>`, with no lock. A cut link may leave that
-    step waiting for hours. It then holds up nobody, and one that ends late finds another length.
+    step waiting for hours. It then holds up nobody, and one that ends late finds another length. A file that a
+    killed step left goes with the run's folder.
   - They leave the instance from a file too: a pipe takes 16 KiB at once, and a call may bring a MiB.
   - Each run has a folder, because a lock and an append in `sh` both make a file that is missing, and neither
     makes a folder. So one that comes after `remove/2` leaves nothing behind.

@@ -2703,6 +2703,7 @@ defmodule CodingAgentFramework do
           orders: fn -> Link.Node.orders(pid.(:link), 0) end,
           up?: fn -> link_up?(pid) end,
           fence: &node_fence(w, &1),
+          logs: Path.join(c.home, "run-logs"),
           states: &Runs.states(w.runs, &1)}
        end},
       # Before `:orders`, since a start needs its token.

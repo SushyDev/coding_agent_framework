@@ -11,45 +11,73 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
   - **The end** is told once the process is gone, and at nothing else. The end of its connection says
     nothing, as that ends when the command begins. It looks at each open run's process as it starts, at each
     order, and each `every:` ms while a run is open. A process that can't be read counts as there.
+  - **A run on another host** (unit 10e; `model/tla/HostLog.tla`): the order names its job. The job's log comes
+    to a file here, `CodingAgentFramework.Runs.RunLog`. It is made before that order is stored, and removed
+    before the run's end is, so a stop between the two does the step again. A log that no open run knows goes
+    `keep:` ms after its last write.
   - **With the link down** a run waits, and its connection hears `queued (no link to the instance since …)`.
 
   Options: `path:`, the node's store; `write:`, a function of a function, as `Link.Node.write/2`; `orders:`,
   a function that answers all orders there; `up?:`, whether the link is up; `fence:`, a function of an agent
   that answers the fence of its start, or nil; `states:`, as `CodingAgentFramework.Runs.states/2` of its keys;
-  `every:`, 2,000; `keep:`, 7 days; and `again_after:`, 5,000.
+  `logs:`, the folder of the logs; `every:`, 2,000; `keep:`, 7 days; and `again_after:`, 5,000.
   """
 
   use GenServer
 
   require Logger
 
-  alias CodingAgentFramework.Runs.{NodeRuns, Plug}
+  alias CodingAgentFramework.Runs.{NodeRuns, Plug, RunLog}
   alias CodingAgentFramework.Store
   alias CodingAgentFramework.Store.Queued
 
   # Over the bound of the one `ps` that a look may run.
   @call 10_000
 
+  @typedoc """
+  What is known of a run: the last `line`, or nil; `since`, when the link went down, or nil; and for a run on
+  another host its `job`, `host`, `size` and `gap`, as `NodeRuns` has them, with `logs`, where its log is.
+  """
+  @type said :: %{
+          line: String.t() | nil,
+          since: integer | nil,
+          job: String.t() | nil,
+          host: String.t() | nil,
+          size: non_neg_integer | nil,
+          gap: String.t() | nil,
+          logs: String.t()
+        }
+
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
   @doc """
-  Asks for `run`: `%{run, agent, pid, start, class, command, place, wait}`. Answers `{:ok, line}`, the last
-  thing that is known of it or nil. Until an answer came, the caller then gets `{:node_run, id, line}`
-  for each new line. `{:refused, :used}` is an id of another process, `{:refused, :no_agent}` an agent
-  that does not run here.
+  Asks for `run`: `%{run, agent, pid, start, class, command, place, wait}`. Answers `{:ok, said}`, what is
+  known of it. Until its end came, the caller then gets `{:node_run, id, said}` for each change.
+  `{:refused, :used}` is an id of another process, `{:refused, :no_agent}` an agent that does not run here.
   """
-  @spec ask(pid, map) :: {:ok, String.t() | nil} | {:refused, term} | {:unknown, term}
-  def ask(asker, run) do
-    GenServer.call(asker, {:ask, run}, @call)
+  @spec ask(pid, map) :: {:ok, said} | {:refused, term} | {:unknown, term}
+  def ask(asker, run), do: call(asker, {:ask, run})
+
+  @doc """
+  Joins the run `id` of `process` (`NodeRuns.process/1`) again, as `ask/2` does, and stores nothing. A run that
+  has no row is `{:unknown, :no_run}`: after a lost store the instance's order brings it back.
+  """
+  @spec follow(pid, String.t(), String.t()) :: {:ok, said} | {:refused, term} | {:unknown, term}
+  def follow(asker, id, process), do: call(asker, {:follow, id, process})
+
+  defp call(asker, request) do
+    GenServer.call(asker, request, @call)
   catch
     :exit, {:timeout, _} -> {:unknown, :no_answer}
     :exit, _gone -> {:unknown, :no_asker}
   end
 
-  @doc "Whether a line ends a run's wait. A place in the queue does not."
-  @spec answer?(String.t() | nil) :: boolean
-  def answer?(line), do: line != nil and not String.starts_with?(line, "queued")
+  @doc "Whether this is the last that is said of a run. A place in the queue is not, nor a start elsewhere."
+  @spec answer?(said | NodeRuns.row()) :: boolean
+  def answer?(%{line: nil}), do: false
+  def answer?(%{job: job, size: size}) when job != nil, do: size != nil
+  def answer?(%{line: line}), do: not String.starts_with?(line, "queued")
 
   @doc "Asks for a look without waiting for it: an order came."
   @spec look(pid) :: :ok
@@ -67,7 +95,7 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
     case NodeRuns.open(Keyword.fetch!(opts, :path)) do
       {:ok, db} ->
         send(self(), :look)
-        s = Map.new(~w(write orders up? fence states)a, &{&1, Keyword.fetch!(opts, &1)})
+        s = Map.new(~w(write orders up? fence states logs)a, &{&1, Keyword.fetch!(opts, &1)})
         bounds = [every: 2_000, keep: 7 * 24 * 3_600_000, again_after: 5_000]
         s = for {key, usual} <- bounds, into: s, do: {key, Keyword.get(opts, key, usual)}
         # `waits`: the connection of each run with no answer, by the run's id.
@@ -85,13 +113,23 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
     with nil <- NodeRuns.get(s.db, run.run),
          {:fence, fence} when is_integer(fence) <- {:fence, s.fence.(run.agent)},
          {:ok, _} <- s.write.(&NodeRuns.ask(&1, run, fence)) do
-      {:reply, {:ok, no_link(s)}, s |> waits(run.run, pid, process) |> watched()}
+      {:reply, {:ok, said(s, nil)}, s |> waits(run.run, pid, process) |> watched()}
     else
       %{state: "open"} = row -> joined(s, row, pid, process)
       %{state: "over"} -> {:reply, {:refused, :used}, s}
       {:fence, nil} -> {:reply, {:refused, :no_agent}, s}
       # One that may be stored is joined when its wrapper asks again.
       not_stored -> {:reply, not_stored, s}
+    end
+  rescue
+    e in Store.Busy -> {:reply, {:unknown, e}, s}
+  end
+
+  def handle_call({:follow, id, process}, {pid, _}, s) do
+    case NodeRuns.get(s.db, id) do
+      nil -> {:reply, {:unknown, :no_run}, s}
+      %{state: "over"} -> {:reply, {:refused, :used}, s}
+      row -> joined(s, row, pid, process)
     end
   rescue
     e in Store.Busy -> {:reply, {:unknown, e}, s}
@@ -115,8 +153,8 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
   defp joined(s, row, pid, process) do
     cond do
       NodeRuns.process(row) != process -> {:reply, {:refused, :used}, s}
-      answer?(row.line) -> {:reply, {:ok, row.line}, s}
-      true -> {:reply, {:ok, no_link(s) || row.line}, waits(s, row.run, pid, process)}
+      answer?(row) -> {:reply, {:ok, said(s, row)}, s}
+      true -> {:reply, {:ok, said(s, row)}, waits(s, row.run, pid, process)}
     end
   end
 
@@ -133,21 +171,26 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
 
   defp linked(s) do
     case {s.up?.(), s.since} do
-      {true, _} ->
-        %{s | since: nil}
-
-      {false, nil} ->
-        s = %{s | since: System.system_time(:millisecond)}
-        for {run, {pid, _, _}} <- s.waits, do: send(pid, {:node_run, run, no_link(s)})
-        s
-
-      {false, _} ->
-        s
+      {true, nil} -> s
+      {true, _} -> all_told(%{s | since: nil})
+      {false, nil} -> all_told(%{s | since: System.system_time(:millisecond)})
+      {false, _} -> s
     end
   end
 
-  defp no_link(%{since: nil}), do: nil
-  defp no_link(s), do: "queued (no link to the instance since #{Plug.time(s.since)})"
+  defp all_told(s), do: s.waits |> Map.keys() |> Enum.reduce(s, &tell/2)
+
+  defp said(s, nil), do: said(s, %{line: nil, job: nil, on_host: nil, size: nil, gap: nil})
+
+  defp said(s, row) do
+    said = Map.merge(Map.take(row, [:line, :job, :size, :gap]), %{since: s.since, logs: s.logs})
+    said = Map.put(said, :host, row.on_host)
+
+    # One that has its answer, or goes elsewhere, does not wait for the link.
+    if s.since == nil or row.job != nil or answer?(row),
+      do: said,
+      else: %{said | line: "queued (no link to the instance since #{Plug.time(s.since)})"}
+  end
 
   defp look_now(s) do
     with {:ok, orders} <- s.orders.(),
@@ -170,19 +213,43 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
       Enum.flat_map(due, &NodeRuns.take(db, &1))
     end
 
-    with {:ok, _} <- s.write.(taken),
+    with :ok <- make(s, due),
+         {:ok, _} <- s.write.(taken),
          do: {:ok, due |> Enum.map(& &1.body["run"]) |> Enum.uniq() |> Enum.reduce(s, &tell/2)}
   end
 
+  # The file of a job that starts. For a run that is over there is none: its wrapper is gone.
+  defp make(s, due) do
+    RunLog.sweep(s.logs, Enum.map(NodeRuns.live(s.db), & &1.run), s.keep)
+
+    Enum.find_value(due, :ok, fn
+      %{body: %{"job" => job, "run" => run} = body} when is_binary(job) ->
+        over? = match?(%{state: "over"}, NodeRuns.get(s.db, run))
+        made = if over? or body["size"], do: :ok, else: RunLog.make(s.logs, run, job)
+        if made != :ok, do: made
+
+      _on_this_host ->
+        nil
+    end)
+  end
+
   defp tell(run, s) do
-    with {pid, _, process} <- s.waits[run],
-         row = NodeRuns.get(s.db, run),
-         line = if(NodeRuns.process(row) == process, do: row.line, else: "refused used -"),
-         true <- line != nil do
-      send(pid, {:node_run, run, line})
-      if answer?(line), do: left(s, run), else: s
-    else
-      _nobody_or_nothing -> s
+    case {s.waits[run], NodeRuns.get(s.db, run)} do
+      {nil, _} ->
+        s
+
+      # After a lost store: the order brings the row.
+      {_, nil} ->
+        s
+
+      {{pid, _, process}, row} ->
+        row =
+          if NodeRuns.process(row) == process,
+            do: row,
+            else: %{row | line: "refused used -", job: nil}
+
+        send(pid, {:node_run, run, said(s, row)})
+        if answer?(row), do: left(s, run), else: s
     end
   end
 
@@ -196,6 +263,9 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
         {:ok, s}
 
       gone ->
+        # First, as a stop in between then finds the row open, and removes them again.
+        for %{run: run} <- gone, do: RunLog.remove(s.logs, run)
+
         with {:ok, _} <- s.write.(fn db -> Enum.flat_map(gone, &NodeRuns.over(db, &1)) end),
              do: {:ok, Enum.reduce(gone, s, &hang_up/2)}
     end
@@ -203,7 +273,8 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
 
   # The `curl` of a wrapper that was killed lives on, and holds the output that its caller reads.
   defp hang_up(%{run: run}, s) do
-    with {pid, _, _} <- s.waits[run], do: send(pid, {:node_run, run, "refused caller_gone -"})
+    said = %{said(s, nil) | line: "refused caller_gone -"}
+    with {pid, _, _} <- s.waits[run], do: send(pid, {:node_run, run, said})
     left(s, run)
   end
 

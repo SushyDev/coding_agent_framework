@@ -9,6 +9,10 @@ defmodule CodingAgentFramework.Runs.NodeRuns do
   `open` until the process is gone, then `over`. `line` is the last thing the instance said: a place in
   the queue, or the answer.
 
+  A run on another host has a `job`, on `on_host` (unit 10e; `model/tla/HostLog.tla`). `size` comes with its
+  end: how long its log is here. `gap` says why that is not the whole log: `unread`, as the rest can't be read
+  any more, or `cut`, as it is over the bound.
+
   An order `run` has the process too. One for a run with no row makes it, as after a lost store. One that
   names another process than the row gives the row that process, since the instance has its lease.
 
@@ -33,7 +37,7 @@ defmodule CodingAgentFramework.Runs.NodeRuns do
 
   alias CodingAgentFramework.Store
 
-  @columns ~w(run agent fence pid start state line)a
+  @columns ~w(run agent fence pid start state line job on_host size gap)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS node_runs (run TEXT PRIMARY KEY, agent TEXT NOT NULL,
@@ -43,6 +47,9 @@ defmodule CodingAgentFramework.Runs.NodeRuns do
   CREATE TABLE IF NOT EXISTS node_run_orders (n INTEGER PRIMARY KEY);
   """
 
+  # A store of a build before the runs on other hosts has the table without them.
+  @added [node_runs: ["job TEXT", "on_host TEXT", "size INTEGER", "gap TEXT"]]
+
   @type row :: %{
           run: String.t(),
           agent: String.t(),
@@ -50,12 +57,16 @@ defmodule CodingAgentFramework.Runs.NodeRuns do
           pid: String.t(),
           start: String.t(),
           state: String.t(),
-          line: String.t() | nil
+          line: String.t() | nil,
+          job: String.t() | nil,
+          on_host: String.t() | nil,
+          size: non_neg_integer | nil,
+          gap: String.t() | nil
         }
 
   @doc "Opens the node's store with the tables."
   @spec open(String.t()) :: {:ok, Store.db()} | {:refused, term}
-  def open(path), do: Store.open(path, @schema)
+  def open(path), do: Store.open(path, @schema, added: @added)
 
   @doc "Stores a run that no row has, and answers its fact `run` (rule 1). `wait` is what is left of it, in ms."
   @spec ask(Store.db(), map, integer) :: [map]
@@ -83,11 +94,14 @@ defmodule CodingAgentFramework.Runs.NodeRuns do
   @spec take(Store.db(), map) :: [map]
   def take(db, %{n: n, agent: agent, fence: fence, body: body}) do
     row = [run: body["run"], agent: agent, fence: fence, pid: body["pid"], start: body["start"]]
+    away = [job: body["job"], on_host: body["host"], size: body["size"], gap: body["gap"]]
     same = "node_runs.pid = excluded.pid AND node_runs.start = excluded.start"
 
-    Store.insert(db, "node_runs", row ++ [state: "open", line: body["line"]], """
+    Store.insert(db, "node_runs", row ++ away ++ [state: "open", line: body["line"]], """
     ON CONFLICT (run) DO UPDATE SET agent = excluded.agent, fence = excluded.fence,
       line = CASE WHEN #{same} THEN coalesce(excluded.line, node_runs.line) ELSE excluded.line END,
+      job = CASE WHEN #{same} THEN coalesce(excluded.job, node_runs.job) ELSE excluded.job END,
+      on_host = excluded.on_host, size = excluded.size, gap = excluded.gap,
       pid = excluded.pid, start = excluded.start, state = 'open', over_at = NULL
     WHERE node_runs.state = 'open' OR NOT (#{same})
     """)
