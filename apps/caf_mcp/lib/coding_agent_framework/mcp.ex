@@ -369,6 +369,9 @@ defmodule CodingAgentFramework.MCP do
   @page_max 100
   @page_cut 2_000
   @conversation_bytes 262_144
+  # The tools that read an agent on another host too.
+  @host_reads ~w(look transcript)
+  @not_kept "(not kept)"
   # A screen's text (F-447): its last lines, at most this many and this many bytes. A pane is
   # rarely taller, and the bytes keep one answer near a look's size.
   @screen_lines 60
@@ -795,6 +798,8 @@ defmodule CodingAgentFramework.MCP do
           "pending: the framework's rows not yet in; one with wake false waits for the next that wakes. " <>
           "a cut entry has its offset, for transcript(raw: true, from: offset). " <>
           "events: true adds its event log's end, raw: true its transcript's last bytes. " <>
+          "host and host_state: it is on another host, whose reason stands in place of what can't be read; " <>
+          "unheard: that host is not connected, and last is its last known state. " <>
           "Or ask: an ask id of yours, without agent: its stored answer, the one to act on: " <>
           "each question's labels and text, who answered, when, and the uuid its marker names.",
       inputSchema: %{
@@ -1350,7 +1355,12 @@ defmodule CodingAgentFramework.MCP do
   within its `timeout`, or `:tool_timeout` less `:margin`. `:widget_rules` (optional, F-478)
   is the app's widget rules, as `Transcripts.conversation/3` takes them, for `look` and
   `transcript`, `{module, opts}` (`CodingAgentFramework.WidgetRules`); their version is
-  `module.version(opts)`, asked within the rules' bound at each read.
+  `module.version(opts)`, asked within the rules' bound at each read. `:host_reads` (optional, F-891) is
+  what `look` and `transcript` read of an agent on another host: a function of the host, the agent and a
+  list of questions, that answers one list of `{:ok, _}`, `{:refused, _}` or `{:unknown, _}`. A question is
+  `{:page, opts}`, with those of `Transcripts.conversation/3`, or `{:bytes, "transcript" | "events", from}`,
+  with the `from` of `Transcripts.text/5`. All of a list is of one run, and has one bound. Without it both
+  tools refuse such an agent `{:on_host, host}`, as every other tool does.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -1583,7 +1593,8 @@ defmodule CodingAgentFramework.MCP do
   @doc """
   Makes the call `key` of `agent`, an agent on another host, at most once (F-891, `HostCall.tla`, rule
   3). Its row in the call log has the key and is written before the act. A call whose row is there is
-  answered from it: with its outcome, or `unknown`, `cut`, when a restart came before the outcome.
+  answered from it: with its outcome, or `unknown`, `cut`, when a restart came before the outcome. One
+  whose answer was read on another host is `refused`, `not_kept`, since no row holds what was read.
 
   Options: `age:`, a function that answers how many ms ago the agent made the call. It is read just
   before the act. A call of the moment that is older than 60 s, or whose age is negative, is refused
@@ -1609,12 +1620,16 @@ defmodule CodingAgentFramework.MCP do
 
     case answer(mcp, agent, tool, args, write, client, call) do
       {:ok, {:not_called, why}} -> why
-      {:ok, {:had, "answered", outcome}} -> {:ok, JSON.decode!(outcome), false}
+      {:ok, {:had, "answered", outcome}} -> {:ok, had(JSON.decode!(outcome)), false}
       {:ok, {:had, "later", outcome}} -> {:ok, JSON.decode!(outcome), true}
       {:ok, {:had, _called_or_cut, _}} -> {:ok, json({:unknown, :cut}), false}
       {:ok, {how, outcome}} -> {:ok, json(outcome), how == :early}
     end
   end
+
+  # What it read on another host is not in its row (`kept/2`), so it is never answered as if that was empty.
+  defp had(%{"ok" => %{"read" => @not_kept}}), do: json({:refused, :not_kept})
+  defp had(outcome), do: outcome
 
   # What `write` gets of a call with a key says how it came to it.
   defp said(nil, _how, outcome), do: outcome
@@ -1731,9 +1746,10 @@ defmodule CodingAgentFramework.MCP do
          do: act(ctx, agent, id, tool, args)
   end
 
-  # F-891: no tool reaches an agent on another host yet, but for the answer to its request. All are refused
-  # here, so a new tool with an `agent` is too. It hides nothing from a stranger: every agent may read the
-  # whole tree. The act then goes on with the same reading. An app's tool has its own words for its arguments.
+  # F-891: no tool reaches an agent on another host yet, but for the answer to its request and the two that
+  # read it over the link. All others are refused here, so a new tool with an `agent` is too. It hides nothing
+  # from a stranger: every agent may read the whole tree. The act then goes on with the same reading. An app's
+  # tool has its own words for its arguments.
   defp of_this_host(ctx, "answer", %{"request" => "permission:host:" <> _}), do: {:ok, ctx}
 
   defp of_this_host(ctx, tool, %{"agent" => agent})
@@ -1742,6 +1758,7 @@ defmodule CodingAgentFramework.MCP do
 
     case Grants.on_host(ctx.grants, agent) do
       nil -> {:ok, ctx}
+      _host when tool in @host_reads and ctx.host_reads != nil -> {:ok, ctx}
       host -> {:refused, {:on_host, host}}
     end
   end
@@ -1796,6 +1813,13 @@ defmodule CodingAgentFramework.MCP do
   # A login's screen holds its text, the code once typed, and its URL with the OAuth state: the
   # call log keeps only which login, its state and why it failed.
   defp kept("login_" <> _, {:ok, %{} = login}), do: {:ok, Map.take(login, [:id, :state, :reason])}
+
+  # What was read on another host is stored nowhere (`LinkRead.tla`), so the row says only that it was.
+  defp kept(tool, {:ok, %{host: _} = read}) when tool in @host_reads do
+    kept = Map.take(read, [:host, :state, :host_state])
+    {:ok, Map.put(kept, :read, @not_kept)}
+  end
+
   defp kept(_tool, outcome), do: outcome
 
   # A report taken is delivered once written and due again otherwise. When `Mailbox` cannot be
@@ -1863,6 +1887,11 @@ defmodule CodingAgentFramework.MCP do
 
   # As it comes back to a node: `json/1` made it a list at the instance.
   def text({:refused, ["on_host", host]}), do: text({:refused, {:on_host, host}})
+
+  def text({:refused, not_kept}) when not_kept in [:not_kept, "not_kept"] do
+    "This call was answered once and that answer was lost. What it read is on another host and is kept " <>
+      "nowhere else. Nothing is wrong with the agent: ask again, as a new call."
+  end
 
   def text(_answer), do: nil
 
@@ -2525,7 +2554,10 @@ defmodule CodingAgentFramework.MCP do
           {:ok, %{state: d.state, requests: d.waits_on, dialog: d.dialog}}
 
         {:ok, a} ->
-          look(ctx, a, flags)
+          case Grants.on_host(ctx.grants, agent) do
+            nil -> look(ctx, a, flags)
+            host -> look_there(ctx, host, a, flags)
+          end
 
         other ->
           other
@@ -2549,21 +2581,10 @@ defmodule CodingAgentFramework.MCP do
   # Entries by default (F-435), a page of them by cursor; the bytes from an offset with `raw`.
   defp act(ctx, caller, _id, "transcript", %{"agent" => agent} = args) when is_binary(agent) do
     with {:ok, read} <- page_args(args),
-         {:ok, a} <- close(ctx, caller, agent, :no_session),
-         {:ok, {mod, t}} <- transcripts(ctx, a) do
-      case read do
-        {:raw, from} ->
-          lines(
-            mod.text(t, a.account, a.session_id, from, timeout: ctx.step, max: @read_max),
-            false
-          )
-
-        opts ->
-          # A delivered message's prompt gets its row's widget, only a row to this agent (F-449).
-          {mailbox, server} = ctx.mailbox
-          widgets = &mailbox.widgets(server, a.name, &1, timeout: ctx.step)
-          read = [timeout: ctx.step, widgets: widgets] ++ widget_opts(ctx, a)
-          page(conversation(mod, t, a, opts ++ read))
+         {:ok, a} <- close(ctx, caller, agent, :no_session) do
+      case Grants.on_host(ctx.grants, agent) do
+        nil -> transcript(ctx, a, read)
+        host -> transcript_there(ctx, host, a, read)
       end
     end
   end
@@ -2974,13 +2995,92 @@ defmodule CodingAgentFramework.MCP do
               max: @read_max
             )
 
-          Map.put(answer, :transcript, with({:ok, l} <- lines(bytes, true), do: l.text))
+          Map.put(answer, :transcript, last_lines(bytes))
         else
           answer
         end
 
       {:ok, answer}
     end
+  end
+
+  # F-891: an agent on another host. Its state, requests and messages are of this host's store, so they are
+  # shown while that host is off too. What is read there comes last, in one call, so all of it is of one run.
+  defp look_there(ctx, host, a, flags) do
+    asked =
+      [entries: {:page, limit: @look_entries}] ++
+        if(flags.events, do: [events: {:bytes, "events", {:last, @window}}], else: []) ++
+        if(flags.raw, do: [transcript: {:bytes, "transcript", {:last, @window}}], else: [])
+
+    known =
+      %{host: host, state: a.state, requests: requests_there(ctx, a.name)}
+      |> Map.merge(host_state_of(a))
+      |> Map.merge(held_of(mailbox_held(ctx), a.name))
+      |> Map.merge(pending(ctx, a))
+
+    {parts, questions} = Enum.unzip(asked)
+    [read | raw] = ctx.host_reads.(host, a.name, questions)
+    raw = for {part, bytes} <- Enum.zip(tl(parts), raw), into: %{}, do: {part, last_lines(bytes)}
+
+    {:ok,
+     known |> Map.put(:entries, look_entries(read)) |> Map.merge(queue(read)) |> Map.merge(raw)}
+  end
+
+  # Those that `answer` takes by their id.
+  defp requests_there(%{prompts: nil}, _agent), do: {:refused, :no_prompts}
+
+  defp requests_there(ctx, agent) do
+    {mod, server} = ctx.prompts
+
+    with {:ok, prompts} <- mod.read(server, [agent: agent], timeout: ctx.step) do
+      for %{id: id, kind: kind, text: text} <- prompts,
+          String.starts_with?(id, "#{kind}:host:"),
+          do: %{request: id, text: text}
+    end
+  end
+
+  defp host_state_of(%{host_state: %{} = said}) do
+    case Map.reject(said, fn {_, v} -> v == nil end) do
+      none when none == %{} -> %{}
+      said -> %{host_state: said}
+    end
+  end
+
+  defp host_state_of(_a), do: %{}
+
+  defp transcript(ctx, a, read) do
+    with {:ok, {mod, t}} <- transcripts(ctx, a) do
+      case read do
+        {:raw, from} ->
+          lines(
+            mod.text(t, a.account, a.session_id, from, timeout: ctx.step, max: @read_max),
+            false
+          )
+
+        opts ->
+          read = [timeout: ctx.step, widgets: widgets(ctx, a)] ++ widget_opts(ctx, a)
+          page(conversation(mod, t, a, opts ++ read))
+      end
+    end
+  end
+
+  # `host` says that it was read there, so its row in the call log has none of it (`kept/2`).
+  defp transcript_there(ctx, host, a, read) do
+    question =
+      case read do
+        {:raw, from} -> {:bytes, "transcript", from}
+        opts -> {:page, opts ++ [widgets: widgets(ctx, a)]}
+      end
+
+    [answer] = ctx.host_reads.(host, a.name, [question])
+    shown = if match?({:raw, _}, read), do: lines(answer, false), else: page(answer)
+    with {:ok, shown} <- shown, do: {:ok, Map.put(shown, :host, host)}
+  end
+
+  # A delivered message's prompt gets its row's widget, only a row to this agent (F-449).
+  defp widgets(ctx, a) do
+    {mailbox, server} = ctx.mailbox
+    &mailbox.widgets(server, a.name, &1, timeout: ctx.step)
   end
 
   defp last_of(a) do
@@ -3000,14 +3100,12 @@ defmodule CodingAgentFramework.MCP do
 
   defp events(ctx, a) do
     {mod, server} = ctx.stream
-    events = mod.log(server, a.session_id, {:last, @window}, timeout: ctx.step)
-
-    # Stream follows a headless session only: an interactive one has no event log (F-240).
-    case with({:ok, l} <- lines(events, true), do: l.text) do
-      {:refused, :not_followed} -> "not followed (interactive)"
-      text -> text
-    end
+    last_lines(mod.log(server, a.session_id, {:last, @window}, timeout: ctx.step))
   end
+
+  # Stream follows a headless session only: an interactive one has no event log (F-240).
+  defp last_lines({:refused, :not_followed}), do: "not followed (interactive)"
+  defp last_lines(bytes), do: with({:ok, l} <- lines(bytes, true), do: l.text)
 
   # The app's widget rules and the context they read (F-478): the agent, its session, project
   # and cwd. The rules' version is `Transcripts.Shows`' to ask, within its bound: a version that
@@ -3368,6 +3466,8 @@ defmodule CodingAgentFramework.MCP do
         nil -> {:unknown, {:not_in_tree, agent}}
         %{kind: "main"} -> {:refused, main}
         %{session_id: nil, state: "dialog"} = a when dialog? -> {:dialog, a}
+        # Its host, or its start, says why there is nothing to read.
+        %{session_id: nil, host_state: %{}} = a -> {:ok, a}
         %{session_id: nil, state: state} -> {:refused, {:no_session, state}}
         a -> {:ok, a}
       end
@@ -4028,6 +4128,7 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.put(ctx, :backgrounds, Keyword.get(opts, :backgrounds))
       ctx = Map.put(ctx, :waits, Keyword.get(opts, :waits))
       ctx = Map.put(ctx, :widget_rules, Keyword.get(opts, :widget_rules))
+      ctx = Map.put(ctx, :host_reads, Keyword.get(opts, :host_reads))
       ctx = Map.put(ctx, :release, Keyword.get(opts, :release, fn _ -> nil end))
       ctx = Map.merge(ctx, %{app_tools: app, app: Map.new(app, &{&1.name, &1})})
       # An act asks this process for the calls open now (F-781d).

@@ -2688,7 +2688,11 @@ defmodule CodingAgentFramework do
       {:reads,
        fn pid ->
          answers =
-           HostReads.answers(&Sessions.Agents.get(w.agents, &1), &node_page(c, pid, &1, &2))
+           HostReads.answers(
+             &Sessions.Agents.get(w.agents, &1),
+             &node_page(c, pid, &1, &2),
+             &node_bytes(pid, &1, &2, &3, &4)
+           )
 
          {Link.Reads, link: pid.(:link), asks: HostRules.asks(), answers: answers}
        end},
@@ -2723,7 +2727,7 @@ defmodule CodingAgentFramework do
               :ok <- MCP.Command.prepare(c.home, w.programs, c.ports.mcp) do
            call = &MCP.OnNode.call(on, &1, &2, &3, &4, &5)
            take = &MCP.OnNode.take(on, &1, &2, &3, &4, &5)
-           plug = {MCP.Plug, mcp: on.mcp, call: call, take: take}
+           plug = {MCP.Plug, mcp: on.mcp, call: call, take: take, words: &host_words/1}
            listener(c, :mcp_http, plug: plug, port: c.ports.mcp)
          end
        end},
@@ -2910,6 +2914,30 @@ defmodule CodingAgentFramework do
          {:ok, page} <- row_page(c, pid.(:transcripts), row, opts),
          do: {:ok, Map.put(page, :compaction, compaction)}
   end
+
+  # As the tools read an agent of this host. A resume has no session of its own yet, as for a page.
+  defp node_bytes(pid, row, of, from, opts) do
+    session = row.session_id || row.resume
+
+    case of do
+      "transcript" -> Transcripts.text(pid.(:transcripts), row.account, session, from, opts)
+      "events" -> Stream.log(pid.(:stream), session, from, timeout: opts[:timeout])
+    end
+  end
+
+  # What `look` and `transcript` ask of an agent on another host (`MCP`'s `host_reads:`).
+  defp host_reads(c, host, agent, questions) do
+    with {:ok, at, _queued, _none} when is_tuple(at) <- conversation_rows(c, agent, false),
+         {:ok, part, run} <- on_host(c.instance, agent, at) do
+      HostReads.all(part, run, questions)
+    else
+      # It is on this host again since the tree was read.
+      {:ok, _row, _queued, _none} -> Enum.map(questions, fn _ -> {:refused, {:old_run, host}} end)
+      no -> Enum.map(questions, fn _ -> no end)
+    end
+  end
+
+  defp host_words(json), do: HostReads.words(json, System.os_time(:millisecond))
 
   # What this host adds to a start that the instance decided. The login is the account's own copy
   # here, and the order names the account alone. A new start of a project that this node's config does
@@ -3806,6 +3834,7 @@ defmodule CodingAgentFramework do
               release: &agent_release(w.agents, &1),
               extensions: extensions,
               widget_rules: c.widget_rules,
+              host_reads: &host_reads(c, &1, &2, &3),
               merge: merge,
               merged: &wake_follows(c, pid, &1),
               deps_bump: deps_bumper(c, p, pid),
@@ -3818,7 +3847,7 @@ defmodule CodingAgentFramework do
          end},
         {:mcp_http,
          fn pid ->
-           plug = {MCP.Plug, mcp: pid.(:mcp)}
+           plug = {MCP.Plug, mcp: pid.(:mcp), words: &host_words/1}
            listener(c, :mcp_http, plug: plug, port: c.ports.mcp)
          end},
         {:ends,
