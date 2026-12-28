@@ -1,0 +1,126 @@
+defmodule CodingAgentFramework.Sessions.CallsTest do
+  @moduledoc """
+  F-1011: which posted calls say that a menu is another one, over `Intake`'s own table.
+  """
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost
+
+  alias CodingAgentFramework.Intake.{Event, Table}
+  alias CodingAgentFramework.Sessions.Calls
+
+  @session {"laptop", "work", "s1"}
+
+  setup do
+    path = Path.join(test_dir(), "calls.db")
+    {:ok, db} = Table.open(path)
+    {:ok, path: path, db: db}
+  end
+
+  test "an equal call posted since the read says so, a subagent's other call does not", ctx do
+    first = post(ctx, "a", "ls")
+    place = {first, first}
+    assert {:ok, false} = Calls.another(ctx.path, @session, place)
+
+    other = post(ctx, "b", "pwd")
+    assert {:ok, false} = Calls.another(ctx.path, @session, place)
+
+    post(ctx, "c", "ls")
+    assert {:ok, true} = Calls.another(ctx.path, @session, place)
+    # Up to a row before it, it is not there yet; another session's posts say nothing.
+    assert {:ok, false} = Calls.another(ctx.path, @session, place, other)
+    assert {:ok, false} = Calls.another(ctx.path, {"laptop", "work", "s2"}, place)
+  end
+
+  # The post came after the look read the last id and before it read the pane.
+  test "the card's own call may be posted during its read", ctx do
+    before = post(ctx, "a", "pwd")
+    own = post(ctx, "b", "ls")
+    assert {:ok, false} = Calls.another(ctx.path, @session, {before, own})
+    post(ctx, "c", "ls")
+    assert {:ok, true} = Calls.another(ctx.path, @session, {before, own})
+  end
+
+  # The pane may have been read while the call's menu still stood.
+  test "a call that ran during the card's read is still one the menu may be of", ctx do
+    before = post(ctx, "a", "ls")
+    read = ran(ctx, "a", "PostToolUse")
+    post(ctx, "b", "pwd")
+    assert {:ok, false} = Calls.another(ctx.path, @session, {before, read})
+    post(ctx, "c", "ls")
+    assert {:ok, true} = Calls.another(ctx.path, @session, {before, read})
+  end
+
+  test "a call that had run before the read is not the menu's, one that ran since may be", ctx do
+    post(ctx, "a", "pwd")
+    ran(ctx, "a", "PostToolUse")
+    post(ctx, "b", "date")
+    ran(ctx, "b", "PostToolUseFailure")
+    own = post(ctx, "c", "ls")
+    place = {own, own}
+
+    post(ctx, "d", "pwd")
+    post(ctx, "e", "date")
+    assert {:ok, false} = Calls.another(ctx.path, @session, place)
+
+    # The card's call was allowed at the viewer and ran; the next equal one asks.
+    ran(ctx, "c", "PostToolUse")
+    post(ctx, "f", "ls")
+    assert {:ok, true} = Calls.another(ctx.path, @session, place)
+  end
+
+  # A denied call posts no PostToolUse, so an equal call that ran before it does not hide it.
+  test "an equal call after a denied one says so", ctx do
+    post(ctx, "a", "ls")
+    ran(ctx, "a", "PostToolUse")
+    denied = post(ctx, "b", "ls")
+    post(ctx, "c", "pwd")
+    assert {:ok, false} = Calls.another(ctx.path, @session, {denied, denied})
+    post(ctx, "d", "ls")
+    assert {:ok, true} = Calls.another(ctx.path, @session, {denied, denied})
+  end
+
+  # A command longer than any recording shows drawn is left out of the hash (`Intake.MenuHash`), so two
+  # such commands are equal when their descriptions are, and neither equals a short command.
+  test "two commands too long for the hash are equal, a short one is not", ctx do
+    first = post(ctx, "a", String.duplicate("é", 100_000))
+    post(ctx, "b", "ls")
+    assert {:ok, false} = Calls.another(ctx.path, @session, {first, first})
+    post(ctx, "c", String.duplicate("x", 100_000))
+    assert {:ok, true} = Calls.another(ctx.path, @session, {first, first})
+  end
+
+  test "what is not known counts: a call with no input yet, and no call before it", ctx do
+    first = post(ctx, "a", "ls")
+    post(ctx, "b", nil)
+    assert {:ok, true} = Calls.another(ctx.path, @session, {first, first})
+    assert {:ok, true} = Calls.another(ctx.path, @session, {0, 0})
+  end
+
+  test "with no card, no table or no file nothing is said, or it is unread", ctx do
+    assert {:ok, false} = Calls.another(ctx.path, @session, nil)
+    {:ok, _} = CodingAgentFramework.Sessions.Table.open(ctx.path <> ".sessions")
+    assert {:ok, 0} = Calls.last(ctx.path <> ".sessions")
+    assert {:ok, false} = Calls.another(ctx.path <> ".sessions", @session, {0, 0})
+    assert {:unread, {:sqlite, _}} = Calls.last(ctx.path <> ".none")
+    assert {:unread, {:sqlite, _}} = Calls.another(ctx.path <> ".none", @session, {0, 0})
+  end
+
+  defp post(ctx, id, command) do
+    input = if command, do: %{"tool_input" => %{"command" => command}}, else: %{}
+    row(ctx, id, "PreToolUse", input)
+  end
+
+  defp ran(ctx, id, event), do: row(ctx, id, event, %{})
+
+  # The row `Intake` stores for a call that is passed: with its hash, and without its input.
+  defp row(ctx, id, event, input) do
+    body = %{"hook_event_name" => event, "session_id" => "s1", "tool_name" => "Bash"}
+
+    row =
+      body |> Map.put("tool_use_id", id) |> Map.merge(input) |> JSON.encode!() |> Event.parse()
+
+    {:new, id} = Table.insert(ctx.db, "laptop", "work", %{row | data: nil}, 1)
+    id
+  end
+end

@@ -54,6 +54,7 @@ defmodule CodingAgentFramework.InletPermissionMenuTest.Pane do
   defp key("Up", s), do: %{s | marker: max(s.marker - 1, 1)}
   defp key("Enter", %{drop: n} = s) when n > 0, do: %{s | drop: n - 1}
   defp key("Enter", s), do: %{s | answered: s.marker}
+  defp key("Escape", s), do: %{s | answered: :esc}
 
   defp next(key, %{next: {key, screens}} = s),
     do: %{s | screens: screens, marker: 1, answered: nil, next: nil}
@@ -190,6 +191,49 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
     assert {:ok, :sent} = Inlet.choose(ctx.inlet, "alpha", menu, yes, press(ctx.inlet))
     assert_received {:write, {:keys, ["Enter"]}}
     refute_received {:write, _}
+  end
+
+  # F-1011, `Menu.tla`'s Sign: an equal call's menu reads the same, and only the caller can tell.
+  test "nothing is typed once the caller says that the menu is another one", ctx do
+    for {says, why} <- [
+          {{:ok, true}, :another_menu},
+          {{:unread, :busy}, {:unread_calls, :busy}}
+        ],
+        label <- ["Yes", Enum.at(@options, 1), :esc] do
+      opts = [another: fn -> says end] ++ press(ctx.inlet)
+      assert {:refused, ^why} = Inlet.choose(ctx.inlet, "alpha", ctx.menu, label, opts)
+    end
+
+    refute_received {:write, _}
+  end
+
+  test "the caller is asked again right before the Enter", ctx do
+    opts = [another: after_key(ctx, "Down")] ++ press(ctx.inlet)
+
+    assert {:unknown, {:not_selected, :another_menu}} =
+             Inlet.choose(ctx.inlet, "alpha", ctx.menu, Enum.at(@options, 1), opts)
+
+    assert_received {:write, {:keys, ["Down"]}}
+    refute_received {:write, _}
+  end
+
+  test "after the Enter or Escape an equal menu has left once the caller says so", ctx do
+    for {label, key} <- [{"Yes", "Enter"}, {:esc, "Escape"}] do
+      same = for(n <- 1..3, do: made(n)) |> List.to_tuple()
+      Agent.update(ctx.state, &%{&1 | marker: 1, next: {key, same}})
+      opts = [another: after_key(ctx, key)] ++ press(ctx.inlet)
+      assert {:ok, :sent} = Inlet.choose(ctx.inlet, "alpha", ctx.menu, label, opts)
+      assert_received {:write, {:keys, [^key]}}
+      refute_received {:write, _}
+    end
+  end
+
+  # The next equal call is posted as the pane takes `key`: its menu is drawn, or its marker moved.
+  defp after_key(ctx, key) do
+    fn ->
+      state = Agent.get(ctx.state, & &1)
+      {:ok, if(key == "Down", do: state.marker > 1, else: state.next == nil)}
+    end
   end
 
   # A row written before the detail was kept names a menu with none: nothing is pressed blindly.

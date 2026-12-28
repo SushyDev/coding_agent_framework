@@ -2011,7 +2011,26 @@ never pressed again. F-681 lets an unknown whose press went no further than the 
 the marker (the marker never read back on the label, so no Enter went: the row's menu keeps
 `keys: "marker"`) be answered again, but only while the pane, read at that answer, shows that
 very menu (title, detail and options) with the marker on its first option; the answer's act
-names the unknown act it follows, so each try is claimed once. F-203 (F-198's new-4) added
+names the unknown act it follows, so each try is claimed once.
+
+Two calls may draw menus that read the same, and a press answers only the menu its card was read
+from (F-1011). Calls that run side by side carry a count ("1 of 2"), which the card keeps and the
+press compares. For calls one after another, the card keeps its `place`: the ids of `Intake`'s last
+row before the read of the pane and after it. `Sessions.Calls` then looks for a `PreToolUse` past
+the first id that is equal to an earlier one the menu may be of. Those are the calls posted by the
+second id that had not run by the first. A call is posted before its menu is drawn, so such a post
+says that the menu may be another one. `Inlet.choose/5` asks this as `another:`, before its first
+key and right before Enter or Escape. Before the first key, `answer_menu/5` then refuses with
+`:another_menu`, takes the card off the row and reads the pane at once, so a fresh card comes.
+Right before Enter the marker has moved, so the press is unknown (`:not_selected`), and the next
+read brings the fresh card. After the Enter, the same sign
+says that the press was taken. Not every `PreToolUse` counts: a subagent posts its calls under the
+same session's id, so while one works each press would be refused. Two calls are equal when their
+menus may read the same: a wrong refusal costs one press, a wrong press runs a call nobody saw.
+The posts are kept only for an app with a `pre_tool_use:` callback. Without one, only the count
+and the content tell menus apart.
+
+F-203 (F-198's new-4) added
 such a menu that a start meets before its session file as a startup dialog, kind `start_menu`
 (`Sessions.Dialog`), its options with no
 `esc`, no default (the app's `dialog:` callback is never asked, and `dialogs:` refuses the
@@ -9630,8 +9649,7 @@ card has the second read's pane and calls (`Break_Menu_FirstPane` keeps the firs
 `Menu_Equal` checks them with two menus, `Menu_EqualTwice` the invariants with three, one option and
 no subagent, which it takes for both reads to meet such a call,
 `slow/Menu_EqualAgain` with an answer given again, `slow/Menu_EqualRestart` with a restart, and
-`slow/Menu_EqualThree` with three menus. The code of the sign is F-1011's next unit; until then the
-code does not hold `OnRead`, `ToldTrue` and `FreshCard` for equal calls one after another.
+`slow/Menu_EqualThree` with three menus.
 
 `Checkout.tla` (F-141) models a project's checkout ("Main sessions"): the clone made once under
 a temporary name and renamed whole, the pull owed after a landing and at each start of `Mains`,

@@ -1,0 +1,60 @@
+defmodule CodingAgentFramework.Sessions.Calls do
+  @moduledoc """
+  Tells whether the permission menu a session's pane shows is still the one a card was read from
+  (F-1011; `docs/design.md`, "Prompts"; `model/tla/Menu.tla`'s Sign). Two equal calls one after
+  another draw menus that read the same. Each call posts its `PreToolUse` before its menu is
+  drawn, so an equal call posted since the card's read says that the menu may be another one.
+  Two calls are equal by the hashes `Intake` keeps with them (`Intake.MenuHash.equal?/2`).
+
+  It reads `Intake`'s rows read-only, in the caller's process, and starts none. Without the app's
+  `pre_tool_use:` callback those posts are not kept, and no call says anything.
+
+  Not every call posted counts. A subagent posts its own under the same session's id, so a menu's
+  every press would be refused while a subagent works.
+  """
+
+  alias CodingAgentFramework.Intake.{MenuHash, Table}
+  alias CodingAgentFramework.Store
+
+  @typedoc "The host, the account and the session whose calls they are."
+  @type session :: {String.t(), String.t(), String.t() | nil}
+
+  @doc "The id of the last row in the file at `path`: a place among the posts."
+  @spec last(String.t()) :: {:ok, non_neg_integer} | {:unread, term}
+  def last(path), do: read(path, 0, &Table.last_id/1)
+
+  @doc """
+  Whether a call of `session` posted since the card's read may have drawn an equal menu.
+  `place` is the ids of the last row before that read of the pane and after it, or nil for no
+  card. With `upto` only the posts up to that id count, by default all.
+
+  The card's menu is of a call posted by the end of its read that had not run at its start: one
+  that ran during the read may have had its menu on the pane still. So a later post counts when
+  it is equal to one of those before it. When none of those is stored, any later post counts.
+  """
+  @spec another(String.t(), session, {integer, integer} | nil, integer | nil) ::
+          {:ok, boolean} | {:unread, term}
+  def another(path, session, place, upto \\ nil)
+  def another(_path, _session, nil, _upto), do: {:ok, false}
+
+  def another(path, {host, account, id}, place, upto) do
+    read(path, false, fn db ->
+      %{posted: posted, asked: asked} =
+        Table.calls(db, host, account, id, place, upto || Table.last_id(db))
+
+      Enum.any?(posted, fn {n, post} ->
+        asked == [] or Enum.any?(asked, fn {m, call} -> m < n and MenuHash.equal?(call, post) end)
+      end)
+    end)
+  end
+
+  # The press asks from the `Inlet`'s process, which a raise would end.
+  defp read(path, empty, fun) do
+    case Store.read_only(path, "intake_events", empty, fun) do
+      {:ok, answer} -> {:ok, answer}
+      {:refused, reason} -> {:unread, reason}
+    end
+  rescue
+    error -> {:unread, error}
+  end
+end

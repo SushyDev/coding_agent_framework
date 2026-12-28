@@ -233,7 +233,8 @@ defmodule CodingAgentFramework.Sessions do
   alias CodingAgentFramework.{ClaudeCLI, Holder, Programs, Registry, Shell, Stream, Tmux}
   alias CodingAgentFramework.{Accounts, Acts, ClaudeCLI.Options, Inlet, Intake, Store}
   alias CodingAgentFramework.Transcripts
-  alias CodingAgentFramework.Sessions.{Agents, Dialog, Limit, Memory, Menu, StartCheck, Table}
+  alias CodingAgentFramework.Sessions.{Agents, Calls, Dialog, Limit, Memory, Menu, StartCheck}
+  alias CodingAgentFramework.Sessions.Table
   alias CodingAgentFramework.Sessions.{Compaction, Tree, Turn, Worktree}
 
   @timeout 30_000
@@ -674,6 +675,12 @@ defmodule CodingAgentFramework.Sessions do
   options and count, with the marker on its first option; its act's state names the unknown act it
   follows (`after`), so each try is claimed once. An unknown after Enter or Escape, or one a
   restart cut, is never answered again.
+
+  Equal calls one after another draw equal menus (F-1011). An equal call posted since the card's
+  read (`Sessions.Calls`) says that the menu is another one: the press is refused
+  `:another_menu`, its card leaves the row at once, and the pane is read again, so a card of the
+  menu that stands comes. When those posts could not be read it is refused `{:unread_calls,
+  reason}`, and the card stays.
 
   Answers `{:ok, :sent}` once the menu has left the pane. Refused, with nothing pressed:
   `:no_session`, `{:not_running, status}`, `:settled` (the row shows no menu now, or another
@@ -1269,6 +1276,7 @@ defmodule CodingAgentFramework.Sessions do
         procs: procs,
         ps: ps,
         db: db,
+        db_path: Keyword.fetch!(opts, :db),
         tmux: Keyword.fetch!(opts, :tmux),
         registry: Keyword.get(opts, :registry),
         stream: Keyword.get(opts, :stream),
@@ -1614,11 +1622,13 @@ defmodule CodingAgentFramework.Sessions do
       {inlet, release, press} = {state.inlet, row.release, state.press}
       menu = {:menu, field["title"], field["detail"], field["options"], field["count"]}
       key = if choice == "esc", do: :esc, else: choice
+      {path, place, session} = {state.db_path, Menu.place(field), calls_of(state, row)}
+      another = fn -> Calls.another(path, session, place) end
 
       Task.async(fn ->
         answer =
           try do
-            Inlet.choose(inlet, name, menu, key, [release: release] ++ press)
+            Inlet.choose(inlet, name, menu, key, [release: release, another: another] ++ press)
           catch
             how, _ -> {:unknown, {how, :press}}
           end
@@ -2657,7 +2667,8 @@ defmodule CodingAgentFramework.Sessions do
 
   # A menu's press answered, from its task (Menu.tla's Pressed): sent or unknown stays marked,
   # a refusal, which pressed nothing, takes the mark back and frees the act's claim with it;
-  # then the pane is read again.
+  # then the pane is read again. A card refused because another call's menu stands leaves the row
+  # at once, so nobody presses it in vain again (F-1011).
   def handle_info({ref, {:menu_pressed, press, answer}}, state) when is_reference(ref) do
     Process.demonitor(ref, [:flush])
 
@@ -2674,7 +2685,10 @@ defmodule CodingAgentFramework.Sessions do
 
     with %{} = row <- Table.get(state.db, state.host.name, press.name),
          %{"mark" => "pressing", "at" => at} = field when at == press.at <- Agents.menu(row) do
-      write(state, row, menu: Store.text(Menu.mark(field, mark, fields)))
+      menu =
+        if answer != {:refused, :another_menu}, do: Store.text(Menu.mark(field, mark, fields))
+
+      write(state, row, menu: menu)
     end
 
     if press.act, do: settle_menu(state.acts, press.act, answer)
@@ -3661,15 +3675,21 @@ defmodule CodingAgentFramework.Sessions do
         lost = {state.logged_out, row.account, row.session_id, Agents.logged_out(row)}
         ran = MapSet.member?(state.pane_logins, name)
         pane = {state.pane_login, row.account, row.session_id, ran}
+        calls = {state.db_path, calls_of(state, row), Menu.place(Agents.menu(row))}
 
         task =
           Task.async(fn ->
+            # The calls are read before the pane, and again after it (Menu.tla's Look).
+            from = Calls.last(elem(calls, 0))
+
             answer =
               try do
                 Inlet.look(inlet, name, release, timeout: @read)
               catch
                 how, _ -> {:unknown, {how, :look}}
               end
+
+            answer = with_calls(answer, from, calls)
 
             {:menu_looked, name, started, answer, mark_lost(lost, answer),
              pane_login(pane, answer)}
@@ -3678,6 +3698,23 @@ defmodule CodingAgentFramework.Sessions do
         %{state | menus: Map.put(state.menus, name, task.ref)}
     end
   end
+
+  # Whose calls a row's are, as `Calls` names them.
+  defp calls_of(state, row), do: {state.host.name, row.account, row.session_id}
+
+  # F-1011: a menu's screen carries its place among the calls posted, and whether one posted
+  # since the row's menu was read says that it is another (`Menu.seen/4`).
+  defp with_calls({:ok, %{state: :dialog, kind: :menu} = screen}, from, {path, session, place}) do
+    calls =
+      with {:ok, from} <- from,
+           {:ok, read} <- Calls.last(path),
+           {:ok, another?} <- Calls.another(path, session, place, from),
+           do: %{place: {from, read}, another: another?}
+
+    {:ok, Map.put(screen, :calls, calls)}
+  end
+
+  defp with_calls(answer, _from, _calls), do: answer
 
   # F-563 (`Login.tla`'s Read): the account marked from the look's task, so a slow mark never
   # holds this process, and only for a line the row has not recorded. With no `logged_out:`

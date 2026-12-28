@@ -11,6 +11,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
 
   alias CodingAgentFramework.{Acts, Inlet, Registry, ScreenStandIn, Sessions, SessionsSetup}
   alias CodingAgentFramework.{Holder, Shell, Tmux}
+  alias CodingAgentFramework.Intake.Table, as: IntakeTable
   alias CodingAgentFramework.Sessions.{Agents, Dialog, Table}
 
   # The press bound a press's caller holds (F-828); the tree gives each caller the Inlet's.
@@ -901,6 +902,72 @@ defmodule CodingAgentFramework.SessionsDialogTest do
 
     assert ScreenStandIn.menu_answers(ctx.dir) == []
     assert {:ok, [%{outcome: "unknown"}]} = Acts.rows(acts, act: "answer_menu")
+  end
+
+  # F-1011 (`Menu.tla`'s OnRead, RefusedOnce, FreshCard): the menu reads the same all along, and
+  # only the posts tell. A subagent's call says nothing; an equal one refuses the press, types
+  # nothing, and brings a new card at once, with no look on the interval.
+  test "a card is not pressed on the next equal call's menu", ctx do
+    claude = ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), menu: true)
+    sessions = sessions(ctx, look: 3_600_000)
+    [yes, two, _] = ScreenStandIn.menu()
+    launch = Keyword.put(ctx.launch, :claude, claude)
+    assert {:ok, _} = Sessions.start(sessions, "alpha", ctx.account, launch)
+
+    {:ok, intake} = IntakeTable.open(ctx.opts[:db])
+    session = Agents.get(ctx.agents, "alpha").session_id
+    post(intake, session, "call-1", "ls")
+    at = look_until(ctx, sessions, [1, 1])["at"]
+
+    post(intake, session, "call-2", "pwd")
+    Agent.update(ctx.clock, &(&1 + 1_000))
+    assert %{"at" => ^at} = look_until(ctx, sessions, [1, 1])
+
+    post(intake, session, "call-3", "ls")
+
+    assert {:refused, :another_menu} =
+             Sessions.answer_menu(sessions, "alpha", at, yes, by: "sam", press: @press)
+
+    assert ScreenStandIn.menu_answers(ctx.dir) == []
+
+    {:ok, next} = await(fn -> placed(ctx, [3, 3]) end)
+    assert next > at
+
+    assert {:refused, :settled} =
+             Sessions.answer_menu(sessions, "alpha", at, yes, by: "sam", press: @press)
+
+    assert {:ok, :sent} =
+             Sessions.answer_menu(sessions, "alpha", next, two, by: "sam", press: @press)
+
+    assert ScreenStandIn.menu_answers(ctx.dir) == [two]
+  end
+
+  defp post(intake, session, id, command) do
+    body = %{"hook_event_name" => "PreToolUse", "session_id" => session, "tool_use_id" => id}
+    body = Map.merge(body, %{"tool_name" => "Bash", "tool_input" => %{"command" => command}})
+    row = %{CodingAgentFramework.Intake.Event.parse(JSON.encode!(body)) | data: nil}
+    assert {:new, _} = IntakeTable.insert(intake, "test", "work", row, 1)
+  end
+
+  # Asks for looks until the card has that place and no look is under way.
+  defp look_until(ctx, sessions, place) do
+    {:ok, _} =
+      await(fn ->
+        send(sessions, :look)
+        placed(ctx, place)
+      end)
+
+    {:ok, _} = await(fn -> if state_of(sessions).menus == %{}, do: {:ok, :quiet} end)
+    menu = Agents.menu(Agents.get(ctx.agents, "alpha"))
+    assert menu["place"] == place
+    menu
+  end
+
+  defp placed(ctx, place) do
+    case Agents.menu(Agents.get(ctx.agents, "alpha")) do
+      %{"at" => at, "place" => ^place} -> {:ok, at}
+      other -> other
+    end
   end
 
   # A running row on the stand-in's menu, `menu_garbles:` as given, and its menu's read.
