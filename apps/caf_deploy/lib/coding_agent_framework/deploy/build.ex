@@ -33,8 +33,6 @@ defmodule CodingAgentFramework.Deploy.Build do
   removal that fails is a line in the log and no failed build.
   """
 
-  alias CodingAgentFramework.Pool.Quiet
-
   @type config :: %{
           project: String.t(),
           command: [String.t()],
@@ -158,36 +156,6 @@ defmodule CodingAgentFramework.Deploy.Build do
   """
   @spec longest(config) :: pos_integer
   def longest(c), do: c.lease_wait + 2 * c.sync + @start + c.timeout + @slack
-
-  @doc """
-  Whether a build asked for at `now` could still run in one of the host's quiet `windows`. No build runs
-  there, and a window ends no running work, so such a build is refused with the window's end.
-
-      iex> alias CodingAgentFramework.Deploy.Build
-      iex> night = [%{from: "22:00", to: "06:00", tz: "Etc/UTC"}]
-      iex> at = &(&1 |> DateTime.from_iso8601() |> elem(1) |> DateTime.to_unix(:millisecond))
-      iex> Build.quiet(night, at.("2026-12-14T20:00:00Z"), 3_600_000, nil)
-      :ok
-      iex> Build.quiet(night, at.("2026-12-14T21:30:00Z"), 3_600_000, nil) ==
-      ...>   {:refused, {:quiet_hours, at.("2026-12-15T06:00:00Z")}}
-      true
-  """
-  @spec quiet([Quiet.window()], integer, pos_integer, module | nil) ::
-          :ok | {:refused, {:quiet_hours, integer | nil}}
-  def quiet(windows, now, longest, db) do
-    next = Quiet.starts(windows, now, db)
-
-    cond do
-      Quiet.quiet?(windows, now, db) ->
-        {:refused, {:quiet_hours, Quiet.until(windows, now, db)}}
-
-      next != nil and next <= now + longest ->
-        {:refused, {:quiet_hours, Quiet.until(windows, next, db)}}
-
-      true ->
-        :ok
-    end
-  end
 
   @doc "The `Jobs` key of a build: one runs at a time for a host and a commit."
   @spec key(String.t(), String.t()) :: String.t()

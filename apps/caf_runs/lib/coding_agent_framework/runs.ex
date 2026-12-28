@@ -567,7 +567,10 @@ defmodule CodingAgentFramework.Runs do
         exit 69 ;;
       refused*)
         ! timer || kill "$d" 2>/dev/null
+        # F-1010: a hold's reason is a person's text, so no `*` in it is a file's name.
+        set -f
         set -- $last
+        set +f
         why=$2 at=$3
         shift 3
         # F-451: `place <key> until <time>`: the run's place is kept for an ask under its key.

@@ -126,7 +126,8 @@ defmodule CodingAgentFramework.Runs.Plug do
   window (F-621) is in that read too, so it is passed over as a held host is. When every host
   not held is
   away or lacking, the run goes to the first of them, as F-304 places the first. A held host is
-  never placed: with every host held the run is refused `refused held -`. A placement there
+  never placed: with every host held the run is refused `refused held - mac: <why>; ws: quiet until
+  <time>`. A placement there
   refused `host_away`, with no job row, goes to the next host not held once. Each move is one
   line before the run's own, `note mac away; running on ws` or `note mac held; running on ws`;
   on the workstation the run is then a local one, `granted <lease id>` or queued under the
@@ -486,12 +487,12 @@ defmodule CodingAgentFramework.Runs.Plug do
   # Answers the host, the first skipped one and why, and the hosts after it. When every host
   # not held is away or lacking, the first of them is placed as before F-304: its placement
   # finds it again, so a host that came back joins at once. A held host is never placed, so
-  # with every host held the run is refused `{:held, hosts}`; holds that cannot be read are
+  # with every host held the run is refused `{:held, [{host, why}]}`; holds that cannot be read are
   # the `Scheduler`'s answer, and nothing is placed.
   defp choose(opts, own, order) do
     with {:ok, held} <- holds(opts) do
-      case Enum.reject(order, &(&1 in held)) do
-        [] -> {:refused, {:held, order}}
+      case Enum.reject(order, &is_map_key(held, &1)) do
+        [] -> {:refused, {:held, Enum.map(order, &{&1, held[&1]})}}
         [first | _] -> choose(opts, own, held, order, nil) || first_open(order, first)
       end
     end
@@ -502,7 +503,7 @@ defmodule CodingAgentFramework.Runs.Plug do
   defp choose(opts, own, held, [host | rest], skipped) do
     why =
       cond do
-        host in held -> :held
+        is_map_key(held, host) -> :held
         host == own -> nil
         true -> with {:refused, why} <- opts.held.(host), do: why, else: (_ -> nil)
       end
@@ -522,13 +523,18 @@ defmodule CodingAgentFramework.Runs.Plug do
   # unleased. A `Scheduler` that does not answer is its answer, and nothing is placed.
   defp holds(opts) do
     case opts.scheduler.() do
-      nil -> {:ok, []}
+      nil -> {:ok, %{}}
       scheduler -> with {:ok, rows} <- Scheduler.held_hosts(scheduler), do: {:ok, hosts(rows)}
     end
   end
 
   # F-1003: a host whose quiet window is lifted is in the list, and takes new work.
-  defp hosts(rows), do: for(%{why: why, host: host} <- rows, why != :lifted, do: host)
+  defp hosts(rows) do
+    for %{why: why, host: host} = row <- rows,
+        why != :lifted,
+        into: %{},
+        do: {host, if(why == :quiet, do: {:quiet, row.until}, else: why)}
+  end
 
   defp go(conn, opts, own, ask, units, own, _rest),
     do: request(conn, opts, %{ask | host: nil}, units)
@@ -645,7 +651,7 @@ defmodule CodingAgentFramework.Runs.Plug do
   defp line({:refused, {reason, retry_at}}, _w) when is_integer(retry_at),
     do: refused(reason, retry_at)
 
-  defp line({:refused, why}, _w), do: "refused #{word(why)} -"
+  defp line({:refused, why}, _w), do: refused(why, nil)
   defp line({:unknown, why}, _w), do: "unknown #{word(why)}"
 
   # F-412, `Schedule.tla`'s `retry`: `retry <why> <first ask ms> <seconds left> <deadline>`. The
@@ -795,7 +801,7 @@ defmodule CodingAgentFramework.Runs.Plug do
   # A refusal with no retry time, a stop's drain's (F-340), takes `-` as the other timeless
   # refusals do, so the wrapper says `not run (stopping)`.
   @doc false
-  def refused(reason, nil), do: "refused #{word(reason)} -"
+  def refused(reason, nil), do: "refused #{word(reason)} -" <> held_by(reason)
 
   def refused(reason, retry_at) do
     case reason do
@@ -803,9 +809,27 @@ defmodule CodingAgentFramework.Runs.Plug do
         "refused pressure #{time(retry_at)} #{pressure(level, reading)}"
 
       reason ->
-        "refused #{word(reason)} #{time(retry_at)}"
+        "refused #{word(reason)} #{time(retry_at)}" <> held_by(reason)
     end
   end
+
+  # What a person said of a hold, after the word `held` (F-1010). It never begins with `place`,
+  # which the wrapper reads as a kept place.
+  defp held_by({:held, why}) when is_binary(why), do: " by the operator: " <> folded(why)
+
+  defp held_by({:held, [_ | _] = hosts}),
+    do: " " <> Enum.map_join(hosts, "; ", fn {host, why} -> "#{host}: #{closed(why)}" end)
+
+  defp held_by(_reason), do: ""
+
+  defp closed({:quiet, nil}), do: "quiet"
+  defp closed({:quiet, until}), do: "quiet until #{time(until)}"
+  defp closed(why), do: folded(why)
+
+  # A person's text as part of one line: its white space folded, and at most `@said` characters.
+  @said 200
+  @doc false
+  def folded(why), do: why |> String.replace(~r/\s+/, " ") |> String.slice(0, @said)
 
   # F-451, F-452: a wait that ended under a place key keeps its place until `until`. A pool
   # run's job answers the same refusal, so `Runs.Remote` gives the same line (F-653).

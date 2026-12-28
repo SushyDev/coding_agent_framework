@@ -121,7 +121,8 @@ defmodule CodingAgentFramework.Deploy.BuilderTest do
     }
 
     opts = [dir: Path.join(dir, "builds"), config: config, repo: repo, programs: programs()]
-    opts = opts ++ [jobs: jobs, hosts: on, homes: %{"box" => Path.join(dir, "home")}, clock: now]
+    opts = opts ++ [jobs: jobs, hosts: on, homes: %{"box" => Path.join(dir, "home")}]
+    opts = opts ++ [scheduler: scheduler]
     c = %{dir: dir, repo: repo, world: world, jobs: jobs, scheduler: scheduler, opts: opts}
     Map.put(c, :builder, start(c))
   end
@@ -304,21 +305,53 @@ defmodule CodingAgentFramework.Deploy.BuilderTest do
     assert Enum.sort(File.ls!(release(c, second))) == ["a", "commit"]
   end
 
-  test "a build that could run into quiet hours is refused, and so is a commit not here", c do
-    commit = commit(c, a: "one")
+  # A `Scheduler` with a quiet window of the host, which the builder alone asks.
+  defp quiet(c, from, to) do
     now = Agent.get(c.world, & &1.now)
-    at = fn ms -> ms |> DateTime.from_unix!(:millisecond) |> Calendar.strftime("%H:%M") end
-    window = %{from: at.(now + 60_000), to: at.(now + 7_200_000), tz: "Etc/UTC"}
-    quiet = again(c, quiet: %{"box" => [window]})
+    at = &(&1 |> DateTime.from_unix!(:millisecond) |> Calendar.strftime("%H:%M"))
+    window = %{from: at.(now + from), to: at.(now + to), tz: "Etc/UTC"}
 
-    assert {:refused, {:quiet_hours, until}} = build(quiet, commit)
+    opts = [
+      db: Path.join(c.dir, "quiet.db"),
+      host: "test",
+      resources: %{"slot" => 1},
+      holders: %{},
+      clock: fn -> now end,
+      interval: 60_000,
+      pool: [hosts: ["box"], beats: fn -> [] end, quiet: %{"box" => [window]}]
+    ]
+
+    {start_supervised!({Scheduler, opts}, id: :quiet), now}
+  end
+
+  test "a build that could run into a quiet window is refused, and on a held host too", c do
+    commit = commit(c, a: "one")
+    {scheduler, now} = quiet(c, 60_000, 7_200_000)
+    c = again(c, scheduler: scheduler)
+
+    assert {:refused, {:quiet, until}} = build(c, commit)
     assert until > now + 3_600_000
 
-    c = again(c)
+    {:ok, :held} = Scheduler.hold_host(scheduler, "box", "hot")
+    assert {:refused, {:held, "hot"}} = build(c, commit)
+    refute ran?(c)
+  end
+
+  test "a build runs in a quiet window that the operator lifted", c do
+    commit = commit(c, a: "one")
+    {scheduler, _now} = quiet(c, -3_600_000, 7_200_000)
+    c = again(c, scheduler: scheduler)
+
+    assert {:refused, {:quiet, until}} = build(c, commit)
+    assert {:ok, {:lifted, ^until}} = Scheduler.release_host(scheduler, "box")
+    assert {:ok, :built} = build(c, commit)
+  end
+
+  test "a build of a commit not here, or for a host with no node, is refused", c do
     none = String.duplicate("0", 40)
     assert {:refused, {:no_commit, ^none}} = build(c, none)
     assert {:refused, {:bad, :commit}} = build(c, "HEAD")
-    assert {:refused, {:not_a_node, "other"}} = build(c, "other", commit)
+    assert {:refused, {:not_a_node, "other"}} = build(c, "other", none)
     refute ran?(c)
   end
 

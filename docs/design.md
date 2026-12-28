@@ -552,7 +552,8 @@ framework's hooks deciding:
     window, F-621, unless the operator lifted it, F-1003) and `Hosts` does not hold away or
     lacking (`Hosts.held/2`, from what it keeps, no ssh; a host whose `retry` is due is not held). When every host not held is away or lacking, it goes to the first of them,
     as before. A held host is never placed (`RemotePlace.tla`'s `NoPlaceOnHeld`): with every
-    host held the run is refused `held`, and the wrapper prints `caf-run: not run (held)`. A
+    host held the run is refused `held`, and the wrapper prints each host's reason after that word:
+    `caf-run: not run (held mac: too hot; ws: quiet until <time>)` (F-1010). A
     passed-over host prints `caf-run: mac held; running on ws`. A host order may not name a
     pool host, which takes only pool requests (`Config`'s `{:pool_host, name, i}`). A
     placement there refused `host_away` with no job row, so nothing was sent, goes to the next
@@ -3581,8 +3582,12 @@ any reply does (new-4).
     lists a lifted host with `why: :lifted` and `until`, and new work goes there: a reader that
     asks what is held leaves it out. Each of these changes cues `scheduler:<host>` with `host:`. A
     window counts local time, so one that ends in the hour that comes twice in autumn holds in
-    both, with a gap between: each is lifted by itself. `Deploy.Builder` reads the windows alone, so
-    it still refuses a build in a lifted window.
+    both, with a gap between: each is lifted by itself.
+    **Work that may not run into a window asks first** (F-1010): `Scheduler.open/4` says whether a
+    host takes new work that may last `ms`. It counts a hold, the running window unless it is lifted, and
+    any window that starts in that time. It answers `:ok`, `{:refused, {:held, why}}` or `{:refused,
+    {:quiet, until}}`, and keeps nothing: a lease is still asked for. `Deploy.Builder` asks it
+    before each build, so no part but the `Scheduler` reads the windows.
     **A request no member can take before its deadline is refused at once** (F-635,
     `Pool.tla`'s shape "member", `AskedInTime`, `NoSilentWait`, `NoMemberOnlyNoneInTime`): at
     its ask and at each pass of the queue while it waits, `{:refused, {:no_member, reasons}}`,
