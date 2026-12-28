@@ -586,6 +586,10 @@ defmodule CodingAgentFramework.Sessions.Orders do
       %{status: status} = row when status in ["unknown", "orphan"] ->
         {:unknown, row.reason}
 
+      # Its process is gone, and `Sessions` still ends what is left in its scope (F-1016).
+      %{status: "stopping", reason: "left"} ->
+        :wait
+
       # An earlier stop met its deadline with the process alive.
       %{status: "stopping", reason: reason} when reason != nil ->
         {:unknown, reason}
@@ -688,6 +692,8 @@ defmodule CodingAgentFramework.Sessions.Orders do
   def answered({:end, _}, {:ok, :stopped}, _act, _view), do: {:done, nil}
   # Its first write met a busy store, so it did nothing (`Sessions.stop/3`).
   def answered({:end, _}, {:unknown, :store_busy}, _act, _view), do: :wait
+  # The process is gone. The row says when its scope is empty.
+  def answered({:end, _}, {:unknown, {:left, _}}, _act, _view), do: :wait
   def answered({:end, _}, {:unknown, reason}, _act, _view), do: {:unknown, reason}
 
   def answered({:end, _}, {:refused, {:not_delegate, _} = reason}, _act, _view),

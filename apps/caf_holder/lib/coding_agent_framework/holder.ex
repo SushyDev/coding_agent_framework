@@ -150,11 +150,15 @@ defmodule CodingAgentFramework.Holder do
   `{:refused, {:socket_path_too_long, path}}`, `{:refused, {:bad_variable, variable}}`,
   `{:refused, {:scope_loaded, unit}}` (a scoped host's unit of that name is still loaded),
   `{:refused, {:scope, output}}` (its `systemd-run` failed otherwise), or `{:unknown, reason}`.
+
+  Option `:stop_within`: the scope unit's own stop bound in ms (`Host.scope_argv/4`), none by
+  default. An agent's hold names one; a service's and a job's name none (F-1016).
   """
   @spec hold(t, String.t(), [String.t()], keyword) ::
           {:ok, String.t()} | {:refused, term} | {:unknown, term}
   def hold(%__MODULE__{} = h, name, argv, opts \\ []) do
-    with {:ok, [program | args]} <- hold_argv(h, name, argv, Keyword.get(opts, :env, [])),
+    with {:ok, [program | args]} <-
+           hold_argv(h, name, argv, Keyword.get(opts, :env, []), opts[:stop_within]),
          {:ok, _} <- clear(h, name) do
       path = Path.join(h.dir, name <> ".sock")
 
@@ -173,14 +177,14 @@ defmodule CodingAgentFramework.Holder do
   `argv` behind `Host.awake_argv/3` on an `awake` host. Pure; `CodingAgentFramework.Shell.command/3`
   shows it as a remote host runs it.
   """
-  @spec hold_argv(t, String.t(), [String.t()], [{String.t(), String.t()}]) ::
+  @spec hold_argv(t, String.t(), [String.t()], [{String.t(), String.t()}], pos_integer | nil) ::
           {:ok, [String.t()]} | {:refused, term}
-  def hold_argv(%__MODULE__{} = h, name, argv, env) do
+  def hold_argv(%__MODULE__{} = h, name, argv, env, stop_within \\ nil) do
     with {:ok, path} <- socket(h, name),
          {:ok, assignments} <- assignments(Host.locale_env(h.host) ++ env),
          do:
            {:ok,
-            scope(h, name) ++
+            Host.scope_argv(h.host, h.systemd_run, unit(h, name), stop_within) ++
               [h.env, "-i" | assignments] ++
               [h.dtach, "-n", path | @flags] ++
               Host.awake_argv(h.host, h.sh, h.caffeinate) ++ argv}
@@ -219,8 +223,6 @@ defmodule CodingAgentFramework.Holder do
   """
   @spec run_unit(t, String.t(), String.t()) :: String.t()
   def run_unit(%__MODULE__{} = h, name, lease), do: unit(h, name) <> ".run-" <> lease
-
-  defp scope(h, name), do: Host.scope_argv(h.host, h.systemd_run, unit(h, name))
 
   # A name that is not a plain variable name could hold `=` and change what `env` reads.
   defp assignments(env) do

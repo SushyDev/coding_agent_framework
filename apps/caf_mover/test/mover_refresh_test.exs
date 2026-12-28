@@ -113,7 +113,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, Acts, Mailbox, Mover, MoverSetup, Registry, Sessions}
-  alias CodingAgentFramework.{Store, WaiterStandIn, Waits}
+  alias CodingAgentFramework.{ScopeStandIn, Store, WaiterStandIn, Waits}
   alias CodingAgentFramework.Handover.Facts
   alias CodingAgentFramework.Sessions.Agents
   alias CodingAgentFramework.Transcripts
@@ -217,6 +217,47 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert sid == ctx.sid and row.pid != ctx.old
     refute alive?(ctx.old)
     assert asked(ctx) == [@new]
+  end
+
+  # F-1016: a refresh never cuts the session's background work for the settle of its scope, and
+  # once the program ended it waits for a scope that is not empty, whatever its deadline.
+  @tag scope: true
+  test "a refresh is refused over background work, and waits for the old scope to be empty",
+       ctx do
+    before = ScopeStandIn.reads(ctx.dir)
+    File.write!(ScopeStandIn.left(ctx.dir), "")
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "shell")
+    dir = Path.join(ctx.dirs["work"], "sessions")
+
+    says = fn text ->
+      fn ->
+        files =
+          for file <- File.ls!(dir), {:ok, read} <- [File.read(Path.join(dir, file))], do: read
+
+        if Enum.any?(files, &(&1 =~ ~s("status": "#{text}"))), do: {:ok, text}
+      end
+    end
+
+    assert {:ok, _} = await(says.("shell"))
+    assert {:ok, %{act: refused}} = refresh()
+    assert {:ok, %{outcome: "failed"}} = ended(ctx, refused)
+    assert alive?(ctx.old)
+    assert ScopeStandIn.reads(ctx.dir) == before
+
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "idle")
+    assert {:ok, _} = await(says.("idle"))
+    assert {:ok, %{act: act}} = refresh()
+    reads = fn -> if ScopeStandIn.reads(ctx.dir) != before, do: {:ok, :read} end
+    assert {:ok, :read} = await(reads, scaled(20_000))
+    Agent.update(ctx.clock, &(&1 + 6_000))
+    assert {:ok, _} = row_when(ctx, &(&1.reason == "left"))
+    Agent.update(ctx.clock, &(&1 + 120_000))
+    Mover.cue(Process.get(:mover), %{topic: "sessions"})
+    state_of(Process.get(:mover))
+    assert %{status: "stopping", move: "stopping"} = row(ctx)
+
+    File.rm!(ScopeStandIn.left(ctx.dir))
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
   end
 
   # F-790: a settle that meets the busy store leaves the row as it is, and the next step,

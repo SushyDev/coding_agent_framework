@@ -1710,7 +1710,28 @@ and a crash is healed by its supervisor, deterministically, from the rows.
     process is never found by its name. The record, not the row, is what is read: a start
     clears the row's pid before its hold, while the record stays until the next hold runs. Jobs,
     services and copies do not settle their scopes.
-  - The scope changes nothing for a stop by the framework: `Holder.Process` still signals the
+  - **A stop is answered once the scope is empty** (F-1016, `model/tla/Scope.tla`'s ToldIsWhole and
+    StopIsTold). A stop settles the scope too, once the program is gone and before it answers
+    (`Holder.Process.empty_scope/3`). So it ends what the agent left running, and a resume right
+    after it meets no unit. A stop with nothing left pays one read of the unit. The settle runs in
+    a task, and `Sessions` answers other calls meanwhile. A stop still waits first for what it
+    waited for before, a move's for the background work of its session: the settle begins only when
+    the program is gone.
+    - An agent's scope has a stop bound of 10 s (`TimeoutStopSec`), which `Sessions` names at the
+      hold: systemd then kills a child that ignores TERM, inside the 15 s of the settle. A service's
+      and a job's scope names none, and keeps the default of the user's systemd.
+    - A scope not empty at the stop's deadline answers `{:unknown, {:left, left}}`: the unit, how
+      many processes are left, up to five pids, and `says`, a text for a person or a parent. The
+      row stays `stopping` with reason `left`. The settle tries again after 5 s, then after twice
+      the gap before, up to a minute, also after a restart. Only an empty scope ends the tries. A
+      process in uninterruptible sleep outlives any kill, so its row stays in sight.
+    - A move and a refresh wait on such a row, past the deadline of the stop, and go on once it is
+      `stopped`. An order waits in the same way.
+    - An agent that exits by itself, and an orphan that `Recoveries` ends, settle no scope: the next
+      start of the name does.
+    - A host whose `scope` is not `:systemd_user`, as every macOS host, has no unit. A stop there
+      answers once the program is gone, and what the agent left running lives on.
+  - The scope changes nothing for how a stop ends the program: `Holder.Process` still signals the
     held program's process group by its record, and the scope, empty, is collected.
   - On the app's restart, the holders, their sessions and the tmux server live on in their
     scopes, and the app re-adopts them by their records and sockets, as above. A viewer pane is
@@ -6080,13 +6101,15 @@ and only a socket read as dead, with no file that names a live process, makes it
 that answers unknown waits for the session file like any other start, and its row keeps the
 unknown answer's reason, so a refused row tells a hold that failed (dtach finding no pty) from a
 program that exited at once. A stop is done, and a row still stopping after a restart is settled
-stopped, only when its process is gone by pid and start time and its socket is read as dead, so
+stopped, only when its process is gone by pid and start time and its socket is read as dead, and,
+on a scoped host, its scope is empty (F-1016), so
 a resume right after the stop's answer never meets a live socket; after a restart, one whose
 process lives is running again, unless it is a cut end, or a delegate whose `end_session` was
 written, which is late at its deadline (F-951). A stop whose deadline passes with its process alive leaves the
 row stopping, with its deadline, and a restart does not set it back to running. One whose
 deadline passes with its process gone and its socket still live answers
-`unknown{socket_live}` and leaves the row stopping for the next settle. `Recoveries` ends an
+`unknown{socket_live}` and leaves the row stopping for the next settle. One whose scope is not
+empty then answers `unknown{left}`, with reason `left` on the row, which owes no end. `Recoveries` ends an
 orphan's process, or one that did not exit after its end within its stop's deadline, and only by
 the row's pid and start time; `Sessions` itself never kills. A row that comes to owe such an end
 is cued on `owed:<host>` (F-953, `Start.tla`'s OwedEnds). A cue may be lost and the look it

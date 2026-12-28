@@ -13,7 +13,7 @@ defmodule CodingAgentFramework.JobsTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Acts, Copies, Host, Jobs, Programs, Scheduler, Shell}
+  alias CodingAgentFramework.{Acts, Copies, Host, Jobs, Programs, Scheduler, ScopeStandIn, Shell}
 
   # The place of the numbered copies in these tests (F-923).
   @box %{host: "box", project: "p"}
@@ -570,6 +570,20 @@ defmodule CodingAgentFramework.JobsTest do
     assert File.exists?(Path.join(c.dir, "down"))
     refute File.exists?(Path.join(c.wt, "big.bin"))
     assert leftovers(c) == []
+  end
+
+  # F-1016: only an agent's scope has a stop bound. A job's words stay what they were.
+  test "a job runs in a scope of its own, with no stop bound", c do
+    stop_supervised!(Jobs)
+    hosts = %{"test" => %{programs: ScopeStandIn.programs(c.dir), dir: Path.join(c.dir, "ws")}}
+    c = %{c | jobs: start_supervised!({Jobs, Keyword.put(c.opts, :hosts, hosts)})}
+    assert {:ok, %{exit: 0}} = run(c, "s1", "test", ~w(exit 0))
+    assert [options] = ScopeStandIn.options(c.dir)
+
+    assert ["--user", "--scope", "--collect", "--quiet", "--expand-environment=no", unit] =
+             options
+
+    assert unit =~ ~r/^--unit=caf-[0-9a-f]+-s1$/
   end
 
   # F-312: a job starts at its lease's class's niceness, here and through the ssh host, else at

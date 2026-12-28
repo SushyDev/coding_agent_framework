@@ -12,7 +12,7 @@ defmodule CodingAgentFramework.ServicesTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Copies, Copies.Held, Grants, Host, Programs, Services}
+  alias CodingAgentFramework.{Copies, Copies.Held, Grants, Host, Programs, ScopeStandIn, Services}
 
   setup do
     dir = test_dir()
@@ -122,6 +122,22 @@ defmodule CodingAgentFramework.ServicesTest do
   end
 
   defp row(c, name), do: Enum.find(Services.list(c.services), &(&1.name == name))
+
+  # F-1016: only an agent's scope has a stop bound. A service's words stay what they were, and
+  # its unit is named by the hash of its name in its own directory, never as an agent's.
+  test "a service runs in a scope of its own, with no stop bound", c do
+    stop_supervised!(Services)
+    hosts = %{"test" => %{programs: ScopeStandIn.programs(c.dir), dir: Path.join(c.dir, "ws")}}
+    c = %{c | services: start_supervised!({Services, Keyword.put(c.opts, :hosts, hosts)})}
+    assert {:ok, _} = start(c, "web-a", "db", "test")
+    assert [options] = ScopeStandIn.options(c.dir)
+
+    assert ["--user", "--scope", "--collect", "--quiet", "--expand-environment=no", unit] =
+             options
+
+    assert unit =~ ~r/^--unit=caf-[0-9a-f]+-#{Services.socket_key("db")}$/
+    assert {:ok, %{state: "ended"}} = Services.stop(c.services, "web-a", "db")
+  end
 
   # F-760, `Copy.tla`'s `GiveBackKept`: at its start, once its rows are settled, `Services`
   # gives back a turn kept `starting` for a service whose row is ended or refused, and leaves a

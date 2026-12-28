@@ -19,7 +19,7 @@ defmodule CodingAgentFramework.Sessions.Table do
   and no process of it runs again). `reason` says why a row is refused, unknown or orphan, or
   why a stop is late (`no_exit`), is a person's end that a restart cut past its deadline
   (`end_cut`, F-951), or is not done at its deadline though its process is gone
-  (`socket_live`). `deadline` is the current start's or stop's deadline in wall-clock
+  (`socket_live`; `left`, its scope still holds processes it started, F-1016). `deadline` is the current start's or stop's deadline in wall-clock
   milliseconds, so a restart does not move it. A start in a worktree keeps its project's `repo`
   and its `branch`, with `cwd` the worktree's path, and `worktree` says what the start did with
   it (`added`, `reused`), then `kept` once its agent ended (F-640): the tree stays until its

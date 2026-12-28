@@ -162,6 +162,15 @@ defmodule CodingAgentFramework.Sessions do
   One whose process is gone while its socket is still live answers
   `{:unknown, {:socket_live, sent}}`, and the row, reason `socket_live`, waits for the next
   settle. `sent` is what the end's TERM or `end_session` answered.
+
+  On a host whose `scope` is `:systemd_user`, a stop then ends what the session left in its scope
+  before it answers (F-1016, `model/tla/Scope.tla`), in a task
+  (`Holder.Process.empty_scope/3`), so other calls are answered meanwhile. One whose scope is not
+  gone at its deadline answers `{:unknown, {:left, left}}`, with the unit, how many processes are
+  in it, up to five pids and a text (`says`). The row stays `stopping` with reason `left`. A
+  settle tries again after 5 s, then after twice the gap before, up to a minute. Only an empty
+  scope ends the tries: a process no signal ends keeps the row `stopping`, in sight. On any
+  other host nothing is read.
   `Sessions` itself never kills: its one signal is the stop's TERM. The row keeps the start's or stop's deadline in wall-clock time
   (the `clock:` option), so a restart does not move it. A start may wait in `Sessions`' mailbox
   after its caller gave up; one taken past the caller's deadline it carries
@@ -186,9 +195,9 @@ defmodule CodingAgentFramework.Sessions do
     (`Sessions.StartCheck`, F-893) is never confirmed `running`: it is an `orphan` with reason
     `{:hooks_off, release}` or `{:servers_missing, names}`, which stays once it is `stopped`, and
     its start or resume is refused with that reason;
-  - `stopping`: `stopped` when its process is gone by pid and start time and its socket is
-    dead; when it lives, `running` after a restart, but a late stop (`no_exit`) and a cut end
-    (`end_cut`) stay for `Recoveries`, and a cut end is `running` again once a turn is read;
+  - `stopping`: `stopped` when its process is gone by pid and start time, its socket is dead
+    and its scope is empty; when it lives, `running` after a restart, but a late stop
+    (`no_exit`) and a cut end (`end_cut`) stay for `Recoveries`, and a cut end is `running` again once a turn is read;
   - `running` (its process exited by itself, a crash or a kill): `stopped` with reason
     `exited` once its process is gone by pid and start time and its socket is dead, so its
     name can be resumed. A pid another program took counts as gone;
@@ -251,6 +260,9 @@ defmodule CodingAgentFramework.Sessions do
   @end_cue {30_000, 600_000}
   # F-964: the gap before a row past its deadline is read again, and the longest one.
   @wake {5_000, 60_000}
+  # F-1016: the stop bound of an agent's scope. systemd kills what ignores its TERM that long. It
+  # is below the 15 s a settle gives `systemctl stop` (`Holder.Process.settle_scope/3`).
+  @scope_stop 10_000
   # The held program starts in the session's directory; `$0` is the directory.
   @cd ~S(cd -- "$0" && exec "$@")
   # The actor of an answer the app's `dialog:` callback gives, in `Acts`.
@@ -1291,6 +1303,7 @@ defmodule CodingAgentFramework.Sessions do
         owed: [],
         repaying: nil,
         peeking: %{},
+        emptying: %{},
         # name -> the ref of the read again of a release a row with no call has nil (F-424).
         rereading: %{},
         # name -> the ref of the read of a running row's pane for a menu under way (F-198).
@@ -2718,6 +2731,27 @@ defmodule CodingAgentFramework.Sessions do
 
   def handle_info({:tidy_owed, _old}, state), do: {:noreply, state}
 
+  # What a stopped session left in its scope was ended, or not (`empty_task/2`, F-1016).
+  def handle_info({ref, {:emptied, row, answer}} = message, state) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, owing(state, message, &emptied(&1, ref, row, answer))}
+  end
+
+  # A settle found a stopping row whose process is gone: its scope is emptied in a task, one per
+  # name at a time, and none while a call is under way for it.
+  def handle_info({:empty, name} = message, state) do
+    empty = fn state ->
+      row = Table.get(state.db, state.host.name, name)
+
+      if match?(%{status: "stopping"}, row) and not is_map_key(state.pending, name) and
+           not is_map_key(state.emptying, name),
+         do: %{state | emptying: Map.put(state.emptying, name, empty_task(state, row))},
+         else: state
+    end
+
+    {:noreply, owing(state, message, empty)}
+  end
+
   # A worktree's task answered: the start goes on to the hold, or is refused with nothing held.
   def handle_info({ref, prepared} = message, state) when is_reference(ref) do
     Process.demonitor(ref, [:flush])
@@ -2798,16 +2832,18 @@ defmodule CodingAgentFramework.Sessions do
 
   defp write_first(_state, _way), do: nil
 
+  # A stop's scope is being emptied: the task's answer moves it on (`emptied/4`).
+  defp check(state, _name, %{task: _}), do: state
+
   # A start a stop was asked of (F-152) is never confirmed: once its process is gone by its
-  # record and its socket is dead, the row is refused, the start answers so and the stop is
-  # done. Past the deadline the stop answers as a late one, and the start as it would.
+  # record, its socket is dead and its scope is empty, the row is refused, the start answers so
+  # and the stop is done. Past the deadline the stop answers as a late one, and the start as it
+  # would.
   defp check(state, name, %{kind: :start, stop: stop, row: row} = pending) do
     held = Map.merge(row, %{pid: stop.record.pid, proc_start: stop.record.start})
 
     if liveness(state, held) in [:gone, :replaced] and dead?(state, row) do
-      write(state, row, status: "refused", reason: "stopped")
-      GenServer.reply(stop.from, {:ok, :stopped})
-      done(state, name, pending, {:refused, :stopped})
+      empty(state, name, pending)
     else
       # `late/3`'s writes before the stop's reply (F-790).
       wait(state, name, pending, fn ->
@@ -2858,20 +2894,7 @@ defmodule CodingAgentFramework.Sessions do
     gone? = liveness(state, row) in [:gone, :replaced]
 
     if gone? and dead?(state, row) do
-      case pending.how do
-        :end_main ->
-          write(state, row, status: "ended", reason: nil, end_asked: nil)
-          done(state, name, pending, {:ok, :ended})
-
-        # A delegate's start never confirmed: refused, as its own call would have answered.
-        :unconfirmed ->
-          write(state, row, status: "refused", reason: "stopped")
-          done(state, name, pending, {:ok, :stopped})
-
-        _ ->
-          write(state, row, status: "stopped")
-          done(state, name, pending, {:ok, :stopped})
-      end
+      empty(state, name, pending)
     else
       wait(state, name, pending, fn ->
         why = if gone?, do: :socket_live, else: :no_exit
@@ -2885,6 +2908,111 @@ defmodule CodingAgentFramework.Sessions do
 
   # An end's exit press under way: its answer moves the end on (`end_pressed/3`), not a check.
   defp check(state, _name, %{kind: :end_press}), do: state
+
+  # The program is gone and its socket dead: the stop is done once its scope is empty too
+  # (`Scope.tla`'s ToldIsWhole, F-1016). A host with no scopes has nothing to read.
+  defp empty(%{procs: %{holder: %{host: %{scope: :none}}}} = state, name, pending),
+    do: over(state, name, pending)
+
+  defp empty(state, name, pending) do
+    task = empty_task(state, pending.row)
+    put_in(state.pending[name], Map.put(pending, :task, task))
+  end
+
+  # In a task, since systemd may take 10 s to end a process that ignores TERM.
+  defp empty_task(%{procs: procs}, row) do
+    Task.async(fn -> {:emptied, row, Holder.Process.empty_scope(procs, row.socket)} end).ref
+  end
+
+  defp emptied(state, ref, row, answer) do
+    with {:ok, [_ | _] = procs} <- answer do
+      pids = Enum.map_join(procs, ", ", & &1.pid)
+      Logger.info("sessions: #{row.name} left processes in its scope, now ended: #{pids}")
+    end
+
+    case state.pending[row.name] do
+      %{task: ^ref} = pending ->
+        pending = Map.delete(pending, :task)
+        emptied_call(put_in(state.pending[row.name], pending), row.name, pending, answer)
+
+      _ ->
+        emptied_row(state, ref, row, answer)
+    end
+  end
+
+  defp emptied_call(state, name, pending, {:ok, _}), do: over(state, name, pending)
+
+  # dtach may still be ending in the scope, or a stop of the unit is under way: read again until
+  # the deadline. Then the row stays stopping, and the settle goes on (EndUnknown).
+  defp emptied_call(state, name, pending, {:unknown, {:left, _}} = left) do
+    wait(state, name, pending, fn ->
+      %{pid: pid, start: start} = pending[:stop][:record] || ran(pending.row)
+      ended = if pending[:how] == :end_main, do: [end_asked: state.clock.()], else: []
+      fields = [status: "stopping", reason: "left", deadline: pending.deadline]
+      write(state, pending.row, fields ++ [pid: pid, proc_start: start] ++ ended)
+      send(self(), :deadline)
+      if stop = pending[:stop], do: GenServer.reply(stop.from, left)
+      left
+    end)
+  end
+
+  defp ran(row), do: %{pid: row.pid, start: row.proc_start}
+
+  # A settle's own: the row's only while it is still that stop, with no call under way.
+  defp emptied_row(state, ref, %{name: name, pid: pid, proc_start: start}, answer) do
+    now = Table.get(state.db, state.host.name, name)
+
+    if match?(%{status: "stopping", pid: ^pid, proc_start: ^start}, now) and
+         not is_map_key(state.pending, name) do
+      case answer do
+        {:ok, _} ->
+          stop_over(state, now)
+
+        _left when now.reason != "left" ->
+          write(state, now, reason: "left")
+          send(self(), :deadline)
+
+        _left ->
+          :ok
+      end
+    end
+
+    if state.emptying[name] == ref,
+      do: %{state | emptying: Map.delete(state.emptying, name)},
+      else: state
+  end
+
+  # A stop's call is done: the row's last status, then the answer.
+  defp over(state, name, %{kind: :start, stop: stop, row: row} = pending) do
+    write(state, row, status: "refused", reason: "stopped")
+    GenServer.reply(stop.from, {:ok, :stopped})
+    done(state, name, pending, {:refused, :stopped})
+  end
+
+  defp over(state, name, %{how: :end_main, row: row} = pending) do
+    write(state, row, status: "ended", reason: nil, end_asked: nil)
+    done(state, name, pending, {:ok, :ended})
+  end
+
+  # A delegate's start never confirmed: refused, as its own call would have answered.
+  defp over(state, name, %{how: :unconfirmed, row: row} = pending) do
+    write(state, row, status: "refused", reason: "stopped")
+    done(state, name, pending, {:ok, :stopped})
+  end
+
+  defp over(state, name, %{row: row} = pending) do
+    write(state, row, status: "stopped")
+    done(state, name, pending, {:ok, :stopped})
+  end
+
+  # A stop with no call under way is done: `ended` when it was a person's end.
+  defp stop_over(state, %{end_asked: nil, reason: "left"} = row),
+    do: write(state, row, status: "stopped", reason: nil)
+
+  defp stop_over(state, %{end_asked: nil} = row), do: write(state, row, status: "stopped")
+
+  defp stop_over(state, row),
+    do: write(state, row, status: "ended", reason: nil, end_asked: nil)
 
   # The start's deadline with no session file: a row on a dialog waits on a person. One whose
   # pane was never read for want of a release is unknown, reason `release`, and the answer
@@ -3787,6 +3915,11 @@ defmodule CodingAgentFramework.Sessions do
   defp undecided_text(row, :socket_live),
     do: "its process is gone, but its socket #{row.socket} still answers, so it is read again"
 
+  defp undecided_text(row, :left),
+    do:
+      "its process is gone, but its scope #{row.socket} is not empty, so the stop of what is in it " <>
+        "is tried again"
+
   # Why a settle left a start or a stop undecided; before its deadline, that it is early.
   defp waits(state, row, why),
     do: {:waits, if(state.clock.() >= (row.deadline || 0), do: why, else: :early)}
@@ -3898,9 +4031,10 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
-  # StopSettled with no stop under way: stopped once its process is gone by pid and start time
-  # and its socket is dead, or ended when it was a main session's end (Team.tla's EndSettled);
-  # running while it lives, unless the stop was late (no_exit). A stop a restart cut goes back
+  # StopSettled with no stop under way: stopped once its process is gone by pid and start time,
+  # its socket is dead and its scope is empty, or ended when it was a main session's end
+  # (Team.tla's EndSettled); running while it lives, unless the stop was late (no_exit). A stop
+  # a restart cut goes back
   # to running, and with it the end asked: whether its SIGTERM went is not known. But a person's
   # end past its deadline stays theirs (OwedEnd, F-951): when its session reads idle, the row is
   # a cut end (end_cut) for `Recoveries`. A turn read in it since takes it back to running; a
@@ -3913,13 +4047,10 @@ defmodule CodingAgentFramework.Sessions do
         socket = Holder.state(state.holder, row.socket)
 
         cond do
-          dead?(socket) and row.end_asked ->
-            write(state, row, status: "ended", reason: nil, end_asked: nil)
-
           dead?(socket) ->
-            write(state, row, status: "stopped")
+            settle_emptied(state, row)
 
-          row.reason ->
+          row.reason not in [nil, "left"] ->
             :ok
 
           true ->
@@ -3942,7 +4073,7 @@ defmodule CodingAgentFramework.Sessions do
           _not_yet_or_unread -> waits(state, row, :unread)
         end
 
-      _unread when row.reason == nil ->
+      _unread when row.reason in [nil, "left"] ->
         waits(state, row, :unread)
 
       _late_or_unread ->
@@ -3969,6 +4100,23 @@ defmodule CodingAgentFramework.Sessions do
         :ok
     end
   end
+
+  # The scope of a stop that has no call under way is emptied before the row is over (F-1016,
+  # SettleStop). One found not empty is tried again when its wake is due (`wake_later/2`), not
+  # at each cue.
+  defp settle_emptied(%{procs: %{holder: %{host: %{scope: :none}}}} = state, row),
+    do: stop_over(state, row)
+
+  defp settle_emptied(state, %{reason: "left"} = row) do
+    now = System.monotonic_time(:millisecond)
+
+    with %{why: :left, at: at} when at <= now <- state.wake.rows[{row.name, row.deadline}],
+         do: send(self(), {:empty, row.name})
+
+    {:waits, :left}
+  end
+
+  defp settle_emptied(_state, row), do: send(self(), {:empty, row.name})
 
   # The last cue or look read this cut end as not idle, so it named no end. No row changes when
   # it turns idle.
@@ -5800,7 +5948,8 @@ defmodule CodingAgentFramework.Sessions do
   defp hold(state, way, name, cwd) do
     with {:ok, argv} <- prepare(state, way, name) do
       argv = [state.holder.sh, "-c", @cd, cwd | argv]
-      opts = [env: way.cli.env, nice: Map.get(state.nice, way.kind)]
+      nice = Map.get(state.nice, way.kind)
+      opts = [env: way.cli.env, nice: nice, stop_within: @scope_stop]
 
       case Holder.Process.hold(state.procs, name, argv, opts) do
         {:refused, _} = refused ->
