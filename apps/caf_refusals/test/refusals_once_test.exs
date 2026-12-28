@@ -141,9 +141,9 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
   end
 
   # The classifier's denial, held: the task and the held row's id.
-  defp deny(c, tool_use_id, command) do
+  defp deny(c, tool_use_id, command, more \\ %{}) do
     reason = %{"reason" => "It deletes files the task did not name."}
-    task = post(c, "PermissionDenied", tool_use_id, command, reason)
+    task = post(c, "PermissionDenied", tool_use_id, command, Map.merge(reason, more))
     {task, held(c, tool_use_id)}
   end
 
@@ -169,6 +169,32 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
 
   defp allow_once(c, hold),
     do: Refusals.decide_held(c.refusals, "op", "app-unit", hold, :allow_once)
+
+  # F-995. That the main agent's own repeat takes nothing of this grant is `Intake`'s, in
+  # `intake_once_request_test.exs`.
+  test "allow once of a subagent's call retries it, and tells the main agent whose it was", c do
+    sub = %{"agent_id" => "a1"}
+    {task, hold} = deny(c, "toolu_1", @star, sub)
+    assert {:ok, :allowed_once} = allow_once(c, hold)
+    # The hook's answer goes to the call that waits, the subagent's.
+    assert output(task) == %{"hookEventName" => "PermissionDenied", "retry" => true}
+
+    assert_receive {:notice, "app-unit", text, "once:refusal:work:s1:toolu_1"}
+    assert text =~ "call of your subagent a1 once"
+    assert text =~ "Do not make this call yourself"
+    deliver(c)
+
+    # The subagent repeats it, by itself or because the main agent passed the word on.
+    assert %{"permissionDecision" => "ask"} = output(post(c, "PreToolUse", "toolu_2", @star, sub))
+
+    assert %{"decision" => %{"behavior" => "allow"}} =
+             output(post(c, "PermissionRequest", "toolu_2", @star, sub))
+
+    assert grant_end(c) == "ran"
+
+    # Asked again after a late relay: the grant is spent, so the call is checked as usual.
+    assert output(post(c, "PreToolUse", "toolu_3", @star, sub)) == ""
+  end
 
   test "allow once retries a call no rule names, asks its PreToolUse and allows its request, once",
        c do

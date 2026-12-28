@@ -2069,7 +2069,8 @@ the transcript: the call's error result with its `toolDenialKind`. So `Transcrip
 each (`refusals`, with the call's input from its `tool_use`), and `Refusals` writes one row per
 refusal, once, on the `transcripts` cue: `refusal_id` (`refusal:<account>:<session>:<call>`),
 the agent, a subagent's id, the account and session, `tool_name`, `tool_input` and
-`tool_input_cut` (cut as a permission prompt's, `parts.refusals.tool_input_bound`), `reason`
+`tool_input_cut` (cut as a permission prompt's, `parts.refusals.tool_input_bound`), `allow_reaches`
+(F-995, "A blocked call"), `reason`
 (what the agent read), `kind` (Claude Code's `toolDenialKind`) and `at`. A hook's deny reads
 `permission-rule` in the transcript too, so the framework's own (the app's `PreToolUse` deny, a
 permission answered deny) is told by `Intake`'s row of that call, whose decision is written
@@ -2233,6 +2234,18 @@ deadline, once the message is given up, or at `grant_wait:` with the message sti
 The end is a fact in `Acts`, act `grant_end`, keyed `grant:<refusal_id>`, whose `end` is
 `ran`, `expired_unused`, or `unknown` when `Intake` lost the grant. A closed `denied` prompt
 answered `allow_once` carries it as `grant`, or `open` before the end.
+
+F-995: a subagent's denied call. The hook's `retry` reaches the subagent, in its own
+conversation, and only its own repeat spends the grant (`AllowOnce.tla`'s input is the grant's
+whole key, the subagent's id included). A message reaches only the session's main agent. So of
+a subagent's call the main agent reads whose call it was, that an allow once is not for its own
+use, and what to send the subagent with `SendMessage`: repeat the call only if it has not run
+since. A repeat after the grant was spent is checked as usual (`SpentIsOver`). The call is
+quoted and cut at 300 characters, and an id that is not made of letters, digits, `-` and `_` is
+left out. A `denied` prompt and a refusal's row say before the press who an allow reaches,
+as `allow_reaches`: `"agent"`, the main agent's own call; `"subagent"`, a subagent that still
+waits in its call; `"through_main"`, a refusal's row of a subagent, whose call is over. It is
+`nil` on every other prompt.
 
 F-500: an `"allow"` with no read-back by its bound (30 s, the `Prompts` option `read_back:`)
 answers the hold no retry at once (`BlockedCall.tla`'s `GiveUp`, checked by

@@ -113,6 +113,13 @@ defmodule CodingAgentFramework.Prompts do
   `pre_tool_use?/2`, asked once a read while a denial is open), or `{:unknown, reason}` when it
   did not answer. Every other kind's `once` is `nil`.
 
+  **Who an allow reaches** (F-995). A held denial's `allow_reaches` is `"agent"` for the main
+  agent's call and `"subagent"` for a subagent's: it waits in its call, and the hook's answer
+  tells it that it may try again. It is computed from the hold in the read that offers the
+  choices, and is `nil` once the hold is decided and for every other kind. After the hold the
+  call is a row of `Refusals.read/2`, whose `allow_reaches` is `"through_main"` for a
+  subagent's: the main agent is asked to pass the word on.
+
   **A remedy answered `act`** (F-196, from F-193's new-2): the person's act is the healer's to
   take at its next check, under a claim in `Acts` whose actor is the person and whose detail's
   `symptom` is the state. With `acts_db:` the prompt stays, `answering`, until that row has
@@ -281,6 +288,7 @@ defmodule CodingAgentFramework.Prompts do
             | {:refused, :classifier_only | :input_cut | :pre_tool_use_not_held}
             | {:unknown, term}
             | nil,
+          allow_reaches: String.t() | nil,
           symptom: symptom | nil,
           opened_at: integer | nil,
           deadline: integer | nil,
@@ -1613,7 +1621,10 @@ defmodule CodingAgentFramework.Prompts do
     prompts =
       Enum.map(
         prompts,
-        &Map.merge(Map.merge(@no_tool, %{rule: nil, once: nil, symptom: nil}), &1)
+        &Map.merge(
+          Map.merge(@no_tool, %{rule: nil, once: nil, allow_reaches: nil, symptom: nil}),
+          &1
+        )
       )
 
     prompts = prompts ++ answering(s, prompts)
@@ -1706,6 +1717,7 @@ defmodule CodingAgentFramework.Prompts do
       fields = Map.merge(fields, tool(kind, data, s.tool_input_bound))
       fields = Map.put(fields, :rule, rule(kind, fields))
       fields = Map.put(fields, :once, once(kind, fields, pre))
+      fields = Map.put(fields, :allow_reaches, allow_reaches(fields))
       Map.merge(of(agent), Map.merge(fields, hold_text(kind, data)))
     end
   end
@@ -1805,6 +1817,12 @@ defmodule CodingAgentFramework.Prompts do
   end
 
   defp once(_kind, _fields, _pre), do: nil
+
+  # `open` is the hold held now, in this read (F-995).
+  defp allow_reaches(%{kind: "denied", status: "open", subagent: subagent}),
+    do: Refusals.Words.reaches(subagent, true)
+
+  defp allow_reaches(_fields), do: nil
 
   defp pre_tool_use(s) do
     case Intake.pre_tool_use?(s.owners.intake) do

@@ -22,7 +22,7 @@ defmodule CodingAgentFramework.Refusals do
   reads. Such a call is written `own` and never read.
 
   **A row** is `%{refusal_id, agent, subagent, account, session_id, tool_use_id, tool_name,
-  tool_input, tool_input_cut, reason, kind, at, rule}`: `refusal_id` is
+  tool_input, tool_input_cut, reason, kind, at, rule, allow_reaches}`: `refusal_id` is
   `"refusal:<account>:<session>:<tool_use_id>"`, stable across a restart and a fold read
   again; `agent` the agent whose session it is (nil for a session no agent row names);
   `subagent` Claude Code's subagent's id when one made the call; `tool_input` the call's input
@@ -34,7 +34,9 @@ defmodule CodingAgentFramework.Refusals do
   verdict before the press (F-514), read with the row, not kept: `{:ok, text}`, the rule an
   allow would write, or the refusal it would answer from the row alone, `{:refused,
   :denied_by_rule}` or `Rule.verdict/1`'s. An allow may still be refused for the agent's state
-  (`allow_action/5`).
+  (`allow_action/5`); `allow_reaches` who an allow reaches (F-995): `"agent"`, the main agent
+  that made the call, or `"through_main"` for a subagent's: its call is over and no message
+  reaches it, so the main agent is asked to pass the word on (`Refusals.Words`).
 
       {:ok, [%{kind: "permission-rule", tool_name: "Bash", tool_input: ~s({"command":"rm x"}),
                reason: "Permission to use Bash with command rm x has been denied.",
@@ -83,7 +85,7 @@ defmodule CodingAgentFramework.Refusals do
 
   alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Acts, Intake, PhysicalPath, Transcripts}
-  alias CodingAgentFramework.Refusals.{Rule, Settings, Table}
+  alias CodingAgentFramework.Refusals.{Rule, Settings, Table, Words}
   alias CodingAgentFramework.Sessions.Agents
 
   @timeout 5_000
@@ -94,8 +96,6 @@ defmodule CodingAgentFramework.Refusals do
   @framework "framework"
   # The actor of a deny-only hold's deny (F-665): this process decided it, no person.
   @self "refusals"
-  # The most characters of a call's command a parent's deny-only message quotes.
-  @command 300
   # How long allow once's message may take to reach the agent (F-691): Mailbox's own wait for a
   # waiter after its wake line, so a message to an idle session can still arrive.
   @grant_wait 600_000
@@ -120,7 +120,8 @@ defmodule CodingAgentFramework.Refusals do
           reason: String.t() | nil,
           kind: String.t(),
           at: integer,
-          rule: Rule.verdict() | {:refused, :denied_by_rule}
+          rule: Rule.verdict() | {:refused, :denied_by_rule},
+          allow_reaches: String.t()
         }
 
   @doc """
@@ -220,7 +221,9 @@ defmodule CodingAgentFramework.Refusals do
     permission request `allow`, once, past the classifier. The `retry` is only a hint the agent
     may ignore, so the agent also gets a message through `Mailbox.notify/4`, key
     `once:<refusal_id>`, that begins "allowed once: repeat the exact call now" and names the
-    call (F-691, `model/tla/AllowOnce.tla`). The grant's window starts when that message is
+    call (F-691, `model/tla/AllowOnce.tla`). A subagent's call (F-995): the `retry` reaches the
+    subagent, and only its own repeat spends the grant; the message reaches the main agent,
+    which is told whose call it was and what to pass on. The grant's window starts when that message is
     delivered (`Intake.grant/4`'s `:arm`); a message not delivered by `grant_wait:` ms, or given
     up, ends it. Its end is a fact in `Acts`, act `grant_end`, keyed `grant:<refusal_id>`, its
     detail's `end` `"ran"`, `"expired_unused"` or `"unknown"`. Answers `{:ok, :allowed_once}`,
@@ -646,7 +649,7 @@ defmodule CodingAgentFramework.Refusals do
             {_, reason} -> {:unknown, {:retry, reason}}
           end
         else
-          case notify(s, agent, notice(Map.put(refusal, :rule, allowed.rule)), key) do
+          case notify(s, agent, Words.allowed(refusal, allowed.rule), key) do
             {:ok, _} -> ok
             {_, reason} -> {:unknown, {:notice, reason}}
           end
@@ -678,7 +681,7 @@ defmodule CodingAgentFramework.Refusals do
     state = "allow:" <> call.refusal_id
 
     with {:ok, act} <- Acts.claim(s.acts, by, agent, state, "deny_held", detail: detail) do
-      text = "#{denier} denied your #{call.tool_name} call: #{message}"
+      text = Words.denied(call, denier, message)
 
       case Intake.answer(s.intake, hold, :no_retry, by: by, timeout: @timeout) do
         {:ok, :sent} ->
@@ -771,7 +774,7 @@ defmodule CodingAgentFramework.Refusals do
   defp tell_parent(s, agent, call, {{:deny_only, why}, parent}) do
     text =
       "Your delegate #{agent}'s #{call.tool_name} call was denied at once, with no prompt: " <>
-        "#{why_text(why)}. The call: #{String.slice(command(call), 0, @command)}. It cannot " <>
+        "#{why_text(why)}. The call: #{Words.shown(call)}. It cannot " <>
         "run this way; start the delegate afresh or change its brief."
 
     {mod, server} = s.mailbox
@@ -785,16 +788,6 @@ defmodule CodingAgentFramework.Refusals do
       {_, reason} -> {:parent, reason}
     end
   end
-
-  defp command(%{tool_input: json}) when is_binary(json) do
-    case JSON.decode(json) do
-      {:ok, %{"command" => command}} when is_binary(command) -> command
-      {:ok, %{"file_path" => path}} when is_binary(path) -> path
-      _ -> json
-    end
-  end
-
-  defp command(_call), do: ""
 
   # BlockedCall.tla's AllowOnce: the verdict from the call alone, then the claim, then the hold's
   # `retry` with the grant `Intake` stores beside it. Nothing is written to a settings file. A
@@ -818,7 +811,7 @@ defmodule CodingAgentFramework.Refusals do
       case Intake.answer(s.intake, hold, decision, by: by, timeout: @timeout) do
         {:ok, :sent} ->
           {answer, msg} =
-            case notify(s, agent, once_text(call), "once:" <> call.refusal_id) do
+            case notify(s, agent, Words.once(call), "once:" <> call.refusal_id) do
               {:ok, {:queued, id}} -> {{:ok, :allowed_once}, id}
               {_, reason} -> {{:unknown, {:notice, reason}}, nil}
             end
@@ -838,13 +831,6 @@ defmodule CodingAgentFramework.Refusals do
     else
       other -> {:reply, other, s}
     end
-  end
-
-  defp once_text(call) do
-    "allowed once: repeat the exact call now. The operator allowed your denied " <>
-      "#{call.tool_name} call once, with no rule. It runs once if you make it again now, " <>
-      "exactly as before; any other call is checked as usual. The call: " <>
-      String.slice(command(call), 0, @command)
   end
 
   # The grant's timer: at `after_ms` it is armed or ended (`grant_due/2`).
@@ -960,6 +946,7 @@ defmodule CodingAgentFramework.Refusals do
          refusal_id: "refusal:#{row.account}:#{row.session_id}:#{tool_use_id}",
          account: row.account,
          session_id: row.session_id,
+         subagent: if(is_binary(event["agent_id"]), do: event["agent_id"]),
          at: row.held_at || row.written_at,
          tool_name: event["tool_name"],
          tool_input: input,
@@ -1066,7 +1053,8 @@ defmodule CodingAgentFramework.Refusals do
   defp verdicts(rows) do
     for row <- rows do
       verdict = with :ok <- not_denied(row), do: Rule.verdict(row)
-      Map.put(row, :rule, verdict)
+      # The transcript shows a refusal once its call is over, so no subagent waits in it.
+      Map.merge(row, %{rule: verdict, allow_reaches: Words.reaches(row.subagent, false)})
     end
   end
 
@@ -1235,7 +1223,9 @@ defmodule CodingAgentFramework.Refusals do
   # then does the act answer ok.
   defp read_back(s, {:allow, id} = key, row, read) do
     {mod, server} = s.mailbox
-    text = notice(row)
+    # The allow's row does not keep whose call it was; the refusal's does.
+    refusal = Table.get(s.db, s.host, row.refusal_id)
+    text = Words.allowed(Map.put(row, :subagent, refusal && refusal.subagent), row.rule)
 
     answer =
       case mod.notify(server, row.agent, text, key: "allow:#{id}", timeout: @timeout) do
@@ -1255,12 +1245,6 @@ defmodule CodingAgentFramework.Refusals do
     Table.update_allowed(s.db, id, remove_state: "ok")
     Acts.answered(s.acts, row.remove_act, answer)
     done(s, key, answer)
-  end
-
-  defp notice(row) do
-    "The operator allowed your refused #{row.tool_name} call with the rule #{row.rule}, and " <>
-      "your session has read it. Retry that call once, as it was: #{row.tool_name} " <>
-      "#{row.tool_input}"
   end
 
   # A session names its local settings by its own working directory, which is physical, and the

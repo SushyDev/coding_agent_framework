@@ -105,7 +105,7 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
       session_id: session,
       tool_use_id: List.last(String.split(id, ":")),
       agent: agent,
-      subagent: nil,
+      subagent: Keyword.get(fields, :subagent),
       tool_name: Keyword.get(fields, :tool, "Bash"),
       tool_input: Keyword.get(fields, :input, JSON.encode!(%{"command" => command})),
       tool_input_cut: Keyword.get(fields, :cut, false),
@@ -189,7 +189,7 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
     assert "refused mix format" in HeadlessStandIn.taken(c.dir)
 
     first = refusal(c, "app-unit", "s1", command: "mix test --only unit")
-    second = refusal(c, "app-unit", "s1", command: "mix format")
+    second = refusal(c, "app-unit", "s1", command: "mix format", subagent: "a1")
     wait = [wait: scaled(15_000)]
 
     assert {:ok, %{rule_id: one, rule: "Bash(mix test --only unit)"}} =
@@ -210,8 +210,11 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
     assert {:ok, %{rule_id: two, rule: "Bash(mix format)"}} =
              Refusals.allow_action(c.refusals, "op", "app-unit", second, wait)
 
-    assert_received {:notice, "app-unit", _, key}
+    # F-995: a subagent made this one, so the main agent is asked to pass the word on.
+    assert_received {:notice, "app-unit", text, key}
     assert key == "allow:#{two}"
+    assert text =~ "call of your subagent a1 with the rule Bash(mix format)"
+    assert text =~ "SendMessage to a1: "
     refute_received {:notice, _, _, _}
     assert {:ok, taken} = await(fn -> applied(c, 2) end)
     assert Enum.count(taken, &(&1 == "config_change")) == 2

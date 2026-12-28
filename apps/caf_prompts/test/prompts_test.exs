@@ -705,6 +705,7 @@ defmodule CodingAgentFramework.PromptsTest do
     assert {:ok, [p, %{id: ^other, host: "pi", agent: nil}]} = Prompts.read(prompts)
     assert %{id: ^id, kind: "denied", status: "unknown", host: "mac", agent: "d9"} = p
     assert %{options: [], tool_name: "Bash", tool_input: nil, rule: nil, once: nil} = p
+    assert p.allow_reaches == nil
     assert p.text =~ "it is not known whether the Bash call that you allowed once on host mac ran"
 
     for choice <- ["allow", "deny"] do
