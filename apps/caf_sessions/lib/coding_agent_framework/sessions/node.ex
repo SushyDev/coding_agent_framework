@@ -72,6 +72,10 @@ defmodule CodingAgentFramework.Sessions.Node do
 
   @again 5_000
   @timeout 30_000
+  # `sysctl` runs in `init`, so past this the node's start ends. A Mac at a load above 100 ran a
+  # program over 10 s (F-1002), so it waits as long as `Home.Owner`'s `id` and the store's open.
+  # A test passes a shorter one to `boot/3`.
+  @boot_bound 30_000
   # Beside a setup's own time: to end its last group, and git's two steps.
   @around_setup 40_000
   # How long after its mark a `hooked` order with no word is `unknown`. By then the text can leave no
@@ -221,14 +225,16 @@ defmodule CodingAgentFramework.Sessions.Node do
   @doc """
   The id of this boot of the host, from the kernel: a file on Linux, and
   `sysctl -n kern.bootsessionuuid` on macOS. Without it a row written before a loss of power reads
-  as one written since, so a host that gives none is refused.
+  as one written since, so a host that gives none is refused. A `sysctl` that does not end within
+  its bound, `boot_bound/0` unless given, answers `{:unknown, {:boot, {:timeout, bound}}}`.
   """
-  @spec boot(Programs.t(), String.t()) :: {:ok, String.t()} | {:refused, {:boot, term}}
-  def boot(programs, path \\ @boot) do
+  @spec boot(Programs.t(), String.t(), pos_integer) ::
+          {:ok, String.t()} | {:refused, {:boot, term}} | {:unknown, {:boot, term}}
+  def boot(programs, path \\ @boot, bound \\ @boot_bound) do
     text =
       with :darwin <- Programs.os(programs),
            {:ok, sysctl} <- Programs.fetch(programs, :sysctl) do
-        Shell.run(programs.host, sysctl, ["-n", "kern.bootsessionuuid"], timeout: 5_000)
+        Shell.run(programs.host, sysctl, ["-n", "kern.bootsessionuuid"], timeout: bound)
       else
         {:refused, _} = refused -> refused
         _linux -> File.read(path)
@@ -237,9 +243,19 @@ defmodule CodingAgentFramework.Sessions.Node do
     case text do
       {:ok, %{status: 0, output: out}} -> boot_id(out)
       {:ok, out} when is_binary(out) -> boot_id(out)
+      {:unknown, reason} -> {:unknown, {:boot, reason}}
       {_, reason} -> {:refused, {:boot, reason}}
     end
   end
+
+  @doc """
+  How long `boot/3`'s `sysctl` may take: 30 s, as `Home.Owner`'s `id`.
+
+      iex> CodingAgentFramework.Sessions.Node.boot_bound()
+      30_000
+  """
+  @spec boot_bound() :: pos_integer
+  def boot_bound, do: @boot_bound
 
   defp boot_id(text) do
     case String.trim(text) do
@@ -319,6 +335,7 @@ defmodule CodingAgentFramework.Sessions.Node do
       {:ok, s |> Map.merge(own) |> soon()}
     else
       {:refused, reason} -> {:stop, reason}
+      {:unknown, reason} -> {:stop, reason}
     end
   end
 

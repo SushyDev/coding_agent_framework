@@ -951,6 +951,22 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     assert Sessions.Node.boot(programs()) == {:ok, id}
   end
 
+  # F-1002: a `sysctl` that never answers ends at its bound as an unknown, never a refusal of the
+  # host. The node's bound is 30 s, `boot_bound/0`; this test passes a short one of its own.
+  @subject_bound 300
+
+  test "a boot whose sysctl never answers is unknown at its bound", ctx do
+    sysctl = Path.join(ctx.dir, "sysctl")
+    File.write!(sysctl, "#!#{program!(:sh)}\nexec #{program!(:sleep)} 120\n")
+    File.chmod!(sysctl, 0o755)
+    linux = %{programs() | os: :linux}
+    mac = %{linux | os: :darwin, paths: Map.put(linux.paths, :sysctl, sysctl)}
+    assert Sessions.Node.boot_bound() == 30_000
+
+    assert Sessions.Node.boot(mac, Path.join(ctx.dir, "boot_id"), @subject_bound) ==
+             {:unknown, {:boot, {:timeout, @subject_bound}}}
+  end
+
   test "HostSeat rule 10: the setup runs once in a new worktree, before the agent", ctx do
     log = Path.join(ctx.dir, "log")
     node = start_node(ctx, setup: setup_of(ctx, "echo setup >> #{log}"))
