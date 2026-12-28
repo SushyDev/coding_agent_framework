@@ -2883,11 +2883,12 @@ defmodule CodingAgentFramework do
   end
 
   # The fence of the start that an agent here runs under, or nil.
+  defp node_fence(w, agent), do: Sessions.Orders.fence(Sessions.Agents.get(w.agents, agent))
+
+  # The folder of an agent's worktree here, whose snapshot goes with a run, or nil.
   defp node_worktree(w, agent) do
     with %{cwd: cwd} <- Sessions.Agents.get(w.agents, agent), do: cwd
   end
-
-  defp node_fence(w, agent), do: Sessions.Orders.fence(Sessions.Agents.get(w.agents, agent))
 
   # A page of the conversation of an agent here, for the instance (F-891, unit 11). Its queue is Claude
   # Code's own alone: the framework's messages wait in the instance's store.
