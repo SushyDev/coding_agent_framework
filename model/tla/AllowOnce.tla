@@ -37,8 +37,18 @@
 (* other call asks the person. What runs is the input the person allowed, *)
 (* once.                                                                  *)
 (*                                                                         *)
+(* The call may be a subagent's (F-995). Then two agents get a word: the  *)
+(* `retry` goes to the subagent, which waits in its call, and the message *)
+(* to the session's main agent, which is asked to pass it on. So the      *)
+(* subagent may repeat its call on the `retry`, on the relay, or on both, *)
+(* and the main agent may make the call itself. The key holds the caller, *)
+(* so the main agent's own call is one of another input here. A repeat on *)
+(* the relay is one more call after the delivery. Once the grant is spent *)
+(* it is not asked: the classifier checks it, as it did the first.        *)
+(*                                                                         *)
 (* Rules: a grant runs at most one call, only one of the allowed input,   *)
-(* only after a call was asked, and nothing past its window; a request    *)
+(* only after a call was asked, and nothing past its window; a call made  *)
+(* once the grant was spent runs nothing on it, relayed or not; a request *)
 (* with an id takes no other call's grant; a matching call made within    *)
 (* `Window` of the delivery is asked; the asked call's request in the     *)
 (* window is allowed, so the person gets no second question; the card     *)
@@ -84,6 +94,7 @@ Breaks == {
     "NoClose",     \* nothing ends an unspent grant
     "DropNoId",    \* a request with no id spends nothing, as before F-994
     "Unasked",     \* a request spends a grant that no call was asked under
+    "AskSpent",    \* a call made once the grant was spent is asked again
     "OtherId"      \* a request with an id spends another call's grant
 }
 
@@ -115,9 +126,10 @@ VARIABLES
     ranBy,       \* the deadline in force then, or None
     missed,      \* a matching call made in the delivered window was not asked
     again,       \* the asked call's request, in the window, was not allowed
+    late,        \* the calls made once the grant was spent: a relay's second repeat
     card         \* the closed card's grant: "open", "ran", "expired_unused"
 
-callVars == <<bound, made, posts, runs, spends, ranAt, ranBy, missed, again>>
+callVars == <<bound, made, posts, runs, spends, ranAt, ranBy, missed, again, late>>
 
 vars == <<now, msg, deliveredAt, grant, armed, deadline, card, callVars>>
 
@@ -140,6 +152,7 @@ Init ==
     /\ ranBy = None
     /\ missed = FALSE
     /\ again = FALSE
+    /\ late = {}
     /\ card = "open"
 
 \* Mailbox settles the message delivered: the agent read it, perhaps
@@ -174,7 +187,10 @@ InTime == now < deadline \/ Break = "NoExpiry"
 Make(x) ==
     /\ made[x] < MaxRepeats
     /\ made' = [made EXCEPT ![x] = @ + 1]
-    /\ IF grant = "free" /\ Matches(x) /\ InTime
+    /\ late' = IF grant = "spent" THEN late \cup {<<x, made[x] + 1>>} ELSE late
+    /\ IF /\ grant = "free" \/ (Break = "AskSpent" /\ grant = "spent")
+          /\ Matches(x)
+          /\ InTime
          THEN /\ grant' = "asked"
               /\ bound' = <<x, made[x] + 1>>
               /\ UNCHANGED missed
@@ -208,7 +224,7 @@ Request(c, named) ==
               /\ UNCHANGED again
          ELSE /\ again' = (again \/ (c = bound /\ grant = "asked" /\ now < deadline))
               /\ UNCHANGED <<grant, runs, spends, ranAt, ranBy>>
-    /\ UNCHANGED <<now, msg, deliveredAt, armed, deadline, card, bound, made, missed>>
+    /\ UNCHANGED <<now, msg, deliveredAt, armed, deadline, card, bound, made, missed, late>>
 
 \* Refusals ends the grant and writes the card's end: on Intake's cue once
 \* it was spent, or at its timer once the deadline passed, the message was
@@ -263,6 +279,7 @@ TypeOK ==
     /\ ranBy \in {None} \cup Nat
     /\ missed \in BOOLEAN
     /\ again \in BOOLEAN
+    /\ late \subseteq Calls
     /\ card \in {"open", "ran", "expired_unused"}
 
 Total == LET S[s \in SUBSET Inputs] ==
@@ -278,6 +295,10 @@ OnlyMatching == \A x \in Inputs : runs[x] > 0 => x = Allowed
 \* its call takes no other call's grant.
 OnlyAsked == \A s \in spends : s.grant = "asked"
 OwnId == \A s \in spends : s.named => s.call = bound
+
+\* A spent grant is over: a call made after the spend, as a relay may bring,
+\* runs nothing on it.
+SpentIsOver == \A s \in spends : s.call \notin late
 
 \* A grant never outlives its window: no call runs at or past the deadline
 \* in force (before delivery the backstop, after it `Window` from the
