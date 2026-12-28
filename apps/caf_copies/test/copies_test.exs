@@ -35,9 +35,11 @@ defmodule CodingAgentFramework.CopiesTest do
     : 2>/dev/null > "#{dir}/ssh-pids/$$" || exit 0
     while :; do case $1 in -o|-l) shift 2 ;; --) shift; break ;; -*) shift ;; *) break ;; esac; done
     shift
-    # A command naming the text in `cut-at` never reaches the host, as when the link drops.
+    # A command naming the text in `cut-at` never reaches the host, as when the link drops. With
+    # `cut-status` (F-1000), it ends with that status instead, as a host side that exited so.
     if [ -e "#{dir}/cut-at" ]; then
-      case "$*" in *"$(#{program!(:cat)} "#{dir}/cut-at")"*) exit 255 ;; esac
+      s=255; [ -e "#{dir}/cut-status" ] && s=$(#{program!(:cat)} "#{dir}/cut-status")
+      case "$*" in *"$(#{program!(:cat)} "#{dir}/cut-at")"*) exit $s ;; esac
     fi
     # A process on the host that changes the copy after its rsync, before its check (F-740).
     if [ -e "#{dir}/before-check" ]; then
@@ -330,6 +332,35 @@ defmodule CodingAgentFramework.CopiesTest do
     assert {:ok, :taken} = Copies.take(c.copies, c.remote, "r2")
     assert {:ok, _} = Copies.sync(c.copies, c.remote, "r2", wt, timeout: 10_000, lock_wait: 5_000)
     assert git_in(c, path, ["status", "--porcelain"]) == "A  y.txt\n?? x.txt\n"
+  end
+
+  # F-1000, `Copy.tla`'s `sideExit`: a reset whose host side exited by its own status (git's
+  # 128, or 1) frees the turn with the sync's end. ssh's 255 and a signal's 129 to 159 say
+  # nothing of the side: the turn is kept `cut` until `until`, and one log line names why.
+  for {status, free} <- [{128, true}, {1, true}, {255, false}, {137, false}] do
+    test "sideExit: a reset that ends #{status} frees the turn at once: #{free}", c do
+      synced(c, c.remote, "r1")
+      File.write!(Path.join(c.dir, "cut-at"), "update-ref")
+      File.write!(Path.join(c.dir, "cut-status"), "#{unquote(status)}")
+      assert {:ok, :taken} = Copies.take(c.copies, c.remote, "r2")
+
+      log =
+        ExUnit.CaptureLog.capture_log([level: :info], fn ->
+          assert {:refused, {:sync, {:git, :reset, unquote(status), _}}} =
+                   sync(c, c.remote, "r2", timeout: scaled(20_000), lock_wait: scaled(20_000))
+        end)
+
+      if unquote(free) do
+        assert {:ok, :taken} = Copies.take(c.copies, c.remote, "r3")
+        refute log =~ "kept for r2"
+      else
+        assert {:refused, {:turn_held, "r2", until}} = Copies.take(c.copies, c.remote, "r3")
+        assert until > System.os_time(:millisecond) + scaled(10_000)
+
+        assert log =~
+                 ~r/turn of box\/\S+ kept for r2 until \S+ \(sync:git_reset #{unquote(status)}\)/
+      end
+    end
   end
 
   for {step, at} <- [reset: "update-ref", rsync: "--server"] do
@@ -734,6 +765,39 @@ defmodule CodingAgentFramework.CopiesTest do
     assert {:ok, :given} = Copies.give_back(c.copies, c.local, "r1")
     assert {:ok, :free} = Task.await(waiter, scaled(1_000))
     assert state_of(c.copies).waiters == %{}
+  end
+
+  # F-1000: a restart while a job of a run syncs. The reaper ended the host side with its
+  # caller, but `Copies` cannot know that: the turn reads `cut` until `until`, held by the job,
+  # so the run's next job is another holder and waits until then. One log line says so.
+  test "F-1000: after a restart a run's next job waits out its earlier job's turn", c do
+    hold_lock(c, c.remote)
+    assert {:ok, :taken} = Copies.take(c.copies, c.remote, "run-x-1")
+    pids = length(File.ls!(Path.join(c.dir, "ssh-pids")))
+    reaper = start_supervised!({CodingAgentFramework.Shell.Reaper, programs: programs()})
+    opts = [timeout: 20_000, lock_wait: 20_000, reaper: reaper]
+    task = Task.async(fn -> sync(c, c.remote, "run-x-1", opts) end)
+
+    {:ok, _} =
+      await(fn ->
+        if length(File.ls!(Path.join(c.dir, "ssh-pids"))) > pids, do: {:ok, :waiting}
+      end)
+
+    stop_supervised!(Copies)
+    Task.shutdown(task, :brutal_kill)
+
+    {copies, log} =
+      ExUnit.CaptureLog.with_log([level: :info], fn ->
+        start_supervised!({Copies, dir: Path.join(c.dir, "local"), programs: programs()})
+      end)
+
+    assert {:refused, {:turn_held, "run-x-1", until}} = Copies.take(copies, c.remote, "run-x-2")
+
+    assert {:refused, {:turn_held, "run-x-1", ^until}} =
+             Copies.await_free(copies, where(c.remote), 200)
+
+    assert until > System.os_time(:millisecond) + 30_000
+    assert log =~ ~r/turn of box\/\S+ kept for run-x-1 until \S+ \(restart\)/
   end
 
   test "TurnInMemory: a restart keeps a sync's and a start's turn, and frees the others", c do

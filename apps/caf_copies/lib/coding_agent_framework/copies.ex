@@ -138,6 +138,8 @@ defmodule CodingAgentFramework.Copies do
   alias CodingAgentFramework.{Host, Programs, Shell}
   alias CodingAgentFramework.Copies.{GitConfig, Keep, Pick, Setup, Table}
 
+  require Logger
+
   @call 5_000
   # How soon the rows a restart ended are written after a busy store (F-810).
   @settle 5_000
@@ -412,7 +414,7 @@ defmodule CodingAgentFramework.Copies do
       {how, answer} =
         case copy.programs.host |> Shell.run(paths.env, words, run_opts) |> Setup.outcome(wait) do
           {:ok, done} -> {:synced, {:ok, done}}
-          {how, reason} -> {how, {:refused, {:setup, copy.tree, reason}}}
+          {how, reason} -> {cut(how, :setup, reason), {:refused, {:setup, copy.tree, reason}}}
         end
 
       with :ok <- call(copies, {:finish, key(copy), run, how, copy.tree, :keep}), do: answer
@@ -622,7 +624,7 @@ defmodule CodingAgentFramework.Copies do
       {how, answer} =
         case copy.programs.host |> Shell.run(env, words, run_opts) |> step(:trees, wait) do
           {:ok, _} -> {:synced, {:ok, gone}}
-          {how, reason} -> {how, {:refused, {:sync, reason}}}
+          {how, reason} -> {cut(how, :sync, reason), {:refused, {:sync, reason}}}
         end
 
       with :ok <- call(copies, {:finish, key(copy), run, how, nil, {:gone, gone}}), do: answer
@@ -981,20 +983,40 @@ defmodule CodingAgentFramework.Copies do
     |> Map.new(fn [meta, path] -> {path, meta} end)
   end
 
-  # One command's outcome: done; a host side that never took the lock and has exited (`:free`);
-  # or one that may still run on the host (`:cut`).
+  # One command's outcome: done; a host side that has exited (`:free`); or one that may still
+  # run on the host (`:cut`).
   defp step({:ok, %{status: 0, output: out}}, _step, _wait), do: {:ok, out}
 
   defp step({:ok, %{status: status, output: out}}, step, wait) do
     cond do
       out =~ "caf-copies: lock not taken" -> {:free, {:lock, wait}}
       step == :rsync -> {:cut, {:status, status, String.slice(out, -400, 400)}}
+      own_exit?(step, status) -> {:free, {:git, step, status, String.slice(out, -400, 400)}}
       true -> {:cut, {:git, step, status, String.slice(out, -400, 400)}}
     end
   end
 
   defp step({:unknown, reason}, _step, _wait), do: {:cut, reason}
   defp step({:refused, reason}, _step, _wait), do: {:free, reason}
+
+  # A cut's word for its kept turn's log line (F-1000).
+  defp cut(:cut, stage, why), do: {:cut, "#{stage}:" <> cut_word(why)}
+  defp cut(how, _stage, _why), do: how
+
+  defp cut_word({:status, status, _out}), do: "status #{status}"
+  defp cut_word({:git, step, status, _out}), do: "git_#{step} #{status}"
+  defp cut_word(why) when is_tuple(why) and is_atom(elem(why, 0)), do: "#{elem(why, 0)}"
+  defp cut_word(why) when is_atom(why), do: "#{why}"
+  defp cut_word(_why), do: "other"
+
+  # F-1000, `Copy.tla`'s `sideExit`: a step that ran on the host over ssh ended with its side's
+  # own status, so the side has exited and let go of the lock. ssh's 255 says nothing of the
+  # side, and 129 to 159 may be a signal's, whose child may still hold the lock's file. A push's
+  # status is the local git's, as an rsync's is the local rsync's: neither says the side ended.
+  defp own_exit?(step, status),
+    do:
+      step in [:trees, :reset, :clean, :check, :changed] and status != 255 and
+        status not in 129..159
 
   defp last_lines(out, n), do: out |> String.split("\n", trim: true) |> Enum.take(-n)
 
@@ -1373,7 +1395,7 @@ defmodule CodingAgentFramework.Copies do
           with {:ok, :removed} <- call(copies, {:delete, key(copy)}), do: {:ok, :removed}
 
         {kind, why} ->
-          how = if kind == :refused, do: :free, else: :cut
+          how = if kind == :refused, do: :free, else: {:cut, "removal"}
           # Not `:keep`, a setup step's: a refused removal takes no mark off (F-923).
           call(copies, {:finish, key(copy), @removal, how, nil, :removal})
           {kind, why, until}
@@ -1436,7 +1458,7 @@ defmodule CodingAgentFramework.Copies do
     {how, answer} =
       case outcome do
         :synced -> {:synced, {:ok, %{record: record, files: length(current)}}}
-        {how, reason} -> {how, {:refused, {:sync, reason}}}
+        {how, reason} -> {cut(how, :sync, reason), {:refused, {:sync, reason}}}
       end
 
     with :ok <- call(copies, {:finish, key(copy), run, how, copy.tree, synced}), do: answer
@@ -1688,7 +1710,7 @@ defmodule CodingAgentFramework.Copies do
       key = {row.host, row.project, row.name}
 
       if state == "syncing",
-        do: {key, %{row | state: "cut"}},
+        do: {key, tap(%{row | state: "cut"}, &log_kept(&1, "restart"))},
         else: {key, %{row | state: "free", holder: nil, until: nil}}
     end
   end
@@ -1933,8 +1955,8 @@ defmodule CodingAgentFramework.Copies do
           trees = if row.trees, do: row |> Table.trees() |> Map.put(tree, entry) |> JSON.encode!()
           put(s, key, %{row | state: "synced", sent: sent, used: now(), trees: trees})
 
-        :cut ->
-          put(s, key, %{row | state: "cut"})
+        {:cut, word} ->
+          s |> put(key, %{row | state: "cut"}) |> tap(fn _ -> log_kept(row, word) end)
 
         # A step that ended by itself left no build cut, whatever its status.
         :free when current == :keep ->
@@ -1945,7 +1967,7 @@ defmodule CodingAgentFramework.Copies do
           put(s, key, %{row | state: "free", holder: nil, until: nil})
       end
     end)
-    |> unwatch_on(:ok, key, how in [:cut, :free])
+    |> unwatch_on(:ok, key, how == :free or match?({:cut, _}, how))
   end
 
   # A start being sent is kept at its holder's end, so its holder's end changes nothing: the
@@ -2089,6 +2111,7 @@ defmodule CodingAgentFramework.Copies do
 
       %{holder: ^run, state: "syncing"} = row ->
         put(s, key, %{row | state: "cut"})
+        log_kept(row, "caller_ended")
 
       _other ->
         :ok
@@ -2206,6 +2229,14 @@ defmodule CodingAgentFramework.Copies do
       row && row.holder == run && row.state == "cut" -> {:reply, {:refused, {:cut, row.until}}, s}
       true -> {:reply, {:refused, {:turn, row && row.holder, row && row.state}}, s}
     end
+  end
+
+  # F-1000: one line for each turn kept past its job's end, naming what kept it, so the log tells
+  # how often a step's side may still run. Never a command's text or output.
+  defp log_kept(row, word) do
+    at = row.until |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601()
+    where = "#{row.host}/#{row.project}/#{row.name}"
+    Logger.info("copies: turn of #{where} kept for #{row.holder} until #{at} (#{word})")
   end
 
   # F-647: a turn under a sync or setup side, or cut there, frees by `until` at the latest; one a
