@@ -8338,7 +8338,14 @@ section.
   (kept per home, so it outlives a restart) in a header, and sets its own `timeout`. No program
   on the host takes part, so a held hook is one open request. PreToolUse and PostToolUse are
   written only when the app gives `Intake` a callback for them, and are not stored as they come:
-  they carry every tool input and output, and `Transcripts` reads those. `PostToolUse` and
+  they carry every tool input and output, and `Transcripts` reads those. A `PreToolUse`'s row has
+  `menu_hash` from the post on (F-1011, `Intake.MenuHash`): a SHA-256 of the tool's name and of
+  what recordings show that its permission menu draws, after the version of that rule (`1:`). It
+  tells whether two calls may draw equal menus, also for a call that is passed, whose input is not
+  kept. A tool with no recording, each MCP tool included, counts by its name alone, so two of its
+  calls are equal. A decision that gives the call another input writes that input's hash with it.
+  When nobody knows whether that answer was read, the row loses its hash and is equal to any. No
+  view or log shows it, since a short command can be guessed from it. `PostToolUse` and
   `PostToolUseFailure` are always written (F-253), and their rows keep only `tool_name`,
   `tool_use_id`, `duration_ms` (the call's own time), the `agent_id` of a subagent's call, and
   the background command the call started (`background`, F-888: its task, kind, command and

@@ -82,6 +82,85 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     assert r4.data == nil
   end
 
+  # F-1011: two menus are compared by it, and most calls that draw one are passed.
+  test "a call's menu hash is there from its post, also when it is passed", ctx do
+    intake = ctx.start.(pre_tool_use: &if(&1.tool_use_id == "t4", do: :ask, else: :pass))
+
+    for {id, command} <- [{"t1", "ls"}, {"t2", "pwd"}, {"t3", "ls"}],
+        do: assert(%{status: 200, resp_body: ""} = post(intake, bash(id, command)))
+
+    assert %{"permissionDecision" => "ask"} = decision(post(intake, bash("t4", "ls")))
+
+    # A call with no input has none, and its post is answered as any other's.
+    no_input = body("PreToolUse", %{"tool_use_id" => "t5", "tool_name" => "Bash"})
+    assert %{status: 200, resp_body: ""} = post(intake, no_input)
+    assert %{status: 200} = post(intake, tool("PostToolUse", "t1"))
+
+    rows = rows(intake, ctx.db)
+    assert [%{hold: "passed", data: nil}, _, _, %{hold: "answered"}, _, _] = rows
+    # No read of the rows returns it.
+    refute Enum.any?(rows, &is_map_key(&1, :menu_hash))
+
+    assert [one, two, one, one, nil, nil] = hashes(ctx.db)
+    assert "1:" <> _ = one
+    assert two != one
+  end
+
+  # F-1011: a menu draws the input the app gave. The wrapped line has its call's own id, as the
+  # framework's wrapper of a heavy command does.
+  test "a call the app rewrote has the menu hash of the input it gave", ctx do
+    wrapped = "caf-run delegate 't4' 'alpha' -- 'make'"
+
+    given = %{
+      "t1" => {:pass, updated_input: %{"command" => "ls"}},
+      "t2" => {:ask, updated_input: %{"command" => "ls"}},
+      "t4" => {:allow, updated_input: %{"command" => wrapped}}
+    }
+
+    intake = ctx.start.(pre_tool_use: &Map.get(given, &1.tool_use_id, :pass))
+
+    posts = [{"t1", "ls /a"}, {"t2", "ls /b"}, {"t3", "ls"}, {"t4", "make"}, {"t5", "make"}]
+    posts = posts ++ [{"t6", wrapped}, {"t7", "ls /a"}]
+    for {id, command} <- posts, do: assert(%{status: 200} = post(intake, bash(id, command)))
+    settled(intake)
+
+    # Two inputs made one are equal to each other and to a call posted so.
+    assert [ls, ls, ls, wrap, make, wrap, posted] = hashes(ctx.db)
+    # A call rewritten alone differs from its equal that was not.
+    assert length(Enum.uniq([ls, wrap, make, posted])) == 4
+  end
+
+  test "a rewritten call whose answer nobody knows was read has no menu hash", ctx do
+    {:ok, db} = Intake.Table.open(ctx.db)
+    rewritten = ~s({"hookSpecificOutput":{"updatedInput":{"command":"ls"}}})
+
+    for {id, decision} <- [{"t1", rewritten}, {"t2", "{}"}, {"t3", rewritten}, {"t4", "{}"}] do
+      row = Map.put(Intake.Event.parse(bash(id, "pwd")), :hold, "held")
+      {:new, n} = Intake.Table.insert(db, "h", "work", row, 1)
+      hash = if decision == rewritten, do: "1:given"
+      assert Intake.Table.move(db, n, "held", "deciding", decision, 2, menu_hash: hash)
+    end
+
+    assert ["1:given", "1:" <> _ = posted, "1:given", posted] = hashes(ctx.db)
+
+    # The plug ended before it said that the answer was written; then `Intake` starts again.
+    for n <- [1, 2], do: assert(Intake.Table.move(db, n, "deciding", "unknown", nil, 3))
+    assert [nil, ^posted, "1:given", ^posted] = hashes(ctx.db)
+    Intake.Table.start(db, "h", 4, 4)
+    assert [nil, ^posted, nil, ^posted] = hashes(ctx.db)
+  end
+
+  defp bash(id, command) do
+    fields = %{"tool_use_id" => id, "tool_name" => "Bash"}
+    body("PreToolUse", Map.put(fields, "tool_input", %{"command" => command}))
+  end
+
+  defp hashes(path) do
+    {:ok, db} = Intake.Table.open(path)
+    sql = "SELECT menu_hash FROM intake_events ORDER BY id"
+    db |> CodingAgentFramework.Store.query(sql, []) |> List.flatten()
+  end
+
   test "a correction: the input and the context go out, and the row keeps both",
        %{db: db, start: start} do
     answers = %{

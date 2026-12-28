@@ -162,14 +162,7 @@ defmodule CodingAgentFramework.IntakeTableIndexTest do
     path = Path.join(TestHost.test_dir(), "old_marks.db")
     {:ok, old} = Store.open(path, @old_schema, [])
 
-    for {key, event, data} <- marked_rows() do
-      Store.query(
-        old,
-        "INSERT INTO intake_events (host, account, key, event, session_id, data, written_at) " <>
-          "VALUES ('h', 'work', ?1, ?2, 's1', ?3, 1)",
-        [key, event, data]
-      )
-    end
+    for row <- marked_rows(), do: insert_old(old, row)
 
     {:ok, db} = Table.open(path)
     assert marks(db) == expected_marks()
@@ -179,6 +172,61 @@ defmodule CodingAgentFramework.IntakeTableIndexTest do
     {:ok, again} = Table.open(path)
 
     assert Enum.all?(marks(again), fn {_, _, ms, shells} -> ms == nil and shells == nil end)
+  end
+
+  # F-1011: each statement fills its own columns, and leaves the others as they are.
+  test "a file with one mark's column gains the other, and keeps its own" do
+    for {has, lacks} <- [
+          {["tool_use_id TEXT", "duration_ms INTEGER"],
+           fn {key, _, _, s} -> {key, nil, nil, s} end},
+          {["shells INTEGER"], fn {key, id, ms, _} -> {key, id, ms, nil} end}
+        ] do
+      path = Path.join(TestHost.test_dir(), "one_mark.db")
+      {:ok, old} = Store.open(path, @old_schema, added: [intake_events: has])
+      for row <- marked_rows(), do: insert_old(old, row)
+
+      {:ok, db} = Table.open(path)
+      # The marks the file had a column for are empty, as no statement of theirs ran.
+      assert marks(db) == Enum.map(expected_marks(), lacks)
+    end
+  end
+
+  defp insert_old(db, {key, event, data}) do
+    Store.query(
+      db,
+      "INSERT INTO intake_events (host, account, key, event, session_id, data, written_at) " <>
+        "VALUES ('h', 'work', ?1, ?2, 's1', ?3, 1)",
+      [key, event, data]
+    )
+  end
+
+  # F-1011: no row of before gets one, so its call counts as not known.
+  test "a file made before the menu hash gains the column, empty in its rows" do
+    path = Path.join(TestHost.test_dir(), "old_hash.db")
+    {:ok, old} = Store.open(path, @old_schema, [])
+
+    insert_old(old, {"k1", "PreToolUse", nil})
+
+    {:ok, db} = Table.open(path)
+    row = %{key: "k2", event: "PreToolUse", session_id: "s1", data: nil, problem: nil, hold: true}
+    assert {:new, 2} = Table.insert(db, "h", "work", Map.put(row, :menu_hash, "1:aa"), 2)
+    assert {:new, 3} = Table.insert(db, "h", "work", %{row | key: "k3"}, 3)
+
+    assert Store.query(db, "SELECT id, menu_hash FROM intake_events ORDER BY id", []) ==
+             [[1, nil], [2, "1:aa"], [3, nil]]
+  end
+
+  test "the open that adds the menu hash rewrites no mark" do
+    path = Path.join(TestHost.test_dir(), "marked.db")
+    {:ok, db} = Table.open(path)
+    insert_old(db, {"k1", "PostToolUse", ~s({"tool_use_id":"tu1","duration_ms":12})})
+    assert marks(db) == [{"k1", "tu1", 12, nil}]
+    Store.query(db, "UPDATE intake_events SET duration_ms = 13", [])
+    Store.query(db, "ALTER TABLE intake_events DROP COLUMN menu_hash", [])
+
+    {:ok, db} = Table.open(path)
+    assert Store.query(db, "SELECT menu_hash FROM intake_events", []) == [[nil]]
+    assert marks(db) == [{"k1", "tu1", 13, nil}]
   end
 
   # Rows whose marks the rules decide: a time and none, a shell and none, bodies of other shapes.

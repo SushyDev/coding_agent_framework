@@ -32,6 +32,11 @@ defmodule CodingAgentFramework.Intake.Table do
   whose input lists a shell task has `shells` 1. A trigger writes them with the row; a file
   made before gains them once, at the open that adds the columns.
 
+  A `PreToolUse`'s row has `menu_hash`, a hash of what the call's menu draws, written with the row
+  (F-1011, `CodingAgentFramework.Intake.MenuHash`). No read here returns it, so that no view or log
+  shows it. A decision that gives the call another input writes the hash of that one with it. A row
+  written before F-1011 has none.
+
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "intake.db")
       iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
       iex> CodingAgentFramework.Intake.Table.rows(db, "laptop", "work")
@@ -94,6 +99,10 @@ defmodule CodingAgentFramework.Intake.Table do
                "duration_ms = data ->> 'duration_ms' " <>
                "WHERE event IN ('PostToolUse', 'PostToolUseFailure') AND #{@reports}"
 
+  # Whether the row's decision gives the call another input. When nobody knows whether Claude Code
+  # read it, nobody knows which input the menu draws, so the row loses its hash (F-1011).
+  @redrawn ~s[coalesce(instr(decision, '"updatedInput"'), 0) > 0]
+
   @shells "UPDATE intake_events SET shells = 1 WHERE event = 'Stop' AND #{@lists_shell}"
 
   # The marks' indexes and trigger come after the columns are added: a file made before has no
@@ -116,13 +125,15 @@ defmodule CodingAgentFramework.Intake.Table do
   END;
   """
 
+  # `duration_ms`'s statement fills `tool_use_id` too: F-321 added both in one transaction, so a
+  # file has both or neither. Each statement reads only the row's `data`, not the other's marks.
   @open [
     added: [
       intake_events:
         ["actor TEXT", "prompt TEXT", "deadline INTEGER", "held_at INTEGER"] ++
-          ["tool_use_id TEXT", "duration_ms INTEGER", "shells INTEGER"]
+          ["tool_use_id TEXT", {"duration_ms INTEGER", @durations}, {"shells INTEGER", @shells}] ++
+          ["menu_hash TEXT"]
     ],
-    when_added: "#{@durations}; #{@shells};",
     then: @then
   ]
 
@@ -274,6 +285,7 @@ defmodule CodingAgentFramework.Intake.Table do
       db
       |> Store.query(
         "UPDATE intake_events SET hold = CASE hold WHEN 'held' THEN 'lost' ELSE 'unknown' END, " <>
+          "menu_hash = CASE WHEN #{@redrawn} THEN NULL ELSE menu_hash END, " <>
           "written_at = ?2 WHERE host = ?1 AND id <= ?3 " <>
           "AND hold IN ('held', 'deciding', 'answering') RETURNING id, account",
         [host, at, upto]
@@ -303,12 +315,12 @@ defmodule CodingAgentFramework.Intake.Table do
     values =
       [host, account, row.key, row.event, row.session_id, row.data] ++
         [Store.text(row.problem), if(row.hold, do: "held"), at, row[:deadline]] ++
-        [if(row.hold, do: at), row[:actor]]
+        [if(row.hold, do: at), row[:actor], row[:menu_hash]]
 
     sql =
       "INSERT INTO intake_events (host, account, key, event, session_id, data, problem, hold, " <>
-        "written_at, deadline, held_at, actor) " <>
-        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) " <>
+        "written_at, deadline, held_at, actor, menu_hash) " <>
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) " <>
         "ON CONFLICT (host, account, key) DO NOTHING RETURNING id"
 
     case Store.query(db, sql, values) do
@@ -512,15 +524,17 @@ defmodule CodingAgentFramework.Intake.Table do
   @doc """
   Moves row `id` from hold `from` to `to`, with `decision` when given, and the options
   `actor:`, `data:`, `prompt:` and `problem:` when given (a tool call's row gets its input only
-  with a decision; a callback's answer out of shape is the problem of the row it passes).
-  False when it was not `from`.
+  with a decision; a callback's answer out of shape is the problem of the row it passes), and
+  `menu_hash:` when the decision gives the call another input. False when it was not `from`.
   """
   @spec move(db, integer, String.t(), String.t(), String.t() | nil, integer, keyword) :: boolean
   def move(db, id, from, to, decision, at, opts \\ []) do
     sql =
       "UPDATE intake_events SET hold = ?3, decision = coalesce(?4, decision), written_at = ?5, " <>
         "actor = coalesce(?6, actor), data = coalesce(?7, data), prompt = coalesce(?8, prompt), " <>
-        "problem = coalesce(?9, problem) WHERE id = ?1 AND hold = ?2 RETURNING id"
+        "problem = coalesce(?9, problem), " <>
+        "menu_hash = CASE WHEN ?3 = 'unknown' AND #{@redrawn} THEN NULL " <>
+        "ELSE coalesce(?10, menu_hash) END WHERE id = ?1 AND hold = ?2 RETURNING id"
 
     values =
       [
@@ -532,7 +546,8 @@ defmodule CodingAgentFramework.Intake.Table do
         opts[:actor],
         opts[:data],
         opts[:prompt],
-        Store.text(opts[:problem])
+        Store.text(opts[:problem]),
+        opts[:menu_hash]
       ]
 
     Store.query(db, sql, values) != []

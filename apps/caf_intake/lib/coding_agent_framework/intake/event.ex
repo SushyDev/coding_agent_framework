@@ -19,7 +19,11 @@ defmodule CodingAgentFramework.Intake.Event do
   Claude Code 2.1.322 and 2.1.354 post a `PermissionRequest` with no `tool_use_id` (F-994). Its
   row names that as its problem, and `unnamed/1` reads it for `Intake`, which holds it only when
   an allow once's grant answers it.
+
+  A `PreToolUse`'s row also has `menu_hash`, by `CodingAgentFramework.Intake.MenuHash` (F-1011).
   """
+
+  alias CodingAgentFramework.Intake.MenuHash
 
   # `ConfigChange` (F-384) is the read-back of a rule written into a watched settings file: a
   # session posts it once it sees the file changed, before it applies the file (F-382).
@@ -107,9 +111,16 @@ defmodule CodingAgentFramework.Intake.Event do
         problem(body, {:bad, field}, body)
 
       true ->
-        row(name, session, "#{name}:#{session}:#{id || hash(body)}", body, nil)
+        name
+        |> row(session, "#{name}:#{session}:#{id || hash(body)}", body, nil)
+        |> menu_hash(map)
     end
   end
+
+  defp menu_hash(%{event: "PreToolUse"} = row, map),
+    do: Map.put(row, :menu_hash, MenuHash.of(map))
+
+  defp menu_hash(row, _map), do: row
 
   defp problem(body, problem, data), do: row(nil, nil, "body:" <> hash(body), data, problem)
 

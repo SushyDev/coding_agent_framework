@@ -85,6 +85,43 @@ defmodule CodingAgentFramework.StoreTest do
     assert Store.select(again, "t", [:b, :c], "id = 1", []) == [%{b: "x", c: nil}]
   end
 
+  # F-1011: a later column must not run the statement of one the file has.
+  test "a column's own statement runs on the open that adds that column, and never again" do
+    path = path()
+    {:ok, db} = Store.open(path, @schema)
+    [[1]] = Store.insert(db, "t", [host: "h", a: "x"], "RETURNING id")
+    b = {"b TEXT", "UPDATE t SET b = a"}
+    # It reads what `b`'s statement wrote, and `d`, which comes after it in the list.
+    c = {"c TEXT", "UPDATE t SET c = b || a || coalesce(d, '-')"}
+
+    assert {:ok, db} = Store.open(path, @schema, added: [t: [b, c, "d TEXT"]])
+    assert Store.select(db, "t", [:b, :c], "id = 1", []) == [%{b: "x", c: "xx-"}]
+
+    Store.update(db, "t", 1, b: "newer", c: nil)
+    e = {"e TEXT", "UPDATE t SET e = b"}
+    assert {:ok, db} = Store.open(path, @schema, added: [t: [b, c, "d TEXT", e]])
+
+    assert Store.select(db, "t", [:b, :c, :e], "id = 1", []) == [
+             %{b: "newer", c: nil, e: "newer"}
+           ]
+  end
+
+  test "a column's statement that fails leaves none of the columns, and the next open adds them" do
+    path = path()
+    {:ok, db} = Store.open(path, @schema)
+    [[1]] = Store.insert(db, "t", [host: "h", a: "x"], "RETURNING id")
+    b = {"b TEXT", "UPDATE t SET b = a"}
+
+    assert {:refused, {:sqlite, _}} =
+             Store.open(path, @schema, added: [t: [b, {"c TEXT", "UPDATE nowhere SET c = a"}]])
+
+    assert Store.query(db, "SELECT name FROM pragma_table_info('t') ORDER BY cid", []) ==
+             [["id"], ["host"], ["a"]]
+
+    assert {:ok, db} = Store.open(path, @schema, added: [t: [b, "c TEXT"]])
+    assert Store.select(db, "t", [:b, :c], "id = 1", []) == [%{b: "x", c: nil}]
+  end
+
   test "a schema SQLite refuses is refused, with SQLite's reason" do
     assert {:refused, {:sqlite, _}} = Store.open(path(), "CREATE TABLE (")
   end
