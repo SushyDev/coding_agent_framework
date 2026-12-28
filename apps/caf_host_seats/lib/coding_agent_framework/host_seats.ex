@@ -179,6 +179,10 @@ defmodule CodingAgentFramework.HostSeats do
     db |> select(where, [host, agent]) |> List.first()
   end
 
+  @doc "Whether `agent` has a start on any host that is not over."
+  @spec open?(db, String.t()) :: boolean
+  def open?(db, agent), do: select(db, "agent = ?1 AND state <> 'over' LIMIT 1", [agent]) != []
+
   @doc "The starts on `host` that are not over, the oldest first."
   @spec open_on(db, String.t()) :: [row]
   def open_on(db, host), do: select(db, "host = ?1 AND state <> 'over' ORDER BY id", [host])

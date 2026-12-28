@@ -6328,10 +6328,14 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   is left once the run is over. The run is the tree as it was when the agent asked: a whole snapshot is never made again.
   A node that lost its store removes the folders that no row names. A run whose tree went so is refused `tree_gone`, and
   nothing ran. Nothing calls `Runs.RunTree` yet: a run still goes to its agent's host alone.
-- **Where the instance keeps such a tree** (F-891, `RunFolder.tla`; not built yet). Each agent has numbered folders. A run
+- **Where the instance keeps such a tree** (F-891, `RunFolder.tla`, `Runs.RunFolder`). Each agent has numbered folders under
+  `<home>/run-folders`, each a repository of its own that reads the project's through git's alternates. A run
   holds the lowest free one by its row until it is over, so none waits for another. The folder's `HEAD` is the agent's own,
   so `Copies` makes no commit of what is not committed. What the agent staged is unstaged there: `git diff --cached` shows
-  nothing in such a run.
+  nothing in such a run. `Runs.HostAsker` removes a folder at its start and each hour, once no start of the agent is open
+  and no open run holds it. The removal compares the folder's mark under its lock, so one that a run took meanwhile stays.
+  When the store can't answer, the folder stays until the next look. An agent that is resumed after that gets a new one.
+  Nothing fills a folder yet: a run still goes to its agent's host alone.
 - **The node's half of such a call** (F-891, `HostCall.tla`, `MCP.NodeCalls`, `MCP.NodeCaller`). The call's
   row and its fact are one commit, and a client that is gone before it gets nothing made. The row is
   `later` before the agent hears that the outcome comes as a message: at the client's bound, or once the

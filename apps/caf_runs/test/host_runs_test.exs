@@ -15,9 +15,23 @@ defmodule CodingAgentFramework.Runs.HostRunsTest do
   @gb 1_000_000_000
   @lost 10_000
 
-  setup do
+  # The table as the first build with it made it, and a run that was open there.
+  @first """
+  CREATE TABLE IF NOT EXISTS host_runs (id INTEGER PRIMARY KEY, host TEXT NOT NULL,
+    run TEXT NOT NULL, agent TEXT NOT NULL, fence INTEGER NOT NULL, pid TEXT NOT NULL,
+    start TEXT NOT NULL, class TEXT NOT NULL, command TEXT NOT NULL, place TEXT,
+    wait INTEGER NOT NULL, age INTEGER NOT NULL, at INTEGER NOT NULL, state TEXT NOT NULL,
+    line TEXT, over_at INTEGER, UNIQUE (host, run));
+  CREATE INDEX IF NOT EXISTS host_runs_open ON host_runs (id) WHERE state = 'open';
+  INSERT INTO host_runs (host, run, agent, fence, pid, start, class, command, wait, age, at, state)
+    VALUES ('mac', 'r1', 'app-fix', 2, '42', 'Mon Dec 28 01:00:00 2026', 'heavy', 'mix test', 600000, 0,
+      #{System.os_time(:millisecond)}, 'open');
+  """
+
+  setup context do
     me = self()
     path = Path.join(test_dir(), "ws.db")
+    if context[:first_table], do: {:ok, _} = Store.open(path, @first)
     {:ok, db} = HostRuns.open(path)
     {:ok, asked} = HostRuns.open(path)
     world = start_supervised!({Agent, fn -> %{now: 1_000_000, beats: []} end}, id: :world)
@@ -53,13 +67,19 @@ defmodule CodingAgentFramework.Runs.HostRunsTest do
         else: {:refused, :not_on_this_host}
     end
 
+    folders = Path.join(test_dir(), "run-folders")
+
     asker = [
       path: path,
       hosts: ["mac"],
       scheduler: fn -> Process.whereis(name(me)) end,
       entry: entry,
       write: write,
-      again_after: 50
+      again_after: 50,
+      folders: %{
+        at: %{dir: folders, programs: programs()},
+        over: fn -> {:ok, fn _agent -> false end} end
+      }
     ]
 
     ctx = %{db: db, world: world, link: link, scheduler: scheduler, asker: asker}
@@ -333,6 +353,68 @@ defmodule CodingAgentFramework.Runs.HostRunsTest do
              "mac r2" => :ended,
              "mac r9" => {:unknown, :no_row}
            }
+  end
+
+  test "a run takes the lowest folder that no open run of its agent has", ctx do
+    for run <- ~w(r1 r2 r3), do: fact(ctx, "run", run)
+    row = &Agent.get(ctx.link, fn db -> HostRuns.get(db, "mac", &1) end)
+
+    take = fn run ->
+      asked = row.(run)
+      [] = written(ctx.link, &HostRuns.take_folder(&1, asked))
+      row.(run).folder
+    end
+
+    assert [take.("r1"), take.("r2"), take.("r1")] == [1, 2, 1]
+    fact(ctx, "run_over", "r1")
+    assert take.("r3") == 1
+    # Another agent has folders of its own, and a run that is over takes none.
+    fact = %{agent: "other", kind: "run", fence: 2, age: 0, body: body("r4")}
+    apply_fact(ctx, fact)
+    assert take.("r4") == 1
+    fact(ctx, "run", "r5")
+    fact(ctx, "run_over", "r5")
+    assert take.("r5") == nil
+    held = &Agent.get(ctx.link, fn db -> HostRuns.folder_held?(db, &1, &2) end)
+    assert [held.("app-fix", 2), held.("app-fix", 3), held.("other", 2)] == [true, false, false]
+  end
+
+  @tag :first_table
+  test "a store that the first build with the table made is read, and its open run goes on",
+       ctx do
+    row = fn -> Agent.get(ctx.link, &HostRuns.get(&1, "mac", "r1")) end
+    assert %{state: "open", folder: nil} = asked = row.()
+    start(ctx)
+    granted("r1")
+    assert written(ctx.link, &HostRuns.take_folder(&1, asked)) == []
+    assert %{folder: 1} = row.()
+  end
+
+  test "the folders of an agent that is over go at the start and at each look, but one that a run holds",
+       ctx do
+    fact(ctx, "run", "r1")
+    row = Agent.get(ctx.link, &HostRuns.get(&1, "mac", "r1"))
+    written(ctx.link, &HostRuns.take_folder(&1, row))
+    dir = ctx.asker[:folders].at.dir
+    path = &Path.join([dir, &1, &2])
+
+    for {agent, n} <- [{"app-fix", "1"}, {"app-fix", "2"}, {"lives", "1"}],
+        do: File.mkdir_p!(path.(agent, n))
+
+    here = fn ->
+      for f <- Path.wildcard(dir <> "/*/*"), do: Path.relative_to(f, dir)
+    end
+
+    gone = fn left ->
+      await(fn -> if here.() == left, do: {:ok, left}, else: {:left, here.()} end)
+    end
+
+    folders = %{ctx.asker[:folders] | over: fn -> {:ok, &(&1 != "lives")} end}
+    ctx = %{ctx | asker: Keyword.merge(ctx.asker, folders: folders, sweep: 50)}
+    start(ctx)
+    assert {:ok, _} = gone.(["app-fix/1", "lives/1"])
+    fact(ctx, "run_over", "r1")
+    assert {:ok, _} = gone.(["lives/1"])
   end
 
   test "a row goes after its end, and an open one never does", ctx do

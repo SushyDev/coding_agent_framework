@@ -911,6 +911,20 @@ defmodule CodingAgentFramework.Runs do
   @spec wrapper(t) :: String.t()
   def wrapper(%__MODULE__{home: home}), do: Path.join([home, "bin", "caf-run"])
 
+  @doc """
+  Whether `command` already begins with the wrapper, as when an agent repeats one that it was shown.
+
+      iex> {:ok, runs} = CodingAgentFramework.Runs.new("/srv/caf",
+      ...>   CodingAgentFramework.TestHost.programs(), [%{match: "^.*make", class: :heavy}])
+      iex> CodingAgentFramework.Runs.under_wrapper?(runs, "'/srv/caf/bin/caf-run' heavy 'a' 'b' -- 'make'")
+      true
+      iex> CodingAgentFramework.Runs.under_wrapper?(runs, "make")
+      false
+  """
+  @spec under_wrapper?(t, String.t()) :: boolean
+  def under_wrapper?(%__MODULE__{} = runs, command),
+    do: String.starts_with?(command, sh_quote(wrapper(runs)))
+
   @doc "The class of the first heavy command `command` matches: `{:ok, class}` or `:none`."
   @spec class(t, String.t()) :: {:ok, class} | :none
   def class(%__MODULE__{} = runs, command) do
@@ -1422,7 +1436,7 @@ defmodule CodingAgentFramework.Runs do
          %{tool_name: "Bash", tool_use_id: id, agent: agent} <- event,
          %{"command" => command} when is_binary(command) <- input,
          true <- is_binary(id) and id =~ @id and is_binary(agent) and agent =~ @agent,
-         false <- String.starts_with?(command, sh_quote(wrapper(runs))),
+         false <- under_wrapper?(runs, command),
          {:ok, class, host} <- place(runs, command) do
       on = on.(runs, command, host)
       line = Enum.map_join([wrapper(runs)] ++ on ++ [class, id, agent], " ", &sh_quote/1)

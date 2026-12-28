@@ -109,6 +109,7 @@ defmodule CodingAgentFramework do
     Home,
     Host,
     HostGit,
+    HostSeats,
     Hosts,
     Inlet,
     Interventions,
@@ -2793,9 +2794,10 @@ defmodule CodingAgentFramework do
       header = MCP.header(Config.path(c, "mcp"), agent)
       call = [{"CAF_CALL", MCP.Command.path(c.home)}, {"CAF_CALL_HEADER", header}]
 
-      # The prefix is this host's own, whatever the order says, since `test_db_reset` is made here.
-      given = Map.to_list(Map.merge(start.variables, Map.new(dbs)))
-      own = given ++ call ++ [{"CAF_RUN", Runs.wrapper(w.runs)}]
+      # The prefix is this host's own, whatever the order says, since `test_db_reset` is made here. With no
+      # server for the project there is none: nothing here would clean what is made under the order's.
+      given = start.variables |> Map.delete("CAF_DB_PREFIX") |> Map.merge(Map.new(dbs))
+      own = Map.to_list(given) ++ call ++ [{"CAF_RUN", Runs.wrapper(w.runs)}]
       env = Map.update(c.env, :tools, own, &(&1 ++ own))
       {:ok, account, [claude: c.claude, env: env, tool_timeout: c.tool_timeout]}
     end
@@ -3766,7 +3768,8 @@ defmodule CodingAgentFramework do
         hosts: HostLinks.hosts(c.hosts),
         scheduler: fn -> pid.(:scheduler) end,
         entry: &own_entry(c, w, &1),
-        write: write.(pid.(:links))
+        write: write.(pid.(:links)),
+        folders: %{at: run_folders(c, w), over: fn -> over(w.db) end}
       }
     end
 
@@ -3792,6 +3795,16 @@ defmodule CodingAgentFramework do
         {:host_asker, asker},
         {:stuck_links, stuck}
       ]
+  end
+
+  # Where the trees of runs that go to another host are here.
+  defp run_folders(c, w),
+    do: %{dir: Config.path(c, Places.run_folders()), programs: w.programs}
+
+  # An agent on another host is over once none of its starts is open. A busy store raises, and says neither.
+  # The connection is the caller's process's, for one look at all folders.
+  defp over(path) do
+    with {:ok, db} <- HostSeats.open(path), do: {:ok, &(not HostSeats.open?(db, &1))}
   end
 
   # What a command needs that an agent on another host runs there: the app's list says it, never the

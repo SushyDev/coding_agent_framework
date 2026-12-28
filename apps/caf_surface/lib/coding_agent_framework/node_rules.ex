@@ -10,7 +10,8 @@ defmodule CodingAgentFramework.NodeRules do
   - a heavy command is rewritten to its wrapper, as on an instance. The wrapper asks this node, and gets
     its lease from the instance for this host, whatever host the app's list names. One of another
     class is denied, as it has no lease here yet. So is one that the app would ask a person about. The
-    command that the app corrects the call to is judged too, wherever its rule ran;
+    command that the app corrects the call to is judged too, wherever its rule ran. One that already begins with
+    the wrapper goes through as it is: the wrapper asks for its lease;
   - a background command without its stdin closed is denied, as on an instance
     (`Intake.Background`).
 
@@ -40,6 +41,11 @@ defmodule CodingAgentFramework.NodeRules do
       ...>   pre.(Map.put(call, :tool_input, %{"command" => "make it"}))
       iex> c
       "'/srv/caf/bin/caf-run' heavy 'toolu_1' 'app-fix' -- 'make it'"
+      iex> {:ok, any} = CodingAgentFramework.Runs.new("/srv/caf",
+      ...>   CodingAgentFramework.TestHost.programs(), [%{match: "^.*make", class: :heavy}])
+      iex> again = Map.put(call, :tool_input, %{"command" => c})
+      iex> CodingAgentFramework.NodeRules.pre_tool_use(nil, fn _ -> nil end, any, ask).(again)
+      :pass
       iex> {:deny, "This command takes no lease" <> _} =
       ...>   pre.(Map.put(call, :tool_input, %{"command" => "land it"}))
       iex> :ok
@@ -67,6 +73,7 @@ defmodule CodingAgentFramework.NodeRules do
 
   defp heavy(runs, %{tool_name: "Bash"} = event, answer) do
     with %{"command" => command} when is_binary(command) <- input(event, answer),
+         false <- Runs.under_wrapper?(runs, command),
          {:ok, class, _host} <- Runs.place(runs, command) do
       (class == :heavy && Runs.here(runs, event, answer)) || {:deny, @no_lease}
     else

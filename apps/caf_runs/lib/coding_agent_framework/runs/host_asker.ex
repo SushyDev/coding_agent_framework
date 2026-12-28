@@ -24,11 +24,17 @@ defmodule CodingAgentFramework.Runs.HostAsker do
   Rows that are over go `keep:` ms after their end. The first look for them is `sweep:` ms after this
   process's start, when the `Scheduler` has read the ends.
 
+  **The folders** of the runs that go to other hosts (`CodingAgentFramework.Runs.RunFolder`) go here too: at this
+  process's start and at each look for old rows. One goes when its agent is over and no open run holds it. If
+  either can't be read, as with a busy store, it stays until the next look. A process of its own does it, so no
+  run waits for a removal.
+
   Options: `path:`, the instance's store; `hosts:`, the names of the hosts with a node; `scheduler:`, a
   function that answers the `Scheduler`'s pid or nil; `entry:`, a function of a row that answers `{:ok,
   %{needs, key, units}}` or a refusal; `write:`, as `CodingAgentFramework.MCP.HostCaller`
   takes it; `max_wait:`, `CodingAgentFramework.Runs.max_wait/0` by default; `again_after:`, 5,000;
-  `keep:`, 7 days; and `sweep:`, an hour.
+  `keep:`, 7 days; `sweep:`, an hour; and `folders:`, `%{at: at, over: fun}`, with `RunFolder`'s `at`. `fun` is
+  called once for each look. It answers `{:ok, over?}`, which says of an agent whether it is over, or a refusal.
   """
 
   use GenServer
@@ -36,10 +42,12 @@ defmodule CodingAgentFramework.Runs.HostAsker do
   require Logger
 
   alias CodingAgentFramework.{Runs, Scheduler, Store}
-  alias CodingAgentFramework.Runs.HostRuns
+  alias CodingAgentFramework.Runs.{HostRuns, RunFolder}
   alias CodingAgentFramework.Store.Queued
 
   @hour 3_600_000
+  # One folder's removal: it holds a tree, and no build.
+  @removal 60_000
 
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -63,7 +71,9 @@ defmodule CodingAgentFramework.Runs.HostAsker do
     case HostRuns.open(Keyword.fetch!(opts, :path)) do
       {:ok, db} ->
         send(self(), :look)
-        s = Map.new(~w(hosts scheduler entry write)a, &{&1, Keyword.fetch!(opts, &1)})
+        send(self(), :folders)
+        keys = ~w(path hosts scheduler entry write folders)a
+        s = Map.new(keys, &{&1, Keyword.fetch!(opts, &1)})
 
         bounds = [
           max_wait: Runs.max_wait(),
@@ -76,8 +86,9 @@ defmodule CodingAgentFramework.Runs.HostAsker do
           for {key, by_default} <- bounds, into: s, do: {key, Keyword.get(opts, key, by_default)}
 
         Process.send_after(self(), :sweep, s.sweep)
-        # `at`: the run that each process is at.
-        {:ok, Map.merge(s, %{db: db, at: %{}, again: nil})}
+
+        # `at`: the run that each process is at. `remover`: the process that removes folders, or nil.
+        {:ok, Map.merge(s, %{db: db, at: %{}, again: nil, remover: nil})}
 
       {:refused, reason} ->
         {:stop, reason}
@@ -100,11 +111,23 @@ defmodule CodingAgentFramework.Runs.HostAsker do
 
   def handle_info(:sweep, s) do
     Process.send_after(self(), :sweep, s.sweep)
+    send(self(), :folders)
     HostRuns.sweep(s.db, s.keep)
     {:noreply, s}
   rescue
     # The next one drops them.
     Store.Busy -> {:noreply, s}
+  end
+
+  def handle_info(:folders, %{remover: nil} = s),
+    do: {:noreply, %{s | remover: spawn_link(fn -> remove_folders(s) end)}}
+
+  # The one before is still at it.
+  def handle_info(:folders, s), do: {:noreply, s}
+
+  def handle_info({:EXIT, pid, reason}, %{remover: pid} = s) do
+    if reason != :normal, do: stay(reason)
+    {:noreply, %{s | remover: nil}}
   end
 
   def handle_info({:EXIT, pid, reason}, s) do
@@ -120,6 +143,24 @@ defmodule CodingAgentFramework.Runs.HostAsker do
     Logger.warning("Runs: a run on another host waits #{s.again_after} ms: #{inspect(why)}")
     %{s | again: Queued.again({:unknown, why}, s.again, :look, s.again_after)}
   end
+
+  # On a connection of its own: a removal may take long.
+  defp remove_folders(%{path: path, folders: %{at: at, over: over}}) do
+    with {:ok, db} <- HostRuns.open(path),
+         {:ok, over?} <- over.(),
+         free? = &(over?.(&1) == true and not HostRuns.folder_held?(db, &1, &2)),
+         {:ok, %{left: []}} <- RunFolder.sweep(at, free?, timeout: @removal) do
+      :ok
+    else
+      {:ok, %{left: left}} -> stay(left)
+      refused -> stay(refused)
+    end
+  rescue
+    e in Store.Busy -> stay(e)
+  end
+
+  defp stay(why),
+    do: Logger.warning("Runs: folders of runs stay until the next look: #{inspect(why)}")
 
   defp step(s, row) do
     left = min(row.wait, s.max_wait + 1) - HostRuns.waited(row)
