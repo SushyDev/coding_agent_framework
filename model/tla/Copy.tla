@@ -220,7 +220,9 @@
 (* before until less the lock wait. So a command with no time left in the  *)
 (* sync's bound is not sent (Begins, Done). The earlier sides answered 0,  *)
 (* so none is on the host, and the turn goes back at once                  *)
-(* (Break_Copy_SendAtBound).                                               *)
+(* (Break_Copy_SendAtBound). Assumed: the push's own upkeep of the copy's  *)
+(* .git runs inside the push. A detached one inherits the lock's file and  *)
+(* keeps the lock after the push's 0.                                      *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
