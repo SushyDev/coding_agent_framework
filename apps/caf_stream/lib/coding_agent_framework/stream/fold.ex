@@ -70,6 +70,8 @@ defmodule CodingAgentFramework.Stream.Fold do
       {44, :delivered, false}
   """
 
+  alias CodingAgentFramework.Stream.Interrupt
+
   @type compacting :: %{
           state: :running | :unknown,
           since: integer | nil,
@@ -99,6 +101,7 @@ defmodule CodingAgentFramework.Stream.Fold do
           retrying: map | nil,
           retry_bytes: non_neg_integer,
           cuts: %{count: non_neg_integer, offset: non_neg_integer | nil, open: boolean},
+          interrupt: Interrupt.t() | nil,
           compacting: compacting | nil,
           start_errors: [%{kind: String.t(), name: String.t(), reason: String.t()}],
           start_hook: boolean | nil,
@@ -134,6 +137,7 @@ defmodule CodingAgentFramework.Stream.Fold do
       retrying: nil,
       retry_bytes: 0,
       cuts: %{count: 0, offset: nil, open: false},
+      interrupt: nil,
       compacting: nil,
       start_errors: [],
       start_hook: nil,
@@ -254,8 +258,9 @@ defmodule CodingAgentFramework.Stream.Fold do
 
   # Remedies.tla's CommandEnds: an end while the turn reads ended begins a turn of Claude
   # Code's own, whose init comes later; until then the fold reads it coming, not ended.
-  def event(fold, %{"type" => "system", "subtype" => "task_notification", "task_id" => id})
+  def event(fold, %{"type" => "system", "subtype" => "task_notification", "task_id" => id} = e)
       when is_binary(id) do
+    fold = if e["status"] == "stopped", do: Interrupt.stopped(fold, id), else: fold
     fold = %{fold | tasks: Map.delete(Map.get(fold, :tasks, %{}), id)}
     fold = in_chains(fold, &%{&1 | work: Map.delete(&1.work, id)})
 
@@ -275,10 +280,11 @@ defmodule CodingAgentFramework.Stream.Fold do
   def event(fold, %{"type" => "user"} = e) do
     if e["isReplay"] == true or e["parent_tool_use_id"] != nil,
       do: fold,
-      else: %{fold | retrying: nil}
+      else: Interrupt.line(%{fold | retrying: nil}, e)
   end
 
   def event(fold, %{"type" => "result"} = e) do
+    fold = Interrupt.ended(fold)
     uuids = Map.get(e, "user_message_uuids", [])
     # `text` is the turn's last message, a finished delegate's report (`Delegates`).
     text = if is_binary(e["result"]), do: e["result"]
@@ -323,8 +329,11 @@ defmodule CodingAgentFramework.Stream.Fold do
   # passes it on). Measured on 2.1.322 (F-221): the answer comes back as written, with no
   # `isReplay`, so any `control_response` on its stdout settles it.
   def event(fold, %{"type" => "control_response", "response" => r})
-      when is_map(r),
-      do: settle(fold, :requests, r["request_id"], :answering, :answered)
+      when is_map(r) do
+    fold
+    |> settle(:requests, r["request_id"], :answering, :answered)
+    |> Interrupt.answered(r["request_id"])
+  end
 
   def event(fold, %{"type" => "rate_limit_event", "rate_limit_info" => info}) when is_map(info),
     do: %{fold | rate_limit: info}
@@ -717,7 +726,9 @@ defmodule CodingAgentFramework.Stream.Fold do
   """
   @spec taken_back(t, String.t()) :: t
   def taken_back(fold, uuid) do
-    settle(%{fold | lines: Map.delete(fold.lines, uuid)}, :messages, uuid, :writing, :undelivered)
+    %{fold | lines: Map.delete(fold.lines, uuid)}
+    |> settle(:messages, uuid, :writing, :undelivered)
+    |> Interrupt.back(uuid)
   end
 
   @doc """
@@ -768,6 +779,7 @@ defmodule CodingAgentFramework.Stream.Fold do
     %{fold | gone: true, messages: messages, requests: requests, lines: %{}, tasks: %{}}
     |> Map.merge(%{waking: nil, retrying: nil, compacting: nil})
     |> no_background()
+    |> Interrupt.exited()
   end
 
   defp no_background(fold),
