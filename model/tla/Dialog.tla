@@ -360,7 +360,7 @@ P == INSTANCE Prompt WITH
        turn <- "working", blocks <- 0, tools <- 0, crashes <- 0, gaveUp <- FALSE
 
 OnDialog == at \in Reads
-\* The pane shows read i's dialog: its kind, and for a menu its title and options.
+\* The pane shows read i's dialog: its kind, and for a menu its title, detail and options.
 Shows(i) == at = i
 
 \* What a press with `label` does to the screen it lands on: the trust dialog's "no" exits.
@@ -498,7 +498,7 @@ Take(c) ==
 \* the viewer (ViewerPress) between the Enter and the read looks the same to the Inlet; the
 \* row is stopped either way, and a press sent is never pressed again, as an unknown one.
 \* The task's checked press, in one step: the pane must show the dialog the answer names (its
-\* kind; a menu's title and options), or nothing goes (the claim let go). A press that goes is
+\* kind; a menu's title, detail and options), or nothing goes (the claim let go). A press that goes is
 \* the claim's act: it lands on what the pane shows; its outcome is known (sent) or not
 \* (unknown), and an unknown one may not have landed. Its answer comes back as a message; until Sessions takes it the prompt stays
 \* answering. Under Unchecked the press goes whatever the pane shows.

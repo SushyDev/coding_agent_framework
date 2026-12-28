@@ -284,16 +284,17 @@ defmodule CodingAgentFramework.InletTest do
     refute_received {:write, ^inlet, _}
   end
 
-  # F-198, Menu.tla's Check and Back: a menu no rule names, named by its title and options,
+  # F-198, Menu.tla's Check and Back: a menu no rule names, named by its title, detail and options,
   # moved to its option, the marker read back on it, then Enter; Escape for esc; another
   # menu, or none, takes no key.
   test "answers a menu by its label, read back before Enter, or by Escape", ctx do
     [_, not_now, _] = options = ScreenStandIn.menu()
-    menu = {:menu, "Teach auto mode about your environment?", options}
+    detail = ["Auto mode works better when it knows your environment. Takes about a minute."]
+    menu = {:menu, "Teach auto mode about your environment?", detail, options}
     inlet = ctx.inlet
 
     open(ctx, "alpha", ["--screen", "menu"], :dialog)
-    other = {:menu, "Another menu?", options}
+    other = {:menu, "Another menu?", detail, options}
 
     assert {:refused, {:screen, %{kind: :menu}}} =
              Inlet.choose(inlet, "alpha", other, not_now, press(inlet))
@@ -320,7 +321,8 @@ defmodule CodingAgentFramework.InletTest do
   # F-230: Claude Code's own question is answered as a menu; the marker crosses the free-text
   # option the menu leaves out, so "Chat about this" is three Downs away, the fourth drawn.
   test "answers Claude Code's own question across the option it leaves out", ctx do
-    menu = {:menu, "Go on, yes or no?", ["Yes", "No", "Chat about this"]}
+    detail = ["Yes: Continue the session.", "No: Stop here and wait."]
+    menu = {:menu, "Go on, yes or no?", detail, ["Yes", "No", "Chat about this"]}
     inlet = ctx.inlet
 
     open(ctx, "alpha", ["--screen", "ask"], :dialog)
@@ -696,7 +698,10 @@ defmodule CodingAgentFramework.InletTest do
       screen(ctx, "alpha", &match?(%{state: :dialog, kind: :menu, detail: [_, _]}, &1))
 
     assert List.last(detail) =~ ~r/block this request in \d:\d\d, to avoid/
-    menu = {:menu, "Teach auto mode about your environment?", options}
+    # `look/4`, which the row's menu is written from, leaves the clock out.
+    assert {:ok, %{detail: [_, still]}} = Inlet.look(ctx.inlet, "alpha", @release)
+    assert still =~ "block this request in …, to avoid"
+    menu = {:menu, "Teach auto mode about your environment?", detail, options}
     assert {:ok, :sent} = Inlet.choose(ctx.inlet, "alpha", menu, not_now, press(ctx.inlet))
     assert ScreenStandIn.menu_answer(ctx.dir) == not_now
     inlet = ctx.inlet

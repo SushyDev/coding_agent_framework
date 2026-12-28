@@ -67,6 +67,30 @@ defmodule CodingAgentFramework.ScreenMenuHintsTest do
     end
   end
 
+  # F-997: a press tells a menu by its title and detail too, so both must stay as they are while
+  # one menu is shown. The box's named rule under it, as a named session draws it, makes it a
+  # menu no rule names, whose detail is read.
+  @one_menu [
+    ~w(plain-marker-1 plain-marker-2 plain-marker-3 plain-marker-4 plain-no-tab plain-no-typed),
+    ~w(sub-marker-1 sub-marker-2 sub-marker-3 sub-marker-4 sub-again),
+    ~w(small-sub-marker-1 small-sub-marker-2 small-sub-marker-3 small-sub-marker-4),
+    ~w(hook-marker-1 hook-marker-2 hook-tab hook-typed)
+  ]
+
+  for release <- @releases, [first | _] = screens <- @one_menu do
+    test "#{release}, #{first}: the title and detail stay with the marker, a comment and the hints" do
+      read =
+        for screen <- unquote(screens) do
+          named = String.trim_trailing(fixture(unquote(release), screen)) <> "\n──── alpha ─\n"
+          assert {:ok, %{kind: :menu} = menu} = Screen.read(named, unquote(release))
+          {menu.title, menu.detail}
+        end
+
+      assert [{"Bash command" <> _, [_ | _] = detail}] = Enum.uniq(read)
+      assert "touch ran" in detail
+    end
+  end
+
   # Each a last line Claude Code does not draw, in place of a recorded `sub` menu's.
   @not_footers %{
     "2.1.322" => [

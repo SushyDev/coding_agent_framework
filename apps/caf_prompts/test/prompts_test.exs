@@ -960,6 +960,8 @@ defmodule CodingAgentFramework.PromptsTest do
 
     assert second =~ ~r/^dialog:alpha:\d+:start_menu$/
     assert text =~ Enum.at(ScreenStandIn.menu_titles(), 1)
+    # The lines under the title are in the text too (F-997).
+    assert text =~ "Auto mode works better when it knows your environment."
     assert {:refused, :settled} = Prompts.answer(ctx.prompts, first, "Yes", "sam")
     assert {:ok, :sent} = Prompts.answer(ctx.prompts, second, "Yes", "sam")
     assert ScreenStandIn.menu_answers(ctx.dir) == ["Not now", "Yes"]

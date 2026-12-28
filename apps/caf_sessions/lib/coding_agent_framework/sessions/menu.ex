@@ -14,7 +14,9 @@ defmodule CodingAgentFramework.Sessions.Menu do
   under way, then `sent` or `unknown`. An unknown press whose Enter never went keeps `keys:
   "marker"`, and may be answered again while the pane shows that menu with the marker on its
   first option (F-681, `again/2`); its press, while under way, keeps the unknown answer it
-  follows in `after`. A menu is one menu by its title and options, as read; no key goes after
+  follows in `after`. A menu is one menu by its title, detail and options, as read: a
+  permission menu's detail alone may name its call (F-997). A resized pane wraps the detail
+  anew, so its menu is a new one. A field with no `detail` is no menu shown. No key goes after
   an Enter or Escape of its press, and a restart makes a `pressing` one `unknown`.
 
       iex> alias CodingAgentFramework.Sessions.Menu
@@ -45,7 +47,7 @@ defmodule CodingAgentFramework.Sessions.Menu do
   @doc """
   What a read of the pane makes of the row's field (`Menu.tla`'s Read), for a row of start
   `start` read at `now`: `{:write, field}` for a menu that is another than the field's (by its
-  title and options) or after the field's was sent, or the field's with the marker moved;
+  title, detail and options) or after the field's was sent, or the field's with the marker moved;
   `{:write, nil}` for a screen with no menu; `:same` when nothing changes. A field whose press
   is under way is not read: its press reads the pane itself.
   """
@@ -68,8 +70,10 @@ defmodule CodingAgentFramework.Sessions.Menu do
   def seen(nil, _screen, _start, _now), do: :same
   def seen(_field, _screen, _start, _now), do: {:write, nil}
 
-  defp same?(field, screen),
-    do: field["title"] == screen.title and field["options"] == screen.options
+  defp same?(field, screen) do
+    field["title"] == screen.title and field["options"] == screen.options and
+      field["detail"] == Map.get(screen, :detail, [])
+  end
 
   defp fresh(screen, start, now) do
     %{
@@ -141,9 +145,7 @@ defmodule CodingAgentFramework.Sessions.Menu do
 
   def again(field, _screen), do: {:refused, {:answered, field["mark"]}}
 
-  defp shown?(field, %{state: :dialog, kind: :menu} = screen),
-    do: same?(field, screen) and Map.get(screen, :detail, []) == (field["detail"] || [])
-
+  defp shown?(field, %{state: :dialog, kind: :menu} = screen), do: same?(field, screen)
   defp shown?(_field, _screen), do: false
 
   @doc """

@@ -1984,7 +1984,7 @@ such a menu that a start meets before its session file as a startup dialog, kind
 `esc`, no default (the app's `dialog:` callback is never asked, and `dialogs:` refuses the
 kind) and no deadline, pressed by `answer_dialog/5` as the `Inlet`'s read back of a menu.
 F-206 (F-203's new-2) keys a start's menu by its read, as a running one is: its `at` is the
-read that found it, kept while the pane shows that menu (its title and options) and its answer
+read that found it, kept while the pane shows that menu (its title, detail and options) and its answer
 is not sent, so a start that shows several menus one after another asks a person each, its
 prompt `dialog:<agent>:<at>:start_menu`, its answer naming that read (`answer_dialog/5`'s
 `at:`) and its act's state the read too; each is pressed at most once. F-254 reads closed
@@ -5358,7 +5358,8 @@ A numbered menu no rule names that a start meets before its session file (an onb
 on a new account, F-203) is a startup dialog too, kind `start_menu`, which no callback answers.
 A new account's onboarding may show several such menus in one start, so a start's menu is
 keyed by its read, not its kind (F-206, `Dialog.tla`'s reads): the row keeps the read that
-found it (`at`) while the pane shows that menu, by its title and options, and its answer is not
+found it (`at`) while the pane shows that menu, by its title, detail and options (F-997: two
+permission menus often differ in the detail alone, which names the call), and its answer is not
 sent; any other menu, or one read after its answer was sent, is a new read. Each read is its
 own prompt and its own act, answered by a person and pressed at most once; an answer names its
 read (`answer_dialog/5`'s `at:`), so one meant for a menu that has gone never presses the next.

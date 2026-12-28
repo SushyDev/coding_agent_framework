@@ -27,7 +27,7 @@ defmodule CodingAgentFramework.Sessions.Dialog do
   A start may show several menus one after another (F-206), so a start's menu is keyed by its
   read, as a running session's menu is (`Sessions.Menu`): its `at` is the wall-clock ms of the
   read that found it (`seen/3`), and its answer holds that `at`. A read of another menu (by its
-  title and options), or of any menu once the row's was sent, is a new read; an answer to an
+  title, detail and options, F-997), or of any menu once the row's was sent, is a new read; an answer to an
   earlier read is no answer to it (`answers/1`), so each menu is asked and pressed once.
 
       iex> alias CodingAgentFramework.Sessions.Dialog
@@ -84,18 +84,18 @@ defmodule CodingAgentFramework.Sessions.Dialog do
 
   @doc """
   The row's `dialog` column for a startup dialog `Screen` read; a menu's is kind
-  `:start_menu`, with its `title`.
+  `:start_menu`, with its `title` and `detail`.
 
       iex> screen = %{state: :dialog, kind: :menu, title: "Choose the text style", detail: [],
       ...>   options: ["Dark mode", "Light mode"], selected: "Dark mode"}
       iex> CodingAgentFramework.Sessions.Dialog.encode(screen)
-      %{kind: :start_menu, title: "Choose the text style", options: ["Dark mode", "Light mode"],
-        selected: "Dark mode", paths: [], shortened: []}
+      %{kind: :start_menu, title: "Choose the text style", detail: [],
+        options: ["Dark mode", "Light mode"], selected: "Dark mode", paths: [], shortened: []}
   """
   @spec encode(map) :: map
   def encode(%{state: :dialog, kind: :menu} = screen) do
     %{screen | kind: :start_menu}
-    |> Map.take([:kind, :title, :options, :selected])
+    |> Map.take([:kind, :title, :detail, :options, :selected])
     |> Map.merge(%{paths: [], shortened: []})
   end
 
@@ -108,7 +108,7 @@ defmodule CodingAgentFramework.Sessions.Dialog do
   @doc """
   The row's `dialog` column for a startup dialog `Screen` read at `now` (`Dialog.tla`'s Read):
   `encode/1`'s, and for a start's menu its read's `at`. The menu the row shows keeps its `at`
-  while the pane shows the same menu (its title and options) and its answer was not sent; any
+  while the pane shows the same menu (its title, detail and options) and its answer was not sent; any
   other menu is a new read, `at` now.
 
       iex> alias CodingAgentFramework.Sessions.Dialog
@@ -120,6 +120,8 @@ defmodule CodingAgentFramework.Sessions.Dialog do
       iex> Dialog.seen(%{dialog: first, answers: nil}, %{screen | selected: "Light"}, 200).at
       100
       iex> Dialog.seen(%{dialog: first, answers: nil}, %{screen | title: "Pick a theme"}, 200).at
+      200
+      iex> Dialog.seen(%{dialog: first, answers: nil}, %{screen | detail: ["For diffs"]}, 200).at
       200
   """
   @spec seen(map, map, integer) :: map
@@ -142,19 +144,19 @@ defmodule CodingAgentFramework.Sessions.Dialog do
 
   def seen(_row, screen, _now), do: encode(screen)
 
-  defp same?(a, b), do: a[:title] == b.title and a[:options] == b.options
+  defp same?(a, b), do: Enum.all?([:title, :detail, :options], &(a[&1] == b[&1]))
 
   # A new read's key is later than the last one, even on a clock that has not moved.
   defp new_read(now, last), do: max(now, last + 1)
 
   @doc """
   What the Inlet's checked press names for `kind` on the row (`Inlet.choose/5`): the kind, or
-  for a start's menu `{:menu, title, options}`, the menu the pane must still show.
+  for a start's menu `{:menu, title, detail, options}`, the menu the pane must still show.
   """
-  @spec press_kind(map, kind) :: kind | {:menu, String.t(), [String.t()]}
+  @spec press_kind(map, kind) :: kind | {:menu, String.t(), [String.t()] | nil, [String.t()]}
   def press_kind(row, :start_menu) do
-    %{title: title, options: options} = shown(row)
-    {:menu, title, options}
+    %{title: title, detail: detail, options: options} = shown(row)
+    {:menu, title, detail, options}
   end
 
   def press_kind(_row, kind), do: kind
@@ -162,7 +164,8 @@ defmodule CodingAgentFramework.Sessions.Dialog do
   @doc """
   The dialog the row shows, or showed last: `%{kind, options, selected, paths, shortened}`
   (`shortened` the paths the pane drew cut in their middle, `Screen`'s), and a start's menu's
-  `title` and `at` (its read's, `seen/3`); or nil.
+  `title`, `detail` (nil on a row written before it was kept) and `at` (its read's, `seen/3`);
+  or nil.
   """
   @spec shown(map | nil) :: map | nil
   def shown(%{dialog: text}) when is_binary(text) do
@@ -178,7 +181,7 @@ defmodule CodingAgentFramework.Sessions.Dialog do
           }
 
           if kind == :start_menu,
-            do: Map.merge(shown, %{title: d["title"], at: d["at"]}),
+            do: Map.merge(shown, %{title: d["title"], detail: d["detail"], at: d["at"]}),
             else: shown
         end
 
