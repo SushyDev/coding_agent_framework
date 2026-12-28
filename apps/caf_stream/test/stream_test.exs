@@ -11,7 +11,7 @@ defmodule CodingAgentFramework.StreamTest do
 
   alias CodingAgentFramework.{ClaudeCLI, HeadlessStandIn, Holder, Host, Store, Stream}
   alias CodingAgentFramework.Accounts.Account
-  alias CodingAgentFramework.Stream.{Fold, Line, Table}
+  alias CodingAgentFramework.Stream.{Fold, Interrupt, Line, Table}
 
   doctest Stream
   doctest Line
@@ -552,6 +552,87 @@ defmodule CodingAgentFramework.StreamTest do
     assert GenServer.call(s, {:hook, "h2", ["n1"], past}) == {:refused, :late}
     {:ok, %{rows: [row]}} = Stream.rows(s, timeout: 1_000)
     refute is_map_key(row.messages, "n1")
+  end
+
+  # HostInterrupt.tla. The test plays what the log says of the line.
+  test "an interrupt that names its turn looks and writes one line, and its log says the rest",
+       ctx do
+    s = hold!(ctx, "i1")
+    {:ok, %{uuid: u}} = Stream.write(s, "i1", {:message, "retry"})
+    row!(ctx, s, &(&1.messages[u].state == :delivered))
+    bound = [timeout: scaled(5_000)]
+    assert Stream.interrupt_turn(s, "i1", "k1", "u0", bound) == {:refused, :no_message}
+    assert Stream.interrupt_turn(s, "nobody", "k1", u, bound) == {:refused, :not_followed}
+    # One that waited past its bound does nothing.
+    past = System.monotonic_time(:millisecond) - 1
+    assert GenServer.call(s, {:interrupt_turn, "i1", "k1", u, past}) == {:refused, :late}
+
+    assert Stream.interrupt_turn(s, "i1", "k2", u, bound) == {:ok, :asked}
+    assert Stream.interrupt_turn(s, "i1", "k2", u, bound) == {:ok, :asked}
+    log = Path.join([ctx.dir, "streams", "i1", "events.jsonl"])
+    answer = %{type: "control_response", response: %{subtype: "success", request_id: "k2"}}
+    said = %{type: "user", message: %{content: "[Request interrupted by user]"}}
+    result = %{type: "result", result: "", user_message_uuids: [u]}
+    File.write!(log, for(e <- [answer, said, result], do: [JSON.encode!(e), "\n"]), [:append])
+    row = row!(ctx, s, & &1.idle)
+    assert {:done, %{interrupted: :turn}} = Interrupt.outcome(row, "k2")
+
+    # Its next line is read once it is taken, so the interrupts before it are counted then.
+    {:ok, %{uuid: next}} = Stream.write(s, "i1", {:message, "go on"})
+    row!(ctx, s, &(&1.messages[next].state == :delivered))
+    assert HeadlessStandIn.taken(ctx.dir) == ["message #{u}", "interrupt", "message #{next}"]
+
+    # OldLook: the log has the turn's end, and the row does not yet. The stand-in writes one `init` only.
+    row!(ctx, s, & &1.idle)
+    {:ok, %{uuid: last}} = Stream.write(s, "i1", {:message, "retry"})
+    init = %{type: "system", subtype: "init", session_id: "i1"}
+    File.write!(log, [JSON.encode!(init), "\n"], [:append])
+    row!(ctx, s, &(&1.messages[last].state == :delivered and &1.began != nil))
+    File.write!(log, [JSON.encode!(%{result | user_message_uuids: [last]}), "\n"], [:append])
+    assert Stream.interrupt_turn(s, "i1", "k3", last, bound) == {:refused, :turn_ended}
+  end
+
+  # HostInterrupt.tla's TakesBack: `Stream` died between the mark and the claim, or after the claim.
+  test "a line that a restart left marked is never written later, and one that went in is awaited",
+       ctx do
+    s = hold!(ctx, "i2")
+    {:ok, %{uuid: u}} = Stream.write(s, "i2", {:message, "retry"})
+    row!(ctx, s, &(&1.messages[u].state == :delivered))
+    :ok = GenServer.stop(s)
+    {:ok, db} = Table.open(ctx.db)
+    %{"i2" => d} = Table.delegates(db, "test")
+
+    # Marked only, spooled with its file still there, and spooled with its file claimed.
+    for {phase, id, outcome} <- [
+          {:marked, "k1", {:refused, :not_written}},
+          {:spooled, "k2", {:refused, :not_written}},
+          {:spooled, "k3", :open}
+        ] do
+      {:ok, line} = Line.encode({:interrupt, id})
+      out = Path.join([ctx.dir, "streams", "i2", "out", id <> ".json"])
+      if id == "k2", do: File.write!(out, line)
+      {:ok, fold} = Interrupt.ask(d.fold, id, u)
+      fold = Fold.mark(fold, {:interrupt, id}, line, 0)
+      fold = if phase == :spooled, do: Fold.phase(fold, id, :spooled), else: fold
+      Table.write(db, "test", [{"i2", %{d | fold: fold}}], nil)
+      s = start!(ctx)
+      row = row!(ctx, s, &(&1.lines == %{}))
+      assert Interrupt.outcome(row, id) == outcome
+      refute File.exists?(out)
+      :ok = GenServer.stop(s)
+    end
+
+    # One more start claims none of them again: the next line that goes in is the message.
+    s = start!(ctx)
+    log = Path.join([ctx.dir, "streams", "i2", "events.jsonl"])
+    answer = %{type: "control_response", response: %{subtype: "success", request_id: "k3"}}
+    result = %{type: "result", result: "", user_message_uuids: [u]}
+    File.write!(log, for(e <- [answer, result], do: [JSON.encode!(e), "\n"]), [:append])
+    row = row!(ctx, s, & &1.idle)
+    assert Interrupt.outcome(row, "k3") == {:refused, :turn_ended}
+    {:ok, %{uuid: next}} = Stream.write(s, "i2", {:message, "go on"})
+    row!(ctx, s, &(&1.messages[next].state == :delivered))
+    assert HeadlessStandIn.taken(ctx.dir) == ["message #{u}", "message #{next}"]
   end
 
   defp start!(ctx, opts \\ []) do

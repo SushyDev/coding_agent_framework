@@ -38,7 +38,7 @@ defmodule CodingAgentFramework.Stream do
 
   alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Holder, Host, Programs, Reader, Shell}
-  alias CodingAgentFramework.Stream.{Fold, Line, Spool, Table}
+  alias CodingAgentFramework.Stream.{Fold, Interrupt, Line, Spool, Table}
 
   @timeout 5_000
   # How long a background command's end waits for the init of the turn it begins (F-204).
@@ -227,6 +227,26 @@ defmodule CodingAgentFramework.Stream do
   """
   def unhook(stream, session, uuids, opts \\ []),
     do: call(stream, {:unhook, session, uuids}, opts)
+
+  @doc """
+  Interrupts the turn that message `uuid` began, and no other message's (`HostInterrupt.tla`). In one step
+  it reads the log to its end, looks (`Interrupt.ask/3`), and writes one line with the request id `id`.
+
+  `{:ok, :asked}`: the row has the interrupt, and `Interrupt.outcome/2` says from the fold what came of it.
+  The same `id` again answers the same and writes nothing. `{:refused, reason}` when nothing was written:
+  `:late`, `:not_followed`, or a reason of `ask/3`. `{:unknown, reason}` when the log could not be read, and
+  nothing was written, or when `Stream` did not answer: ask again with the same `id`.
+
+  All of it ends within `timeout:` (ms, required). A line that may not have been written by then is never
+  written later, since another turn may run: the next read takes it back, or finds that it went in.
+
+      Stream.interrupt_turn(stream, "6f1c…", "interrupt-5f:17:2", "0b7e…", timeout: 5_000)
+      #=> {:ok, :asked}
+  """
+  def interrupt_turn(stream, session, id, uuid, opts) do
+    ends = System.monotonic_time(:millisecond) + Keyword.fetch!(opts, :timeout)
+    call(stream, {:interrupt_turn, session, id, uuid, ends}, opts)
+  end
 
   @doc "Interrupts the delegate's turn: `write(stream, session, :interrupt, opts)`."
   def interrupt(stream, session, opts \\ []), do: write(stream, session, :interrupt, opts)
@@ -485,6 +505,27 @@ defmodule CodingAgentFramework.Stream do
     {:reply, {:ok, :out}, if(changed?, do: save(s, session, %{d | fold: fold}), else: s)}
   end
 
+  defp handle_request({:interrupt_turn, session, id, uuid, ends}, _from, s) do
+    term = {:interrupt, id}
+
+    with :ok <- within?(ends),
+         {:ok, d} <- fetch(s, session),
+         {:new, d} <- if(Interrupt.asked?(d.fold, id), do: {:ok, :asked}, else: {:new, d}),
+         {:ok, d} <- read_one(s, session, d, ends),
+         :ok <- within?(ends),
+         {:ok, fold} <- Interrupt.ask(d.fold, id, uuid),
+         {:ok, line} <- Line.encode(term) do
+      fold = Fold.mark(fold, term, line, System.os_time(:millisecond))
+      s = save(s, session, %{d | fold: fold})
+      # Whether it was written or not, the row says what came of it from here on.
+      {_reply, s} = claim(s, session, id, ends)
+      {:reply, {:ok, :asked}, s}
+    else
+      {:cut, d} -> cut(s, session, d)
+      other -> {:reply, other, s}
+    end
+  end
+
   defp handle_request(:read, _from, s) do
     {reply, s} = read_now(s)
     {:reply, reply, s}
@@ -731,7 +772,20 @@ defmodule CodingAgentFramework.Stream do
         do: {session, id, ends}
   end
 
-  defp reclaim(s, {session, id, ends}), do: elem(claim(s, session, id, ends), 1)
+  defp reclaim(s, {session, id, ends}) do
+    if Interrupt.asked?(s.delegates[session].fold, id),
+      do: settle_line(s, session, id, ends),
+      else: elem(claim(s, session, id, ends), 1)
+  end
+
+  # The line of `interrupt_turn/5` is not claimed again: another turn may run by now (`HostInterrupt.tla`,
+  # TakesBack).
+  defp settle_line(s, session, id, ends) do
+    case take_back(s, session, id, nil, left(ends)) do
+      {:reply, {:refused, :claimed}, s} -> save(s, session, &Fold.phase(&1, id, :claimed))
+      {:reply, _back_or_unknown, s} -> s
+    end
+  end
 
   # Claim: spool the line (again, whole, if no claim can have taken it), then run the claim
   # command, which removes the spool before it writes. Answers the outcome and the state.

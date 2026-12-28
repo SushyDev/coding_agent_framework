@@ -7094,8 +7094,8 @@ agent's next tool call, or as a line at the turn's end when no call comes. The m
 - A subagent's call takes none: its hook's context goes to the subagent. `Intake` knows one by the
   `agent_id` in the hook's body.
 
-**An interrupt of an agent on another host** (F-891, `HostInterrupt.tla`; the model is checked, the code
-follows it). The line that Claude Code reads names no turn. So the order names one, by the message that began
+**An interrupt of an agent on another host** (F-891, `HostInterrupt.tla`; `Stream.interrupt_turn/5` is
+built, the order and the tool follow it). The line that Claude Code reads names no turn. So the order names one, by the message that began
 it, and the node looks before it writes.
 
 - That turn is also each turn that the agent begins by itself while a command or a background subagent of that
@@ -7114,7 +7114,7 @@ it, and the node looks before it writes.
   gives `stop_hook_prevented` too.
 - **An interrupt ends every background subagent**, also when it finds no turn. A background command lives on,
   and its end begins a turn. The outcome names the subagents that the log calls `stopped` between the line and
-  its answer, a bounded list with their count.
+  its answer: at most 20 names, and the count of all.
 - The outcome is `turn`; `own_turn`, for a turn that the agent began by itself after the named one;
   `subagents`, when no turn was stopped; `unknown`; or a refusal, which says that nothing was stopped.
 - **The gap that stays.** The named turn may end between the look and the line, and the agent may begin one by
