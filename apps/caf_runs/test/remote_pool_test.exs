@@ -37,6 +37,10 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
       "b" => TestSshd.start(Path.join(dir, "sshd-b"), name: "b")
     }
 
+    {:ssh, ssh, to} = sshd["b"].host.reach
+    ssh = if tags[:no_reply], do: no_reply(ssh, dir), else: ssh
+    sshd = put_in(sshd["b"].host.reach, {:ssh, ssh, to})
+
     pg = TestPostgres.start(Path.join(dir, "pg"))
 
     decl = fn name ->
@@ -395,28 +399,26 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     assert Enum.all?(rows -- [row(c, last)], &(&1.host == "b" and &1.reason == "host_away"))
   end
 
-  # F-1015: dtach's reply for a job on b is cut while `no-reply` is there: the shell that started it
-  # is killed, so ssh ends 255 and nothing started.
-  defp no_reply_on_b(c) do
-    dtach = Path.join(c.dir, "bin/dtach")
-    File.rm!(dtach)
+  # F-1015: under the tag `no_reply`, no start of a job on b reaches it: ssh ends 255, with no reply.
+  # It is cut at ssh, not at dtach: where the tests run as `caf`, `Hosts` takes the programs a pool
+  # host publishes, and no program of the test's own `bin`.
+  defp no_reply(ssh, dir) do
+    path = Path.join(dir, "ssh-no-reply")
 
-    File.write!(dtach, """
+    File.write!(path, """
     #!#{program!(:sh)}
-    case "$*" in
-      *"#{c.dir}/b/"*) if [ -e "#{c.dir}/no-reply" ]; then #{program!(:kill)} -9 $PPID; exit 1; fi ;;
-    esac
-    exec "#{program!(:dtach)}" "$@"
+    case "$*" in *caf-job*) exit 255 ;; esac
+    exec "#{ssh}" "$@"
     """)
 
-    File.chmod!(dtach, 0o755)
-    File.touch!(Path.join(c.dir, "no-reply"))
+    File.chmod!(path, 0o755)
+    path
   end
 
+  @tag :no_reply
   test "PoolFence: a start with no reply never ran, and the run asks again and goes to the other host",
        c do
     beat(c, "b", free_cores: 8)
-    no_reply_on_b(c)
     command = ": suite; echo ran >> '#{c.dir}/ran'; echo \"on $PWD\""
 
     # b keeps its fresh beat: only the mark keeps the second grant off it.
@@ -433,9 +435,9 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     assert leases[one] == leases[two]
   end
 
+  @tag :no_reply
   test "a run whose last grant never started says so when its wait is over", c do
     no_beat(c, "a")
-    no_reply_on_b(c)
     wait = "CAF_RUN_WAIT=#{div(scaled(15_000), 1000)}"
 
     # b takes no grant after the first, since it has no newer beat, so the `Scheduler` ends the wait.
