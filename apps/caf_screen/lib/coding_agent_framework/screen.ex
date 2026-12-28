@@ -1015,11 +1015,15 @@ defmodule CodingAgentFramework.Screen do
 
   # A dialog is drawn under its rule, with its footer last and its options just above it. A
   # kind names its rule's character when it is not `─` (the usage limit's menu, `▔`).
+  # A kind may name its `cancel` line too, read only whole: the footer drawn while an option other
+  # than Yes or No is marked (F-993).
   defp dialog(lines, reading) do
     Enum.find_value(reading.dialogs, :error, fn kind ->
       with {:ok, _, region} <- split_at_last_rule(lines, &dialog_rule?(&1, kind)) do
         footer = region |> List.last("") |> String.trim_leading()
-        String.starts_with?(footer, kind.footer) && options(Enum.drop(region, -1), kind)
+
+        (String.starts_with?(footer, kind.footer) or String.trim(footer) == kind[:cancel]) &&
+          options(Enum.drop(region, -1), kind)
       else
         :error -> nil
       end
@@ -1031,13 +1035,13 @@ defmodule CodingAgentFramework.Screen do
   # nothing but blank lines under it before the box's upper rule or the screen's end. The footer
   # makes it a menu, so a numbered list in the agent's own output is never one; with the footer
   # and anything else in that shape, the screen is unrecognized.
-  defp menu(lines, %{menu: %{footers: footers}} = reading) do
+  defp menu(lines, %{menu: menu} = reading) do
     top = box_top(lines, reading)
 
     at =
       lines
       |> Enum.with_index()
-      |> Enum.filter(fn {line, _} -> footer?(line, footers) end)
+      |> Enum.filter(fn {line, _} -> footer?(line, menu) end)
       |> Enum.map(&elem(&1, 1))
       |> Enum.filter(&closed?(lines, &1, top, reading))
       |> List.last()
@@ -1054,8 +1058,13 @@ defmodule CodingAgentFramework.Screen do
     end
   end
 
-  defp footer?(line, footers),
-    do: Enum.any?(footers, &String.starts_with?(String.trim_leading(line), &1))
+  # A footer by its start, or the release's bare `cancel` line whole: Claude Code draws a permission
+  # menu's "Tab to amend" only while Yes or No is marked, and the cancel alone otherwise (F-993).
+  # Read by its start, the cancel would take any line that begins with it.
+  defp footer?(line, menu) do
+    line = String.trim(line)
+    line == Map.get(menu, :cancel) or Enum.any?(menu.footers, &String.starts_with?(line, &1))
+  end
 
   # Under a menu's footer: blank lines, then the box's own upper rule or the screen's end, or the
   # box's named rule as the screen's last line: a dialog drawn in the box's place, with no box

@@ -68,6 +68,8 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
           "tab to amend · esc to cancel",
           "↑/↓ to navigate · enter to select · esc to cancel"
         ],
+        # As on 2.1.322: the footer alone while an option other than Yes or No is marked (F-993).
+        cancel: "esc to cancel",
         # One question has one header; a form of several is not read, as on 2.1.322.
         ask: %{
           header: ~r/\A *Ask · [^·☐☒✔←→]+\z/u,
@@ -107,6 +109,7 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
           kind: :permission,
           title: "Do you want to proceed?",
           footer: "tab to amend · esc to cancel",
+          cancel: "esc to cancel",
           numbered: true,
           indent: 1
         },
