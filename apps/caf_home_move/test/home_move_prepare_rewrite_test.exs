@@ -150,4 +150,47 @@ defmodule CodingAgentFramework.HomeMovePrepareRewriteTest do
     assert found != []
     assert Files.scan(roots, mapping, [], place, words) == {:ok, found}
   end
+
+  # The stop's rewrite takes the names and `projects` folders its check read (F-912). A project
+  # folder a person makes after that check, for a folder the names know, is renamed and gets
+  # its pair: the pairs come from a listing after the renames, not from the check.
+  test "F-912: a project folder made after the check is renamed and its transcript rewritten",
+       c do
+    y = Path.join(c.old, "checkouts/y")
+    File.mkdir_p!(y)
+    assert {:ok, _} = HomeMove.run(c.move, until: "rename checkouts")
+    roots = [c.new, c.new_account]
+    mapping = HomeMove.mapping(c.move)
+    names = Files.folder_names(roots, mapping)
+    projects = Path.join(c.new_account, "projects")
+
+    made = Path.join(projects, Files.encode(y))
+    File.mkdir_p!(made)
+    # As Claude Code writes it: the folder at the account's old place.
+    at_old = Path.join([c.account, "projects", Files.encode(y), "s.jsonl"])
+    File.write!(Path.join(made, "s.jsonl"), ~s({"transcript":"#{at_old}"}\n))
+
+    place = fn _ -> %{declared: [], ours: false} end
+    opts = [names: names, projects: [projects]]
+    assert {:ok, _} = Files.rewrite(roots, mapping, [], place, opts)
+
+    renamed = Path.join(projects, Files.encode(Path.join(c.new, "projects/y")))
+    refute File.exists?(made)
+    assert File.read!(Path.join(renamed, "s.jsonl")) =~ ~s("#{Path.join(renamed, "s.jsonl")}")
+  end
+
+  test "F-912: the rewrite given its `projects` folders walks for none", c do
+    assert {:ok, _} = HomeMove.run(c.move, until: "rename checkouts")
+    roots = [c.new, c.new_account]
+    mapping = HomeMove.mapping(c.move)
+    names = Files.folder_names(roots, mapping)
+    place = fn _ -> %{declared: [], ours: false} end
+
+    # Given none, the account's project folder is not found: no walk looked for it.
+    old_name =
+      Path.join([c.new_account, "projects", Files.encode(Path.join(c.old, "checkouts/x"))])
+
+    assert {:ok, _} = Files.rewrite(roots, mapping, [], place, names: names, projects: [])
+    assert File.dir?(old_name)
+  end
 end
