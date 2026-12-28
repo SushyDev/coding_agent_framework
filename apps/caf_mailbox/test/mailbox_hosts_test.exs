@@ -475,6 +475,8 @@ defmodule CodingAgentFramework.MailboxHostsTest do
 
     test "is not passed while the store is busy", ctx do
       [{one, _}, {two, _}, {three, _}] = for text <- ~w(one two three), do: unknown(ctx, text)
+      # The pass that made the third row unknown may still go on, and would read its next word.
+      passed(ctx)
 
       Store.query(
         ctx.table,

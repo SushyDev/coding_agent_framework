@@ -10,10 +10,10 @@ defmodule CodingAgentFramework.HomeMoveHoldTest do
   alias CodingAgentFramework.HomeMove.{Drain, Files, Hold, Journal, Listing, Prepare}
   alias CodingAgentFramework.Stream
 
-  import CodingAgentFramework.TestHost, only: [program!: 1, test_dir: 0, user: 0]
+  import CodingAgentFramework.TestHost, only: [program!: 1, disk_dir: 0, user: 0]
 
   setup do
-    root = test_dir()
+    root = disk_dir()
     {gid, 0} = System.cmd(program!(:id), ["-g"])
     File.chgrp!(root, String.to_integer(String.trim(gid)))
     programs = programs(root)

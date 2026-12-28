@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.HomeMovePatternTest do
 
   alias CodingAgentFramework.HomeMove.{Encoded, Files}
 
-  import CodingAgentFramework.TestHost, only: [test_dir: 0]
+  import CodingAgentFramework.TestHost, only: [disk_dir: 0]
 
   # The one regex of every old prefix, the longest first, as `Files.compile/1` built it before.
   defp before(mapping) do
@@ -103,7 +103,7 @@ defmodule CodingAgentFramework.HomeMovePatternTest do
   end
 
   test "F-977: an old prefix cut by the edge of a read is found in a binary file" do
-    root = test_dir()
+    root = disk_dir()
     file = Path.join(root, "blob.bin")
     mapping = [{"/r/old/agents", "/r/new/agents"}]
     # The first read, of 1 MiB, ends inside the name `agents`.

@@ -45,7 +45,13 @@ defmodule CodingAgentFramework.TestPostgres do
     published = Path.join(dir, "published")
     File.write!(published, "#{run}\t#{@port}\t#{TestHost.program!(:psql)}\n")
     pg = %{pid: pid, data: data, run: run, port: @port, published: published}
-    on_exit(fn -> stop(pg) end)
+
+    # A new cluster is about 40 MB, and the VM's directory may be in memory.
+    on_exit(fn ->
+      stop(pg)
+      File.rm_rf!(data)
+    end)
+
     {:ok, _} = TestHost.await(fn -> query(pg, "SELECT 1") end, TestHost.scaled(30_000))
     pg
   end

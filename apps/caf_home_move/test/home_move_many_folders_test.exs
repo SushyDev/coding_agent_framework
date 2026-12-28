@@ -9,12 +9,12 @@ defmodule CodingAgentFramework.HomeMoveManyFoldersTest do
   alias CodingAgentFramework.Store.Places
   alias Exqlite.Sqlite3
 
-  import CodingAgentFramework.TestHost, only: [program!: 1, test_dir: 0, user: 0]
+  import CodingAgentFramework.TestHost, only: [program!: 1, disk_dir: 0, user: 0]
 
   @folders 3_000
 
   setup do
-    root = test_dir()
+    root = disk_dir()
     old = Path.join(root, "old/agents")
     new = Path.join(root, "new/agents")
     account = Path.join(root, "old/claude-a")

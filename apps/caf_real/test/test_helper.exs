@@ -1,6 +1,6 @@
 # Every program a test runs comes from devenv; a drift fails here, before any test, by name.
 CodingAgentFramework.TestHost.check_environment!()
-File.mkdir_p!(CodingAgentFramework.TestHost.vm_dir())
+CodingAgentFramework.TestHost.start_vm()
 ExUnit.after_suite(fn _ -> CodingAgentFramework.TestHost.end_vm() end)
 # The host's load, read once: the bounds of work that load lengthens are scaled by it (F-238).
 %{load: load, cores: cores, scale: scale} = CodingAgentFramework.TestHost.read_load!()

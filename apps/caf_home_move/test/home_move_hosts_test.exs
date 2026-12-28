@@ -10,10 +10,10 @@ defmodule CodingAgentFramework.HomeMoveHostsTest do
   alias CodingAgentFramework.Services.Table, as: Services
   alias CodingAgentFramework.Store.Places
 
-  import CodingAgentFramework.TestHost, only: [program!: 1, test_dir: 0]
+  import CodingAgentFramework.TestHost, only: [program!: 1, disk_dir: 0]
 
   setup do
-    home = Path.join(test_dir(), "home")
+    home = Path.join(disk_dir(), "home")
     File.mkdir_p!(home)
     with_db(home, Places.caf_db(), &Sessions.Table.open/1, fn _ -> :ok end)
     {out, 0} = System.cmd(program!(:ps), ["-o", "lstart=", "-p", System.pid()], env: utc())

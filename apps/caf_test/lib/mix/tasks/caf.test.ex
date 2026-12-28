@@ -15,6 +15,10 @@ defmodule Mix.Tasks.Caf.Test do
   `CAF_TEST_FORMATTER_FILE` names a file each VM loads first, and `CAF_TEST_TIMES` a file of
   `app seconds` lines that orders the apps. Any other word is refused by name.
 
+  On Linux each VM keeps its tests' files in memory, when that has room
+  (`CodingAgentFramework.TestFiles`). `CAF_TEST_FILES=disk` keeps them on the disk. It holds for
+  every `mix test`, with `CAF_TEST_APPS` or without.
+
   At TERM it cuts the running apps as at its bound: TERM to each VM's group, then KILL.
   """
 
