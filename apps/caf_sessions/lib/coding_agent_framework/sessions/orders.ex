@@ -75,7 +75,7 @@ defmodule CodingAgentFramework.Sessions.Orders do
           | {:message, String.t(), String.t()}
           | {:take_back, String.t()}
           | {:unhook, String.t(), :back | :unknown, integer}
-          | {:end, :after_messages | :now}
+          | {:end, :after_messages | :now | {:own, String.t()}}
   @type step ::
           {:settle, pos_integer, outcome, term}
           | {:act, pos_integer, job}
@@ -145,6 +145,11 @@ defmodule CodingAgentFramework.Sessions.Orders do
   def read(%{kind: kind, body: body}) when kind in ["message", "now"] do
     with :ok <- fields(body, Map.put(message_fields(), "chain", &(&1 in [nil, true]))),
          do: {:ok, {:message, body["uuid"], body["text"]}}
+  end
+
+  def read(%{kind: "end", body: %{"how" => "own"} = body}) do
+    with :ok <- fields(body, %{"how" => &(&1 == "own"), "connection" => &text?/1}),
+         do: {:ok, {:end, {:own, body["connection"]}}}
   end
 
   def read(%{kind: "end", body: body}) do
@@ -375,6 +380,33 @@ defmodule CodingAgentFramework.Sessions.Orders do
   end
 
   @doc """
+  What this build carries out that an older one does not know, for the hello of a node (`Link.Node`, `knows:`).
+  The instance orders an own end only of a node that says so.
+
+      iex> CodingAgentFramework.Sessions.Orders.knows()
+      ["own_end"]
+  """
+  @spec knows() :: [String.t()]
+  def knows, do: ["own_end"]
+
+  @doc """
+  Whether an own end still holds (`model/tla/HostIdle.tla`, rule 5): it names the connection that the node has, and
+  nothing for the agent to do is stored behind it. `connection` is nil while there is none.
+
+      iex> alias CodingAgentFramework.Sessions.Orders
+      iex> Orders.own("c7", "c7", [%{kind: "end"}])
+      :ok
+      iex> {Orders.own("c7", "c8", []), Orders.own("c7", "c7", [%{kind: "message"}])}
+      {{:refused, :stale}, {:refused, :stale}}
+  """
+  @spec own(String.t(), String.t() | nil, [map]) :: :ok | {:refused, :stale}
+  def own(name, connection, behind) do
+    if name == connection and Enum.all?(behind, &(&1.kind == "end")),
+      do: :ok,
+      else: {:refused, :stale}
+  end
+
+  @doc """
   Whether an order is an end that waits for no message and no turn.
 
       iex> alias CodingAgentFramework.Sessions.Orders
@@ -515,6 +547,10 @@ defmodule CodingAgentFramework.Sessions.Orders do
 
       _ when how == :now ->
         {:act, job}
+
+      # `HostIdle.tla`, rule 5: an agent with a command of its own still running did not finish.
+      _ when is_tuple(how) ->
+        if idle?(view), do: {:act, job}, else: {:refused, :stale}
 
       _ ->
         if idle?(view), do: {:act, job}, else: :wait

@@ -13,7 +13,8 @@
 (* 4. The instance names each connection in its hello. It writes an own    *)
 (*    end only while it has a connection, and the end carries that name.   *)
 (* 5. The node carries an own end out only in the connection of that name, *)
-(*    and with no message stored behind it. Else it refuses it, `stale`.   *)
+(*    with no message stored behind it, and for an agent at rest. Else it  *)
+(*    refuses it, `stale`.                                                 *)
 (* 6. After `stale` the bound begins again.                                *)
 (* 7. A node that does not say in its hello that it knows own ends is sent *)
 (*    none.                                                                *)
@@ -23,11 +24,11 @@
 (*    of a fault.                                                          *)
 (* 9. The sender of a message that the agent did not read is told.         *)
 (*                                                                         *)
-(* The one gap: a message that is stored after the end was written, and not *)
-(* yet at the node when the node carries the end out. The end wins, and    *)
-(* rule 9 holds. Each side sees a cut on its own, so the message *)
-(* may also be stored after the cut, before the node saw it. It is never   *)
-(* one from before the end, and the node is never in a later connection.   *)
+(* The one gap: a message that is stored after the end was written, and    *)
+(* not yet at the node when the node carries it out. The end wins, and     *)
+(* rule 9 holds. Each side sees a cut on its own, so the message may also  *)
+(* be stored after the cut, before the node saw it. It is never one from   *)
+(* before the end, and the node is never in a later connection.            *)
 (*                                                                         *)
 (* Models CodingAgentFramework.HostSeats, Sessions.Orders, Sessions.Node   *)
 (* and the hello of Link.Host and Link.Node.                               *)
@@ -35,7 +36,9 @@
 (* What it abstracts. Orders and facts cross once and in turn: Link.tla.   *)
 (* What holds a report is HostChain.tla's. A process that dies, a give-up  *)
 (* and a removal are HostSeat.tla's. The bound is a step that may come at  *)
-(* any time once rule 1 holds.                                             *)
+(* any time once rule 1 holds. A command that an agent left running on its *)
+(* host is no step here: the node reads it as an agent that is not at      *)
+(* rest, and refuses the end.                                              *)
 (*                                                                         *)
 (* Fairness: every step but a cut, a message, a person's end and new work. *)
 (***************************************************************************)
@@ -197,10 +200,10 @@ TakeMsg ==
     /\ UNCHANGED <<conn, inst, out, live, bad>>
 
 TakeOwn ==
-    /\ line # <<>> /\ Head(line)[1] = "own" /\ turn = <<>>
+    /\ line # <<>> /\ Head(line)[1] = "own"
     /\ line' = Tail(line)
     /\ LET name == Head(line)[2]
-           goes == /\ live
+           goes == /\ live /\ turn = <<>>
                    /\ nconn = name \/ Break = "NoName"
                    /\ ~HasMsg(Tail(line)) \/ Break = "BehindUnread"
        IN /\ live' = (live /\ ~goes)

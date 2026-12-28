@@ -546,6 +546,19 @@ defmodule CodingAgentFramework.Mailbox.Table do
   end
 
   @doc """
+  Whether a row to `to` is `queued` or `sending`, but for a quiet one that is `queued`: what `Mailbox.open_to/3`
+  answers, for a look in another one's transaction on this store.
+  """
+  @spec open_to?(db, String.t()) :: boolean
+  def open_to?(db, to) do
+    sql =
+      "SELECT 1 FROM messages WHERE status IN ('queued', 'sending') AND to_agent = ?1 " <>
+        "AND NOT (status = 'queued' AND wake = 0) LIMIT 1"
+
+    Store.query(db, sql, [to]) != []
+  end
+
+  @doc """
   The framework's rows to `to` stored after the row `uuid` names, oldest first (F-960), of any
   kind: a held wait's end is a `msg`, a run's a `notice`. None when no row has that uuid.
   With `{:since, ms}` they are those stored from that time on.

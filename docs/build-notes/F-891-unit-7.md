@@ -1017,6 +1017,52 @@ For the own end, rule 4 and rule 7 of `HostIdle.tla`. No name that both sides kn
 `Link.Side` is a reference of each side's own. The version of the protocol stays 1, since a side reads only the
 fields of a hello that it knows. `knows:` is given to `Link.Node` once a node carries own ends out.
 
+| Guard of the connection's name, taken out | What fails |
+|---|---|
+| the name goes at a cut, and none is there while nothing is carried | the test of two connections, for each |
+| another name each time | that test, and the one of a restart |
+| a name that is no text is none, and `knows` is a list | the test of a name that is no text, for each |
+| a side says what it knows | the test of what each side knows |
+
+## 7f, tenth commit. The node carries an own end out
+
+An end with `how: "own"` has a `connection`. `Orders.own/3` judges it in the transaction that begins it, so the
+name and what is stored behind the end are of one moment. That transaction runs in the link's process, which can't
+be asked there, so `Link.Node.write/2` gives the connection to a function of two. The plan that the node makes
+before the transaction has no connection. It writes in either case, and is made again inside.
+
+It is stale also for an agent that is not at rest. `Fold` reads that from the log, with the commands that the agent
+left running. So a node can tell those, and the bound begins again once they are over. A person's or a parent's end names none, and is never stale. An end behind the own one does not make it stale.
+A node says `own_end` in its hello (`Orders.knows/0`).
+
+| Guard, taken out | What fails |
+|---|---|
+| the name is compared | the test of a later connection |
+| a message behind the end makes it stale | the test of a message behind it |
+| another end behind it does not | the example of `Orders.own/3` |
+| an agent that is not at rest gets `stale` and no wait | the test of an agent that is not at rest |
+| the look is made at all | the tests of a later connection and of a message behind it |
+| the connection goes into the transaction | the test of an own end that is carried out |
+
+## 7f, eleventh commit. The instance orders the own end
+
+`Delegates.HostIdle` says when an agent on a host is at rest, and `HostReports` looks at each finished one in its
+pass, after the reports. `host_idle` has since when. It is in the store, so unlike here (F-437) a restart of the
+app does not begin the bound again.
+
+- The calls, the runs and their ends are read first. The messages, the turns, the report and the seat are read in
+  the transaction that writes the end, once more.
+- The name of the connection is read before that transaction. It may be an old one by then, and the node refuses it.
+- `ending` in `host_seats` is `own` for it, so there is no new column. `stale` makes it nil again. It is no
+  symptom and no notice, and the agent's row in `host_agents` says nothing of it.
+- A link that comes and goes gets one own end for each `end_bound:` at most, since the bound begins again in full.
+- `stop/3` and `give_up/2` order their end beside an own one.
+- An agent whose process is gone while its own end is on its way is over, and is not resumed.
+- A removal closes the order as it closes any other. No code was needed for it.
+- `finished` agents in `agents`, with the host and since when, and the refusal at the cap come with the next part.
+
+For the wiring (7f-7): `end_bound:` is that of `Delegates`, and `link:` answers the `Link` of a host, or nil.
+
 ## What was checked
 
 `bin/check-model LinkReturn`: 5 of 5. `LinkReturn_Twice` has 138,896 states and takes 2 seconds. Of its breaks,

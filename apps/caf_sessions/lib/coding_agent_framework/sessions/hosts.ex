@@ -369,6 +369,9 @@ defmodule CodingAgentFramework.Sessions.Hosts do
         Store.query(db, "UPDATE host_agents SET #{no_end()} WHERE #{@here}", [host, order.agent])
   end
 
+  # An own end that came too late (`HostIdle.tla`): it says nothing of the agent.
+  defp settle(_db, _host, %{kind: "end"}, "refused", %{"reason" => "stale"}), do: :ok
+
   defp settle(db, host, %{kind: "end"} = order, outcome, body) do
     row = agent(db, host, order.agent)
     # `HostAgents.tla`, rule 7: such an end says nothing of the process that may live.
@@ -683,6 +686,31 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   @spec words(Store.db(), String.t()) :: [map]
   def words(db, message),
     do: Store.select(db, "host_messages", @message, "message = ?1 ORDER BY at, host", [message])
+
+  @doc """
+  Whether a message to `agent` on `host` is on its way there, or went in with no turn that says so yet. One whose
+  run is over is waited for no more (`run_over`).
+  """
+  @spec unread?(Store.db(), String.t(), String.t()) :: boolean
+  def unread?(db, host, agent) do
+    sql =
+      "SELECT 1 FROM host_messages m WHERE #{@here} AND (word IS NULL OR (word IN ('done', 'late') " <>
+        "AND run_over IS NULL AND NOT EXISTS (SELECT 1 FROM host_turns t, json_each(t.messages) j " <>
+        "WHERE t.host = ?1 AND t.agent = ?2 AND j.value IN (m.message, m.carrier)))) LIMIT 1"
+
+    Store.query(db, sql, [host, agent]) != []
+  end
+
+  @doc "The numbers of the last turn and of the last order or word on a message of `agent` on `host`, 0 for none."
+  @spec newest(Store.db(), String.t(), String.t()) :: {integer, integer}
+  def newest(db, host, agent) do
+    sql =
+      "SELECT COALESCE((SELECT max(id) FROM host_turns WHERE #{@here}), 0), " <>
+        "COALESCE((SELECT max(n) FROM host_messages WHERE #{@here}), 0)"
+
+    [[turn, word]] = Store.query(db, sql, [host, agent])
+    {turn, word}
+  end
 
   @doc """
   The messages to `agent` on `host` that went in before the message `than` was last ordered or got a word: with
