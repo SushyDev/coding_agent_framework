@@ -1845,6 +1845,22 @@ defmodule CodingAgentFramework.MoverTest do
     Mover.cue(mover(), %{topic: "registry:test:work", ids: []})
   end
 
+  # As `tick/2`, but with no step of the `Mover` under way. A stop asked before the time jumps
+  # past its caller's deadline is refused for that, and the act would name it and not the turn.
+  defp tick_between_steps(ctx, ms) do
+    {:ok, pid} =
+      await(fn ->
+        pid = mover()
+        :ok = :sys.suspend(pid, scaled(5_000))
+        calls = state_of(pid).calls
+        if calls != %{}, do: :ok = :sys.resume(pid, scaled(5_000))
+        if calls == %{}, do: {:ok, pid}, else: {:not_yet, Map.keys(calls)}
+      end)
+
+    tick(ctx, ms)
+    :ok = :sys.resume(pid, scaled(5_000))
+  end
+
   # DrainBounded, NoMoveOverBlocker; a long run is named, and not stale, before the bound.
   # The background command is read from `/proc` (`Groups.read/3`), which a macOS host has not.
   @tag :linux_proc
@@ -2212,7 +2228,7 @@ defmodule CodingAgentFramework.MoverTest do
     state_of(mover())
     assert %{"since" => ^since, "until" => ^until} = late(row(ctx, "main"))
 
-    tick(ctx, 10_000)
+    tick_between_steps(ctx, 10_000)
     assert [%{"kind" => "turn", "status" => "busy", "held_ms" => ms}] = given_up(ctx)
     assert ms >= 20_000
   end
@@ -2261,7 +2277,7 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, row} = row_when(ctx, "main", &match?([%{"kind" => "dialog"}], blockers(&1)))
     assert %{"since" => ^since, "until" => ^until} = late(row)
 
-    tick(ctx, 20_000)
+    tick_between_steps(ctx, 20_000)
     assert [%{"kind" => "dialog", "held_ms" => ms}] = given_up(ctx)
     assert ms >= 20_000
   end
