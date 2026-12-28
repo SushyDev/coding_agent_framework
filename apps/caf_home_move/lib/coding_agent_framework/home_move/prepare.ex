@@ -178,7 +178,8 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
   back to themselves, so these are what the rewrite reads at the new places. They are read by
   `find`, which passes over a folder it cannot read or that vanishes, where `Files`' walk would
   raise. The folders go in the walk's order, a folder before its entries, names sorted.
-  Answers `{:ok, %{mapping: mapping, names: names, pairs: pairs}}`, `find`'s `{:unknown, …}`,
+  Answers `{:ok, %{mapping: mapping, names: names, pairs: pairs, projects: projects}}`,
+  `projects` each config folder's `projects` folder where it is now, `find`'s `{:unknown, …}`,
   or `{:refused, {:ambiguous_folders, list}}` (`Files.ambiguous_folders/3`) when two folders
   encode as one project folder of a moved account and their new places encode apart: the
   move could not tell which the project folder is. A person removes or renames one of them.
@@ -217,7 +218,8 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
            %{
              mapping: mapping,
              names: names,
-             pairs: Files.folder_pairs_of(in_projects, mapping, names)
+             pairs: Files.folder_pairs_of(in_projects, mapping, names),
+             projects: Enum.sort(projects)
            }}
 
         ambiguous ->

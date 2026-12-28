@@ -480,7 +480,12 @@ defmodule CodingAgentFramework.HomeMove.Files do
     * `names:` and `pairs:`, the project folders' names (`folder_names/2`) and pairs
       (`folder_pairs/2`), read elsewhere: the prepare (F-912) reads them from the old trees, as
       the early trees it rewrites stand nowhere the move maps. By default they are read from
-      `roots`.
+      `roots`;
+    * `projects:`, the `projects` folder of each Claude Code config folder under `roots`, read
+      elsewhere: the move's check reads them with the names (F-912). By default they are found
+      by a walk. The pairs are then read from a listing of each, after the renames, so a
+      project folder made since the names were read is renamed and gets its pair. A config
+      folder made since is not among them.
 
   **Batches** (F-896). One sync of a filesystem costs about what one file's own costs, so under
   `:filesystem` a text file's temporary is not synced alone. The temporaries of up to 1,000
@@ -498,8 +503,10 @@ defmodule CodingAgentFramework.HomeMove.Files do
     with :ok <- swept(roots, opts) do
       as_walk(:rewrite, mapping, opts, fn ->
         names = Keyword.get_lazy(opts, :names, fn -> encodings(roots, mapping) end)
+        projects = projects(roots, opts)
+        opts = Keyword.merge(opts, names: names, projects: projects)
 
-        with {:ok, folders} <- rename_folders(roots, mapping, names),
+        with {:ok, folders} <- renamed_folders(projects, names),
              {:ok, done} <- over(roots, mapping, skip, :rewrite, place, opts) do
           case Enum.filter(done, &match?({:opaque, _}, &1)) do
             [] -> {:ok, folders ++ done}
@@ -536,7 +543,8 @@ defmodule CodingAgentFramework.HomeMove.Files do
   # every entry, `.git/objects` included, as `not_owned/4` does: one walk answers all three.
   defp over(roots, mapping, skip, mode, place, opts) do
     names = Keyword.get_lazy(opts, :names, fn -> encodings(roots, mapping) end)
-    folder_pairs = Keyword.get_lazy(opts, :pairs, fn -> pairs(roots, mapping, names) end)
+    projects = projects(roots, opts)
+    folder_pairs = Keyword.get_lazy(opts, :pairs, fn -> pairs(projects, mapping, names) end)
     full = compile(longest_first(mapping ++ folder_pairs))
 
     # One kept log per delegate session the home ever had: thousands, read for millions of entries.
@@ -553,7 +561,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
       Map.merge(cx, %{syncs: syncs, sync: opts[:sync], batch: batch, progress: opts[:progress]})
 
     with {:ok, found} <- batched(roots, cx, fn -> walk_roots(roots, skip, cx) end),
-         do: found_in(roots, names, found)
+         do: found_in(projects, names, found)
   end
 
   defp walk_roots(roots, skip, cx) do
@@ -581,7 +589,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   defp batched(_roots, _cx, fun), do: {:ok, elem(fun.(), 0)}
 
-  defp found_in(roots, names, found) do
+  defp found_in(projects, names, found) do
     {extra, found} =
       Enum.split_with(found, &match?({:binary_file, _}, &1))
 
@@ -591,7 +599,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
       nil ->
         {:ok,
          Enum.reverse(found) ++
-           named(roots, names) ++ grouped(Enum.reverse(extra)) ++ Enum.reverse(owned)}
+           named(projects, names) ++ grouped(Enum.reverse(extra)) ++ Enum.reverse(owned)}
 
       unknown ->
         unknown
@@ -721,7 +729,12 @@ defmodule CodingAgentFramework.HomeMove.Files do
   """
   @spec full_mapping([String.t()], mapping) :: mapping
   def full_mapping(roots, mapping),
-    do: longest_first(mapping ++ pairs(roots, mapping, encodings(roots, mapping)))
+    do:
+      full_mapping_of(mapping, pairs(project_folders(roots), mapping, encodings(roots, mapping)))
+
+  @doc "`full_mapping/2` from pairs read elsewhere (`folder_pairs/2`), as the move's check reads them."
+  @spec full_mapping_of(mapping, mapping) :: mapping
+  def full_mapping_of(mapping, pairs), do: longest_first(mapping ++ pairs)
 
   @doc """
   What the SQLite file at `path` holds of `mapping`'s old prefixes, as `scan/4` finds it there,
@@ -1369,13 +1382,10 @@ defmodule CodingAgentFramework.HomeMove.Files do
   that is there decides.
   """
   @spec folders([String.t()], mapping) :: [{:folder, String.t(), String.t()}]
-  def folders(roots, mapping), do: named(roots, encodings(roots, mapping))
+  def folders(roots, mapping), do: named(project_folders(roots), encodings(roots, mapping))
 
-  defp named(roots, names) do
-    for root <- roots,
-        dir <- config_dirs(root),
-        projects = Path.join(dir, "projects"),
-        File.dir?(projects),
+  defp named(projects, names) do
+    for projects <- projects,
         name <- Enum.sort(File.ls!(projects)),
         {:ok, new} <- [Map.fetch(names, name)],
         new != name,
@@ -1390,17 +1400,27 @@ defmodule CodingAgentFramework.HomeMove.Files do
   the same pairs.
   """
   @spec folder_pairs([String.t()], mapping) :: mapping
-  def folder_pairs(roots, mapping), do: pairs(roots, mapping, encodings(roots, mapping))
+  def folder_pairs(roots, mapping),
+    do: pairs(project_folders(roots), mapping, encodings(roots, mapping))
 
-  defp pairs(roots, mapping, names) do
-    projects =
-      for root <- roots,
-          dir <- config_dirs(root),
-          projects = Path.join(dir, "projects"),
-          File.dir?(projects),
-          do: {projects, File.ls!(projects)}
+  defp pairs(projects, mapping, names),
+    do: folder_pairs_of(for(p <- projects, do: {p, File.ls!(p)}), mapping, names)
 
-    folder_pairs_of(projects, mapping, names)
+  # The `projects` folder of each Claude Code config folder under `roots`, found by a walk.
+  defp project_folders(roots) do
+    for root <- roots,
+        dir <- config_dirs(root),
+        projects = Path.join(dir, "projects"),
+        File.dir?(projects),
+        do: projects
+  end
+
+  # Those given as `projects:` that are folders now, else those a walk finds.
+  defp projects(roots, opts) do
+    case Keyword.fetch(opts, :projects) do
+      {:ok, given} -> Enum.filter(given, &File.dir?/1)
+      :error -> project_folders(roots)
+    end
   end
 
   @doc """
@@ -1515,8 +1535,12 @@ defmodule CodingAgentFramework.HomeMove.Files do
   @spec rename_folders([String.t()], mapping, %{String.t() => String.t()} | nil) ::
           {:ok, [found]} | {:refused, term}
   def rename_folders(roots, mapping, names \\ nil) do
-    roots
-    |> named(names || encodings(roots, mapping))
+    renamed_folders(project_folders(roots), names || encodings(roots, mapping))
+  end
+
+  defp renamed_folders(projects, names) do
+    projects
+    |> named(names)
     |> Enum.reduce_while({:ok, []}, fn {:folder, from, to} = found, {:ok, acc} ->
       if exists?(to) do
         {:halt, {:refused, {:target_exists, to}}}

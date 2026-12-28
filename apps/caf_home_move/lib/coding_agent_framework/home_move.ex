@@ -554,8 +554,8 @@ defmodule CodingAgentFramework.HomeMove do
          :ok <- not_mounted(move) do
       holding(move, journal, fn ->
         with :ok <- running(move),
-             :ok <- readable(move),
              {:ok, move} <- worded(move, journal),
+             :ok <- readable(move),
              :ok <- repositories(move, journal),
              :ok <- apart(move, journal),
              {:ok, more} <- begin(move, journal) do
@@ -999,6 +999,8 @@ defmodule CodingAgentFramework.HomeMove do
       sync: move.programs.sync,
       progress: move.meter
     ]
+
+    opts = opts ++ words(move)
 
     with {:ok, all} <- Files.rewrite(news(move), mapping(move), skips(move), place(move), opts),
          {binaries, done} = Enum.split_with(all, &match?({:binary, _, _}, &1)),
@@ -1459,13 +1461,31 @@ defmodule CodingAgentFramework.HomeMove do
   defp sources(move),
     do: for({old, new} <- pairs(move), do: if(Files.exists?(old), do: old, else: new))
 
+  # The names and `projects` folders this run's check read under its hold (`worded/2`), at
+  # their new places: the rewrite reads no names again (`HomePrepare.tla`'s `Finish` takes
+  # `hnames`). It lists each `projects` folder after its renames, so a project folder made since
+  # the check is renamed and paired too. A run that read none reads them in the rewrite.
+  defp words(%__MODULE__{words: nil}), do: []
+
+  defp words(%__MODULE__{words: words} = move) do
+    forth = mapping(move)
+    back = Enum.sort_by(for({old, new} <- forth, do: {new, old}), &(-byte_size(elem(&1, 0))))
+    at = for path <- words.projects, do: path |> Files.replace(back) |> Files.replace(forth)
+    [names: words.names, projects: at]
+  end
+
   # The framework's own databases, in either home, read for a value the move cannot read
   # (`HomeMove.tla`'s Check and `opaque`), before any step: `{:refused, {:opaque, list}}`.
   # It reads with the rewrite's own mapping, the project folders' pairs included, so a clash or
   # an old path left that only a pair makes is refused here too.
   defp readable(%__MODULE__{home: {old, new}} = move) do
     place = place(move)
-    full = Files.full_mapping(sources(move), mapping(move))
+
+    full =
+      case move.words do
+        %{pairs: pairs} -> Files.full_mapping_of(mapping(move), pairs)
+        nil -> Files.full_mapping(sources(move), mapping(move))
+      end
 
     found =
       for home <- [old, new],
