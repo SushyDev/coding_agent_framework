@@ -6439,6 +6439,17 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   also when it answers that agent's own message too (`host_turn` in `messages`). `host_reports` has what
   was told of each start.
 
+- **A finished agent on another host ends by itself** (F-891, `HostIdle.tla`), as one here does. The model is
+  checked and the code is not written yet. `end_bound:` runs once the report was told, no message is open and
+  no run, wait or call of the agent is open. It begins again when a message is stored. A held report keeps
+  the agent, so its seat is taken for at most `open_bound:` and `end_bound:` together after its last turn, with
+  the link up. The instance names each connection in its hello, and an own end carries that name. The node
+  carries it out only in that connection and with no message stored behind it. Else it refuses it as `stale`, which
+  is no fault, and the bound begins again. So an end from before a cut never ends an agent that got a newer
+  message. One gap is left: a message stored after the end was written, and not yet at the node. The end wins, and
+  the sender is told that the message was not taken, and why. A node whose hello does not say that it knows
+  own ends is sent none. The end of a person or of the parent is never stale, and is ordered also while an own
+  end is on its way. The second of two ends for one run is `done`.
 - **Git between hosts** (F-891, `HostGit.tla`, `CodingAgentFramework.HostGit`). Built and not
   called yet: agents still run on the workstation only. A host has no login to the forge. The
   workstation pushes the commit a start begins at over ssh, and fetches what the agent committed

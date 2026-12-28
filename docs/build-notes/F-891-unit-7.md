@@ -993,6 +993,24 @@ For the wiring (7f-7): `runs:` and `run_ends:` are the functions that `Delegates
 `&MCP.HostCalls.open/4`, and `open_bound:` is that of `Delegates`. The table `host_calls` must be there before the
 first pass. An end that only a run or a wait tells is seen at the next pass, `every:` ms later at most.
 
+## 7f, eighth commit. A finished agent there ends by itself: the model
+
+`HostIdle.tla`, before its code. `HostSeat.tla` keeps the seat, and `Ending.tla` a delegate that ends here.
+
+- The orders of one agent go in turn. An own end that was written before a cut would so be carried out before a
+  message that was stored during it. Its order names the connection, and the node refuses it in any other.
+- The instance may believe for a while that a dead connection lives. The end then has the old name.
+- The node refuses the end also when a message is stored behind it.
+- A held report keeps the agent. The bound begins once it was told, and `open_bound:` ends each hold.
+- A person's or a parent's end is ordered also while an own end is on its way. Else it is lost when that one is
+  `stale`. The one that finds the run over is `done`. `Sessions.Orders` answers so today, for a row that is free.
+- What the model has as the one allowed gap: a message stored after the end was written, and not yet at the node.
+  Each side sees a cut on its own, so this can also be just after a cut, before the node saw it.
+- An older node refuses a `how` that it does not know as `bad`, and ends nothing (`Orders.read/1`).
+
+Each break changes one rule, and TLC fails it: `NoName`, `BehindUnread`, `StoredUnseen`, `WorkUnseen`, `HeldEnds`,
+`StaleStays`, `OldNode`, `OwnSwallows`, `LostSilent`, `SecondFault`.
+
 ## What was checked
 
 `bin/check-model LinkReturn`: 5 of 5. `LinkReturn_Twice` has 138,896 states and takes 2 seconds. Of its breaks,
