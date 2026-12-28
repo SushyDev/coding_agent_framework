@@ -247,6 +247,24 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
     end
   end
 
+  # F-1007: the waiting call's own menu takes the dialog's place, and it gets no key.
+  test "the dialog that auto mode can't check takes one Enter, and the next menu none", ctx do
+    dialog = fixture("auto-mode-unchecked-dialog.txt", "2.1.354")
+    next = {"Enter", List.to_tuple(unnumbered())}
+    Agent.update(ctx.state, &%{&1 | screens: {dialog}, next: next})
+    menu = menu(dialog, "2.1.354")
+    press = press(ctx.inlet, "2.1.354")
+
+    assert {:refused, {:no_option, "Leave auto mode"}} =
+             Inlet.choose(ctx.inlet, "alpha", menu, "Leave auto mode", press)
+
+    refute_received {:write, _}
+    assert {:ok, :sent} = Inlet.choose(ctx.inlet, "alpha", menu, "Stay in auto mode", press)
+    assert_received {:write, {:keys, ["Enter"]}}
+    refute_received {:write, _}
+    assert Agent.get(ctx.state, & &1.answered) == nil
+  end
+
   # The capture, its marker on No, and the same with the marker on Yes.
   defp unnumbered do
     no = fixture("permission-menu-unnumbered-marker-1.txt", "2.1.354")

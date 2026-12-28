@@ -82,6 +82,13 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
         hints: @permission_hints,
         # The menu for a call auto mode can't check (F-996's capture): No first, no numbers.
         unnumbered: ["No", "Yes"],
+        # Drawn before the main agent's first such menu (F-1007). Its shift+tab is no option.
+        notice: %{
+          title: "Auto mode can't check actions in this session",
+          footer:
+            "enter to stay in auto mode · shift+tab to leave for accept edits mode and stop · esc to cancel",
+          option: "Stay in auto mode"
+        },
         # One question has one header; a form of several is not read, as on 2.1.322.
         ask: %{
           header: ~r/\A *Ask · [^·☐☒✔←→]+\z/u,

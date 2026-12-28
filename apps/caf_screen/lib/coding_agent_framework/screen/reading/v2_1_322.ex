@@ -149,6 +149,15 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
         # The menu for a call auto mode can't check (F-996's capture), the main agent's alone:
         # a subagent's call is denied with no menu.
         unnumbered: ["No", "Yes"],
+        # Drawn before the main agent's first such menu (F-1007). Its shift+Tab is no option.
+        notice: %{
+          title: "Auto mode can't check actions in this session",
+          footer:
+            "Enter to stay in auto mode · shift+Tab to leave for accept edits mode and stop · Esc to cancel",
+          option: "Stay in auto mode"
+        },
+        # WebFetch's menu draws no last line of keys (F-1007's capture).
+        bare: "No, and tell Claude what to do differently (esc)",
         ask: %{header: ~r/\A *☐ [^☐☒✔←→]+\z/u, free_text: "Type something."}
       },
       # Not captured (F-664): the CLI's own text, which its auto mode confirm draws once its

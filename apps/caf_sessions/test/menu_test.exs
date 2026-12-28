@@ -17,6 +17,20 @@ defmodule CodingAgentFramework.Sessions.MenuTest do
     selected: "Yes"
   }
 
+  # F-1007: only a subagent's menu names its agent, and its No does not end the turn.
+  test "the text says what a refusal does on a main agent's own call alone" do
+    said = "Here, No and esc refuse the call and end the turn."
+    field = %{"title" => "Bash command", "detail" => ["ls"], "options" => ["No", "Yes"]}
+    assert Menu.text(field) == "Bash command ls " <> said
+    assert Menu.text(Map.put(field, "count", "1 of 2")) == "Bash command (1 of 2) ls " <> said
+
+    for title <- ["Bash command · from the general-purpose agent", "Bash comm…"],
+        do: assert(Menu.text(%{field | "title" => title}) == title <> " ls")
+
+    # The numbered menu, Yes first, is another one: nothing was recorded of its No.
+    assert Menu.text(%{field | "options" => ["Yes", "No"]}) == "Bash command ls"
+  end
+
   # F-1011: two equal calls that run side by side, whose menus differ in the count alone.
   test "a menu with another count is another menu" do
     first = Map.put(@screen, :count, "1 of 2")

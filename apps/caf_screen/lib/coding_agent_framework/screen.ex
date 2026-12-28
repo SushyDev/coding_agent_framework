@@ -89,7 +89,10 @@ defmodule CodingAgentFramework.Screen do
       free-text option ("Type something.") left out of `options`, which no press answers, and
       `numbers:` each option's number as drawn, so `option_keys/2` counts the one left out.
       2.1.354's permission menu for a call auto mode can't check is one too (F-996): its
-      options, "No" then "Yes", have no numbers, so they are read by those labels alone;
+      options, "No" then "Yes", have no numbers, so they are read by those labels alone. So is
+      the dialog "Auto mode can't check actions in this session" (F-1007), whose one option,
+      "Stay in auto mode", is its Enter; its shift+tab is no option. So is 2.1.322's WebFetch
+      menu, which draws no footer: it is read by its last option, with no box under it;
     * `%{state: :exited}`: Claude Code has exited.
 
   A screen the release's reading cannot place, or places only by a guess, is unrecognized: a
@@ -1032,6 +1035,8 @@ defmodule CodingAgentFramework.Screen do
     end)
   end
 
+  @option ~r/\A( *)([❯ ]) (\d+)\. (\S.*)\z/u
+
   # A menu no rule names (F-198): under a rule, its title, any lines under it, two or more
   # numbered options in a row at one indent, one marked, then the release's menu footer, with
   # nothing but blank lines under it before the box's upper rule or the screen's end. The footer
@@ -1049,23 +1054,58 @@ defmodule CodingAgentFramework.Screen do
       |> Enum.filter(&closed?(lines, &1, top, reading))
       |> List.last()
 
-    with at when is_integer(at) <- at || :none,
+    with at when is_integer(at) <- at || bare_menu(lines, reading),
          {:ok, _, region} <- split_at_last_rule(Enum.take(lines, at)) do
       with :none <- ask(Enum.take(lines, at), reading),
+           :error <- notice(region, Enum.at(lines, at), menu),
            :error <- menu_options(region),
            do: unnumbered_options(region, Enum.at(lines, at), menu)
     else
+      {:ok, _} = read -> read
       :none -> :none
       :error -> :none
     end
   end
+
+  # A menu with no footer (F-1007): its last option is the one the release's reading names, and
+  # under it is nothing, or the box's named rule as the screen's last line. With a box under it,
+  # it may be the agent's own output, so it is no menu.
+  defp bare_menu(lines, %{menu: %{bare: label}} = reading) do
+    shown = drop_trailing_blanks(lines)
+    named? = shown != [] and Regex.match?(reading.named_rule, List.last(shown))
+    shown = if named?, do: shown |> Enum.drop(-1) |> drop_trailing_blanks(), else: shown
+
+    with [_, _, _, _, ^label] <- Regex.run(@option, List.last(shown, "")),
+         {:ok, _, region} <- split_at_last_rule(shown),
+         {:ok, _} = read <- menu_options(region) do
+      read
+    else
+      _ -> :none
+    end
+  end
+
+  defp bare_menu(_lines, _reading), do: :none
+
+  # A dialog with a key and no options drawn (F-1007): exactly the title and the last line the
+  # release's reading names. Its one option stands for Enter, the key it draws for it.
+  defp notice(region, footer, %{notice: %{title: title, footer: footer_text, option: option}}) do
+    with true <- String.trim(footer) == footer_text,
+         [first | detail] <- Enum.drop_while(region, &(&1 == "")),
+         true <- String.trim(first) == title do
+      {:ok, menu_reading(first, detail, [option], option)}
+    else
+      _ -> :error
+    end
+  end
+
+  defp notice(_region, _footer, _menu), do: :error
 
   defp dialog_footer?(footer, %{hints: hints}), do: hints?(footer, hints)
   defp dialog_footer?(footer, kind), do: String.starts_with?(footer, kind.footer)
 
   # A menu's footer by its start, or a permission menu's by its hints.
   defp footer?(line, menu) do
-    hints?(line, menu.hints) or
+    hints?(line, menu.hints) or String.trim(line) == menu[:notice][:footer] or
       Enum.any?(menu.footers, &String.starts_with?(String.trim(line), &1))
   end
 
@@ -1113,8 +1153,6 @@ defmodule CodingAgentFramework.Screen do
       :error -> nil
     end
   end
-
-  @option ~r/\A( *)([❯ ]) (\d+)\. (\S.*)\z/u
 
   defp menu_options(region) do
     body = region |> Enum.drop_while(&(&1 == "")) |> drop_trailing_blanks() |> fold_wraps()

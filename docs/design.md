@@ -6854,7 +6854,14 @@ for a call auto mode can't check, "No" first, then "Yes", with no `PermissionReq
 a permission menu's footer alone, and only with exactly those labels in that order, the marker
 on one and no other line at their indent above them. It is a menu as any other, so only a person
 answers it. On the main agent's own call, No and Esc also end the turn, with no `Stop` hook; on a
-subagent's they refuse the call only. 2.1.322 denies a subagent's call with no menu. Claude Code's own question (`AskUserQuestion`,
+subagent's they refuse the call only. The card says so on a main agent's call: a subagent's menu
+names its agent in the title. 2.1.322 denies a subagent's call with no menu. Before the main
+agent's first such menu Claude Code draws a dialog with keys and no options (F-1007), read by its
+whole title and its whole last line. Its one option, "Stay in auto mode", is its Enter, after
+which the waiting call's own menu follows. `esc` refuses that call and ends the turn, and the card
+says so. Its shift+tab, after which `rm` and more run without asking, is never offered or pressed.
+2.1.322's WebFetch menu draws no footer. It is read by its last option, "No, and tell Claude what
+to do differently (esc)", with nothing but the box's named rule under it. Claude Code's own question (`AskUserQuestion`,
 F-230) is one too, by its footer "Enter to select · ↑/↓ to navigate · Esc to cancel": under
 its rule a header (`☐ <header>`), the question, its numbered options each with a description
 line, a rule inside the dialog and "Chat about this" after it. The inbox shows the question and
