@@ -2662,7 +2662,7 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 | `stream:<host>` | `Stream` | `Sessions`, `Delegates`, `Mailbox`, `Mover`, `Usage` (a headless session's windows and limit), `Limits` (a headless agent's limit), a node's `Sessions.Node` and `Prompts.Node` (F-891) |
 | `logins:<host>` | `Logins`; for another host, the link's transaction (F-891) | `Prompts` (a `login` prompt opened or closed), `Mailbox` (a mark cleared: rows held at a logged-out screen go in, F-582), a node's `Logins.Facts` (a login that changed is told to the instance, F-891) |
 | `links` | the instance's links to other hosts (`HostLinks`, F-891) | `StuckLinks` (F-925, F-958); `Scheduler`, which may grant a run its own host again; an app reads `host_links/1` again |
-| `host_agents:<host>` (no `ids` once `Delegates` or the host's `Link` starts) | the link's transaction, for an agent on another host; `HostSeats.Moves`; `Delegates`, for a start there or a name that starts here again (F-891) | the `Tracker` alone reads the `ids`; `Mailbox`, `MCP.HostCaller`, `Prompts` (a give-up closes the agent's request) |
+| `host_agents:<host>` (no `ids` once `Sessions`, `Delegates`, `HostSeats.Moves` or the host's `Link` starts, and after a pass of `Moves` that ended early) | the link's transaction, for an agent on another host; `HostSeats.Moves`; `Delegates`, for a start there; `Delegates` and `Sessions`, for a name that starts here again (F-891) | the `Tracker` and `Ends` alone read the `ids`; `Mailbox`, `MCP.HostCaller`, `Prompts` (a give-up closes the agent's request) |
 | `host_prompts:<host>` | the link's transaction, when an agent there asks a person, its request is over, or an answer's outcome came (F-891) | `Prompts` |
 | `host_calls:<host>` | the link's transaction, when a call of an agent there came or its answer is over (F-891) | `MCP.HostCaller` |
 | `host_runs:<host>` | the link's transaction, when a command of an agent there asked for a lease or is over (F-891) | `Runs.HostAsker`, `Scheduler` (a run's work ended) |
@@ -7208,6 +7208,9 @@ project and parent (`host_seats`), so its edge is there before it runs and stays
 edge (`Sessions.Agents.with_hosts/2`): an agent here that has not ended always wins, and one that ended gives
 way to a host's start that came later. `HostSeats.edges/2` reads both tables in one statement, and calls no
 process. An instance whose hosts have no node, and that never had an agent on one, reads only its own rows.
+Each start, resume and move here marks its name as one of this host in the transaction that stores it
+(`HostSeats.here/2`), and is `{:refused, {:taken, host}}` while a host has it. Which agents ended is one read of both
+tables too (`HostSeats.ended_names/3`), for `Services`, `Ends` and `Waits`; a start that a person gave up has ended.
 A name that two rows give two parents has no edge: a check that names it is `{:refused, {:two_parents,
 name}}`, and all others go on. Until its orders and its mail are wired, each tool with an `agent` refuses it
 `{:refused, {:on_host, host}}`, and so does a message to it. Nothing is stored then. The deny of its

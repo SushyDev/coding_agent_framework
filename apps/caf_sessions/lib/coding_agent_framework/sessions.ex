@@ -295,6 +295,10 @@ defmodule CodingAgentFramework.Sessions do
   `notify:`, `size:`
   (the viewer's `{columns, rows}`, default `{200, 50}`), `poll:` (ms between reads while a call
   waits, default 200), `clock:` (a function answering wall-clock ms, for the deadlines), and,
+  `on_hosts:` (what agents on other hosts need of a start here, F-891; default nil, none. `here:`, `fn db, name -> :ok |
+  {:refused, reason} end`, marks a name as one of this host in the transaction that writes the row of a start or a
+  resume, or the fields of a move; it refuses one that an agent on another host has. `tell:` gets the name once that
+  is stored, and `:all` as this process starts, since the last one may have died between the two),
   `acts:` (the instance's `Acts`: each start and
   resume is a row there, actor `sessions:<host>`, written before the agent row and settled by
   the call's answer, `Acts.answered/4`; a start whose row cannot be written is refused
@@ -1295,6 +1299,8 @@ defmodule CodingAgentFramework.Sessions do
         # F-311: what uses a worktree besides its agent, and the sweeps asked and under way.
         uses: Keyword.get(opts, :uses),
         launch_env: Keyword.get(opts, :launch_env),
+        on_hosts:
+          Keyword.get(opts, :on_hosts) || %{here: fn _, _ -> :ok end, tell: fn _ -> :ok end},
         # F-323: the copies of a swept tree on the hosts.
         copies: Keyword.get(opts, :copies),
         sweeps: %{queue: [], at: nil},
@@ -1339,7 +1345,10 @@ defmodule CodingAgentFramework.Sessions do
   # The rows a previous life left are read after the start (F-739, "A start waits on nothing"),
   # before any message is read.
   @impl true
-  def handle_continue(:adopt, state), do: adopt(state)
+  def handle_continue(:adopt, state) do
+    state.on_hosts.tell.(:all)
+    adopt(state)
+  end
 
   defp adopt(state) do
     # `ActsCut.tla`'s Read (F-949): the newest id, before this life's first claim. A read waits
@@ -1483,6 +1492,7 @@ defmodule CodingAgentFramework.Sessions do
       # RowWritten: the row first, as starting, with the start's wall-clock deadline.
       row = Map.put(row, :id, id)
       announce(state, row)
+      state.on_hosts.tell.(name)
 
       pending = %{
         kind: :start,
@@ -1518,6 +1528,7 @@ defmodule CodingAgentFramework.Sessions do
       end
     else
       {:late, state} -> {:reply, {:refused, :caller_gone}, state}
+      {:no_row, refused, state} -> {:reply, refused, state}
       {:busy, state} -> {:reply, {:unknown, :store_busy}, state}
       failed -> {:reply, failed, state}
     end
@@ -2190,8 +2201,24 @@ defmodule CodingAgentFramework.Sessions do
     program = move[:program] && JSON.encode!(move.program)
     phase = if program, do: "stopping", else: "draining"
     fields = [move: phase, move_from: row.account, move_to: move.to, move_program: program]
-    write(state, row, fields ++ [move_act: move.act, move_deadline: move.deadline])
-    {:ok, Table.get(state.db, state.host.name, row.name)}
+    fields = fields ++ [move_act: move.act, move_deadline: move.deadline]
+
+    # An ended agent freed its name, so another host may have it by now (F-891). One transaction: between two, a
+    # host could take the name before the row says that it moves.
+    begin = fn ->
+      with :ok <- state.on_hosts.here.(state.db, row.name),
+           do: Table.update(state.db, row.id, fields)
+    end
+
+    case Store.transaction(state.db, begin) do
+      {:refused, _} = refused ->
+        refused
+
+      _written ->
+        announce(state, row)
+        state.on_hosts.tell.(row.name)
+        {:ok, Table.get(state.db, state.host.name, row.name)}
+    end
   end
 
   # The end asked, or waited for: a row `Mailbox` still has `sending` to an interactive session
@@ -2328,13 +2355,16 @@ defmodule CodingAgentFramework.Sessions do
   # its claim is settled `failed`, reason `store_busy`, by the same owed settle; left `claimed`,
   # it stayed open until a restart cut it. The caller reads `store_busy` and may call again.
   defp written(state, row, act, by) do
-    case Table.starting(state.db, row, by, state.clock) do
+    case Table.starting(state.db, row, by, state.clock, state.on_hosts.here) do
       {:ok, id} ->
         {:ok, id}
 
       {:refused, :caller_gone} = gone ->
         Logger.debug("a start of #{row.name} past its caller's deadline at its row: not written")
         {:late, if(act, do: answer_act(state, act, gone), else: state)}
+
+      {:refused, _} = refused ->
+        {:no_row, refused, if(act, do: answer_act(state, act, refused), else: state)}
     end
   rescue
     Store.Busy ->

@@ -14,6 +14,7 @@ defmodule CodingAgentFramework.EndsTest do
     ended = fn
       :all -> ["app-a", "app-b"]
       [4] -> ["app-c"]
+      {:names, ["app-d", "app-e"]} -> ["app-d"]
       _ -> []
     end
 
@@ -42,5 +43,12 @@ defmodule CodingAgentFramework.EndsTest do
     assert_receive {:act, "app-c"}
     assert_receive {:sweep, ["app-c"]}
     refute_received {:sweep, _}
+
+    # The cue of a host names its agents, or none when it may have lost some.
+    Ends.cue(ends, %{topic: "host_agents:mac", ids: ["app-d", "app-e"]})
+    assert_receive {:act, "app-d"}
+    assert_receive {:sweep, ["app-d"]}
+    Ends.cue(ends, %{topic: "host_agents:mac"})
+    assert_receive {:sweep, ["app-a", "app-b"]}
   end
 end

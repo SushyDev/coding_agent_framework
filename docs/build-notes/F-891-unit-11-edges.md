@@ -84,7 +84,7 @@ What happens: when a main session, or an agent that a move resumes, takes a name
 host's. The tree is still right while that agent lives, since one here that has not ended wins. Once it ended, the
 host's older start wins again, with that start's parent. Why: only `Delegates` calls `HostSeats.here/2` (unit 7's
 new-10 has the move). I read this in the code. What I did: nothing there. What the design should change: each start
-here marks the name in the transaction that writes its row. It is due with 7f-7, as new-10 is.
+here marks the name in the transaction that writes its row. Done, in unit 7's thirteenth commit of 7f.
 
 ### new-3. Some parts do not learn that an agent on a host ended
 
@@ -92,7 +92,7 @@ What happens: `Services` (`ended:`), `Ends` and `Waits` ask `Sessions.Agents` wh
 the rows of this host only. An agent on a host never reads as ended there, so a wait that it holds is not canceled at
 its end. Why: they were written before agents ran elsewhere. I read this in the code and did not see it happen, since
 no agent starts on a host yet. What I did: nothing. What the design should change: these three ask one function that
-reads both tables, by the rule of `with_hosts/2`. It is due with 7f-7.
+reads both tables, by the rule of `with_hosts/2`. Done, in the same commit.
 
 ### new-4. A late outcome is dropped when its mail is refused
 

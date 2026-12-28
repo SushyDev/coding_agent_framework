@@ -1218,6 +1218,38 @@ defmodule CodingAgentFramework.HostSeats do
   end
 
   @doc """
+  The names whose agent has ended, wherever it ran: among all (`:all`), the rows of `workstation` with these ids, or
+  `{:names, names}`. An agent of this host that has not ended counts first, then the newest start on a host, unless
+  the name started here since (`here/2`), as in `edges/2`. A start that a person gave up has ended.
+
+  Both tables are read in one statement, so an agent that goes from one to the other never reads as ended.
+  `agents` must be there (`Sessions.Table.open/1`). A read that fails raises: it says nothing of any agent.
+  """
+  @spec ended_names(db, String.t(), :all | [integer] | {:names, [String.t()]}) :: [String.t()]
+  def ended_names(db, workstation, of) do
+    # One with max(): SQLite takes the other columns from the row that has it.
+    {some, args} = among(of)
+
+    sql =
+      "WITH far AS (SELECT agent, state FROM (SELECT agent, state, here, max(fence) FROM host_seats " <>
+        "WHERE agent #{some} GROUP BY agent) WHERE here = 0) " <>
+        "SELECT name FROM agents WHERE host = ?1 AND name #{some} AND #{Table.ended()} " <>
+        "AND name NOT IN (SELECT agent FROM far) UNION " <>
+        "SELECT agent FROM far WHERE state IN ('over', 'given_up') AND agent NOT IN " <>
+        "(SELECT name FROM agents WHERE host = ?1 AND NOT (#{Table.ended()})) ORDER BY 1"
+
+    List.flatten(Store.query(db, sql, [workstation | args]))
+  end
+
+  defp among(:all), do: {"IS NOT NULL", []}
+  defp among({:names, names}), do: {"IN (SELECT value FROM json_each(?2))", [JSON.encode!(names)]}
+
+  defp among(ids) do
+    rows = "SELECT name FROM agents WHERE host = ?1 AND id IN (SELECT value FROM json_each(?2))"
+    {"IN (#{rows})", [JSON.encode!(ids)]}
+  end
+
+  @doc """
   The branches in the checkouts of the hosts that no start holds, for a person: work that an agent put on a
   branch of its own is only there. One entry for each host and project, from the newest `head` that its node
   told: `branches` as `{name, commit}`, `more` for those that the node left out, and `at`, when it was told.

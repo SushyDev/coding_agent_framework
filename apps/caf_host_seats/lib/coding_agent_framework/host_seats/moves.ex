@@ -45,7 +45,10 @@ defmodule CodingAgentFramework.HostSeats.Moves do
       start then waits for;
     * `first:`, `fun.(row)`, the message a resume begins with, as `%{"uuid" => …, "text" => …}`. It runs in the
       pass, and is the framework's own word to go on. It should hold nothing that a log may not;
-    * `notify:`, `fun.(cue)`, gets `host_agents:<host>` for each start whose row changed;
+    * `notify:`, `fun.(cue)`, gets `host_agents:<host>` for each start whose row changed. It gets
+      one with no ids for each host at the start of this process, and for the host of a pass that ended early: the
+      cue of a row that was written then may never have gone out. Do not call `look/2` at a cue from here: a pass
+      that always ends early would begin again at once;
     * `timeout:`, in ms, the bound of each step of git.
 
   The brief of a start stays in the store: the order is built in the link's process. So neither
@@ -93,7 +96,7 @@ defmodule CodingAgentFramework.HostSeats.Moves do
     {:ok, tasks} = Task.Supervisor.start_link()
     # `list` is the task that reads which hosts have a start that waits or is due a step.
     # `signs` is the one that writes the symptoms.
-    s = %{given: given, tasks: tasks, every: every, list: nil, signs: nil, busy: %{}}
+    s = %{given: given, tasks: tasks, every: every, first: true, list: nil, signs: nil, busy: %{}}
     {:ok, s, {:continue, :all}}
   end
 
@@ -133,15 +136,17 @@ defmodule CodingAgentFramework.HostSeats.Moves do
 
   # The reason is in the task's own crash report.
   def handle_info({:DOWN, ref, :process, _pid, _reason}, s) do
-    for {host, %{ref: ^ref}} <- s.busy,
-        do: Logger.error("host seats: the pass of #{host} ended early")
+    for {host, %{ref: ^ref}} <- s.busy do
+      Logger.error("host seats: the pass of #{host} ended early")
+      s.given.notify.(all_of(host))
+    end
 
     {:noreply, ended(s, ref)}
   end
 
   defp all(s) do
     Process.send_after(self(), :all, s.every)
-    s = if s.list, do: s, else: %{s | list: list(s)}
+    s = if s.list, do: s, else: %{s | list: list(s), first: false}
     if s.signs, do: s, else: %{s | signs: signs(s)}
   end
 
@@ -158,10 +163,14 @@ defmodule CodingAgentFramework.HostSeats.Moves do
     task.ref
   end
 
-  defp list(%{tasks: tasks, given: %{path: path}}) do
+  defp all_of(host), do: %{topic: "host_agents:#{host}"}
+
+  defp list(%{tasks: tasks, first: first?, given: %{path: path, notify: notify}}) do
     task =
       Task.Supervisor.async_nolink(tasks, fn ->
         read = fn db ->
+          if first?, do: Enum.each(HostSeats.hosts(db), &notify.(all_of(&1)))
+
           for row <- HostSeats.waiting(db) ++ HostSeats.due(db), uniq: true, do: row.host
         end
 

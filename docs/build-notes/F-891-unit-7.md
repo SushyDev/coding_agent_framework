@@ -1093,7 +1093,30 @@ What acts on idle or finished delegates here, and whether it sees one on a host:
 | a command that it left running holds it back | yes, by the node, which answers `stale` |
 | `StuckBackgrounds`, for such a command that hangs | no, see new-11 |
 | `agents`, `look`, `wait` and `end` in `MCP` | with the wiring, by `finished/1` and `Acts.stop/4` |
-| `Waits` and `Services` at an ended agent | not yet, a part of the wiring |
+| `Waits`, `Services` and `Ends` at an ended agent | the thirteenth commit |
+
+## 7f, thirteenth commit. A name is here or on a host, for each part that asks
+
+This is the first part of the wiring. No agent starts on a host yet.
+
+- **Each start here marks the name.** `Sessions` has the option `on_hosts:`, with the functions `here` and `tell`.
+  `Sessions.Table.starting/5` calls `here` in the transaction that writes the row of a start or a resume. A move calls
+  it in the transaction that writes its fields. The instance gives `HostSeats.here/2`, and a node gives none. While
+  a host has the name, the answer is `{:refused, {:taken, host}}`, nothing is written, and the claim in `Acts` is
+  settled. This solves new-10, and new-2 of `F-891-unit-11-edges.md`.
+- **The mark is told.** `tell` cues the host whose row was marked, after the commit. Without it the `Tracker` keeps the
+  row as it was, and shows the agent on the host again once it ended here. It also cues all hosts as `Sessions` starts,
+  since the one before may have died between a commit and its cue. These are `Delegates.OnHost.tell/2` and `started/1`.
+- **A name that a move resumes is taken.** An agent at a limit whose process is gone may read `ended`, and an ended
+  agent frees its name. A start on a host now refuses it while its row has a move.
+- **One function says which agents ended.** `HostSeats.ended_names/3` reads the rows here and on the hosts in one
+  statement, by the rule of `edges/2`. `Services`, `Ends` and `Waits` ask it. This solves new-3 of the edges' note.
+  `Ends` also gets the cue `host_agents:<host>`. `Waits` asks at each of its looks, as before.
+- **A start that a person gave up counts as ended.** Its process may still run on the host. The person's word is
+  that the agent does not go on, so its waits are canceled and its services get their owner's end.
+- **`HostSeats.Moves` cues a whole host.** It does so for each host at its start, and for the host of a pass that
+  ended early. A row written then may have lost its cue. The cue has no `ids`, so a part reads all of the host.
+  `Moves.look/2` must not be called at such a cue, or a pass that always breaks would begin again at once.
 
 ## What was checked
 
@@ -1149,6 +1172,11 @@ nothing.
 
 **What they do not hold:** two hosts in `HostSeat`, who is next in line, the text of a message on its way (the
 mail's own spec has that), and a branch that its agent rewrote.
+
+7f, thirteenth commit: I took out each of its 15 guards in turn, and each time a test failed. They are the mark at a
+start and at a move, the settled claim, the three calls of `tell`, the name that a move holds, the four parts of
+`ended_names/3`, the two cues of `Moves`, the instance's `on_hosts:`, and the cue of `Ends`. One of them, an agent
+here that has not ended wins, first had no test: it is reached by a main session that is declared and has no start.
 
 ## Findings
 
@@ -1237,7 +1265,7 @@ What happens: `Sessions.begin_move/4` takes an agent at a usage limit whose proc
 frees its name, so a host may have it by then. Two agents of one name would run. What I did: guarded the three
 resumes of `Delegates`, and left the move, which is another part. What the design should change: a move is refused
 `{:taken, host}` while a host has the name, by the same function (`HostSeats.here/2`), before it stores anything.
-It has to come with 7f-7 at the latest, since no start on a host is possible before that.
+Done in the thirteenth commit of 7f.
 
 ### new-11. A command that hangs keeps a finished agent on a host for ever
 

@@ -1944,10 +1944,10 @@ defmodule CodingAgentFramework.Delegates do
   defp not_here({:go, false}), do: :ok
   defp not_here(_here), do: {:refused, {:taken, :here}}
 
-  # A main session's name is taken whatever its state.
+  # A main session's name is taken whatever its state, and that of an ended agent while a move resumes it.
   defp has?(s, name) do
     agent = Agents.get(s.agents, name)
-    agent != nil and (agent.kind != "delegate" or not Agents.free?(agent))
+    agent != nil and (agent.kind != "delegate" or agent.move != nil or not Agents.free?(agent))
   end
 
   defp held_why(_s, nil, agent), do: if(Agents.starting?(agent), do: :starting, else: :active)

@@ -741,9 +741,15 @@ defmodule CodingAgentFramework.Sessions.Agents do
     end
   end
 
-  @doc "The names among the rows with these ids (or all, `:all`) whose agent has ended."
-  @spec ended_names(t, :all | [integer]) :: [String.t()]
+  @doc """
+  The names among the rows with these ids, all rows (`:all`) or `{:names, names}` whose agent has ended. It reads
+  this host's agents alone; `HostSeats.ended_names/3` reads those on other hosts too.
+  """
+  @spec ended_names(t, :all | [integer] | {:names, [String.t()]}) :: [String.t()]
   def ended_names(%__MODULE__{db: db, host: host}, :all), do: Table.ended_names(db, host)
+
+  def ended_names(%__MODULE__{} = agents, {:names, names}),
+    do: Enum.filter(names, &ended?(get(agents, &1)))
 
   def ended_names(%__MODULE__{db: db} = agents, ids) do
     for row <- Table.rows_by_id(db, ids), row.host == agents.host, ended?(row), do: row.name
