@@ -11,7 +11,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
 
   alias CodingAgentFramework.{HeadlessStandIn, Link, Sessions, SessionsSetup, Store, Stream, Tmux}
   alias CodingAgentFramework.Sessions.{Orders, Setups, Table}
-  alias CodingAgentFramework.Stream.Fold
+  alias CodingAgentFramework.Stream.{Fold, Interrupt}
 
   setup {SessionsSetup, :sessions}
 
@@ -1155,6 +1155,124 @@ defmodule CodingAgentFramework.SessionsNodeTest do
       order(ctx, 4, "end", own("one"))
       facts = facts_until(ctx, node, &(fact(&1, 2) && fact(&1, 3) && fact(&1, 4)))
       assert for(n <- 2..4, do: fact(facts, n).kind) == ["done", "done", "done"]
+    end
+  end
+
+  # The first turn stays open, and the test plays what the log says of the line.
+  describe "an interrupt (HostInterrupt)" do
+    setup ctx do
+      named(ctx, "one")
+      uuid = Stream.uuid()
+      node = start_node(ctx, interrupt_within: scaled(5_000))
+      order(ctx, 1, "start", put_in(start(uuid), ["first", "text"], "retry"))
+      facts_until(ctx, node, &fact(&1, 1))
+      %{node: node, uuid: uuid, body: %{"turn" => uuid, "connection" => "one"}}
+    end
+
+    test "stops the named turn, passes the message before it, and that one has its turn", ctx do
+      waits = Stream.uuid()
+      order(ctx, 2, "message", %{"uuid" => waits, "text" => "go on"})
+      order(ctx, 3, "interrupt", ctx.body)
+      asked(ctx, 3)
+      # Its outcome is not known yet. The answer says nothing.
+      log(ctx, [answer(ctx, 3)])
+      settled(ctx.node)
+      refute fact(facts(ctx), 3)
+      log(ctx, [interrupted(), result(ctx)])
+      facts = facts_until(ctx, ctx.node, &(fact(&1, 3) && fact(&1, 2)))
+
+      assert %{kind: "done", body: body} = fact(facts, 3)
+
+      assert body ==
+               %{"interrupted" => "turn", "subagents" => [], "count" => 0, "reason" => nil}
+
+      assert %{kind: "done"} = fact(facts, 2)
+      taken = ["message #{ctx.uuid}", "interrupt", "message #{waits}"]
+      assert HeadlessStandIn.taken(ctx.dir) == taken
+    end
+
+    test "goes one at a time, and names the subagents that it ended", ctx do
+      task = %{type: "system", task_id: "t1", description: "Read all", status: "stopped"}
+      log(ctx, [Map.put(task, :subtype, "task_started")])
+      order(ctx, 2, "interrupt", ctx.body)
+      asked(ctx, 2)
+      order(ctx, 3, "interrupt", ctx.body)
+      settled(ctx.node)
+      assert [_, [2, "begun"]] = marks(ctx)
+      # The turn ended by itself first.
+      ended = Map.put(task, :subtype, "task_notification")
+      log(ctx, [result(ctx), ended, answer(ctx, 2)])
+      facts = facts_until(ctx, ctx.node, &fact(&1, 3))
+      assert %{kind: "done", body: body} = fact(facts, 2)
+      assert %{"interrupted" => "subagents", "subagents" => ["Read all"], "count" => 1} = body
+      assert %{kind: "refused", body: %{"reason" => "turn_ended"}} = fact(facts, 3)
+    end
+
+    test "is refused with its reason, and nothing is written", ctx do
+      order(ctx, 2, "interrupt", %{ctx.body | "connection" => "none"})
+      order(ctx, 3, "interrupt", %{ctx.body | "turn" => Stream.uuid()})
+      order(ctx, 4, "interrupt", ctx.body, "d1", 2)
+      order(ctx, 5, "interrupt", ctx.body, "d9")
+      order(ctx, 6, "interrupt", Map.delete(ctx.body, "turn"))
+      facts = facts_until(ctx, ctx.node, fn facts -> Enum.all?(2..6, &fact(facts, &1)) end)
+      reasons = for n <- 2..6, do: {fact(facts, n).kind, fact(facts, n).body["reason"]}
+      assert Enum.all?(reasons, &match?({"refused", _}, &1))
+
+      assert ["stale", "no_message", "no_process", "no_process", _] =
+               Enum.map(reasons, &elem(&1, 1))
+
+      assert HeadlessStandIn.taken(ctx.dir) == ["message #{ctx.uuid}"]
+    end
+
+    test "has its outcome from the log over a node that starts again", ctx do
+      order(ctx, 2, "interrupt", ctx.body)
+      asked(ctx, 2)
+      stop_supervised!(Sessions.Node)
+      log(ctx, [answer(ctx, 2), interrupted(), result(ctx)])
+      node = start_node(ctx)
+      facts = facts_until(ctx, node, &fact(&1, 2))
+      assert %{kind: "done", body: %{"interrupted" => "turn"}} = fact(facts, 2)
+
+      # It is told once: one more start tells nothing of it, and writes nothing.
+      stop_supervised!(Sessions.Node)
+      settled(start_node(ctx))
+      assert Enum.count(facts(ctx), &(&1.about == 2)) == 1
+      assert HeadlessStandIn.taken(ctx.dir) == ["message #{ctx.uuid}", "interrupt"]
+    end
+
+    test "is unknown when an end behind it ends the process first", ctx do
+      order(ctx, 2, "interrupt", ctx.body)
+      asked(ctx, 2)
+      order(ctx, 3, "end", %{"how" => "now"})
+      facts = facts_until(ctx, ctx.node, &(fact(&1, 2) && told?(&1, "gone", 1)))
+      assert %{kind: "unknown", body: %{"reason" => "exited"}} = fact(facts, 2)
+    end
+
+    # The stand-in took the line of order `n`.
+    defp asked(ctx, n) do
+      cues_until(ctx, ctx.node, fn ->
+        Interrupt.outcome(fold(ctx, row(ctx).session_id), id(ctx, n)) == :open
+      end)
+
+      read = fn -> if "interrupt" in HeadlessStandIn.taken(ctx.dir), do: {:ok, :taken} end
+      assert {:ok, _} = await(read, scaled(10_000))
+    end
+
+    defp id(ctx, n), do: "interrupt-" <> Orders.key(ctx.store, %{n: n, fence: 1})
+
+    defp answer(ctx, n),
+      do: %{type: "control_response", response: %{subtype: "success", request_id: id(ctx, n)}}
+
+    defp interrupted,
+      do: %{type: "user", message: %{content: [%{text: "[Request interrupted by user]"}]}}
+
+    defp result(ctx),
+      do: %{type: "result", result: "", uuid: "r1", user_message_uuids: [ctx.uuid]}
+
+    defp log(ctx, events) do
+      log = Path.join([ctx.dir, "streams", row(ctx).session_id, "events.jsonl"])
+      File.write!(log, for(e <- events, do: [JSON.encode!(e), "\n"]), [:append])
+      {:ok, _} = Stream.read(ctx.stream)
     end
   end
 

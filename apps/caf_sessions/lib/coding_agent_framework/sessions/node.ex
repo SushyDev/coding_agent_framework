@@ -71,6 +71,7 @@ defmodule CodingAgentFramework.Sessions.Node do
   alias CodingAgentFramework.Sessions.{Facts, Heads, Orders, Setup, Setups, Table}
 
   @again 5_000
+  @interrupt 5_000
   @timeout 30_000
   # `sysctl` runs in `init`, so past this the node's start ends. A Mac at a load above 100 ran a
   # program over 10 s (F-1002), so it waits as long as `Home.Owner`'s `id` and the store's open.
@@ -136,7 +137,8 @@ defmodule CodingAgentFramework.Sessions.Node do
     costs no more while there are none. Too low, such an order waits for the turn's end; too high, a
     hook is held for nothing;
   - optionally `timeout:`, a start's own (ms, 30 000 by default); `again_after:` (ms, 5 000 by
-    default); `hooked_for:` (ms, 12 000 by default), how long a hook may have an order; `open_bound:` (ms, 4 hours by
+    default); `interrupt_within:` (ms, 5 000 by default), how long after its mark an interrupt's line may be written;
+    `hooked_for:` (ms, 12 000 by default), how long a hook may have an order; `open_bound:` (ms, 4 hours by
     default), how long a turn waits for the commands that it left, counted anew by a node that starts again; `clock:`, a function answering wall-clock ms; and `boot:`, this boot's id, or
     `programs:`, the host's, for `boot/2` to read it. A host whose boot can't be told does not
     start.
@@ -313,6 +315,7 @@ defmodule CodingAgentFramework.Sessions.Node do
         timeout: Keyword.get(opts, :timeout, @timeout),
         again: Keyword.get(opts, :again_after, @again),
         hooked_for: Keyword.get(opts, :hooked_for, @hooked_for),
+        interrupt: Keyword.get(opts, :interrupt_within, @interrupt),
         open_bound: Keyword.get(opts, :open_bound, @open_bound),
         waiting: Keyword.get(opts, :waiting),
         # By the number of an order that a hook took: that call, and how the hook ended.
@@ -865,6 +868,9 @@ defmodule CodingAgentFramework.Sessions.Node do
   defp wanted(db, s, order, {:end, {:own, name}}),
     do: Orders.own(name, get_in(s, [:connection, :name]), s.behind.(db, order))
 
+  defp wanted(_db, s, _order, {:interrupt, _id, _turn, name}),
+    do: Orders.own(name, get_in(s, [:connection, :name]), [])
+
   defp wanted(_db, _s, _order, _job), do: :ok
 
   # Only a refused start's reason says whether a process ran.
@@ -885,6 +891,7 @@ defmodule CodingAgentFramework.Sessions.Node do
          do: {:ok, now + setup_time(s, start) + s.timeout + Sessions.start_wait(s.timeout, nil)}
   end
 
+  defp deadline(s, _agent, {:interrupt, _, _, _}, now), do: {:ok, now + s.interrupt}
   defp deadline(_s, _agent, _job, _now), do: {:ok, nil}
 
   defp setup_time(s, start) do
@@ -1019,6 +1026,14 @@ defmodule CodingAgentFramework.Sessions.Node do
 
   defp make(s, _agent, session, {:message, _, _} = line, _act),
     do: Stream.write(s.stream, session, line)
+
+  # It ends by the deadline of its mark: a look after that may refuse the order.
+  defp make(s, _agent, session, {:interrupt, id, turn, _name}, act) do
+    case act.deadline - s.clock.() do
+      left when left > 0 -> Stream.interrupt_turn(s.stream, session, id, turn, timeout: left)
+      _ -> {:refused, :late}
+    end
+  end
 
   defp make(s, _agent, session, {:take_back, uuid}, _act),
     do: Stream.take_back(s.stream, session, uuid)

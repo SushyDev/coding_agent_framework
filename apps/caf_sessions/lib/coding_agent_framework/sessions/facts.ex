@@ -27,6 +27,10 @@ defmodule CodingAgentFramework.Sessions.Facts do
   The outcome `done` of a `now` order says the `way` its text went in: `tool_call`, by the answer to
   a tool call's hook, or `line`, at a turn's end.
 
+  The outcome `done` of an `interrupt` says what was `interrupted`: `turn`, `own_turn` or `subagents`
+  (`CodingAgentFramework.Stream.Interrupt.outcome/2`), and names the `subagents` that it ended, with their
+  `count`. Its refusal `commands_open` has the names and the count of what is `open`.
+
   `CodingAgentFramework.Sessions.Heads` makes one more, `head`, which needs an answer of the host.
 
   `agent` and `gone` name the `run` they are of, by the key of the order that began it.
@@ -75,6 +79,8 @@ defmodule CodingAgentFramework.Sessions.Facts do
         {%{kind: "now"}, :done, :tool_call} -> {%{"way" => "tool_call"}, nil}
         {%{kind: "now"}, :done, reason} -> {%{"way" => "line"}, reason}
         {_, _, {:ran, reason}} -> {%{"ran" => true}, reason}
+        {_, _, {:commands_open, open}} -> {named(open, "open"), :commands_open}
+        {_, :done, %{interrupted: what} = i} -> {interrupted(what, i), nil}
         {_, _, reason} -> {%{}, reason}
       end
 
@@ -86,6 +92,12 @@ defmodule CodingAgentFramework.Sessions.Facts do
       body: Map.put(more, "reason", reason(reason))
     }
   end
+
+  defp interrupted(what, i),
+    do: Map.put(named(i, "subagents"), "interrupted", Atom.to_string(what))
+
+  defp named(%{names: names, count: count}, key),
+    do: %{key => Enum.map(names, &first(&1, @name)), "count" => count}
 
   @doc """
   The facts of an agent that are due, and what is told once they are stored. `now` is what the

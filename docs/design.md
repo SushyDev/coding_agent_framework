@@ -7106,8 +7106,8 @@ agent's next tool call, or as a line at the turn's end when no call comes. The m
 - A subagent's call takes none: its hook's context goes to the subagent. `Intake` knows one by the
   `agent_id` in the hook's body.
 
-**An interrupt of an agent on another host** (F-891, `HostInterrupt.tla`; `Stream.interrupt_turn/5` is
-built, the order and the tool follow it). The line that Claude Code reads names no turn. So the order names one, by the message that began
+**An interrupt of an agent on another host** (F-891, `HostInterrupt.tla`; the node's half is built, the
+tool follows it). The line that Claude Code reads names no turn. So the order names one, by the message that began
 it, and the node looks before it writes.
 
 - That turn is also each turn that the agent begins by itself while a command or a background subagent of that
@@ -7115,6 +7115,8 @@ it, and the node looks before it writes.
   outcome of the first is known, or its host is given up.
 - The node marks the order `begun`, in the order's connection. Then one step of `Stream` reads the log to its
   end, looks and writes one line. One interrupt of an agent goes at a time.
+  It passes the messages before it, and those go in later. The line is written within 5 s of the mark, or the
+  order is refused as `late`.
 - A line that may not have been written is never written later, since another turn may run by then. It is taken
   back: either it is back, and the order is refused, or it was written, and its answer comes.
 - It writes nothing, and refuses by name: `turn_ended`, `other_turn`; `stale`, for another connection than the

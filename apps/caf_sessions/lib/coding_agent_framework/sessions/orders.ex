@@ -21,6 +21,10 @@ defmodule CodingAgentFramework.Sessions.Orders do
   `:hooked` until the hook's end is known (`words` of the view) or its deadline comes. No line of it is
   written meanwhile. With no tool call it goes in as any message does.
 
+  An `interrupt` passes the messages before it, and takes none back (`model/tla/HostInterrupt.tla`). `Stream`
+  looks and writes in one step, and the fold says what came of it. The orders behind it go on meanwhile,
+  except another interrupt.
+
   An act is marked in the node's store before it is made: `state` is `:begun`, `:handed`, `:hooked` or
   `:settled`, `boot` names the boot it began under, and `deadline` is wall-clock ms.
 
@@ -44,7 +48,7 @@ defmodule CodingAgentFramework.Sessions.Orders do
   """
 
   alias CodingAgentFramework.Sessions.Table
-  alias CodingAgentFramework.Stream.Fold
+  alias CodingAgentFramework.Stream.{Fold, Interrupt}
 
   @type order :: %{
           :n => pos_integer,
@@ -75,6 +79,7 @@ defmodule CodingAgentFramework.Sessions.Orders do
           | {:message, String.t(), String.t()}
           | {:take_back, String.t()}
           | {:unhook, String.t(), :back | :unknown, integer}
+          | {:interrupt, String.t(), String.t(), String.t()}
           | {:end, :after_messages | :now | {:own, String.t()}}
   @type step ::
           {:settle, pos_integer, outcome, term}
@@ -155,6 +160,11 @@ defmodule CodingAgentFramework.Sessions.Orders do
   def read(%{kind: "end", body: body}) do
     with :ok <- fields(body, %{"how" => &(&1 in ["after_messages", "now"])}),
          do: {:ok, {:end, if(body["how"] == "now", do: :now, else: :after_messages)}}
+  end
+
+  def read(%{kind: "interrupt", body: body}) do
+    with :ok <- fields(body, %{"turn" => &text?/1, "connection" => &text?/1}),
+         do: {:ok, {:interrupt, body["turn"], body["connection"]}}
   end
 
   def read(%{kind: kind}), do: {:refused, {:unknown_kind, kind}}
@@ -262,11 +272,49 @@ defmodule CodingAgentFramework.Sessions.Orders do
   @spec next([order], %{pos_integer => act}, view) :: step
   def next(orders, acts, view) do
     open = Enum.reject(orders, &(state(acts, &1) == :settled))
+    {interrupts, others} = Enum.split_with(open, &(&1.kind == "interrupt"))
 
     cond do
       step = Enum.find_value(open, &hook_ended(&1, acts[&1.n], view)) -> step
       uuid = owed(open, view.fold) -> {:word, uuid}
-      true -> line(open, acts, view)
+      step = interrupt(interrupts, others, acts, view) -> step
+      true -> line(others, acts, view)
+    end
+  end
+
+  # The step of the oldest interrupt, or nil while it waits for its outcome. Only `Stream`'s word or the
+  # deadline settles one that was begun and is not in the fold: its call may still be under way.
+  defp interrupt([], _others, _acts, _view), do: nil
+
+  defp interrupt([%{n: n} = order | _], others, acts, view) do
+    id = "interrupt-" <> key(view.store, order)
+
+    case {read(order), acts[n], Interrupt.outcome(view.fold, id)} do
+      {{:refused, reason}, _, _} ->
+        {:settle, n, :refused, reason}
+
+      {_, _, :open} ->
+        nil
+
+      {_, _, {outcome, reason}} ->
+        {:settle, n, outcome, reason}
+
+      {{:ok, {_, turn, name}}, act, nil} ->
+        asks(order, {:interrupt, id, turn, name}, act, others, view)
+    end
+  end
+
+  defp asks(%{n: n} = order, job, act, others, view) do
+    cond do
+      act != nil and view[:unreadable] == true -> {:settle, n, :unknown, :row_unreadable}
+      # Its process ended, and the fold of a later run does not say whether that one read the line.
+      act != nil and fence(view.row) != order.fence -> {:settle, n, :unknown, :exited}
+      act != nil and late?(act, view) -> {:settle, n, :refused, :late}
+      act != nil -> {:act, n, job}
+      fence(view.row) != order.fence -> {:settle, n, :refused, :no_process}
+      over?(view) or view.fold == nil -> {:settle, n, :refused, :no_process}
+      Enum.any?(others, &now?/1) -> {:settle, n, :refused, :ended}
+      true -> {:act, n, job}
     end
   end
 
@@ -384,10 +432,10 @@ defmodule CodingAgentFramework.Sessions.Orders do
   The instance orders an own end only of a node that says so.
 
       iex> CodingAgentFramework.Sessions.Orders.knows()
-      ["own_end"]
+      ["own_end", "interrupt"]
   """
   @spec knows() :: [String.t()]
-  def knows, do: ["own_end"]
+  def knows, do: ["own_end", "interrupt"]
 
   @doc """
   Whether an own end still holds (`model/tla/HostIdle.tla`, rule 5): it names the connection that the node has, and
@@ -631,6 +679,11 @@ defmodule CodingAgentFramework.Sessions.Orders do
 
   def answered({:unhook, _, _, _}, {:ok, :out}, _act, _view), do: :look
   def answered({:unhook, _, _, _}, _other, _act, _view), do: :wait
+
+  # Nothing was written. After no answer the next look finds it in the fold, or asks again.
+  def answered({:interrupt, _, _, _}, {:refused, reason}, _act, _view), do: {:refused, reason}
+  def answered({:interrupt, _, _, _}, {:ok, :asked}, _act, _view), do: :look
+  def answered({:interrupt, _, _, _}, _other, _act, _view), do: :wait
 
   def answered({:end, _}, {:ok, :stopped}, _act, _view), do: {:done, nil}
   # Its first write met a busy store, so it did nothing (`Sessions.stop/3`).
