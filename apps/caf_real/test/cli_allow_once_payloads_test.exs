@@ -68,6 +68,7 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
     {version, 0} = System.cmd(ctx.claude, ["--version"], env: unset())
     IO.puts("\nF-994 records #{String.trim(version)}")
 
+    trust!(ctx, ["peer" | Enum.map(cases, &elem(&1, 0))])
     start!(ctx, "peer", ["--messaging-socket-path", peer])
 
     await!(
@@ -213,10 +214,9 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
   # The CLI in tmux session `name` of the test's own server, in a folder the account trusts, in auto mode.
   # Every variable of this VM that names Claude Code or tmux is left out.
   defp start!(ctx, name, flags) do
-    work = Path.join([ctx.home, "work", name])
+    work = work(ctx, name)
     File.mkdir_p!(work)
     File.mkdir_p!(cli_home(ctx))
-    trust!(ctx, work)
 
     words =
       [TestHost.program!(:env), "HOME=#{cli_home(ctx)}"] ++
@@ -228,10 +228,13 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
     {_, 0} = tmux(ctx, ["new-session", "-d", "-s", name] ++ size ++ ["-c", work, command])
   end
 
-  defp trust!(ctx, work) do
+  defp work(ctx, name), do: Path.join([ctx.home, "work", name])
+
+  # Before the first session starts: a running one writes the file again from what it holds.
+  defp trust!(ctx, names) do
     path = Path.join(config_dir(ctx, "one"), ".claude.json")
     json = JSON.decode!(File.read!(path))
-    projects = Map.put(json["projects"] || %{}, work, %{"hasTrustDialogAccepted" => true})
+    projects = Map.new(names, &{work(ctx, &1), %{"hasTrustDialogAccepted" => true}})
     File.write!(path, JSON.encode!(Map.put(json, "projects", projects)))
   end
 
