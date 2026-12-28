@@ -32,7 +32,7 @@ defmodule CodingAgentFramework.SessionsScopeTest do
     assert [options] = ScopeStandIn.options(ctx.dir)
     assert List.last(options) == "--property=TimeoutStopSec=10000ms"
 
-    {read, stop} = stop_left(ctx, sessions, &Sessions.stop(sessions, "one", &1))
+    {read, stop} = stop_left(ctx, &Sessions.stop(sessions, "one", &1))
 
     # The settle runs in a task, so another call is answered meanwhile.
     assert {:ok, _} = Sessions.viewer_argv(sessions, "one")
@@ -60,7 +60,7 @@ defmodule CodingAgentFramework.SessionsScopeTest do
   test "a person's end left at its deadline goes on after a restart, and ends the row", ctx do
     sessions = scoped(ctx)
     {:ok, _} = Sessions.start(sessions, "two", ctx.account, launch(ctx, :at_start))
-    {_read, stop} = stop_left(ctx, sessions, &Sessions.end_main(sessions, "two", &1))
+    {_read, stop} = stop_left(ctx, &Sessions.end_main(sessions, "two", &1))
     advance(ctx)
     assert {:unknown, {:left, _}} = Task.await(stop, scaled(10_000))
 
@@ -79,7 +79,7 @@ defmodule CodingAgentFramework.SessionsScopeTest do
     sessions = scoped(ctx)
     {:ok, _} = Sessions.start(sessions, "three", ctx.account, launch(ctx, :at_start))
     Process.flag(:trap_exit, true)
-    {_read, stop} = stop_left(ctx, sessions, &Sessions.stop(sessions, "three", &1))
+    {_read, stop} = stop_left(ctx, &Sessions.stop(sessions, "three", &1))
     stop_supervised!(:scoped)
     assert {:unknown, {:exit, _}} = Task.await(stop, scaled(5_000))
 
@@ -94,7 +94,7 @@ defmodule CodingAgentFramework.SessionsScopeTest do
     bare = Keyword.delete(headless(ctx, :on_message), :first)
     start = Task.async(fn -> Sessions.start(sessions, "four", ctx.account, bare) end)
     assert {:ok, _} = row_when(ctx, "four", &(&1.viewer != nil))
-    {_read, stop} = stop_left(ctx, sessions, &Sessions.stop(sessions, "four", &1))
+    {_read, stop} = stop_left(ctx, &Sessions.stop(sessions, "four", &1))
     advance(ctx)
     assert {:unknown, {:left, _}} = Task.await(stop, scaled(10_000))
     assert {:unknown, {:left, _}} = Task.await(start, scaled(10_000))
@@ -108,21 +108,8 @@ defmodule CodingAgentFramework.SessionsScopeTest do
   # stop answers, within the scope's own bound.
   @tag :systemd_user
   test "a stop ends a child that ignores TERM before it answers", ctx do
-    {:ok, systemd} = SystemdUser.find()
-    host = Host.local("test", program!(:kill), scope: :systemd_user)
-    bus = &bus(ctx.dir, &1, &2, systemd)
-    paths = %{systemd_run: bus.("run", systemd.run), systemctl: bus.("ctl", systemd.ctl)}
-    sessions = scoped(ctx, programs(host, paths))
-    unit = Holder.unit(ctx.holder, "real") <> ".scope"
-    ctl = fn words -> SystemdUser.run(systemd, systemd.ctl, ["--user" | words]) end
-    on_exit(fn -> ctl.(["kill", "--signal=KILL", "--", unit]) end)
-
-    child_file = Path.join(ctx.dir, "child")
-    launch = Keyword.put(launch(ctx, :at_start), :claude, with_child(ctx, child_file))
-    {:ok, _} = Sessions.start(sessions, "real", ctx.account, launch)
-    {:ok, text} = await(fn -> File.read(child_file) end)
-    child = String.to_integer(String.trim(text))
-    assert alive?(child)
+    {sessions, ctl} = on_systemd(ctx)
+    {unit, child} = start_with_child(ctx, sessions, ctl)
 
     assert {:ok, %{output: "10s\n"}} =
              ctl.(["show", "-p", "TimeoutStopUSec", "--value", "--", unit])
@@ -134,6 +121,53 @@ defmodule CodingAgentFramework.SessionsScopeTest do
              ctl.(["show", "-p", "LoadState", "--value", "--", unit])
   end
 
+  # The time of a whole stop, on this host: `mix test --only measure` with this file.
+  @tag :systemd_user
+  @tag :measure
+  test "how long a stop takes, with nothing left and with a child that ignores TERM", ctx do
+    timed = fn sessions, name ->
+      {us, {:ok, :stopped}} = :timer.tc(fn -> Sessions.stop(sessions, name, press: @press) end)
+      div(us, 1000)
+    end
+
+    empty = fn sessions, at ->
+      for n <- 1..10 do
+        name = "#{at}#{n}"
+        {:ok, _} = Sessions.start(sessions, name, ctx.account, launch(ctx, :at_start))
+        timed.(sessions, name)
+      end
+    end
+
+    IO.puts("no scope, ms: #{Enum.join(empty.(ctx.sessions, "u"), " ")}")
+    {sessions, ctl} = on_systemd(ctx)
+    IO.puts("a scope with nothing left, ms: #{Enum.join(empty.(sessions, "s"), " ")}")
+    start_with_child(ctx, sessions, ctl)
+    IO.puts("a child that ignores TERM, ms: #{timed.(sessions, "real")}")
+  end
+
+  # `Sessions` on this host's own user systemd, and its `systemctl` for the test's own units.
+  defp on_systemd(ctx) do
+    {:ok, systemd} = SystemdUser.find()
+    host = Host.local("test", program!(:kill), scope: :systemd_user)
+    bus = &bus(ctx.dir, &1, &2, systemd)
+    paths = %{systemd_run: bus.("run", systemd.run), systemctl: bus.("ctl", systemd.ctl)}
+    ctl = fn words -> SystemdUser.run(systemd, systemd.ctl, ["--user" | words]) end
+    {scoped(ctx, programs(host, paths)), ctl}
+  end
+
+  # Starts `real`, which has a child that ignores TERM: its unit and the child's pid.
+  defp start_with_child(ctx, sessions, ctl) do
+    unit = Holder.unit(ctx.holder, "real") <> ".scope"
+    on_exit(fn -> ctl.(["kill", "--signal=KILL", "--", unit]) end)
+    child_file = Path.join(ctx.dir, "child")
+    launch = Keyword.put(launch(ctx, :at_start), :claude, with_child(ctx, child_file))
+    {:ok, _} = Sessions.start(sessions, "real", ctx.account, launch)
+    {:ok, text} = await(fn -> File.read(child_file) end)
+    child = String.to_integer(String.trim(text))
+    assert alive?(child)
+    {unit, child}
+  end
+
   defp scoped(ctx, programs \\ nil) do
     if Process.alive?(ctx.sessions), do: Process.exit(ctx.sessions, :kill)
     programs = programs || ScopeStandIn.programs(ctx.dir)
@@ -142,7 +176,7 @@ defmodule CodingAgentFramework.SessionsScopeTest do
   end
 
   # A stop under way whose program is gone and whose scope reads as not empty: the unit read.
-  defp stop_left(ctx, _sessions, stop) do
+  defp stop_left(ctx, stop) do
     before = length(ScopeStandIn.reads(ctx.dir))
     File.write!(ScopeStandIn.left(ctx.dir), "")
     task = Task.async(fn -> stop.(press: @press) end)

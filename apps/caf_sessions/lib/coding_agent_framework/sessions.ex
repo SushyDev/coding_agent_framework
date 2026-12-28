@@ -197,7 +197,8 @@ defmodule CodingAgentFramework.Sessions do
     its start or resume is refused with that reason;
   - `stopping`: `stopped` when its process is gone by pid and start time, its socket is dead
     and its scope is empty; when it lives, `running` after a restart, but a late stop
-    (`no_exit`) and a cut end (`end_cut`) stay for `Recoveries`, and a cut end is `running` again once a turn is read;
+    (`no_exit`) and a cut end (`end_cut`) stay for `Recoveries`, and a cut end is `running` again once a turn is
+    read;
   - `running` (its process exited by itself, a crash or a kill): `stopped` with reason
     `exited` once its process is gone by pid and start time and its socket is dead, so its
     name can be resumed. A pid another program took counts as gone;
