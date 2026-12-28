@@ -7,6 +7,7 @@ defmodule CodingAgentFramework.Home.OwnerTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.Config
+  alias CodingAgentFramework.Home.Owner
 
   setup do
     %{dir: test_dir()}
@@ -56,7 +57,7 @@ defmodule CodingAgentFramework.Home.OwnerTest do
   test "a home another user owns is refused", ctx do
     c = config(ctx.dir, "/", [])
 
-    assert CodingAgentFramework.Home.Owner.check(c) ==
+    assert Owner.check(c) ==
              {:refused, {:not_caf_user, owned_by_root()}}
 
     assert CodingAgentFramework.start_link(c) == {:refused, {:not_caf_user, owned_by_root()}}
@@ -108,11 +109,66 @@ defmodule CodingAgentFramework.Home.OwnerTest do
     for home <- [Path.join(ctx.dir, "made"), Path.join(ctx.dir, "new")] do
       if String.ends_with?(home, "made"), do: File.mkdir_p!(home)
       c = config(ctx.dir, home, [])
-      assert CodingAgentFramework.Home.Owner.check(c) == :ok
+      assert {:ok, %{name: _, uid: _}} = Owner.check(c)
       start_supervised!({CodingAgentFramework, c})
       assert File.exists?(Path.join(home, "caf.db"))
       stop_supervised!({CodingAgentFramework, c.instance})
     end
+  end
+
+  # F-1002: an `id` that notes each run, then does what `body` says: by default the real one.
+  defp counted_id(dir, body \\ nil) do
+    path = Path.join(dir, "id")
+    count = Path.join(dir, "id-runs")
+    body = body || ~s(exec #{program!(:id)} "$@")
+    File.write!(path, "#!#{program!(:sh)}\necho run >> '#{count}'\n#{body}\n")
+    File.chmod!(path, 0o755)
+    {path, count}
+  end
+
+  defp runs(count), do: count |> File.read!() |> String.split("\n", trim: true) |> length()
+
+  defp with_id(c, id), do: %{c | programs: Map.put(c.programs, :id, id)}
+
+  test "F-1002: a start runs id once, on a home made by its lock", ctx do
+    {id, count} = counted_id(ctx.dir)
+    c = config(ctx.dir, Path.join(ctx.dir, "new"), []) |> with_id(id)
+    start_supervised!({CodingAgentFramework, c})
+    assert runs(count) == 1
+    stop_supervised!({CodingAgentFramework, c.instance})
+  end
+
+  test "F-1002: a home made by another user between the two checks is still refused", ctx do
+    home = Path.join(ctx.dir, "home")
+    c = config(ctx.dir, home, [])
+    user = user()
+    assert {:ok, %{name: ^user} = who} = Owner.check(c)
+
+    # Between the checks the home appears as a link, or as a folder another user owns (`/`).
+    File.ln_s!("/", home)
+    assert Owner.check_made(c, who) == {:refused, {:home_is_link, home}}
+    assert Owner.check_made(%{c | home: "/"}, who) == {:refused, {:not_caf_user, owned_by_root()}}
+  end
+
+  # The start's bound is 30 s, `Owner.bound/0`. This test passes a short one of its own.
+  @subject_bound 300
+
+  test "F-1002: an id with no answer within its bound is unknown, nothing written or held",
+       ctx do
+    assert Owner.bound() == 30_000
+    {id, count} = counted_id(ctx.dir, "exec #{program!(:sleep)} 120")
+    home = Path.join(ctx.dir, "home")
+    File.mkdir_p!(home)
+    c = config(ctx.dir, home, []) |> with_id(id)
+
+    assert Owner.check(c, @subject_bound) == {:unknown, {:id, {:timeout, @subject_bound}}}
+    assert runs(count) == 1
+    assert files(home) == []
+
+    # Nothing is held: with the real `id`, the same instance starts on the home.
+    c = with_id(c, program!(:id))
+    start_supervised!({CodingAgentFramework, c})
+    stop_supervised!({CodingAgentFramework, c.instance})
   end
 
   defp owned_by_root, do: %{running_as: user(), expected: user(), home_owner: "root"}

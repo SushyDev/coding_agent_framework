@@ -255,10 +255,10 @@ defmodule CodingAgentFramework do
          # Its agents would end with the node's service (F-891).
          :ok <- if(c.role == :node, do: Deploy.Service.agents_leave(c.scope), else: :ok),
          # Before the home is made or written, so a start as another user leaves nothing (F-467).
-         :ok <- Home.Owner.check(c),
+         {:ok, who} <- Home.Owner.check(c),
          # Before anything is opened or written under the home (F-215).
          {:ok, lock} <- Home.Lock.take(c) do
-      case start_made(c, lock) do
+      case start_made(c, lock, who) do
         {:ok, sup} ->
           {:ok, sup}
 
@@ -269,9 +269,10 @@ defmodule CodingAgentFramework do
     end
   end
 
-  # The lock made the home if it was missing: its owner is checked again before the tree writes.
-  defp start_made(c, lock) do
-    with :ok <- Home.Owner.check_made(c), do: start_tree(c, lock)
+  # The lock made the home if it was missing: its owner is checked again before the tree writes,
+  # for the user the first check read (F-1002: one `id` run per start).
+  defp start_made(c, lock, who) do
+    with :ok <- Home.Owner.check_made(c, who), do: start_tree(c, lock)
   end
 
   # The store and the hooks' listener are open, and the keeper that started this node waits to read so.
@@ -471,7 +472,7 @@ defmodule CodingAgentFramework do
   def replace_secret(%Config{} = c) do
     # The lock makes a home that is missing, so a wrong path is refused before it.
     with true <- File.dir?(c.home) || {:refused, {:no_home, c.home}},
-         :ok <- Home.Owner.check(c),
+         {:ok, _who} <- Home.Owner.check(c),
          {:ok, lock} <- Home.Lock.take(c) do
       try do
         Intake.replace_secret(c.secret_file, c.previous_secret)
