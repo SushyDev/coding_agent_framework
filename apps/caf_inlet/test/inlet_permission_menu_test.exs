@@ -3,8 +3,8 @@ defmodule CodingAgentFramework.InletPermissionMenuTest.Pane do
   A `Tmux` of one pane, `alpha`, that draws a permission menu from its own state: the marker
   where the keys sent moved it, and the idle screen once an Enter is taken. With `drop` Enters
   to drop, it drops that many, as a program that missed them would. With `next: {key, screens}`
-  it draws another menu, its marker on the first option, once `key` was taken. It tells the test
-  each write.
+  it draws another menu, its marker on the first option, once `key` was taken, and with `next:
+  {key, screens, width}` on a pane of that width. It tells the test each write.
   """
   @behaviour CodingAgentFramework.Tmux
 
@@ -24,11 +24,11 @@ defmodule CodingAgentFramework.InletPermissionMenuTest.Pane do
   @impl true
   def capture(s, _pane, _session) do
     Agent.get(s.state, fn
-      %{answered: nil, marker: n, screens: screens} ->
-        {:ok, %{text: elem(screens, n - 1), width: 110}}
+      %{answered: nil, marker: n, screens: screens, width: width} ->
+        {:ok, %{text: elem(screens, n - 1), width: width}}
 
-      %{idle: idle} ->
-        {:ok, %{text: idle, width: 110}}
+      %{idle: idle, width: width} ->
+        {:ok, %{text: idle, width: width}}
     end)
   end
 
@@ -55,6 +55,9 @@ defmodule CodingAgentFramework.InletPermissionMenuTest.Pane do
   defp key("Enter", %{drop: n} = s) when n > 0, do: %{s | drop: n - 1}
   defp key("Enter", s), do: %{s | answered: s.marker}
   defp key("Escape", s), do: %{s | answered: :esc}
+
+  defp next(key, %{next: {key, screens, width}} = s),
+    do: next(key, %{s | next: {key, screens}, width: width})
 
   defp next(key, %{next: {key, screens}} = s),
     do: %{s | screens: screens, marker: 1, answered: nil, next: nil}
@@ -86,7 +89,15 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
 
     {:ok, state} =
       Agent.start_link(fn ->
-        %{marker: 1, answered: nil, drop: 0, next: nil, screens: screens, idle: idle}
+        %{
+          marker: 1,
+          answered: nil,
+          drop: 0,
+          next: nil,
+          screens: screens,
+          idle: idle,
+          width: 110
+        }
       end)
 
     inlet = start_supervised!({Inlet, tmux: %Pane{state: state, test: self()}, see: 1_000})
@@ -150,6 +161,38 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
     assert {:ok, :sent} = Inlet.choose(ctx.inlet, "alpha", ctx.menu, "Yes", press(ctx.inlet))
     assert_received {:write, {:keys, ["Enter"]}}
     refute_received {:write, _}
+  end
+
+  # F-1014: a person attaches with a narrower terminal as the key is dropped. The menu still stands,
+  # its lines wrapped anew. `another()` stands for the next call's menu at that width: no read tells
+  # it from the first, so it is not told sent either.
+  test "after the Enter or Escape a menu on a pane of another width has not left", ctx do
+    narrow = for(n <- 1..3, do: made(n, "touch\n   capture-screen.txt")) |> List.to_tuple()
+    assert menu(elem(narrow, 0)) != ctx.menu
+
+    for {label, key} <- [{"Yes", "Enter"}, {:esc, "Escape"}], drawn <- [narrow, another()] do
+      whole = for(n <- 1..3, do: made(n)) |> List.to_tuple()
+      state = %{marker: 1, screens: whole, width: 110, next: {key, drawn, 60}}
+      Agent.update(ctx.state, &Map.merge(&1, state))
+
+      assert {:unknown, {:still_shown, {:ok, %{kind: :menu}}}} =
+               Inlet.choose(ctx.inlet, "alpha", ctx.menu, label, press(ctx.inlet))
+
+      assert_received {:write, {:keys, [^key]}}
+      refute_received {:write, _}
+    end
+  end
+
+  test "a menu that left has left at any width, and the caller's word for another one counts",
+       ctx do
+    whole = for(n <- 1..3, do: made(n)) |> List.to_tuple()
+    Agent.update(ctx.state, &%{&1 | next: {"Enter", another(), 60}})
+    opts = [another: after_key(ctx, "Enter")] ++ press(ctx.inlet)
+    assert {:ok, :sent} = Inlet.choose(ctx.inlet, "alpha", ctx.menu, "Yes", opts)
+
+    idle = fixture("idle-empty.txt")
+    Agent.update(ctx.state, &%{&1 | screens: whole, width: 110, next: {"Enter", {idle}, 60}})
+    assert {:ok, :sent} = Inlet.choose(ctx.inlet, "alpha", ctx.menu, "Yes", press(ctx.inlet))
   end
 
   # F-1011: two equal calls that run side by side draw equal menus but for the count.
