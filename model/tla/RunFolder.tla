@@ -57,13 +57,13 @@ VARIABLES
     agent,   \* TRUE: its row says that it lives
     up,      \* the instance runs
     st,      \* each run: "new", "open", "ready" (its folder is whole) or "over"
-    num,     \* its number, or 0
+    num,     \* its number while it is open, or 0
     known,   \* only for a break: the instance took the number since its start
     dir,     \* each folder
     fills,   \* each living step that fills: its run, and its folder
     looks,   \* each folder's mark as a look read it whose removal waits for the lock, or NoLook
     clears,  \* the folders with a living step that removes them
-    lost,    \* the store was lost
+    lost,    \* only for a break: the store was lost
     crashes, wipes
 
 bounds == <<crashes, wipes>>
@@ -93,7 +93,7 @@ Take(r) ==
     /\ \E f \in Runs:
          /\ Free(f) /\ \A g \in 1..(f - 1): ~Free(g)
          /\ num' = [num EXCEPT ![r] = f]
-    /\ st' = [st EXCEPT ![r] = "open"] /\ known' = [known EXCEPT ![r] = TRUE]
+    /\ st' = [st EXCEPT ![r] = "open"] /\ known' = [known EXCEPT ![r] = Break = "HeldInMemory"]
     /\ UNCHANGED <<agent, up, dir, fills, clears, looks, lost, bounds>>
 
 \* Rules 2 and 3.
@@ -122,8 +122,8 @@ Ready(r) ==
     /\ UNCHANGED <<agent, up, num, known, dir, fills, clears, lost, bounds>>
 
 Over(r) ==
-    /\ up /\ Open(r) /\ st' = [st EXCEPT ![r] = "over"]
-    /\ UNCHANGED <<agent, up, num, known, dir, fills, clears, looks, lost, bounds>>
+    /\ up /\ Open(r) /\ st' = [st EXCEPT ![r] = "over"] /\ num' = [num EXCEPT ![r] = 0]
+    /\ UNCHANGED <<agent, up, known, dir, fills, clears, looks, lost, bounds>>
 
 \* Rule 5.
 EndOfEnded(r) == ~agent /\ Over(r)
@@ -164,9 +164,10 @@ Crash ==
 \* The rows of the agent and its runs are gone. What the runs read ended with the instance. A node tells
 \* an open run again, so it is new.
 Wipe ==
-    /\ ~up /\ wipes < MaxWipes /\ wipes' = wipes + 1 /\ lost' = TRUE /\ agent' = FALSE
+    /\ ~up /\ wipes < MaxWipes /\ wipes' = wipes + 1 /\ agent' = FALSE
+    /\ lost' = (Break = "NoSweep") /\ num' = [r \in Runs |-> 0]
     /\ st' = [r \in Runs |-> IF Open(r) THEN "new" ELSE st[r]]
-    /\ UNCHANGED <<up, num, known, dir, fills, looks, clears, crashes>>
+    /\ UNCHANGED <<up, known, dir, fills, looks, clears, crashes>>
 
 StartUp ==
     /\ ~up /\ up' = TRUE
