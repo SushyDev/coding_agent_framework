@@ -1033,10 +1033,15 @@ defmodule CodingAgentFramework.NodeTest do
     assert [_] = MCP.calls(parts.mcp)
     assert CodingAgentFramework.refused_fact(c.instance, "mac") == {:ok, nil}
 
-    # F-988: by the node's own row, its token is refused by name once it is stopped.
+    # F-988: once it is stopped, by the node's own row, its token goes, and its files with it.
+    %{"mcpServers" => %{"caf" => server}} = path |> File.read!() |> JSON.decode!()
+    token = server["headers"]["x-caf-token"]
+    assert MCP.who(there.mcp, token) == {:ok, "d1"}
     assert {:ok, _} = Sessions.stop(there.sessions, "d1", press: 60_000)
-    assert %{"refused" => refused} = tool_call(path, "agents", %{})
-    assert %{"reason" => "agent_stopped", "agent" => "d1", "text" => _} = refused
+    files = [path, MCP.header(Path.join(node.home, "mcp"), "d1")]
+    gone = fn -> if Enum.any?(files, &File.exists?/1), do: nil, else: {:ok, :gone} end
+    assert {:ok, :gone} = await(gone, scaled(20_000))
+    assert MCP.who(there.mcp, token) == {:refused, :unknown_token}
     assert [_] = MCP.calls(parts.mcp)
   end
 

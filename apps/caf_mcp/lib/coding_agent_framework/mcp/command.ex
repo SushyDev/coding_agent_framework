@@ -66,7 +66,9 @@ defmodule CodingAgentFramework.MCP.Command do
     { say 'no token: CAF_CALL_HEADER names no file that can be read'; exit 64; }
 
   # One request: its path, and its bound in seconds. The body goes through a pipe, so no command line has it.
+  # The header file goes when its agent's run is over, also while this script waits.
   ask() {
+    [ -r "$header" ] || { code=403 text='the token is gone, as the run of its agent is over'; return 0; }
     out=$(printf '%s' "$body" | "$curl" -q -s --noproxy '*' -m "$2" -H "@$header" -H 'expect:' \
       -H 'content-type: application/json' --data-binary @- -w '\n%{http_code} %{time_total}' "$url$1")
     rc=$?

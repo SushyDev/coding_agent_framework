@@ -74,6 +74,7 @@ defmodule CodingAgentFramework.MCPLateCallTest do
          transcripts: nil,
          place: place,
          live: fn _ -> :ok end,
+         last_run: fn _ -> nil end,
          tool_timeout: 600_000,
          margin: 60_000,
          efforts: ~w(low medium high)}

@@ -583,6 +583,13 @@ defmodule CodingAgentFramework.Sessions.Table do
     with [[status]] <- Store.query(db, sql, [host, name]), do: status, else: ([] -> nil)
   end
 
+  @doc "The status and `started_at` of `{host, name}`'s row, or nil."
+  @spec last_run(db, String.t(), String.t()) :: {String.t(), integer} | nil
+  def last_run(db, host, name) do
+    sql = "SELECT status, started_at FROM agents WHERE host = ?1 AND name = ?2"
+    with [[status, at]] <- Store.query(db, sql, [host, name]), do: {status, at}, else: ([] -> nil)
+  end
+
   @doc "The row of `{host, name}`, or nil."
   @spec get(db, String.t(), String.t()) :: row | nil
   def get(db, host, name) do

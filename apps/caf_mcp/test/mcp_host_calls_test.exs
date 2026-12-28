@@ -56,6 +56,7 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
           workstation: "ws",
           transcripts: nil,
           live: fn _ -> :ok end,
+          last_run: fn _ -> nil end,
           place: fn _ -> {:refused, :no_worktree} end
         ] ++
         [tool_timeout: 600_000, margin: 60_000, efforts: ~w(low)] ++

@@ -25,7 +25,12 @@ defmodule CodingAgentFramework.MCPCommandTest do
 
     opts =
       opts ++
-        [live: fn _ -> live(row) end, place: fn _ -> {:refused, :no_worktree} end, extensions: []]
+        [
+          live: fn _ -> live(row) end,
+          last_run: fn _ -> {:over, 1} end,
+          place: fn _ -> {:refused, :no_worktree} end,
+          extensions: []
+        ]
 
     timing = [tool_timeout: 600_000, margin: 60_000, efforts: ["low"]]
     mcp = start_supervised!({MCP, none ++ opts ++ timing})
@@ -130,6 +135,17 @@ defmodule CodingAgentFramework.MCPCommandTest do
     assert {75, "", said} = run(c, ["message", "{}"])
     assert said =~ "Nothing was made"
     refute_received {:fact, %{kind: "call"}}
+  end
+
+  # F-988: `MCP.tidy/2` takes the header file, which `curl` would look for until the script's timeout.
+  test "ends at its next ask when its token goes while it waits, and says that the end is unknown",
+       c do
+    ask = Task.async(fn -> run(c, ["--timeout", "99999", "message", "{}"]) end)
+    assert_receive {:fact, %{kind: "call"}}, scaled(20_000)
+    File.rm!(c.header)
+
+    assert {69, "", said} = Task.await(ask, scaled(60_000))
+    assert said =~ "the token is gone"
   end
 
   test "names its id when no outcome came, and a second run with the id alone has it", c do

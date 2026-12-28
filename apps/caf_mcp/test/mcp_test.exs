@@ -356,6 +356,7 @@ defmodule CodingAgentFramework.MCPTest do
          transcripts: nil,
          place: place,
          live: fn _ -> :ok end,
+         last_run: fn _ -> nil end,
          tool_timeout: 600_000,
          margin: 60_000,
          efforts: @efforts}
@@ -656,6 +657,7 @@ defmodule CodingAgentFramework.MCPTest do
       transcripts: nil,
       place: place,
       live: fn _ -> :ok end,
+      last_run: fn _ -> nil end,
       tool_timeout: 600_000,
       margin: 60_000,
       efforts: @efforts
@@ -1302,6 +1304,7 @@ defmodule CodingAgentFramework.MCPTest do
           workstation: "ws",
           transcripts: nil,
           live: fn _ -> :ok end,
+          last_run: fn _ -> nil end,
           place: fn _ -> {:refused, :no_worktree} end
         ] ++
         [tool_timeout: 600_000, margin: 60_000, efforts: @efforts]
@@ -1497,6 +1500,7 @@ defmodule CodingAgentFramework.MCPTest do
           workstation: "ws",
           transcripts: nil,
           live: fn _ -> :ok end,
+          last_run: fn _ -> nil end,
           place: fn _ -> {:refused, :no_worktree} end
         ] ++
         [tool_timeout: 600_000, margin: 60_000, efforts: @efforts]
@@ -1549,6 +1553,7 @@ defmodule CodingAgentFramework.MCPTest do
           workstation: "ws",
           transcripts: nil,
           live: fn _ -> :ok end,
+          last_run: fn _ -> nil end,
           place: fn _ -> {:refused, :no_worktree} end
         ] ++
         [tool_timeout: 600_000, margin: 60_000, efforts: @efforts]

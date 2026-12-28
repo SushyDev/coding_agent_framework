@@ -877,6 +877,9 @@ defmodule CodingAgentFramework.SurfaceTest do
     {:ok, %{state: "running"}} =
       MCP.call(parts.mcp, "app-unit-one", "service_start", %{"name" => "plain", "argv" => argv})
 
+    files = for e <- ~w(json header), do: "#{ctx.home}/parts/mcp/agents/app-unit-one.#{e}"
+    assert Enum.all?(files, &File.exists?/1)
+
     # Its report, the reply to its brief, is taken and written to its agent, as `run_delegate`
     # does; then it is stopped.
     {:ok, %{brief_uuid: u}} = row(ddb, &(&1.id == id and &1.status == "finished"))
@@ -892,6 +895,9 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     {:ok, _} =
       await(fn -> ok(match?(%{status: "ended"}, Table.get(sdb, "ws", "app-unit-one")) || nil) end)
+
+    # F-988: its token's files go too.
+    {:ok, _} = await(fn -> ok(not Enum.any?(files, &File.exists?/1) || nil) end)
 
     {:ok, _} =
       await(

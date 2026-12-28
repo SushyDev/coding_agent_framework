@@ -1,7 +1,7 @@
 defmodule CodingAgentFramework.Ends do
   @moduledoc """
-  The owner's end of each agent that ended, in a process of its own: `act` (the app's call of
-  `Services.owner_ended/3`) ends the services it owns, which waits on hosts, and a cue runs in
+  The owner's end of each agent that ended, in a process of its own: `act` removes its tool token
+  (`MCP.tidy/2`, F-988) and ends the services it owns (`Services.owner_ended/3`), which waits on hosts, and a cue runs in
   the part that sends it, so the cue only hands the ids on. Then `sweep` (the app's call of
   `Sessions.sweep/3`) is handed the names, so each one's worktree is removed once no one needs
   it and its main released it (F-311, F-640): after its services ended, so a service it owned no
@@ -13,6 +13,9 @@ defmodule CodingAgentFramework.Ends do
   no running service, so acting twice on one end does nothing more, and a sweep of a tree
   already removed finds it unlisted and writes nothing. That start is the tree's, so the sweep
   at the tree's start is this one.
+
+  A node runs it too, for the tokens alone: `ended` answers the agents whose run is over there
+  (`Sessions.Agents.stopped_names/2`), and nothing is swept.
 
       {:ok, ends} = Ends.start_link(ended: &ended/1, act: &Services.owner_ended(services, &1),
         sweep: &Sessions.sweep(sessions, &1))
