@@ -263,6 +263,8 @@ defmodule CodingAgentFramework.Link.Side do
   end
 
   defp answer({:write, fun}, s) do
+    fun = if is_function(fun, 2), do: &fun.(&1, connection(s)), else: fun
+
     case s.role.store(s.side, fun) do
       {:ok, {numbers, side}} -> {:reply, {:ok, numbers}, %{s | side: side}, {:continue, :send}}
       no -> {:reply, no, s}
@@ -286,10 +288,7 @@ defmodule CodingAgentFramework.Link.Side do
     Store.Busy -> {:reply, {:refused, {:sqlite, :busy}}, s}
   end
 
-  defp answer(:connection, %{state: state} = s) when carries(state),
-    do: {:reply, {:ok, %{name: s.name, knows: s.known}}, s}
-
-  defp answer(:connection, s), do: {:reply, {:ok, nil}, s}
+  defp answer(:connection, s), do: {:reply, {:ok, connection(s)}, s}
 
   defp answer(:held, s) do
     held = if s.held, do: Map.put(s.held, :node, s.side.node)
@@ -459,6 +458,9 @@ defmodule CodingAgentFramework.Link.Side do
     said = if s.role.first?(), do: said, else: Map.put(said, :name, s.name)
     {:hello, Map.merge(s.role.hello(s.side, state), said)}
   end
+
+  defp connection(%{state: state} = s) when carries(state), do: %{name: s.name, knows: s.known}
+  defp connection(_), do: nil
 
   defp name(%{role: role}, hello) do
     cond do

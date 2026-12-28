@@ -53,6 +53,10 @@ defmodule CodingAgentFramework.Sessions.Node do
   start. An end that is stored later ends a running agent. An end `after_messages` refuses no start,
   since it waits for that start's first turn.
 
+  **An own end** (`model/tla/HostIdle.tla`) is for an agent that finished and was idle for long. It names the
+  connection that it was written in. The node refuses it, `stale`, in any other, while there is none, and with a
+  message or a start stored behind it. The look is in the transaction that begins the end.
+
       {:ok, node} = Sessions.Node.start_link(db: path, host: "linux-1", store: id, commit: commit,
         orders: fn -> Link.Node.orders(link, 0) end, behind: &Link.Node.behind/2,
         write: &Link.Node.write(link, &1),
@@ -101,7 +105,8 @@ defmodule CodingAgentFramework.Sessions.Node do
   - `behind:`, a function of the store and an order that answers the orders of the same agent stored
     behind it. It is called within `write:`, so it reads the store it is given and calls nobody;
   - `write:`, a function of a function of the store that answers facts, which runs it in one
-    transaction and answers `{:ok, numbers}` or why not;
+    transaction and answers `{:ok, numbers}` or why not. That function may take the connection too, as
+    `Link.Node.write/2` gives it;
   - `sessions:`, `stream:`, and `press:`, the bound that `Sessions.stop/3` takes;
   - `launch:`, a function of an agent's name and its start (`Orders.read/1`) that answers `{:ok, account, launch}`, what
     this host adds to it (`claude:`, `env:` with the start's variables), or `{:refused, reason}`.
@@ -622,7 +627,7 @@ defmodule CodingAgentFramework.Sessions.Node do
     plan = plan(s.db, s, at)
 
     if plan.writes? do
-      case s.write.(&store(&1, plan(&1, s, at), at)) do
+      case s.write.(&store(&1, plan(&1, Map.put(s, :connection, &2), at), at)) do
         {:ok, _numbers} -> one(answered(s, at), %{at | hold: plan.hold, asked: plan.asked})
         no -> not_yet(s, no)
       end
@@ -838,6 +843,10 @@ defmodule CodingAgentFramework.Sessions.Node do
   # `NoDoomedStart`: its first turn would be paid for nothing.
   defp wanted(db, s, order, {:start, _}),
     do: if(Enum.any?(s.behind.(db, order), &Orders.now?/1), do: {:refused, :given_up}, else: :ok)
+
+  # The plan before the transaction has no connection. It writes either way, and is made again there.
+  defp wanted(db, s, order, {:end, {:own, name}}),
+    do: Orders.own(name, get_in(s, [:connection, :name]), s.behind.(db, order))
 
   defp wanted(_db, _s, _order, _job), do: :ok
 

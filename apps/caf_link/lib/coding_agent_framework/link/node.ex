@@ -53,11 +53,17 @@ defmodule CodingAgentFramework.Link.Node do
   @doc """
   Stores facts and answers their numbers. A function gets the store and answers the facts, so
   what it writes and its facts are one commit: an offset in an agent's log, for one.
+  A function of two gets the connection too (`connection/1`), as it is in that commit.
   """
-  @spec write(GenServer.server(), [map] | (Store.db() -> [map])) ::
+  @spec write(
+          GenServer.server(),
+          [map] | (Store.db() -> [map]) | (Store.db(), map | nil -> [map])
+        ) ::
           {:ok, [pos_integer]} | {:refused, term} | {:unknown, term}
   def write(node, facts) when is_list(facts), do: write(node, fn _ -> facts end)
-  def write(node, fun) when is_function(fun, 1), do: Side.call(node, {:write, fun})
+
+  def write(node, fun) when is_function(fun, 1) or is_function(fun, 2),
+    do: Side.call(node, {:write, fun})
 
   @doc "The orders stored past number `n` and not gone yet, oldest first."
   @spec orders(GenServer.server(), non_neg_integer) ::

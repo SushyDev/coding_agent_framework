@@ -364,6 +364,34 @@ defmodule CodingAgentFramework.Sessions.OrdersTest do
     end
   end
 
+  test "an end with a `how` that this build does not know is refused, and ends nothing" do
+    for body <- [%{"how" => "own_two"}, %{"how" => "own"}, %{"how" => "own", "connection" => 7}] do
+      order = %{n: 1, kind: "end", fence: 1, body: body}
+      assert {:refused, {:bad, _}} = Orders.read(order)
+
+      assert {:settle, 1, :refused, {:bad, _}} =
+               Orders.next([order], %{}, %{row: nil, store: "s", fold: nil})
+    end
+  end
+
+  test "an own end is stale for an agent that is not at rest, where another end waits" do
+    own = %{n: 1, kind: "end", fence: 1, body: %{"how" => "own", "connection" => "c7"}}
+
+    for fold <- [nil, %{idle: false, gone: false, messages: %{}}] do
+      view = %{row: %{status: "running"}, store: "s", fold: fold}
+      assert Orders.next([own], %{}, view) == {:settle, 1, :refused, :stale}
+      assert Orders.next([stop(1, "after_messages")], %{}, view) == :wait
+    end
+
+    view = %{
+      row: %{status: "running"},
+      store: "s",
+      fold: %{idle: true, gone: false, messages: %{}}
+    }
+
+    assert Orders.next([own], %{}, view) == {:act, 1, {:end, {:own, "c7"}}}
+  end
+
   defp acts(nil), do: %{}
   defp acts(act), do: %{1 => act}
 

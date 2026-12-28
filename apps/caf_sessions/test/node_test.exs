@@ -1074,6 +1074,74 @@ defmodule CodingAgentFramework.SessionsNodeTest do
   end
 
   # The setup of project `app`, one command of `sh`. A file is the mark of its worktree.
+  describe "an own end (HostIdle)" do
+    # The hello of an instance that names the connection. This process is the carrier.
+    defp named(ctx, name) do
+      :ok = Link.Node.connect(ctx.link, self())
+      {:ok, %{node: id}} = Link.Node.status(ctx.link)
+      said = %{v: Link.Wire.version(), commit: "c1", state: "up", node: id, era: 1, applied: 0}
+      line = JSON.encode!(%{hello: Map.merge(said, %{reads: [], knows: [], name: name})})
+      send(ctx.link, {:link_in, self(), line})
+      assert {:ok, %{name: ^name}} = Link.Node.connection(ctx.link)
+    end
+
+    defp own(name), do: %{"how" => "own", "connection" => name}
+
+    # An agent whose first turn is over.
+    defp finished(ctx) do
+      node = start_node(ctx)
+      order(ctx, 1, "start", start(Stream.uuid()))
+      facts_until(ctx, node, &told?(&1, "turn", 1))
+      node
+    end
+
+    test "ends an idle agent in the connection that it names", ctx do
+      named(ctx, "one")
+      node = finished(ctx)
+      order(ctx, 2, "end", own("one"))
+      facts = facts_until(ctx, node, &(fact(&1, 2) && told?(&1, "gone", 1)))
+      assert %{outcome: {2, "done"}} = fact(facts, 2)
+      assert "end" in HeadlessStandIn.taken(ctx.dir)
+    end
+
+    test "NoName: is stale in a later connection, and while there is none", ctx do
+      node = finished(ctx)
+      order(ctx, 2, "end", own("one"))
+      named(ctx, "two")
+      order(ctx, 3, "end", own("one"))
+      facts = facts_until(ctx, node, &(fact(&1, 2) && fact(&1, 3)))
+
+      for n <- [2, 3],
+          do: assert(%{kind: "refused", body: %{"reason" => "stale"}} = fact(facts, n))
+
+      refute told?(facts, "gone", 1)
+      assert row(ctx).status == "running"
+    end
+
+    test "BehindUnread: is stale with a message behind it, and the agent reads that", ctx do
+      named(ctx, "one")
+      node = finished(ctx)
+      uuid = Stream.uuid()
+      # The message is there first, so no look finds the end alone.
+      order_row(ctx, 3, "message", %{"uuid" => uuid, "text" => "One more."})
+      order(ctx, 2, "end", own("one"))
+      facts = facts_until(ctx, node, &(fact(&1, 2) && fact(&1, 3)))
+      assert %{kind: "refused", body: %{"reason" => "stale"}} = fact(facts, 2)
+      assert %{kind: "done"} = fact(facts, 3)
+      assert "message #{uuid}" in HeadlessStandIn.taken(ctx.dir)
+    end
+
+    test "SecondFault: two ends for one run are both done, in either order", ctx do
+      named(ctx, "one")
+      node = finished(ctx)
+      order(ctx, 2, "end", own("one"))
+      order(ctx, 3, "end", %{"how" => "after_messages"})
+      order(ctx, 4, "end", own("one"))
+      facts = facts_until(ctx, node, &(fact(&1, 2) && fact(&1, 3) && fact(&1, 4)))
+      assert for(n <- 2..4, do: fact(facts, n).kind) == ["done", "done", "done"]
+    end
+  end
+
   defp setup_of(ctx, script) do
     mark = Path.join(ctx.dir, "mark")
     env = %{"PATH" => Path.dirname(program!(:sleep))}

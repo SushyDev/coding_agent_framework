@@ -1017,6 +1017,33 @@ For the own end, rule 4 and rule 7 of `HostIdle.tla`. No name that both sides kn
 `Link.Side` is a reference of each side's own. The version of the protocol stays 1, since a side reads only the
 fields of a hello that it knows. `knows:` is given to `Link.Node` once a node carries own ends out.
 
+| Guard of the connection's name, taken out | What fails |
+|---|---|
+| the name goes at a cut, and none is there while nothing is carried | the test of two connections, for each |
+| another name each time | that test, and the one of a restart |
+| a name that is no text is none, and `knows` is a list | the test of a name that is no text, for each |
+| a side says what it knows | the test of what each side knows |
+
+## 7f, tenth commit. The node carries an own end out
+
+An end with `how: "own"` has a `connection`. `Orders.own/3` judges it in the transaction that begins it, so the
+name and what is stored behind the end are of one moment. That transaction runs in the link's process, which can't
+be asked there, so `Link.Node.write/2` gives the connection to a function of two. The plan that the node makes
+before the transaction has no connection. It writes in either case, and is made again inside.
+
+It is stale also for an agent that is not at rest. `Fold` reads that from the log, with the commands that the agent
+left running. So a node can tell those, and the bound begins again once they are over. A person's or a parent's end names none, and is never stale. An end behind the own one does not make it stale.
+A node says `own_end` in its hello (`Orders.knows/0`).
+
+| Guard, taken out | What fails |
+|---|---|
+| the name is compared | the test of a later connection |
+| a message behind the end makes it stale | the test of a message behind it |
+| another end behind it does not | the example of `Orders.own/3` |
+| an agent that is not at rest gets `stale` and no wait | the test of an agent that is not at rest |
+| the look is made at all | the tests of a later connection and of a message behind it |
+| the connection goes into the transaction | the test of an own end that is carried out |
+
 ## What was checked
 
 `bin/check-model LinkReturn`: 5 of 5. `LinkReturn_Twice` has 138,896 states and takes 2 seconds. Of its breaks,
