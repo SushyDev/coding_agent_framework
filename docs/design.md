@@ -2443,7 +2443,12 @@ no `show.*` widgets and 256 KiB over the link. One too large is refused, and the
 half the `limit:`. `read_file/4` reads a file of an agent's worktree, here or there, and a
 path that leads outside is refused (`WorktreeFile`). A host that is off is refused at once with the
 time since when, and `HostReads.text/2` has the words for a person. A host with no node answers
-`{:unknown, {:host, {:no_reader, host}}}`. F-266
+`{:unknown, {:host, {:no_reader, host}}}`. The tools `look` and `transcript` read an agent on a host the
+same way (`HostReads.all/4`): its entries, and at most 16 KiB of its transcript's bytes or of the end of
+its event log. All that one `look` asks is of one run and has 5 s together. A `look` of an agent whose
+host is off has its state, its requests and its messages from the instance's store, and the reason in
+place of the rest. The call log keeps that a host was read, and not what. A call that is asked again by
+its id gets `not_kept`. F-266
 added `holds/2`, an app's panel of what holds the machine: every unreleased lease and the last
 `ended:` released ones (at most 200), each with its class, module, holder, capacity units, grant and
 release times, and for a job's lease the job's command, copy, log path (both on its host),
@@ -7169,7 +7174,7 @@ process. An instance whose hosts have no node, and that never had an agent on on
 A name that two rows give two parents has no edge: a check that names it is `{:refused, {:two_parents,
 name}}`, and all others go on. Until its orders and its mail are wired, each tool with an `agent` refuses it
 `{:refused, {:on_host, host}}`, and so does a message to it. Nothing is stored then. The deny of its
-permission request works.
+permission request works, and so do `look` and `transcript`.
 
 The `Tracker`'s tree has these agents too, by the same rule, from one source for each host with a node
 (`HostAgentsSource`, topic `host_agents:<host>`). It reads the instance's own store and asks no host. The state

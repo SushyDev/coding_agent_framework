@@ -76,7 +76,7 @@ read. Its test is not in the branch.
 
 ## The breaks
 
-Each guard was taken out, and the named test failed. There were four runs, with eight, eight,
+Each guard was taken out, and the named test failed. There were four runs, with eight, nine,
 five and two breaks, by `bin/run --heavy -- mix test` on the test files of the changed parts.
 
 | Guard taken out | The test that fails |
@@ -131,8 +131,27 @@ What happens: `Shown.read/3` reads the seat, the node's row and the open turn of
 the reads that `HostSeats` and `Sessions.Hosts` have. What I did: I kept it, at 60 ms for each start of a writer. What
 the design should change: nothing at 300 seats. One joined statement would be the step at some thousands.
 
+### new-4. Two tests failed once in the gates at a high load
+
+What happens: the first run of the gates had 2 failures in 6,486 tests, at a load of about 160 on 15 cores. In
+`node_test.exs`, "a tool call of an agent on a node …", `Sessions.stop/3` was refused `:turn_running`. In
+`mcp_delegates_test.exs`, "run_delegate at its timeout …", the call answered this in place of `unknown`:
+
+```
+{"ok": {"delegate": "app-unit-one", "status": "failed", "report": "Delegate app-unit-one has no report: its
+process is gone while background work it started was still open (wait). Its last reply, which is not a report:
+
+done <uuid>"}}
+```
+
+Why: the first test never waited for the end of the agent's first turn before it stopped the agent. The second relies
+on no settle within its timeout, which grows with the load. I did not find what settled it. What I did: nothing on
+this branch. The first test waits since unit 11b. What the design should change: nothing. The second test is still to
+be looked at.
+
 ## Not run
 
-- The four gates, when this was written.
+- When this was written, the four gates to a green end. The second run, at the branch's last commit, had 6,524 tests and
+  0 failures.
 - No model check: `TrackerCue.tla` has a new comment and no other change.
 - Nothing with a real host, a real login or a real Claude Code.

@@ -61,11 +61,13 @@ defmodule CodingAgentFramework.MCP.Plug do
   }
 
   @impl true
-  # `call:` makes a call and writes its answer: `MCP.answer/6`, or a node's `MCP.OnNode.call/6`.
+  # `call:` makes a call and writes its answer: `MCP.answer/6`, or a node's `MCP.OnNode.call/6`. `words:`
+  # gives the words, or nil, of a `look` or a `transcript` that another host did not answer, from its JSON.
   def init(opts) do
     mcp = Keyword.fetch!(opts, :mcp)
     here = &MCP.answer(mcp, &1, &2, &3, &4, &5)
-    %{mcp: mcp, call: Keyword.get(opts, :call, here), take: opts[:take]}
+    words = Keyword.get(opts, :words, fn _json -> nil end)
+    %{mcp: mcp, call: Keyword.get(opts, :call, here), take: opts[:take], words: words}
   end
 
   @impl true
@@ -215,7 +217,7 @@ defmodule CodingAgentFramework.MCP.Plug do
     # An alias runs as its tool, so `reload` also tells the client its tools changed.
     tool = MCP.Renamed.tool(name)
 
-    write = &write(conn, id, tool, &1)
+    write = &write(conn, opts, id, tool, &1)
 
     written =
       cond do
@@ -289,17 +291,18 @@ defmodule CodingAgentFramework.MCP.Plug do
     end
   end
 
-  defp write(conn, id, tool, outcome) do
-    {:ok, outcome(conn, id, tool, outcome)}
+  defp write(conn, opts, id, tool, outcome) do
+    {:ok, outcome(conn, opts, id, tool, outcome)}
   rescue
     e -> {:failed, e, __STACKTRACE__}
   end
 
-  defp outcome(conn, id, tool, outcome) do
+  defp outcome(conn, opts, id, tool, outcome) do
     {json, line} = pushed(MCP.json(outcome))
+    words = if tool in ~w(look transcript), do: opts.words.(json)
 
     result = %{
-      content: content(json, Map.get(@raw, tool, [])) ++ line ++ hint(outcome),
+      content: content(json, Map.get(@raw, tool, [])) ++ line ++ hint(outcome, words),
       isError: elem(outcome, 0) != :ok
     }
 
@@ -347,9 +350,9 @@ defmodule CodingAgentFramework.MCP.Plug do
 
   # F-557: a renamed tool's or argument's refusal carries, as its own last item, what to call
   # next, in plain words a session whose list predates the rename reads and follows. So does one
-  # that `MCP.text/1` has words for.
-  defp hint(outcome) do
-    case MCP.Renamed.hint(outcome) || MCP.text(outcome) do
+  # that `MCP.text/1` or `words:` has words for.
+  defp hint(outcome, words) do
+    case MCP.Renamed.hint(outcome) || MCP.text(outcome) || words do
       nil -> []
       text -> [%{type: "text", text: text}]
     end

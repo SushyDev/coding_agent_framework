@@ -1,0 +1,255 @@
+defmodule CodingAgentFramework.MCPHostReadsTest do
+  # `look` and `transcript` of an agent on another host (F-891, unit 11). The test plays the host: it
+  # answers the questions. `node_test.exs` has the tools with a real node.
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost, only: [test_dir: 0]
+
+  alias CodingAgentFramework.{Grants, MCP}
+
+  @off {:refused, {:host_off, "box", 5_000}}
+  @all %{"agent" => "app-far", "events" => true, "raw" => true}
+
+  # The parts of the instance that hold what it knows of the agent. Each is given the agent's row.
+  defmodule Known do
+    def agents(far, _opts) do
+      main = %{name: "app-main", kind: "main", session_id: "s0", state: "idle", host_state: nil}
+      {:ok, %{agents: [main, Map.merge(%{name: "app-far", kind: "delegate"}, far)]}}
+    end
+
+    def read(_far, [agent: "app-far"], _opts) do
+      held = %{id: "permission:host:7", kind: "permission", text: "on host box: Bash ls"}
+      {:ok, [held, %{id: "ask:3", kind: "ask", text: "Which?"}]}
+    end
+
+    def pending(_far, "app-far", _opts), do: {:ok, [%{id: 4, wake: true}]}
+    def held(_far, _opts), do: {:ok, %{}}
+    def widgets(_far, "app-far", _uuids, _opts), do: {:ok, %{}}
+  end
+
+  defp start(far \\ %{}, more \\ []) do
+    row = %{session_id: "s1", account: "work", state: "idle", host_state: %{why: nil, since: nil}}
+    known = {Known, Map.merge(row, far)}
+
+    tree = fn ->
+      [
+        %{name: "app-main", project: "app", parent: nil},
+        %{name: "app-other", project: "app", parent: "app-main"},
+        %{name: "app-far", project: "app", parent: "app-main", on_host: "box"}
+      ]
+    end
+
+    test = self()
+
+    reads = fn host, agent, questions ->
+      send(test, {:asked, host, agent, questions})
+      # A tool runs in its caller's process, so each test puts its answers there.
+      for question <- questions, do: Process.get(elem(question, 0), @off)
+    end
+
+    opts = [
+      dir: Path.join(test_dir(), "mcp"),
+      port: 4791,
+      grants: Grants.new(tree),
+      acts: :unused,
+      mailbox: known,
+      delegates: known,
+      services: known,
+      workstation: "ws",
+      tracker: known,
+      prompts: known,
+      stream: known,
+      transcripts: nil,
+      place: fn _ -> {:refused, :none} end,
+      live: fn _ -> :ok end,
+      last_run: fn _ -> nil end,
+      tool_timeout: 600_000,
+      margin: 60_000,
+      efforts: ["low"],
+      host_reads: reads
+    ]
+
+    start_supervised!({MCP, Keyword.merge(opts, more)}, id: make_ref())
+  end
+
+  defp entry(text), do: %{kind: "reply", text: text, at: 1, uuid: "u", offset: 0}
+  defp call(mcp, tool, args), do: MCP.call(mcp, "app-main", tool, args)
+
+  test "look asks for all it shows at once, and has what this host knows beside it" do
+    mcp = start()
+    Process.put(:page, {:ok, %{entries: [entry("one"), entry("two")], queue: [%{text: "later"}]}})
+    # It began inside a line, whose end is left out.
+    Process.put(:bytes, {:ok, %{bytes: "end of a\nwhole\n", from: 9}})
+
+    assert {:ok, look} = call(mcp, "look", @all)
+
+    assert look == %{
+             host: "box",
+             state: "idle",
+             requests: [%{request: "permission:host:7", text: "on host box: Bash ls"}],
+             pending: [%{id: 4, wake: true}],
+             entries: [%{kind: "reply", text: "one"}, %{kind: "reply", text: "two"}],
+             queue: ["later"],
+             events: "whole\n",
+             transcript: "whole\n"
+           }
+
+    assert_received {:asked, "box", "app-far",
+                     [
+                       {:page, limit: 10},
+                       {:bytes, "events", {:last, 16_384}},
+                       {:bytes, "transcript", {:last, 16_384}}
+                     ]}
+
+    refute_received {:asked, _, _, _}
+    assert {:ok, look} = call(mcp, "look", %{"agent" => "app-far"})
+    refute is_map_key(look, :events) or is_map_key(look, :transcript)
+    assert_received {:asked, "box", "app-far", [{:page, limit: 10}]}
+
+    Process.put(:bytes, {:refused, :not_followed})
+    assert {:ok, %{events: "not followed (interactive)"}} = call(mcp, "look", @all)
+  end
+
+  test "look answers for a host that is off, and says why the rest is not there" do
+    host_state = %{why: nil, since: 5_000, last: "working"}
+    mcp = start(%{state: "unheard", host_state: host_state})
+    assert {:ok, look} = call(mcp, "look", @all)
+
+    assert %{state: "unheard", host_state: %{since: 5_000, last: "working"}} = look
+    assert %{entries: @off, events: @off, transcript: @off} = look
+    assert [%{request: "permission:host:7"}] = look.requests
+    assert [%{id: 4}] = look.pending
+    assert call(mcp, "transcript", %{"agent" => "app-far"}) == @off
+  end
+
+  test "an agent whose start still waits has a state, and no session to refuse it for" do
+    starting = %{session_id: nil, state: "starting", host_state: %{why: "no_room", since: 3}}
+    mcp = start(starting)
+    Process.put(:page, {:unknown, :starting})
+
+    assert {:ok, %{state: "starting", host_state: %{why: "no_room", since: 3}} = look} =
+             call(mcp, "look", %{"agent" => "app-far"})
+
+    assert look.entries == {:unknown, :starting}
+    assert call(mcp, "transcript", %{"agent" => "app-far"}) == {:unknown, :starting}
+  end
+
+  test "transcript reads a page by its cursors, or bytes from an offset" do
+    mcp = start()
+    Process.put(:page, {:ok, %{entries: [entry("one")], next: "n", older: "o", reset: nil}})
+    page = %{"agent" => "app-far", "before" => "c", "limit" => 3}
+
+    assert call(mcp, "transcript", page) ==
+             {:ok,
+              %{host: "box", entries: [%{kind: "reply", text: "one"}], next: "n", older: "o"}}
+
+    assert_received {:asked, "box", "app-far", [{:page, opts}]}
+    assert [limit: 3, before: "c", widgets: widgets] = opts
+    assert widgets.(["u"]) == {:ok, %{}}
+
+    # From inside a character: the offset is the one read at, and the next one counts bytes.
+    <<_, second>> = "é"
+    Process.put(:bytes, {:ok, %{bytes: <<second, "x\nand", 10>>, from: 41}})
+    raw = %{"agent" => "app-far", "raw" => true, "from" => 41}
+    assert {:ok, %{host: "box", from: 41, next: 48} = read} = call(mcp, "transcript", raw)
+    assert read.text == <<second, "x\nand\n">>
+    assert %{"ok" => %{"text" => "�x\nand\n", "next" => 48}} = MCP.json({:ok, read})
+    assert_received {:asked, "box", "app-far", [{:bytes, "transcript", 41}]}
+
+    # Past the end there is nothing, and the next read is from the same place.
+    Process.put(:bytes, {:ok, %{bytes: "", from: 900}})
+
+    assert call(mcp, "transcript", %{raw | "from" => 900}) ==
+             {:ok, %{host: "box", text: "", from: 900, next: 900}}
+
+    assert call(mcp, "transcript", %{page | "limit" => 0}) == {:refused, {:bad, :limit}}
+  end
+
+  test "who may not read the agent asks no host" do
+    mcp = start()
+
+    for tool <- ["look", "transcript"] do
+      assert {tool, MCP.call(mcp, "app-other", tool, %{"agent" => "app-far"})} ==
+               {tool, {:refused, :close_read_along_edges}}
+    end
+
+    refute_received {:asked, _, _, _}
+  end
+
+  test "the call log says that a host was read, and not what" do
+    mcp = start(%{}, tracker: {Known, %{session_id: "s1", state: "idle", host_state: %{}}})
+    Process.put(:page, {:ok, %{entries: [entry("a secret")], queue: [%{text: "a secret"}]}})
+    Process.put(:bytes, {:ok, %{bytes: "a secret\n", from: 0}})
+
+    assert {:ok, %{events: "a secret\n"}} = call(mcp, "look", @all)
+    assert {:ok, _} = call(mcp, "transcript", %{"agent" => "app-far"})
+    assert {:ok, _} = call(mcp, "transcript", %{"agent" => "app-far", "raw" => true})
+
+    calls = MCP.calls(mcp)
+    assert length(calls) == 3
+    refute inspect(calls) =~ "a secret"
+    for call <- calls, do: assert(inspect(call) =~ "(not kept)")
+  end
+
+  # A step of `HostCaller` that could not be stored is made again, under the call's own id.
+  test "a call that is asked again by its id is told that its answer is not kept" do
+    mcp = start()
+    Process.put(:page, {:ok, %{entries: [entry("one")]}})
+    args = %{"agent" => "app-far"}
+
+    for tool <- ["look", "transcript"] do
+      once = fn -> MCP.call_once(mcp, "app-main", "id-#{tool}", tool, args, age: fn -> 0 end) end
+      assert {:ok, %{"ok" => %{"entries" => [%{"text" => "one"}]}}, false} = once.()
+      assert {tool, once.()} == {tool, {:ok, %{"refused" => "not_kept"}, false}}
+    end
+
+    # It was read once each.
+    assert_received {:asked, _, _, _}
+    assert_received {:asked, _, _, _}
+    refute_received {:asked, _, _, _}
+
+    words = MCP.text({:refused, :not_kept})
+    assert words =~ "ask again"
+    # As the agent's own host has it.
+    assert MCP.text({:refused, "not_kept"}) == words
+  end
+
+  test "the words for an answer that a host did not give come after it" do
+    mcp = start()
+    {:ok, path} = MCP.issue(mcp, "app-main")
+    %{"mcpServers" => %{"caf" => server}} = path |> File.read!() |> JSON.decode!()
+    test = self()
+
+    words = fn json ->
+      send(test, {:words_of, json})
+      "The host box is off."
+    end
+
+    plug = MCP.Plug.init(mcp: mcp, words: words)
+
+    texts = fn tool, args ->
+      params = %{name: tool, arguments: args}
+      body = JSON.encode!(%{jsonrpc: "2.0", id: 1, method: "tools/call", params: params})
+
+      conn =
+        Plug.Test.conn(:post, "/mcp", body)
+        |> Plug.Conn.put_req_header("x-caf-token", server["headers"]["x-caf-token"])
+        |> MCP.Plug.call(plug)
+
+      for %{"text" => text} <- JSON.decode!(conn.resp_body)["result"]["content"], do: text
+    end
+
+    off = %{"refused" => ["host_off", "box", 5_000]}
+    assert [json, "The host box is off."] = texts.("transcript", %{agent: "app-far"})
+    assert JSON.decode!(json) == off
+    assert_received {:words_of, ^off}
+
+    assert [json, "The host box is off."] = texts.("look", %{agent: "app-far"})
+    assert %{"ok" => %{"entries" => ^off}} = JSON.decode!(json)
+
+    # No other tool has these words.
+    assert [_, on_host] = texts.("screen", %{agent: "app-far"})
+    assert on_host == MCP.text({:refused, {:on_host, "box"}})
+    assert [_json] = texts.("interrupt", %{agent: "nobody"})
+  end
+end

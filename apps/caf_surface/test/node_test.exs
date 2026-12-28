@@ -1041,7 +1041,7 @@ defmodule CodingAgentFramework.NodeTest do
     # tool on it.
     seat(c, "d1")
     assert %{"ok" => _} = tool_call(path, "agents", %{})
-    assert [json, words] = tool_texts(path, "look", %{"agent" => "d1"})
+    assert [json, words] = tool_texts(path, "screen", %{"agent" => "d1"})
     assert JSON.decode!(json) == %{"refused" => ["on_host", "mac"]}
     assert words == MCP.text({:refused, {:on_host, "mac"}})
     assert Mailbox.notify(parts.mailbox, "d1", "a late end") == {:refused, {:on_host, "mac"}}
@@ -1321,6 +1321,65 @@ defmodule CodingAgentFramework.NodeTest do
   end
 
   # F-891, unit 11.
+  test "look and transcript of an agent on a node read it there, and look answers without its host",
+       ctx do
+    %{node: node, tree: tree, c: c, parts: parts} = world = linked(ctx)
+    {_path, session} = ordered(ctx, world)
+    there = CodingAgentFramework.parts(tree)
+    idle(%{sid: session}, there)
+    seat(c, "d1")
+
+    own = Path.join(ctx.dir, "agent-call")
+    {:ok, accounts} = Accounts.new(node.home, node.accounts)
+    row = %{account: "work", cwd: own, session_id: session}
+    {:ok, transcript} = Sessions.Agents.transcript(accounts, row)
+    File.mkdir_p!(Path.dirname(transcript))
+    lines = Enum.map(1..3, &prompt_line/1)
+    File.write!(transcript, lines)
+    {:ok, _} = Transcripts.read(there.transcripts, [{"work", session, transcript}])
+
+    call = fn tool, args -> MCP.call(parts.mcp, "d1", tool, Map.put(args, "agent", "d1")) end
+    all = %{"events" => true, "raw" => true}
+
+    # The tree has it once the cue of its host is read.
+    assert {:ok, %{host: "mac", state: "idle"} = look} =
+             await(fn ->
+               with {:unknown, {:not_in_tree, "d1"}} = no <- call.("look", all),
+                    do: {:not_yet, no}
+             end)
+
+    assert [%{text: "1"}, %{text: "2"}, %{text: "3"}] = look.entries
+    assert look.transcript == Enum.join(lines)
+    assert look.events =~ ~s("type":"result")
+    refute Map.has_key?(look, :path)
+
+    assert {:ok, %{host: "mac", entries: [%{text: "3"}], older: older}} =
+             call.("transcript", %{"limit" => 1})
+
+    assert {:ok, %{entries: [%{text: "2"}]}} =
+             call.("transcript", %{"limit" => 1, "before" => older})
+
+    [first | rest] = lines
+    from = byte_size(first)
+
+    assert {:ok, %{text: text, from: ^from, next: next}} =
+             call.("transcript", %{"raw" => true, "from" => from})
+
+    assert {text, next} == {Enum.join(rest), byte_size(Enum.join(lines))}
+
+    # What was read is in no row of the call log.
+    refute inspect(MCP.calls(parts.mcp)) =~ "timestamp"
+
+    stop(node)
+    row_when(c, "mac", &(not up?(&1)))
+    cut = {:refused, {:host_cut, "mac"}}
+
+    assert {:ok, %{host: "mac", entries: ^cut, events: ^cut, transcript: ^cut}} =
+             call.("look", all)
+
+    assert call.("transcript", %{}) == cut
+  end
+
   test "the conversation and the files of an agent on a node are read there, also once it ended",
        ctx do
     %{node: node, tree: tree, c: c} = world = linked(ctx)

@@ -1,9 +1,9 @@
 defmodule CodingAgentFramework.HostReads do
   @moduledoc """
-  What the instance reads on another host (F-891, unit 11): a page of an agent's conversation, and a
-  file of its worktree. The instance asks over the link (`CodingAgentFramework.Link.Reads`), and the
-  node reads and answers. Functions of both sides, and no process. `model/tla/LinkRead.tla` has the
-  rules of the question.
+  What the instance reads on another host (F-891, unit 11): a page of an agent's conversation, a file of
+  its worktree, and bytes of its transcript or of the end of its event log. The instance asks over the link
+  (`CodingAgentFramework.Link.Reads`), and the node reads and answers. Functions of both sides, and no
+  process. `model/tla/LinkRead.tla` has the rules of the question.
 
   - A question names an agent and the fence of its run. The node answers it from its own row of that
     run, which names the account, the session and the worktree. It looks at a path only after that.
@@ -12,9 +12,10 @@ defmodule CodingAgentFramework.HostReads do
   - A question is refused at once when the link is down. Nothing waits for a host that is off.
   - Neither side stores or logs what was read.
 
-  **Bounds.** A question waits at most 5 s. One host has 4 places for pages and 2 for files, and a
-  question that finds none is refused at once. A file's part has at most 128 KiB. An answer over
-  256 KiB (`Link.Reads.longest/0`) is refused with `:too_large`, and never cut.
+  **Bounds.** A question waits at most 5 s, and so do several together (`all/4`). One host has 4 places for
+  pages, 2 for files and 2 for bytes, and a question that finds none is refused at once. A file's part has
+  at most 128 KiB, and bytes are at most 16 KiB and one more. An answer over 256 KiB
+  (`Link.Reads.longest/0`) is refused with `:too_large`, and never cut.
 
   | A page's option | Default | At most |
   |---|---|---|
@@ -50,10 +51,11 @@ defmodule CodingAgentFramework.HostReads do
   Any other refusal is the read's own, as it is for an agent on this host.
   """
 
-  alias CodingAgentFramework.{Link, Sessions, WorktreeFile}
+  alias CodingAgentFramework.{Link, Sessions, Transcripts, WorktreeFile}
 
   @page "transcript"
   @file_part "file"
+  @raw "bytes"
   @within 5_000
   # The node's reader ends first, so its own word can still come.
   @reader 4_500
@@ -63,33 +65,58 @@ defmodule CodingAgentFramework.HostReads do
   @default_bytes 65_536
   # Each may be a result of 20,000 characters, and more files make more of them.
   @default_with_subagents 8
+  # What the tools show at once, and one more, which tells them of a line that is longer.
+  @raw_bytes 16_385
   @page_keys ~w(entries next older reset queue file compaction)a
 
   # Every refusal of a read that a node may name, by its word in the answer.
   @words Map.new(
-           ~w(no_file no_worktree outside_worktree not_a_file changed)a,
+           ~w(no_file no_worktree outside_worktree not_a_file changed unknown_session not_followed)a,
            &{Atom.to_string(&1), &1}
          )
+  # Every reason of the table in the module's doc.
+  @reasons Map.new(
+             ~w(host_off host_cut host_removed host_busy other_release old_run too_large late)a ++
+               ~w(read_failed starting given_up)a,
+             &{Atom.to_string(&1), &1}
+           )
   @keys Map.new(~w(from before limit max_bytes path offset)a, &{Atom.to_string(&1), &1})
 
   @type part :: (:heard | :reads -> {:ok, pid} | {:refused, term} | {:unknown, term})
   @type run :: %{host: String.t(), agent: String.t(), fence: integer}
+  @typedoc """
+  A question of `all/4`. The bytes of a `"transcript"` begin at an offset or are its last ones. Those of
+  the `"events"` are always the last ones.
+  """
+  @type question ::
+          {:page, keyword} | {:bytes, String.t(), non_neg_integer | {:last, pos_integer}}
 
   @doc "What an instance may ask a host: the `asks:` of its `CodingAgentFramework.Link.Reads`."
   @spec asks :: map
-  def asks,
-    do: %{@page => %{places: 4, wait: false}, @file_part => %{places: 2, wait: false}}
+  def asks do
+    %{
+      @page => %{places: 4, wait: false},
+      @file_part => %{places: 2, wait: false},
+      @raw => %{places: 2, wait: false}
+    }
+  end
 
   @doc """
   What a node answers: the `answers:` of its `CodingAgentFramework.Link.Reads`. `row` gives the node's
   row of an agent, or nil. `page` reads a page of that row's conversation with the options of
-  `CodingAgentFramework.Transcripts.conversation/3`, and adds its `compaction`.
+  `CodingAgentFramework.Transcripts.conversation/3`, and adds its `compaction`. `bytes` reads `"transcript"`
+  or `"events"` of that row, as `CodingAgentFramework.Transcripts.text/5` does.
   """
-  @spec answers((String.t() -> map | nil), (map, keyword -> term)) :: map
-  def answers(row, page) do
+  @spec answers(
+          (String.t() -> map | nil),
+          (map, keyword -> term),
+          (map, String.t(), non_neg_integer | {:last, pos_integer}, keyword -> term)
+        ) :: map
+  def answers(row, page, bytes) do
     %{
       @page => fn of -> with({:ok, row} <- run(row, of), do: said(page.(row, page_opts(of)))) end,
-      @file_part => fn of -> with({:ok, row} <- run(row, of), do: said(file_at(row, of))) end
+      @file_part => fn of -> with({:ok, row} <- run(row, of), do: said(file_at(row, of))) end,
+      @raw => fn of -> with({:ok, row} <- run(row, of), do: said(raw(row, of, bytes))) end
     }
   end
 
@@ -107,6 +134,21 @@ defmodule CodingAgentFramework.HostReads do
   end
 
   defp file_at(row, of), do: own_file(row, of["path"], offset: of["offset"], limit: of["limit"])
+
+  # The event log is read to its end, so it is cut here.
+  defp raw(row, of, bytes) do
+    with {:ok, from} <- raw_from(of),
+         {:ok, %{bytes: read, from: at}} <-
+           bytes.(row, of["of"], from, max: @raw_bytes, timeout: @reader),
+         do: {:ok, %{bytes: binary_part(read, 0, min(byte_size(read), @raw_bytes)), from: at}}
+  end
+
+  defp raw_from(%{"last" => n}) when is_integer(n) and n > 0,
+    do: {:ok, {:last, min(n, @raw_bytes)}}
+
+  # Not of the event log: from an offset, all of it that follows would be read.
+  defp raw_from(%{"of" => "transcript", "from" => n}) when is_integer(n) and n >= 0, do: {:ok, n}
+  defp raw_from(_of), do: {:refused, {:bad, :from}}
 
   @doc """
   A part of a file in the worktree of an agent of this host, by its row
@@ -141,7 +183,9 @@ defmodule CodingAgentFramework.HostReads do
   the most that is asked for.
   """
   @spec page(part, run, keyword) :: {:ok, map, keyword} | {:refused, term} | {:unknown, term}
-  def page(part, run, opts) do
+  def page(part, run, opts), do: page(part, run, opts, @within)
+
+  defp page(part, run, opts, within) do
     subagents = Keyword.get(opts, :subagents, false)
     entries = if subagents == true, do: @default_with_subagents, else: @entries
 
@@ -153,7 +197,7 @@ defmodule CodingAgentFramework.HostReads do
       max_bytes: most(Keyword.get(opts, :max_bytes, @default_bytes), @bytes)
     ]
 
-    with {:ok, answer} <- ask(part, @page, run, opts),
+    with {:ok, answer} <- ask(part, @page, run, opts, within),
          {:ok, page} <- opened(answer, run.host),
          do: {:ok, page, opts}
   end
@@ -179,15 +223,74 @@ defmodule CodingAgentFramework.HostReads do
     limit = Keyword.get(opts, :limit, WorktreeFile.longest())
 
     with {:ok, %{"bytes" => bytes, "size" => size, "at" => at}} <-
-           ask(part, @file_part, run, path: path, offset: offset, limit: limit),
+           ask(part, @file_part, run, [path: path, offset: offset, limit: limit], @within),
          do: {:ok, %{bytes: Base.decode64!(bytes), size: size, at: at}}
   end
 
-  defp ask(part, kind, %{host: host} = run, of) do
+  @doc """
+  The answers to several questions about one run of an agent on another host, in their order. All have the
+  fence of `run`, so no two answers are of two runs. A run that the host does not have any more is
+  `:old_run` in the place of its answer.
+
+  All of them together wait at most 5 s: each has what the ones before it left. They go one after the
+  other. After an answer that says why the host itself gives none (off, cut, removed, busy or late),
+  the rest are not asked and have the same reason.
+
+  A page's answer is `{:ok, page}`, with the widgets of its options `widgets:` and `app_widgets:`
+  (`CodingAgentFramework.Transcripts.with_widgets/2`). That of bytes is `{:ok, %{bytes: bytes, from: from}}`,
+  where `from` is the offset that was read at. Past the file's end there are no bytes, and a read from the
+  same offset gets what is written there later. An offset can lie inside a character, whose rest then
+  comes first.
+
+  `clock` gives the time in ms.
+
+      [{:ok, %{entries: entries}}, {:ok, %{bytes: bytes, from: from}}] =
+        HostReads.all(part, run, [{:page, limit: 10}, {:bytes, "events", {:last, 16_384}}])
+  """
+  @spec all(part, run, [question], (-> integer)) :: [
+          {:ok, map} | {:refused, term} | {:unknown, term}
+        ]
+  def all(part, run, questions, clock \\ fn -> System.monotonic_time(:millisecond) end) do
+    until = clock.() + @within
+
+    {answers, _} =
+      Enum.map_reduce(questions, nil, fn
+        question, nil ->
+          answer = one(part, run, question, until - clock.())
+          {answer, if(of_host?(answer), do: answer)}
+
+        _question, silent ->
+          {silent, silent}
+      end)
+
+    answers
+  end
+
+  defp one(_part, run, _question, left) when left <= 0, do: {:unknown, {:late, run.host}}
+
+  defp one(part, run, {:page, opts}, left) do
+    with {:ok, page, read} <- page(part, run, opts, left),
+         do: Transcripts.with_widgets(page, Keyword.merge(opts, read))
+  end
+
+  defp one(part, run, {:bytes, of, from}, left) do
+    from = with n when is_integer(n) <- from, do: {:from, n}
+
+    with {:ok, %{"bytes" => bytes, "from" => at}} <- ask(part, @raw, run, [from, of: of], left),
+         do: {:ok, %{bytes: Base.decode64!(bytes), from: at}}
+  end
+
+  defp of_host?({:refused, {:host_off, _host, _since}}), do: true
+
+  defp of_host?({_, {why, _host}}), do: why in [:host_cut, :host_removed, :host_busy, :late]
+
+  defp of_host?(_answer), do: false
+
+  defp ask(part, kind, %{host: host} = run, of, within) do
     of = Map.merge(Map.new(of), %{agent: run.agent, fence: run.fence})
 
     case part.(:reads) do
-      {:ok, reads} -> reads |> Link.Reads.ask(kind, of, @within) |> answer(host, part)
+      {:ok, reads} -> reads |> Link.Reads.ask(kind, of, within) |> answer(host, part)
       {:refused, why} -> no_part(why, host)
       {:unknown, _} -> {:refused, {:host_cut, host}}
     end
@@ -290,6 +393,36 @@ defmodule CodingAgentFramework.HostReads do
     do: "The start of this agent on another host was given up, so there is nothing to show."
 
   def text(_answer, _now), do: nil
+
+  @doc """
+  The words of `text/2` for an answer of the tools `look` and `transcript`, or nil. `json` is the answer as
+  `CodingAgentFramework.MCP.json/1` writes it, since the agent that asked may be on another host itself.
+  A `look` has a reason in the place of each part that it could not read, and the first one is said.
+
+      iex> alias CodingAgentFramework.HostReads
+      iex> HostReads.words(%{"refused" => ["host_removed", "mac"]}, 0)
+      "The host mac was removed, so what this agent wrote there can't be read."
+      iex> late = %{"unknown" => ["late", "mac"]}
+      iex> HostReads.words(%{"ok" => %{"entries" => [], "events" => late}}, 0)
+      "The host mac did not answer within 5 s. Try again."
+      iex> HostReads.words(%{"ok" => %{"entries" => []}}, 0)
+      nil
+  """
+  @spec words(map, integer) :: String.t() | nil
+  def words(%{"ok" => %{} = parts}, now),
+    do: Enum.find_value(~w(entries events transcript), &no_words(parts[&1], now))
+
+  def words(json, now), do: no_words(json, now)
+
+  defp no_words(%{"refused" => why}, now), do: text({:refused, reason(why)}, now)
+  defp no_words(%{"unknown" => why}, now), do: text({:unknown, reason(why)}, now)
+  defp no_words(_read, _now), do: nil
+
+  defp reason([word | of]) when is_map_key(@reasons, word),
+    do: List.to_tuple([@reasons[word] | of])
+
+  defp reason(word) when is_map_key(@reasons, word), do: @reasons[word]
+  defp reason(_other), do: nil
 
   defp off(nil, _now), do: "is not connected"
 
