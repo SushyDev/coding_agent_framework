@@ -61,6 +61,8 @@ defmodule CodingAgentFramework.Runs.Remote do
   again` first:
 
     * `{:refused, {:placement, why}}` (`Refuse`: nothing was sent, the lease released);
+    * `{:refused, {:start, :not_held}}` (F-1015, `PoolFence`): the start had no reply in time, and
+      `Jobs` took the job's fence, so it never runs. A start that is not known asks nothing again;
     * `{:unknown, {:lost, fence}}` (`Regrant`: the lease lost, its job's row owed, its end the
       row's own, stale once a newer grant holds the run's fence);
     * `{:refused, {:turn_held, holder, until}}` (F-746), once `Jobs.await_turn/3` answers that
@@ -107,7 +109,10 @@ defmodule CodingAgentFramework.Runs.Remote do
   answer, the run ends as `Jobs.result/2` reads it, `ended unread <code> fetch not_fetched late`
   (69). Past the
   caller's wait it ends `refused pool_deadline -` (75) when nothing of the run may run, and
-  `ended unknown lost` (69) once a job of it was lost, as does any refusal after that. Its log
+  `ended unknown lost` (69) once a job of it was lost, as does any refusal after that. When the
+  run's last grant failed at the `start_timeout:`, the line goes on: `last <host> not found within
+  <ms> ms`, or `not started` (F-1015). When the `Scheduler` ends the wait, its line stays as it is,
+  and `note <job> last <host> …` goes before it. Its log
   reads that fail never end it at `away:` (F-387's new-1): it waits for `Jobs.run/6`'s answer,
   which comes once its host answers or its lease is lost.
 
@@ -318,7 +323,10 @@ defmodule CodingAgentFramework.Runs.Remote do
   defp begin(st, ask, n, opts) do
     case ask[:pool] do
       %{} = pool ->
-        send_job(%{st | pool: Map.merge(pool, %{run: st.run, n: n, lost: nil, back: nil})}, opts)
+        send_job(
+          %{st | pool: Map.merge(pool, %{run: st.run, n: n, lost: nil, back: nil, last: nil})},
+          opts
+        )
 
       _ when n == 1 ->
         send_job(st, opts)
@@ -726,7 +734,13 @@ defmodule CodingAgentFramework.Runs.Remote do
       # A pool run (F-388, `RemotePlace.tla`'s `Refuse` and `Regrant`): a placement refused after
       # the grant sent nothing, and a lost lease leaves its job to its row; either asks again.
       {:refused, {:placement, why}} when pool != nil ->
-        again(st, opts, "placement #{Runs.Plug.word(why)}")
+        last = if why == :host_away, do: late(st, "not found", opts)
+        again(st, opts, "placement #{Runs.Plug.word(why)}", last)
+
+      # F-1015, its `PoolFence`: the job's fence is taken, so it never runs. A start that is not
+      # known answers `{:unknown, _}`, which ends the run below.
+      {:refused, {:start, :not_held}} when pool != nil ->
+        again(st, opts, "start not_held", late(st, "not started", opts))
 
       {:unknown, {:lost, _}} when pool != nil ->
         again(st, opts, :lost)
@@ -806,10 +820,10 @@ defmodule CodingAgentFramework.Runs.Remote do
 
       # F-653: a pool run's wait ended under its place key, which the `Scheduler` kept.
       {:refused, {:lease, {reason, at, %{place: _, until: _} = kept}}} ->
-        done(st, Runs.Plug.kept(reason, at, kept))
+        st |> say_last(reason) |> done(Runs.Plug.kept(reason, at, kept))
 
       {:refused, {:lease, {reason, at}}} ->
-        done(st, Runs.Plug.refused(reason, at))
+        st |> say_last(reason) |> done(Runs.Plug.refused(reason, at))
 
       {:refused, {:job_exists, _}} ->
         done(st, "ended unknown job_exists")
@@ -1006,7 +1020,9 @@ defmodule CodingAgentFramework.Runs.Remote do
   #
   # F-913: what the run needs to go back to a job it lost is kept with it (`back`): the job, its
   # host, and how far its log was read.
-  defp again(st, opts, why) do
+  #
+  # `last` is what the end says of this grant, if no other follows (`late/3`).
+  defp again(st, opts, why, last \\ nil) do
     {pool, why} =
       case why do
         :lost ->
@@ -1018,6 +1034,7 @@ defmodule CodingAgentFramework.Runs.Remote do
           {st.pool, why}
       end
 
+    pool = %{pool | last: last}
     st = %{st | pool: pool}
 
     cond do
@@ -1025,7 +1042,8 @@ defmodule CodingAgentFramework.Runs.Remote do
         run_ended(st, opts)
 
       now() >= st.deadline ->
-        done(st, if(pool.lost, do: "ended unknown lost", else: "refused pool_deadline -"))
+        line = Enum.join(["refused pool_deadline -" | List.wrap(last)], " ")
+        done(st, if(pool.lost, do: "ended unknown lost", else: line))
 
       true ->
         pool = %{pool | n: pool.n + 1}
@@ -1036,6 +1054,19 @@ defmodule CodingAgentFramework.Runs.Remote do
         end
     end
   end
+
+  # F-1015: a grant that failed because the host took longer than the start's bound.
+  defp late(st, what, opts), do: "last #{host(st)} #{what} within #{opts.start_timeout} ms"
+
+  # The wrapper compares the `Scheduler`'s word for a wait that ended, so what the last grant came
+  # to is a line of its own before it.
+  defp say_last(%{pool: %{last: last}} = st, reason)
+       when is_binary(last) and reason in [:caller_gone, :deadline] do
+    {_ok_or_gone, st} = send_text(st, "note #{st.id} #{last}\n")
+    st
+  end
+
+  defp say_last(st, _reason), do: st
 
   # F-913, `LostJob.tla`'s `Back`: while the new job is not sent, the lost job is read on its host,
   # one read at a time, in a process of its own, since a read of a host that is away takes its
@@ -1095,7 +1126,7 @@ defmodule CodingAgentFramework.Runs.Remote do
   # for as the call that sent it did. The follow's row names it first, so a stop from here on
   # follows the right job.
   defp go_back(%{pool: %{back: back}} = st, opts) do
-    st = %{Map.delete(st, :turn_wait) | pool: %{st.pool | lost: nil, back: nil}}
+    st = %{Map.delete(st, :turn_wait) | pool: %{st.pool | lost: nil, back: nil, last: nil}}
     st = Map.merge(st, Map.take(back, [:id, :host, :started, :offset, :rest]))
     st = Map.merge(st, %{sending: true, queued: nil, row: nil, failing: nil})
 

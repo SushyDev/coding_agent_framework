@@ -396,8 +396,16 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
 
     assert_receive {:order, %{"run" => "r1", "line" => "refused " <> why}}, scaled(60_000)
 
-    # The end names the wait alone. Why no host was found is in the notes before it.
-    assert why =~ ~r/^(pool_deadline|caller_gone) /
+    # The wait ends between two grants, or in the queue. Then the word of it is a note of its own.
+    last = "last a not found within 1 ms"
+
+    if why =~ ~r/^caller_gone / do
+      assert_received {:order, %{"line" => "note run-r1-" <> note}}
+                      when binary_part(note, byte_size(note), -byte_size(last)) == last
+    else
+      assert why == "pool_deadline - " <> last
+    end
+
     refute_received {:order, %{"run" => "r1", "host" => "a"}}
     assert {:ok, _} = await(fn -> open(c) == [] && {:ok, 1} end, scaled(30_000))
   end

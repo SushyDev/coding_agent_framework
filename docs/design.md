@@ -598,7 +598,10 @@ framework's hooks deciding:
     refused with the holder and its time named. The run's end is `Jobs.result/2`'s, a
     lost job's late end stale under the newer fence. A lost job whose host answers again before
     the next one is sent is the run's again (F-913, below). A pool run is never ended `host_away` at
-    the plug's `away:`: it waits for its job's answer. Past the wait it exits 75 `not run
+    the plug's `away:`: it waits for its job's answer. A start with no reply within `start_timeout:`,
+    whose fence `Jobs` took, never ran: the host is marked away and the run asks again (F-1015).
+    When the last grant failed at that bound, the end says so: `not run (pool_deadline last a not
+    found within 5000 ms)`, or `not started`. Past the wait it exits 75 `not run
     (pool_deadline)`, or 69 `no end (lost)` once a job of it may still run. A job refused
     before its command ran on its granted host says why first (F-629, `StatedEnd`): `caf-run:
     <job> on <host>: <stage> failed (<reason>); <final | wait>`, the stage `ssh`, `sync`,
@@ -9864,7 +9867,11 @@ the host is only away). A stage after the grant may also fail on a host that ans
 `Fail`): the copy's sync, a setup step, or the start's own steps, with nothing sent. The lease
 is released and the run ends refused. Invariant `StatedEnd` holds that a granted job either
 runs its command there or, once its lease is gone, the run's stream named the stage that ended
-it. Break `SilentStage` ends it with no stage named. The order shape stays until F-376
+it. Break `SilentStage` ends it with no stage named. A start with no reply whose fence was taken
+never ran, so its run asks the pool again (F-1015, `PoolFence`): never without the fence
+(`MovedOnlyWhenLost`, Break `AgainUnfenced`), to the same host only after a new beat
+(`OncePerBeat`, Break `FencedUnmarked`), and with the time of the run's first ask (`KeepsTime`,
+Break `FencedAsksNew`). The order shape stays until F-376
 removes it. The operator's holds
 (F-624) are in both shapes: the operator holds and releases any host at any step, the choice
 and the fallback pass a held host over, and the pool shape's workstation member
