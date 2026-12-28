@@ -6500,7 +6500,9 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   message. One gap is left: a message stored after the end was written, and not yet at the node. The end wins, and
   the sender is told that the message was not taken, and why. A node whose hello does not say that it knows
   own ends is sent none. The end of a person or of the parent is never stale, and is ordered also while an own
-  end is on its way. The second of two ends for one run is `done`.
+  end is on its way. The second of two ends for one run is `done`. An end that is asked for goes out
+  once more after one that was refused or `left`, and its answer says why that one came to nothing. A finished agent
+  is listed with its host and since when it is idle, and the refusal at the cap names it.
 - **Git between hosts** (F-891, `HostGit.tla`, `CodingAgentFramework.HostGit`). Built and not
   called yet: agents still run on the workstation only. A host has no login to the forge. The
   workstation pushes the commit a start begins at over ssh, and fetches what the agent committed

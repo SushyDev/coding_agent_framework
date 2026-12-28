@@ -533,7 +533,8 @@ defmodule CodingAgentFramework.HostSeats do
   before told stays the start's end.
 
   An agent that was ordered keeps its seat until its end is told. `how` is `:after_messages` or `:now`.
-  The same end again orders nothing, and `:now` goes out behind an `after_messages`.
+  The same end again orders nothing, and `:now` goes out behind an `after_messages`. After an end that came to
+  nothing (`back?/1`) one more goes out. `Acts.stop/4` says which it was.
   """
   @spec stop(db, pos_integer, :after_messages | :now) :: [map]
   def stop(db, id, how) when how in [:after_messages, :now] do
@@ -572,17 +573,36 @@ defmodule CodingAgentFramework.HostSeats do
     end
   end
 
+  @doc """
+  Whether the end that was ordered for this row came to nothing: the node refused it, gave up on it (`left`), or
+  a person passed over its outcome. Then one more may go out (`HostSeat.tla`, rule 7). After an `unknown` the
+  node goes on ending that process, so that end is still on its way.
+  """
+  @spec back?(row) :: boolean
+  def back?(%{ending: ending, doubt: doubt}) when ending != nil and doubt != nil do
+    case JSON.decode!(doubt) do
+      ["passed", what] -> what in ["end", "gone"]
+      [what | _] -> what in ["refused", "left"]
+    end
+  end
+
+  def back?(_row), do: false
+
   # The node of a lost row knows nothing of the agent, and the link ordered an end there already.
   defp ending(_db, %{lost: true}, _how), do: []
 
-  # An own end may come back `stale`, so it stands in the way of none that was asked for.
-  defp ending(db, %{ending: last} = row, how)
-       when last in [nil, "own"] or (last == "after_messages" and how == :now) do
-    set(db, row.id, ending: how)
-    [send(db, row, "end", %{"how" => Atom.to_string(how)})]
-  end
+  # An own end may come back `stale`, so it stands in the way of none that was asked for. After one that came to
+  # nothing the new end has an outcome of its own, so the doubt goes.
+  defp ending(db, %{ending: last} = row, how) do
+    back? = back?(row)
 
-  defp ending(_db, _row, _how), do: []
+    if back? or last in [nil, "own"] or (last == "after_messages" and how == :now) do
+      set(db, row.id, if(back?, do: [ending: how, doubt: nil], else: [ending: how]))
+      [send(db, row, "end", %{"how" => Atom.to_string(how)})]
+    else
+      []
+    end
+  end
 
   @doc """
   A person gives the start up on its host, answering or not, so that the agent can go on elsewhere by a

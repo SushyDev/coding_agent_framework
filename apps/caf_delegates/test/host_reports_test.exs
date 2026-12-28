@@ -9,7 +9,7 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
   import ExUnit.CaptureLog
 
   alias CodingAgentFramework.{Grants, HostSeats, Link, Mailbox, SessionsSetup, Store, Stream}
-  alias CodingAgentFramework.Delegates.{HostIdle, HostReports}
+  alias CodingAgentFramework.Delegates.{HostIdle, HostReports, OnHost}
   alias CodingAgentFramework.Delegates.HostReports.Rules
   alias CodingAgentFramework.HostGit.Starts
   alias CodingAgentFramework.HostSeats.Removals
@@ -967,7 +967,8 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
       id = finished(ctx)
       later(ctx)
       pass(ctx)
-      before = told(ctx)
+      # Not the whole rows: `Mailbox` writes its tries to deliver into them.
+      before = Enum.map(told(ctx), & &1.id)
       stale(ctx)
       assert %{ending: nil, doubt: nil, state: "ordered"} = HostSeats.get(ctx.db, id)
       assert HostSeats.Symptoms.read(ctx.db) == []
@@ -981,7 +982,7 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
         assert [_] = ends(ctx)
       end
 
-      assert told(ctx) == before
+      assert Enum.map(told(ctx), & &1.id) == before
       later(ctx)
       name = greet(ctx.link)
       pass(ctx)
@@ -1054,6 +1055,69 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
       assert %{state: "over", seat: false} = HostSeats.get(ctx.db, id)
       pass(ctx)
       assert since(ctx, id) == nil
+    end
+
+    test "a start with no seat row is looked at no more", ctx do
+      {ctx, _} = linked(ctx)
+      id = finished(ctx)
+      assert since(ctx, id) != nil
+      Store.query(ctx.db, "DELETE FROM host_seats WHERE id = ?1", [id])
+      refute capture_log(fn -> pass(ctx) end) =~ "start #{id}"
+      assert since(ctx, id) == nil
+    end
+
+    test "a finished one is listed with its host and since when, until its end is told", ctx do
+      {ctx, _} = linked(ctx)
+      id = runs(ctx)
+      assert HostIdle.finished(ctx.db) == []
+      turn(ctx, 1, ["brief"])
+      assert HostIdle.finished(ctx.db) == []
+      pass(ctx)
+      [[at]] = Store.query(ctx.db, "SELECT max(at) FROM host_turns", [])
+      one = %{start_id: id, agent: "a", host: "mac", parent: "main", since: at, ending: nil}
+      assert HostIdle.finished(ctx.db) == [one]
+
+      later(ctx)
+      pass(ctx)
+      assert HostIdle.finished(ctx.db) == [%{one | ending: "own"}]
+      # `stale` begins the bound again, and it was idle all the same.
+      stale(ctx)
+      assert HostIdle.finished(ctx.db) == [one]
+      write(ctx, &HostSeats.stop(&1, id, :now))
+      Store.update(ctx.db, "host_seats", id, doubt: JSON.encode!(["left", 3, "not_dead"]))
+      assert [%{since: ^at, ending: "now"}] = HostIdle.finished(ctx.db)
+      Store.update(ctx.db, "host_seats", id, lost: 1)
+      assert HostIdle.finished(ctx.db) == []
+      Store.update(ctx.db, "host_seats", id, lost: 0)
+      fact(ctx, "done", %{}, %{agent: "a", kind: "end", fence: 1, body: %{"how" => "now"}})
+      assert HostIdle.finished(ctx.db) == []
+    end
+
+    test "one with a message on its way is not finished", ctx do
+      {ctx, _} = linked(ctx)
+      finished(ctx)
+      message(ctx)
+      assert HostIdle.finished(ctx.db) == []
+    end
+
+    test "the refusal at a parent's cap names the finished ones on a host", ctx do
+      {ctx, _} = linked(ctx)
+      finished(ctx)
+      on_host = %{db: ctx.db}
+      others = [%{name: "a", why: :finished}]
+
+      assert OnHost.fits(on_host, ctx.db, {"b", "main"}, [{"b", :new}], 1) ==
+               {:refused, {:cap, 1, others}}
+
+      start = %{host: "mac", name: "b", project: "app", branch: "unit/b", parent: "main"}
+      start = Map.merge(start, %{base: String.duplicate("a", 40), account: "work", model: "opus"})
+      start = Map.merge(start, %{effort: nil, meta: nil, permission_mode: "manual"})
+
+      start =
+        Map.merge(start, %{viewer: {200, 50}, variables: %{}, brief_uuid: "u", brief: "Go."})
+
+      assert OnHost.ask(on_host, start, [], fn _ -> false end, 1, fn -> :ok end) ==
+               {:refused, {:cap, 1, others}}
     end
   end
 end

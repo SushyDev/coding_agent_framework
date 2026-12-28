@@ -274,8 +274,13 @@ defmodule CodingAgentFramework.Delegates.HostReports do
   # `HostIdle.tla`: the work first, and the messages last, in the transaction that writes the end. The link has the
   # name of its connection, and a node of an older release says no `own_end`.
   defp rests(s, id) do
-    row = HostSeats.get(s.db, id)
+    case HostSeats.get(s.db, id) do
+      nil -> HostIdle.forget(s.db, id)
+      row -> rests(s, id, row)
+    end
+  end
 
+  defp rests(s, id, row) do
     with {:ok, %{work: work}} <- work(s, row),
          {:due, key} <-
            HostIdle.look(s.db, id, work != [], s.end_bound, System.os_time(:millisecond)),

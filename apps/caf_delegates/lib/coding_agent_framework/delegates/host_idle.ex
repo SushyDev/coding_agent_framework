@@ -71,16 +71,57 @@ defmodule CodingAgentFramework.Delegates.HostIdle do
     HostSeats.own_end(db, id, connection)
   end
 
-  defp forget(db, id), do: Store.query(db, "DELETE FROM host_idle WHERE id = ?1", [id])
+  @typedoc "A finished agent on a host. `since`: the ms of its last turn. `ending`: its end that is on its way."
+  @type finished :: %{
+          start_id: pos_integer,
+          agent: String.t(),
+          host: String.t(),
+          parent: String.t() | nil,
+          since: integer,
+          ending: String.t() | nil
+        }
+
+  @doc """
+  The agents on hosts that are finished: their report was told, and nothing is on its way to them. A run that
+  one started may still be open. No report is held once one was told. Each holds its
+  seat until its node tells its end, also while that end is on its way, or came to nothing.
+  """
+  @spec finished(Store.db()) :: [finished]
+  def finished(db) do
+    sql =
+      "SELECT s.id FROM host_seats s JOIN host_reports r ON r.id = s.id WHERE s.state = 'ordered' " <>
+        "AND r.report IS NOT NULL ORDER BY s.id"
+
+    for [id] <- Store.query(db, sql, []), {row, _} <- [rest(db, id)] do
+      turns = "SELECT max(at) FROM host_turns WHERE host = ?1 AND agent = ?2"
+      [[since]] = Store.query(db, turns, [row.host, row.agent])
+      of = Map.take(row, [:agent, :host, :parent, :ending])
+      Map.merge(of, %{start_id: id, since: since})
+    end
+  end
+
+  @doc "The start is looked at no more."
+  @spec forget(Store.db(), pos_integer) :: :ok
+  def forget(db, id) do
+    Store.query(db, "DELETE FROM host_idle WHERE id = ?1", [id])
+    :ok
+  end
 
   defp key(db, id) do
-    with %{state: "ordered", ending: nil, lost: false, doubt: nil} = row <- HostSeats.get(db, id),
-         %{report: report, held: nil, cursor: cursor} when report != nil <-
+    case rest(db, id) do
+      {%{ending: nil, doubt: nil}, at} -> at
+      _ -> nil
+    end
+  end
+
+  defp rest(db, id) do
+    with %{state: "ordered", lost: false} = row <- HostSeats.get(db, id),
+         %{report: report, cursor: cursor} when report != nil <-
            HostReports.kept(db, id),
          {^cursor, word} <- Hosts.newest(db, row.host, row.agent),
          false <- Table.open_to?(db, row.agent),
          false <- Hosts.unread?(db, row.host, row.agent) do
-      "#{cursor}:#{word}:#{row.at}"
+      {row, "#{cursor}:#{word}"}
     else
       _ -> nil
     end

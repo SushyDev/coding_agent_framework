@@ -672,6 +672,26 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     refute_received {:act, _}
   end
 
+  test "a stop says whether its end goes out, and why the one before came to nothing", c do
+    {id, _moves} = runs(c)
+    %{link: link} = Agent.get(c.known, & &1["mac"])
+    stop = fn -> Acts.stop(link, id, :after_messages, tell()) end
+
+    assert stop.() == {:ok, %{end: :ordered, earlier: nil}}
+    assert_received {:act, %{topic: "host_agents:mac", ids: ["a"]}}
+    assert stop.() == {:ok, %{end: :on_its_way, earlier: nil}}
+
+    Store.update(c.db, "host_seats", id, doubt: JSON.encode!(["left", 3, "not_dead"]))
+    assert stop.() == {:ok, %{end: :ordered, earlier: ["left", 3, "not_dead"]}}
+    assert stop.() == {:ok, %{end: :on_its_way, earlier: nil}}
+
+    Store.update(c.db, "host_seats", id, lost: 1)
+    assert stop.() == {:ok, %{end: :lost, earlier: nil}}
+    Store.update(c.db, "host_seats", id, state: "over")
+    assert stop.() == {:ok, %{end: :over, earlier: nil}}
+    assert {:refused, {:no_start, _}} = Acts.stop(link, id + 1, :now, tell())
+  end
+
   test "a give-up with no answer from the link tells the page only of a start that is there", c do
     {id, _moves} = runs(c)
     # A link that ends at the call, so nobody knows what it wrote.

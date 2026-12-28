@@ -1063,6 +1063,38 @@ app does not begin the bound again.
 
 For the wiring (7f-7): `end_bound:` is that of `Delegates`, and `link:` answers the `Link` of a host, or nil.
 
+## 7f, twelfth commit. An end that is asked for, and the finished agents that hold a seat
+
+- **A stop orders one more end** where the last one came to nothing: the node refused it, gave up (`left`), or its
+  outcome was passed over. That is `Again` of `HostSeat.tla`, so the model did not change. The doubt goes with
+  it, since the new end has an outcome of its own. While an end is on its way a stop orders nothing. An end that is
+  `unknown` is on its way too: the node goes on ending that process.
+- `HostSeats.Acts.stop/4` is the stop for a parent and a person. It says `ordered`, `on_its_way`, `over` or `lost`,
+  and why the end before came to nothing.
+- `HostIdle.finished/1` lists the finished agents on hosts, each with its host, since when it is idle, and its
+  end that is on its way. The time is that of its last turn, so a bound that began again does not move it.
+- The refusal at a parent's cap says `finished` for those. A start that waits for a seat of the host has the names
+  in its reason already, and `finished/1` says which of them are finished.
+- The guards of the eleventh commit: 17 of 19 failed a test. The other two were needed by nothing, and are gone: the
+  time of the seat row in the key of the bound, since the order drops that row, and that no report is held, since
+  none is held once one was told.
+- `keep:` with a host was refused before (`{:not_on_a_host, :keep}`).
+- A start whose seat row is gone loses its `host_idle` row, so no pass fails at it for ever.
+
+What acts on idle or finished delegates here, and whether it sees one on a host:
+
+| here | on a host |
+| --- | --- |
+| a finished one ends by itself (F-437) | yes, `HostIdle` |
+| the parent's cap, where a finished one holds no place | it holds one until its end is told, and the refusal names it |
+| the seat of a finished one (F-301) | it keeps its seat on that host until its end is told |
+| the cue at an ended delegate | yes, `host_agents:<host>` |
+| open runs, waits and calls hold it back | yes, `HostReports` |
+| a command that it left running holds it back | yes, by the node, which answers `stale` |
+| `StuckBackgrounds`, for such a command that hangs | no, see new-11 |
+| `agents`, `look`, `wait` and `end` in `MCP` | with the wiring, by `finished/1` and `Acts.stop/4` |
+| `Waits` and `Services` at an ended agent | not yet, a part of the wiring |
+
 ## What was checked
 
 `bin/check-model LinkReturn`: 5 of 5. `LinkReturn_Twice` has 138,896 states and takes 2 seconds. Of its breaks,
@@ -1206,3 +1238,11 @@ frees its name, so a host may have it by then. Two agents of one name would run.
 resumes of `Delegates`, and left the move, which is another part. What the design should change: a move is refused
 `{:taken, host}` while a host has the name, by the same function (`HostSeats.here/2`), before it stores anything.
 It has to come with 7f-7 at the latest, since no start on a host is possible before that.
+
+### new-11. A command that hangs keeps a finished agent on a host for ever
+
+What happens: a finished agent left a command running that never ends. Its node reads it as not at rest, so each of
+its own ends is `stale`, and an end `after_messages` waits too. Only an end `now` gets it out. Why:
+`StuckBackgrounds` finds such commands from this host's processes and logs, and sees none on another host. What I
+did: named it. `finished/1` lists the agent with its idle time, so a parent sees it. What the design should change:
+the node runs that check for its own agents and tells it as a fact, and the symptom is shown here with the host.

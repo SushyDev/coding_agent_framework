@@ -6,7 +6,8 @@ defmodule CodingAgentFramework.HostSeats.Acts do
   - `ask_again/3`: the host is asked once more about a `host_work`;
   - `choose/5`: which commit is the end, where the branch moved after its end was told;
   - `seen/3`: a `host_tree_gone` was read;
-  - `give_up/4`: `HostSeats.give_up/2` on the host's link, or `HostSeats.Removals.give_up/2`.
+  - `give_up/4`: `HostSeats.give_up/2` on the host's link, or `HostSeats.Removals.give_up/2`;
+  - `stop/4`: the agent is not wanted any more, for its parent too.
 
   The first two are refused `{:removed, host}` for a host that a person removed: nothing asks it any more.
 
@@ -144,6 +145,63 @@ defmodule CodingAgentFramework.HostSeats.Acts do
     if row, do: cue(notify, row)
     answer
   end
+
+  @typedoc """
+  What a stop did: `:ordered`, an end goes out; `:on_its_way`, an earlier one does and this ordered nothing;
+  `:over`, no process of the start runs, or a person gave it up; `:lost`, its node lost its store, so only
+  `HostSeats.word/2` ends it here. `earlier` is why the end before this one did not end the agent, as in the
+  `doubt` of a row: `["refused", reason]`, `["left", tries, reason]` or `["passed", what]`; else nil.
+  """
+  @type stopped :: %{end: :ordered | :on_its_way | :over | :lost, earlier: [term] | nil}
+
+  @doc """
+  `HostSeats.stop/3` on `link`, that of the start's host, for a parent or a person, and the cue. The answer is
+  read in the transaction that writes the end. After `:unknown` it may be ordered, and asking again is safe.
+  """
+  @spec stop(GenServer.server(), pos_integer, :after_messages | :now, notify) ::
+          {:ok, stopped} | {:refused, term} | {:unknown, term}
+  def stop(link, id, how, notify) do
+    # The link runs the function in its own process. An alias takes no answer that comes after this call.
+    ref = :erlang.alias([:reply])
+
+    answer =
+      Link.write(link, fn db ->
+        row = HostSeats.get(db, id)
+        orders = HostSeats.stop(db, id, how)
+        Kernel.send(ref, {ref, row, stopped(row, orders)})
+        orders
+      end)
+
+    :erlang.unalias(ref)
+
+    said =
+      receive do
+        {^ref, row, stopped} -> {row, stopped}
+      after
+        0 -> nil
+      end
+
+    case {answer, said} do
+      {{:ok, _}, {row, stopped}} ->
+        cue(notify, row)
+        {:ok, stopped}
+
+      {{:ok, _}, nil} ->
+        {:unknown, :no_answer}
+
+      {refused_or_unknown, _} ->
+        refused_or_unknown
+    end
+  end
+
+  defp stopped(row, [_]) do
+    earlier = if HostSeats.back?(row), do: JSON.decode!(row.doubt)
+    %{end: :ordered, earlier: earlier}
+  end
+
+  defp stopped(%{state: "ordered", lost: true}, []), do: %{end: :lost, earlier: nil}
+  defp stopped(%{state: "ordered"}, []), do: %{end: :on_its_way, earlier: nil}
+  defp stopped(_row, []), do: %{end: :over, earlier: nil}
 
   # `stuck` of a start that is over, and whose end is known.
   defp waits?(db, row, kinds) do
