@@ -116,13 +116,14 @@ defmodule CodingAgentFramework.Intake.Table do
   END;
   """
 
+  # `duration_ms`'s statement fills `tool_use_id` too: F-321 added both in one transaction, so a
+  # file has both or neither. Each statement reads only the row's `data`, not the other's marks.
   @open [
     added: [
       intake_events:
         ["actor TEXT", "prompt TEXT", "deadline INTEGER", "held_at INTEGER"] ++
-          ["tool_use_id TEXT", "duration_ms INTEGER", "shells INTEGER"]
+          ["tool_use_id TEXT", {"duration_ms INTEGER", @durations}, {"shells INTEGER", @shells}]
     ],
-    when_added: "#{@durations}; #{@shells};",
     then: @then
   ]
 

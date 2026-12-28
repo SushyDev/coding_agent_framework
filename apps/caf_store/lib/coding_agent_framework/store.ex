@@ -100,12 +100,15 @@ defmodule CodingAgentFramework.Store do
 
     * `:added`: the columns a later version added, by table, such as
       `[jobs: ["worktree TEXT"]]`. A file made before a column gains it; a newer file already
-      has it.
-    * `:when_added`: a statement run only on an open that added a column, before `:then`, such
-      as one that fills a new column from the old ones. The columns an open adds and this
-      statement are one immediate transaction (F-319): an error in either leaves the file as it
-      was, and the next open adds them and runs it. An up-to-date file's open finds every column
-      by a read and begins no transaction, so it takes no write lock there.
+      has it. A column may carry the statement that fills it, `{"worktree TEXT", "UPDATE …"}`
+      (F-1011). It runs only on the open that adds that column, once every missing column is
+      there, in the list's order. The columns an open adds and their statements are one immediate
+      transaction (F-319): an error in any leaves the file as it was, and the next open adds them
+      and runs them. An up-to-date file's open finds every column by a read and begins no
+      transaction, so it takes no write lock there.
+    * `:when_added`: a statement run on every open that adds any column of `:added`, also one the
+      statement has nothing to do with, after the columns' own and in their transaction. So it
+      runs again with each column a later version adds. Prefer a column's own statement.
     * `:then`: a statement run after the columns are added, such as an index on one of them.
     * `:finish`: a function of the connection, run last: what a writer brings to this build in
       the rows an earlier one wrote. A statement in it waits `busy_bound/0`, as everywhere; one
@@ -361,21 +364,23 @@ defmodule CodingAgentFramework.Store do
   defp add_columns(db, added, when_added, deadline) do
     case missing_columns(db, added, deadline) do
       {:ok, []} -> :ok
-      {:ok, sqls} -> add_in_transaction(db, sqls, when_added, deadline)
+      {:ok, missing} -> add_in_transaction(db, missing, when_added, deadline)
       error -> error
     end
   end
 
+  # Each missing column as `{sql that adds it, its own statement or nil}`.
   defp missing_columns(db, added, deadline) do
     Enum.reduce_while(added, {:ok, []}, fn {table, columns}, {:ok, acc} ->
       case column_names(db, table, deadline) do
         {:ok, names} ->
-          sqls =
-            for column <- columns,
+          missing =
+            for entry <- columns,
+                {column, fill} = if(is_tuple(entry), do: entry, else: {entry, nil}),
                 column_name(column) not in names,
-                do: "ALTER TABLE #{table} ADD COLUMN #{column}"
+                do: {"ALTER TABLE #{table} ADD COLUMN #{column}", fill}
 
-          {:cont, {:ok, acc ++ sqls}}
+          {:cont, {:ok, acc ++ missing}}
 
         error ->
           {:halt, error}
@@ -402,22 +407,23 @@ defmodule CodingAgentFramework.Store do
   defp column_name(column),
     do: column |> String.split(" ", parts: 2) |> hd() |> String.trim(~s("`)) |> String.downcase()
 
-  # Every added column and `when_added` are saved together or not at all (F-319).
-  defp add_in_transaction(db, sqls, when_added, deadline) do
+  # Every added column, its statement and `when_added` are saved together or not at all (F-319).
+  # `fills` are the statements of the columns this open added, the last one first.
+  defp add_in_transaction(db, missing, when_added, deadline) do
     with :ok <- execute(db, "BEGIN IMMEDIATE", deadline) do
       added =
-        Enum.reduce_while(sqls, {:ok, 0}, fn sql, {:ok, n} ->
+        Enum.reduce_while(missing, {:ok, []}, fn {sql, fill}, {:ok, fills} ->
           case execute(db, sql, deadline) do
-            :ok -> {:cont, {:ok, n + 1}}
-            {:error, "duplicate column name" <> _} -> {:cont, {:ok, n}}
+            :ok -> {:cont, {:ok, [fill | fills]}}
+            {:error, "duplicate column name" <> _} -> {:cont, {:ok, fills}}
             error -> {:halt, error}
           end
         end)
 
       result =
         case added do
-          {:ok, 0} -> :ok
-          {:ok, _} -> after_added(db, when_added, deadline)
+          {:ok, []} -> :ok
+          {:ok, fills} -> fill(db, Enum.reverse([when_added | fills]), deadline)
           error -> error
         end
 
@@ -430,6 +436,15 @@ defmodule CodingAgentFramework.Store do
           error
       end
     end
+  end
+
+  defp fill(db, statements, deadline) do
+    Enum.reduce_while(statements, :ok, fn sql, :ok ->
+      case after_added(db, sql, deadline) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    end)
   end
 
   defp after_added(_db, sql, _deadline) when sql in [nil, false], do: :ok

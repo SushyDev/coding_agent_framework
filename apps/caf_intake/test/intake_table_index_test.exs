@@ -162,14 +162,7 @@ defmodule CodingAgentFramework.IntakeTableIndexTest do
     path = Path.join(TestHost.test_dir(), "old_marks.db")
     {:ok, old} = Store.open(path, @old_schema, [])
 
-    for {key, event, data} <- marked_rows() do
-      Store.query(
-        old,
-        "INSERT INTO intake_events (host, account, key, event, session_id, data, written_at) " <>
-          "VALUES ('h', 'work', ?1, ?2, 's1', ?3, 1)",
-        [key, event, data]
-      )
-    end
+    for row <- marked_rows(), do: insert_old(old, row)
 
     {:ok, db} = Table.open(path)
     assert marks(db) == expected_marks()
@@ -179,6 +172,32 @@ defmodule CodingAgentFramework.IntakeTableIndexTest do
     {:ok, again} = Table.open(path)
 
     assert Enum.all?(marks(again), fn {_, _, ms, shells} -> ms == nil and shells == nil end)
+  end
+
+  # F-1011: each statement fills its own columns, and leaves the others as they are.
+  test "a file with one mark's column gains the other, and keeps its own" do
+    for {has, lacks} <- [
+          {["tool_use_id TEXT", "duration_ms INTEGER"],
+           fn {key, _, _, s} -> {key, nil, nil, s} end},
+          {["shells INTEGER"], fn {key, id, ms, _} -> {key, id, ms, nil} end}
+        ] do
+      path = Path.join(TestHost.test_dir(), "one_mark.db")
+      {:ok, old} = Store.open(path, @old_schema, added: [intake_events: has])
+      for row <- marked_rows(), do: insert_old(old, row)
+
+      {:ok, db} = Table.open(path)
+      # The marks the file had a column for are empty, as no statement of theirs ran.
+      assert marks(db) == Enum.map(expected_marks(), lacks)
+    end
+  end
+
+  defp insert_old(db, {key, event, data}) do
+    Store.query(
+      db,
+      "INSERT INTO intake_events (host, account, key, event, session_id, data, written_at) " <>
+        "VALUES ('h', 'work', ?1, ?2, 's1', ?3, 1)",
+      [key, event, data]
+    )
   end
 
   # Rows whose marks the rules decide: a time and none, a shell and none, bodies of other shapes.
