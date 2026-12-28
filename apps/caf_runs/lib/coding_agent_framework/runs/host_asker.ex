@@ -314,14 +314,14 @@ defmodule CodingAgentFramework.Runs.HostAsker do
   defp said(_row, {:refused, {reason, at}}) when is_integer(at),
     do: {:line, Runs.Plug.refused(reason, at)}
 
-  defp said(_row, {:refused, why}), do: {:line, "refused #{Runs.Plug.word(why)} -"}
+  defp said(_row, {:refused, why}), do: {:line, Runs.Plug.refused(why, nil)}
 
   # When the host takes work again, for a quiet window alone.
   defp until({:quiet, at}) when is_integer(at), do: Runs.Plug.time(at)
   defp until(_why), do: "-"
 
   # What a person said of a hold, and which label a host lacks.
-  defp more({:held, why}), do: ": " <> String.replace(why, ~r/\s+/, " ")
+  defp more({:held, why}), do: ": " <> Runs.Plug.folded(why)
   defp more({:lacks, what}), do: ": " <> inspect(what)
   defp more(_why), do: ""
 

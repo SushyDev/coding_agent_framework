@@ -678,6 +678,31 @@ defmodule CodingAgentFramework.Scheduler do
   def resume_quiet(scheduler, host, opts \\ []), do: call(scheduler, {:resume_quiet, host}, opts)
 
   @doc """
+  Whether `host` takes new work now that may last `ms` (F-1010), for work that is not to run into a
+  quiet window, as a build of a deploy. It reads what a grant reads: the operator's hold, and the
+  host's quiet windows up to `ms` from now, but for the running one while it is lifted. Answers:
+
+    * `:ok`: the host takes it;
+    * `{:refused, {:held, why}}`: the operator holds the host;
+    * `{:refused, {:quiet, until}}`: a window that holds the host in that time ends at `until`,
+      wall-clock ms, or nil when it never does;
+    * `{:refused, {:unknown_host, host}}` as `hold_host/4` does, or `{:refused, {:bad, :ms}}`.
+
+  It keeps nothing for the caller: work that needs a lease asks for it, and the grant reads all this
+  again. Option `timeout:` (ms, default 5 000).
+
+      Scheduler.open(s, "pi", 3_600_000)
+      #=> {:refused, {:quiet, 1_796_020_200_000}}
+  """
+  @spec open(GenServer.server(), String.t(), non_neg_integer, keyword) ::
+          :ok | {:refused, term} | {:unknown, term}
+  def open(scheduler, host, ms, opts \\ []) do
+    if is_integer(ms) and ms >= 0,
+      do: call(scheduler, {:open, host, ms}, opts),
+      else: {:refused, {:bad, :ms}}
+  end
+
+  @doc """
   The hosts held now (F-465), for the hosts' view: `{:ok, [%{host, why, since, end_work, state,
   open}]}`, `since` in wall-clock ms on the `clock:`. For a remote pool host, `open` counts its
   leases not yet released and `state` is `:draining` while there are some, `:drained` once
@@ -1146,6 +1171,24 @@ defmodule CodingAgentFramework.Scheduler do
         why = if leases_for?(s, host), do: :not_lifted, else: {:unknown_host, host}
         {:reply, {:refused, why}, s}
     end
+  end
+
+  defp handle_request({:open, host, ms}, _from, s) do
+    t = now(s)
+
+    answer =
+      case {leases_for?(s, host), holds(s)} do
+        {false, _holds} ->
+          {:refused, {:unknown_host, host}}
+
+        {true, %{^host => why}} ->
+          {:refused, {:held, why}}
+
+        _not_held ->
+          with({:quiet, _} = quiet <- quiet_during(s, host, t, t + ms), do: {:refused, quiet})
+      end
+
+    {:reply, answer || :ok, s}
   end
 
   defp handle_request(:held_hosts, _from, s) do
@@ -2402,6 +2445,12 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   defp windows_now(_s, _t), do: %{}
+
+  # A lift covers the time up to its end; a window counts from there on.
+  defp quiet_during(%{pool: %{quiet: quiet, time_zone_database: db}} = s, host, from, to),
+    do: Quiet.during(Map.get(quiet, host, []), Map.get(lifts(s), host, from), to, db)
+
+  defp quiet_during(_s, _host, _from, _to), do: nil
 
   defp pool_hosts(s), do: if(s.pool, do: s.pool.hosts, else: [])
   defp leases_for?(s, host), do: host in [s.host | s.hosts ++ pool_hosts(s)]

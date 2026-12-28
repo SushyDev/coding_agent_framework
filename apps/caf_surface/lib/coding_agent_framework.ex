@@ -4194,8 +4194,7 @@ defmodule CodingAgentFramework do
           jobs: pid.(:jobs),
           hosts: Map.new(homes, fn {name, _} -> {name, %{hosts: pid.(:hosts)}} end),
           homes: homes,
-          quiet: quiet(c),
-          time_zone_database: Config.time_zone_database(),
+          scheduler: pid.(:scheduler),
           reaper: pid.(:reaper)}
        end}
     ]

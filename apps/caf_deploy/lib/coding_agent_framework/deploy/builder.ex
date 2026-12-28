@@ -20,10 +20,9 @@ defmodule CodingAgentFramework.Deploy.Builder do
 
   `start_link/1` takes `:dir`, a directory of its own for the worktrees; `:config`, checked by
   `Build.config/1`; `:repo`, the project's checkout; `:programs`, this machine's `Programs` with `git`
-  and `env`; `:jobs`; `:hosts`, as `Jobs` takes it; `:homes`, each node's host to the node's
-  home there; and optionally `:quiet`, each host's quiet windows,
-  with `:time_zone_database`; `:clock`, the wall-clock ms; `:again`, 5 s in ms, after which
-  a job's end that `Jobs` did not answer is read again; and `:reaper`. It must get the cues of
+  and `env`; `:jobs`; `:scheduler`; `:hosts`, as `Jobs` takes it; `:homes`, each node's host to
+  the node's home there; and optionally `:again`, 5 s in ms, after which a job's end that `Jobs` did
+  not answer is read again; and `:reaper`. It must get the cues of
   `reads/0`.
   """
 
@@ -31,7 +30,7 @@ defmodule CodingAgentFramework.Deploy.Builder do
 
   alias CodingAgentFramework.Copies.Held
   alias CodingAgentFramework.Deploy.Build
-  alias CodingAgentFramework.{Jobs, Shell}
+  alias CodingAgentFramework.{Jobs, Scheduler, Shell}
 
   # A read of the host, and one git command here. A checkout of a large project is the longest.
   @read 15_000
@@ -47,8 +46,9 @@ defmodule CodingAgentFramework.Deploy.Builder do
   Builds `commit` for the node of `host`, and answers at the build's end: `{:ok, :built}`, also when it
   was there already. Else:
 
-    * `{:refused, {:quiet_hours, until}}`: it could still run in the host's quiet hours, which end at
-      `until`, a wall-clock ms;
+    * `{:refused, {:held, why}}`: the operator holds the host;
+    * `{:refused, {:quiet, until}}`: it could still run in a quiet window of the host that is not
+      lifted, which ends at `until`, a wall-clock ms (`Scheduler.open/4`);
     * `{:refused, {:not_a_node, host}}`: no node is to run there;
     * `{:refused, {:no_commit, commit}}`: the project's checkout here has no such commit. Nothing is
       fetched for it;
@@ -113,15 +113,12 @@ defmodule CodingAgentFramework.Deploy.Builder do
     case Build.config(Keyword.fetch!(opts, :config)) do
       {:ok, config} ->
         s = Map.new(Keyword.take(opts, [:dir, :repo, :programs, :jobs, :hosts, :homes]))
-        clock = Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end)
 
         {:ok,
          Map.merge(s, %{
            config: config,
-           quiet: Keyword.get(opts, :quiet, %{}),
-           zones: opts[:time_zone_database],
+           scheduler: Keyword.fetch!(opts, :scheduler),
            reaper: opts[:reaper],
-           clock: clock,
            again: Keyword.get(opts, :again, @again),
            # Each job waited for: its id to `%{worktree: path, callers: [from], until: ms}`, `until` the
            # monotonic time when the last caller has given up.
@@ -214,9 +211,7 @@ defmodule CodingAgentFramework.Deploy.Builder do
   end
 
   defp begin(s, {host, on, commit}, {key, path}, live) do
-    windows = Map.get(s.quiet, host, [])
-
-    with :ok <- Build.quiet(windows, s.clock.(), Build.longest(s.config), s.zones),
+    with :ok <- Scheduler.open(s.scheduler, host, Build.longest(s.config)),
          :ok <- known(s, commit),
          :ok <- sweep(s, live),
          :ok <- add(s, path, commit) do

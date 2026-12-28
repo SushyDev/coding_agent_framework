@@ -103,6 +103,27 @@ defmodule CodingAgentFramework.Pool.Quiet do
   def until(windows, ms, db), do: until(windows, ms, db, 7)
 
   @doc """
+  Whether a window of `windows` holds any time from `from` up to and with `to`: `{:quiet, until}`,
+  with `until/3`'s answer for the first that does, or nil (F-1010).
+
+      iex> alias CodingAgentFramework.Pool.Quiet
+      iex> night = [%{from: "22:00", to: "06:00", tz: "Etc/UTC"}]
+      iex> at = &(&1 |> DateTime.from_iso8601() |> elem(1) |> DateTime.to_unix(:millisecond))
+      iex> Quiet.during(night, at.("2026-12-14T20:00:00Z"), at.("2026-12-14T21:00:00Z"), nil)
+      nil
+      iex> Quiet.during(night, at.("2026-12-14T21:30:00Z"), at.("2026-12-14T22:30:00Z"), nil) ==
+      ...>   {:quiet, at.("2026-12-15T06:00:00Z")}
+      true
+  """
+  @spec during([window], integer, integer, module | nil) :: {:quiet, integer | nil} | nil
+  def during(_windows, from, to, _db) when from > to, do: nil
+
+  def during(windows, from, to, db) do
+    first = if quiet?(windows, from, db), do: from, else: starts(windows, from, db)
+    if first != nil and first <= to, do: {:quiet, until(windows, first, db)}
+  end
+
+  @doc """
   The next wall-clock ms after `ms` at which a window of `windows` starts (F-904), or nil for
   none.
 

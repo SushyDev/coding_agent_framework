@@ -101,15 +101,38 @@ defmodule CodingAgentFramework.Runs.HostOrderQuietTest do
              wrapped(c, "toolu_q3", ": suite; echo ran")
   end
 
+  # F-1010: a person's text is one line, bounded, and names no file of the worktree.
+  test "the reason of a hold is printed as it was written, on one line", c do
+    why = "  * is\nhot " <> String.duplicate("x", 300)
+    assert {:ok, :held} = Scheduler.hold_host(c.scheduler, "host_a", why)
+    assert {:ok, :held} = Scheduler.hold_host(c.scheduler, "ws", "place * until")
+
+    assert {75, "", err} = wrapped(c, "toolu_q4", ": suite; echo ran")
+    said = "* is hot " <> String.duplicate("x", 190)
+    assert err == "caf-run: not run (held host_a: #{said}; ws: place * until)\n"
+  end
+
+  test "a hold that the `Scheduler` answers is said to be the operator's" do
+    assert Runs.Plug.refused({:held, "too\nhot"}, nil) ==
+             "refused held - by the operator: too hot"
+
+    at = at("08:30")
+
+    assert Runs.Plug.refused({:held, "hot"}, at) ==
+             "refused held #{Runs.Plug.time(at)} by the operator: hot"
+  end
+
   test "a quiet workstation is passed over by a host order, and used once its window ends", c do
     assert {:ok, :held} = Scheduler.hold_host(c.scheduler, "host_a", "the operator's")
 
     assert {:ok, [%{host: "host_a", why: "the operator's"}, %{host: "ws", why: :quiet}]} =
              Scheduler.held_hosts(c.scheduler)
 
-    # 03:00: host_a held and the workstation quiet, so no host of the order is open.
+    # 03:00: host_a held and the workstation quiet, so no host of the order is open. The line says
+    # why of each (F-1010).
+    until = Runs.Plug.time(at("08:30"))
     assert {75, "", err} = wrapped(c, "toolu_q1", ": suite; echo ran")
-    assert err =~ "caf-run: not run (held)"
+    assert err == "caf-run: not run (held host_a: the operator's; ws: quiet until #{until})\n"
     assert Scheduler.leases(c.scheduler) == []
 
     # 12:00: the window has ended, and the workstation takes the run under its slot.

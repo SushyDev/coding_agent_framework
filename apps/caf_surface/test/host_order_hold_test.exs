@@ -173,7 +173,7 @@ defmodule CodingAgentFramework.HostOrderHoldTest do
     for host <- ["host_a", "host_b", "ws"], do: hold(c, host)
 
     assert {75, "", err} = own(c, "h6", "mix test; echo ran")
-    assert err =~ "caf-run: not run (held)"
+    assert err =~ "caf-run: not run (held host_a: "
     assert Jobs.rows(c.jobs) == []
     assert Scheduler.leases(c.scheduler) == []
   end
@@ -186,7 +186,7 @@ defmodule CodingAgentFramework.HostOrderHoldTest do
     File.write!(Path.join(c.dir, "down-host_a"), "")
 
     assert {75, "", err} = own(c, "h7", "mix test; echo ran")
-    assert err =~ "caf-run: not run (held)"
+    assert err =~ "caf-run: not run (held host_b: "
     assert leased(c) == []
   end
 end

@@ -265,6 +265,54 @@ defmodule CodingAgentFramework.QuietLiftTest do
     assert {:ok, [%{why: :quiet, until: nil}]} = Scheduler.held_hosts(s)
   end
 
+  describe "open, for work that may last" do
+    test "counts the window it is in, one that comes, and a hold before both", ctx do
+      s = start(ctx)
+      until = at("2026-12-15T06:00")
+      assert {:refused, {:quiet, ^until}} = Scheduler.open(s, "ws", 0)
+
+      now(ctx, "2026-12-15T20:00")
+      until = at("2026-12-16T06:00")
+      assert :ok = Scheduler.open(s, "ws", 2 * @hour - 1)
+      assert {:refused, {:quiet, ^until}} = Scheduler.open(s, "ws", 2 * @hour)
+
+      assert {:ok, :held} = Scheduler.hold_host(s, "ws", "hot")
+      assert {:refused, {:held, "hot"}} = Scheduler.open(s, "ws", 2 * @hour)
+    end
+
+    test "takes a lifted window as open, and the next one as closed", ctx do
+      s = start(ctx)
+      assert {:ok, {:lifted, _}} = Scheduler.release_host(s, "ws")
+      assert :ok = Scheduler.open(s, "ws", 23 * @hour - 1)
+      until = at("2026-12-16T06:00")
+      assert {:refused, {:quiet, ^until}} = Scheduler.open(s, "ws", 23 * @hour)
+    end
+
+    test "counts the rest of a window that the config made longer than its lift", ctx do
+      s = start(ctx)
+      assert {:ok, {:lifted, _}} = Scheduler.release_host(s, "ws")
+      s = restart(ctx, quiet(ctx, [%{@night | to: "09:00"}]))
+      until = at("2026-12-15T09:00")
+      assert :ok = Scheduler.open(s, "ws", 7 * @hour - 1)
+      assert {:refused, {:quiet, ^until}} = Scheduler.open(s, "ws", 7 * @hour)
+    end
+
+    test "takes two windows end to end as one, lifted to the end of the second", ctx do
+      s = start(ctx, quiet(ctx, [%{@night | to: "02:00"}, %{@night | from: "02:00"}]))
+      until = at("2026-12-15T06:00")
+      assert {:ok, {:lifted, ^until}} = Scheduler.release_host(s, "ws")
+      assert :ok = Scheduler.open(s, "ws", 8 * @hour)
+    end
+
+    test "a host with no window is open; an unknown one and a time out of shape are refused",
+         ctx do
+      s = start(ctx)
+      assert :ok = Scheduler.open(s, "mac", @day)
+      assert {:refused, {:unknown_host, "zz"}} = Scheduler.open(s, "zz", 0)
+      assert {:refused, {:bad, :ms}} = Scheduler.open(s, "ws", -1)
+    end
+  end
+
   test "two instances in one VM: a lift in one leaves the other's window", ctx do
     s = start(ctx)
     db = Path.join(test_dir(), "other.db")
