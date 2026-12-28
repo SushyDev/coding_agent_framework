@@ -426,7 +426,8 @@ defmodule CodingAgentFramework.Runs.Remote do
     me = self()
     # F-874: the run's process says that its request was queued, and when it is about to send.
     tell = fn what -> send(me, {:caf_runs_job, id, what}) end
-    run_opts = [tell: tell] ++ run_opts ++ opts.sync ++ st.job.opts
+    bounds = [start_timeout: opts.start_timeout] ++ opts.sync
+    run_opts = [tell: tell] ++ run_opts ++ bounds ++ st.job.opts
     spec = %{where: where, worktree: worktree, argv: argv, opts: run_opts}
     kept = if st.follow, do: Follow.job(st.follow, st.run, id, spec)
 

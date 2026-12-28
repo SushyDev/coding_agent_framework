@@ -96,7 +96,9 @@ defmodule CodingAgentFramework.Runs.Plug do
   it, `Hosts.held/2`), `remote_timeout:` (ms, the job's), `away:` and `poll:` (ms), and
   `drain:` (a function answering the stop's `Runs.Drain`, F-354, or nil for none), and
   `sync_timeout:` and `first_sync_timeout:` (ms, 60 000 and 600 000 by default), the bounds of
-  the job's sync and of one to a copy with no sync completed on its host (F-711). The job's
+  the job's sync and of one to a copy with no sync completed on its host (F-711), and
+  `start_timeout:` (ms, 5 000 by default), `Jobs.run/6`'s, which also bounds the find of the host
+  after a grant: past it the host counts as away, and a pool run asks again. The job's
   forwards are the command's entry's in `policy:` (`Runs.forwards/2`, F-334), never a field.
 
   A wrapper with `--pool` (F-388) is served by `Runs.Remote` as a pool run when the command's
@@ -211,6 +213,8 @@ defmodule CodingAgentFramework.Runs.Plug do
         sync_timeout: Keyword.get(opts, :sync_timeout, Runs.sync_timeout()),
         first_sync_timeout: Keyword.get(opts, :first_sync_timeout, Runs.first_sync_timeout())
       ],
+      # Each bound of the job's start, its find of the host among them.
+      start_timeout: Keyword.get(opts, :start_timeout, Runs.start_timeout()),
       # A pool run's job timeout, and its waits on its host (F-388; nil: `Jobs`' own).
       pool_timeout: Keyword.get(opts, :pool_timeout, Runs.remote_timeout()),
       lease_read: Keyword.get(opts, :lease_read),
