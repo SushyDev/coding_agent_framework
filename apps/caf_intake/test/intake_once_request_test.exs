@@ -206,7 +206,8 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
     assert %{"permissionDecision" => "deny"} = output(Task.await(task, scaled(10_000)))
   end
 
-  @tag answer: :by_hand, tool_deadline: 200
+  # The hold must still be open when the test stops `Intake`, which a loaded host may take long to do.
+  @tag answer: :by_hand, tool_deadline: 2_000
   test "an Intake that is behind binds no grant to a request that ended without it",
        %{intake: intake} do
     hold = allow_once(intake)
