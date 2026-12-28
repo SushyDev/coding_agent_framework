@@ -48,6 +48,8 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
       fence: &if(&1 == "app-fix", do: 2),
       states: &Runs.states(ctx.runs, &1),
       logs: Path.join(ctx.dir, "run-logs"),
+      trees: %{dir: Path.join(ctx.dir, "run-trees"), programs: ctx[:programs] || programs()},
+      worktree: fn _agent -> ctx[:tree] end,
       every: 50,
       again_after: 50
     ]
@@ -83,8 +85,10 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
   defp wrapped(ctx, id, command, opts \\ "", to \\ "") do
     err = Path.join(ctx.dir, "#{id}.err")
 
+    cd = if ctx[:tree], do: "cd '#{ctx.tree}' && "
+
     line =
-      ~s(exec '#{Runs.wrapper(ctx.runs)}' #{opts} heavy #{id} app-fix -- "$1" #{to} 2> '#{err}')
+      ~s(#{cd}exec '#{Runs.wrapper(ctx.runs)}' #{opts} heavy #{id} app-fix -- "$1" #{to} 2> '#{err}')
 
     task =
       Task.async(fn ->
@@ -286,8 +290,8 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
 
   # A run on another host, named after the rules of `model/tla/HostLog.tla`. The test appends as the instance
   # does. The wrapper's output goes to a file, so the test sees each line as it is printed.
-  defp elsewhere(ctx, id) do
-    run = wrapped(ctx, id, "mix test", "", "> '#{ctx.dir}/#{id}.out'")
+  defp elsewhere(ctx, id, opts \\ "") do
+    run = wrapped(ctx, id, "mix test", opts, "> '#{ctx.dir}/#{id}.out'")
     {Map.put(run, :out, Path.join(ctx.dir, "#{id}.out")), fact(ctx, "run", id)}
   end
 
@@ -472,6 +476,164 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
     {_, 0} = System.cmd(program!(:kill), ["-KILL", "#{pid}"])
   end
 
+  # The snapshot of the agent's worktree, named after the rules of `model/tla/RunTree.tla`.
+  defp worktree(ctx, more \\ %{}) do
+    tree = Path.join(ctx.dir, "tree")
+    File.mkdir!(tree)
+
+    for args <- [["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "first"]],
+        do: git(tree, args)
+
+    File.write!(Path.join(tree, "a.txt"), "one\n")
+    ctx = Map.merge(ctx, Map.merge(%{tree: tree}, more))
+    :ok = stop_supervised(:asker)
+    asker!(ctx)
+    ctx
+  end
+
+  defp git(dir, args) do
+    env = [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+    who = ["-c", "user.name=t", "-c", "user.email=t@t"]
+    {out, 0} = System.cmd(program!(:git), ["-C", dir | who ++ args], env: env)
+    out
+  end
+
+  # A git whose `write-tree` waits once, until the test opens the gate.
+  defp slow_git(ctx) do
+    gate = Path.join(ctx.dir, "gate")
+    {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: scaled(5_000))
+    path = Path.join(ctx.dir, "git")
+
+    File.write!(path, """
+    #!#{program!(:sh)}
+    case " $* " in *' write-tree '*)
+      [ -e '#{gate}.on' ] || { echo > '#{gate}.on'; read -r _ < '#{gate}'; } ;;
+    esac
+    exec '#{program!(:git)}' "$@"
+    """)
+
+    File.chmod!(path, 0o755)
+    worktree(ctx, %{programs: programs(host(), %{git: path}), gate: gate})
+  end
+
+  defp in_git(ctx) do
+    on = ctx.gate <> ".on"
+    {:ok, _} = await(fn -> if File.exists?(on), do: {:ok, :on}, else: :not_yet end)
+  end
+
+  defp trees(ctx) do
+    case File.ls(Path.join(ctx.dir, "run-trees")) do
+      {:ok, names} -> names
+      {:error, :enoent} -> []
+    end
+  end
+
+  defp no_trees(ctx) do
+    {:ok, _} =
+      await(fn -> if trees(ctx) == [], do: {:ok, :gone}, else: {:not_yet, trees(ctx)} end)
+  end
+
+  test "the fact names the commit of the agent's tree as it was, and the commit goes with the run",
+       ctx do
+    ctx = worktree(ctx)
+    run = wrapped(ctx, "toolu_1", "cat a.txt")
+    asked = fact(ctx, "run", "toolu_1")
+    File.write!(Path.join(ctx.tree, "a.txt"), "two\n")
+    repo = Path.join(ctx.dir, "run-trees/toolu_1/repo.git")
+    assert git(repo, ["show", asked.body["commit"] <> ":a.txt"]) == "one\n"
+    order(ctx, asked, "granted 7")
+    assert ended(run) == {0, "two\n"}
+    refute File.read!(run.err) =~ "on this host only"
+    fact(ctx, "run_over", "toolu_1")
+    no_trees(ctx)
+  end
+
+  # Rule 8.
+  test "a run with no snapshot has its own host alone, and says why", ctx do
+    plain = Path.join(ctx.dir, "plain")
+    File.mkdir!(plain)
+    :ok = stop_supervised(:asker)
+    asker!(Map.put(ctx, :tree, plain))
+
+    for {id, tree, why} <- [
+          {"a", plain, "no copy of the worktree: git index failed"},
+          {"b", ctx.dir, "its folder is not the agent's worktree"}
+        ] do
+      run = wrapped(Map.put(ctx, :tree, tree), id, "echo ran")
+      asked = fact(ctx, "run", id)
+      assert %{"commit" => nil} = asked.body
+      said(run, "caf-run: queued (on this host only: #{why})\n")
+      order(ctx, asked, "granted 7")
+      assert ended(run) == {0, "ran\n"}
+    end
+  end
+
+  # Rules 1 to 4.
+  test "a node that ends during a snapshot tells of the run once, with its commit", ctx do
+    ctx = slow_git(ctx)
+    run = wrapped(ctx, "toolu_1", "echo ran")
+    in_git(ctx)
+    :ok = stop_supervised(:asker)
+    asker!(ctx)
+    looked()
+    assert trees(ctx) == ["toolu_1"]
+    assert facts(ctx, "run") == []
+    File.write!(ctx.gate, "go\n")
+    asked = fact(ctx, "run", "toolu_1")
+    assert asked.body["commit"] =~ ~r/\A[0-9a-f]{40}\z/
+    order(ctx, asked, "granted 7")
+    assert ended(run) == {0, "ran\n"}
+    assert [_] = facts(ctx, "run")
+  end
+
+  # Rules 5 and 6.
+  test "a run that is killed during its snapshot is told to nobody, and leaves nothing", ctx do
+    ctx = slow_git(ctx)
+    run = wrapped(ctx, "toolu_1", "echo no")
+    in_git(ctx)
+    %{pid: pid} = NodeRuns.get(Agent.get(ctx.link, & &1.db), "toolu_1")
+    {_, 0} = System.cmd(program!(:kill), ["-KILL", pid])
+    fact(ctx, "run_over", "toolu_1")
+    assert trees(ctx) == ["toolu_1"]
+    File.write!(ctx.gate, "go\n")
+    no_trees(ctx)
+    assert {status, ""} = ended(run)
+    assert status != 0
+    assert facts(ctx, "run") == []
+  end
+
+  # The bound of the wrapper's first `curl` is its wait, and 5 s.
+  test "a job that outlives its wrapper's wait is followed, and no line comes twice", ctx do
+    {run, asked} = elsewhere(ctx, "toolu_1", "--wait #{@subject_wait}")
+    started(ctx, asked)
+    append(ctx, asked, "one\n")
+    printed(run, "one\n")
+    {:ok, _} = await(fn -> followed(run) end, scaled(20_000))
+    append(ctx, asked, "two\n")
+    ends(ctx, asked, 8)
+    assert ended(run) == {3, ""}
+    assert File.read!(run.out) == "one\ntwo\n"
+    assert [_, _] = String.split(File.read!(run.err), "following run-toolu_1 on pool to its end")
+  end
+
+  defp followed(run) do
+    if File.read!(run.err) =~ "caf-run: following ", do: {:ok, :on}, else: :not_yet
+  end
+
+  test "an order whose name can have no file holds up no other, and its end says so", ctx do
+    {bad, asked} = elsewhere(ctx, "toolu_1")
+    {good, other} = elsewhere(ctx, "toolu_2")
+    more = %{"job" => "a/b", "host" => "box"}
+    order(ctx, asked, "started on box (job a/b)", more)
+    started(ctx, other)
+    append(ctx, other, "one\n")
+    ends(ctx, other, 4)
+    assert ended(good) == {3, ""}
+    order(ctx, asked, "ended exit 3 fetch none", Map.put(more, "size", 4))
+    assert ended(bad) == {3, ""}
+    said(bad, "caf-run: 4 bytes at the end of the log are missing here")
+  end
+
   test "a store of a build before the runs on other hosts gets the new columns", ctx do
     path = Path.join(ctx.dir, "old.db")
 
@@ -485,7 +647,9 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
     row = [run: "toolu_1", agent: "app-fix", fence: 2, pid: "42", start: "Mon", state: "open"]
     Store.insert(old, "node_runs", row)
     {:ok, db} = NodeRuns.open(path)
-    assert %{state: "open", job: nil, size: nil, gap: nil} = NodeRuns.get(db, "toolu_1")
+
+    assert %{state: "open", job: nil, size: nil, gap: nil, tree: "none"} =
+             NodeRuns.get(db, "toolu_1")
   end
 
   test "what this host cannot do yet is refused by its name, and stores nothing", ctx do

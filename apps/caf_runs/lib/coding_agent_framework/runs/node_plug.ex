@@ -9,6 +9,10 @@ defmodule CodingAgentFramework.Runs.NodePlug do
   `refused caller_gone`, also with the link down. When the `NodeAsker` is gone, as in a restart of the node,
   the answer is `retry node_restart …`, and the wrapper asks again under its id.
 
+  **The snapshot.** Before the instance is told of a run, this makes the snapshot of the agent's worktree
+  (`Runs.RunTree`), so that the run can go to another host. With none, as when git fails or the wrapper is in another
+  folder, the run stays on this host, and a line `queued …` says why.
+
   **A run on another host** (`model/tla/HostLog.tla`): once its order names a job, the connection says `started …`,
   and `followed`, which has the wrapper ask again when it is cut. Then come the job's log from its file here
   (`Runs.RunLog`), as lines of `Runs.LogLines`, and the end. An ask with `follow` has the `job` it printed and
@@ -34,11 +38,13 @@ defmodule CodingAgentFramework.Runs.NodePlug do
 
   @behaviour Plug
 
-  alias CodingAgentFramework.Runs
-  alias CodingAgentFramework.Runs.{LogLines, NodeAsker, RunLog}
+  alias CodingAgentFramework.{PhysicalPath, Runs}
+  alias CodingAgentFramework.Runs.{LogLines, NodeAsker, RunLog, RunTree}
 
   # How long past the run's wait the instance's own refusal is waited for, which says more.
   @slack 2_000
+  # A snapshot of this repository took under a second. One that is late is not waited for.
+  @snapshot 30_000
   # The most of a log that is read at once.
   @piece 65_536
 
@@ -61,7 +67,7 @@ defmodule CodingAgentFramework.Runs.NodePlug do
       case elsewhere(fields) || Runs.ask(fields) do
         {:ok, ask} when is_map_key(fields, "follow") -> follow(conn, opts, ask, fields)
         {:ok, %{command: nil}} -> Runs.Plug.answer(conn, "refused bad_cmd -")
-        {:ok, ask} -> lease(conn, opts, ask)
+        {:ok, ask} -> lease(conn, opts, Map.put(ask, :cwd, fields["cwd"]))
         {:refused, {:bad, field}} -> Runs.Plug.answer(conn, "refused bad_#{field} -")
         what -> Runs.Plug.answer(conn, "refused not_on_this_host - #{what}")
       end
@@ -112,7 +118,7 @@ defmodule CodingAgentFramework.Runs.NodePlug do
 
     with asker when is_pid(asker) <- opts.runs.(),
          w = Map.put(w, :ref, Process.monitor(asker)),
-         {:ok, said} <- NodeAsker.ask(asker, run) do
+         {:ok, conn, said} <- known(conn, w, asker, run, ask.cwd) do
       # An ask again was told its place before.
       if said.job == nil and not NodeAsker.answer?(said) and ask.again,
         do: wait(Runs.Plug.chunked(conn), opts, w),
@@ -129,7 +135,56 @@ defmodule CodingAgentFramework.Runs.NodePlug do
     end
   end
 
-  # A wrapper whose connection was cut. One that gets no answer here asks again.
+  defp known(conn, w, asker, run, cwd) do
+    with {:snapshot, trees, worktree} <- NodeAsker.ask(asker, run) do
+      {commit, why} = snapshot(trees, worktree, run, cwd)
+      run = %{run | wait: max(w.until - mono(), 1)}
+
+      with {:ok, said} <- NodeAsker.ready(asker, run, commit),
+           {:ok, conn} <- alone(conn, why),
+           do: {:ok, conn, said}
+    else
+      {:ok, said} -> {:ok, conn, said}
+      no -> no
+    end
+  end
+
+  defp snapshot(trees, worktree, run, cwd) do
+    bound = [timeout: min(run.wait, @snapshot)]
+
+    with {:folder, true} <- {:folder, same?(worktree, cwd)},
+         {:ok, commit} <- RunTree.snap(trees, run.run, worktree, bound) do
+      {commit, nil}
+    else
+      {:folder, false} -> {nil, "its folder is not the agent's worktree"}
+      {_, {:git, step, _}} -> {nil, "no copy of the worktree: git #{step} failed"}
+      {_, why} -> {nil, "no copy of the worktree: #{Runs.Plug.word(why)}"}
+    end
+  end
+
+  defp same?(worktree, cwd) do
+    is_binary(worktree) and is_binary(cwd) and
+      match?(
+        {{:ok, real}, {:ok, real}},
+        {PhysicalPath.resolve(worktree), PhysicalPath.resolve(cwd)}
+      )
+  end
+
+  # A write that fails is seen again at the next one.
+  defp alone(conn, nil), do: {:ok, conn}
+
+  defp alone(conn, why) do
+    conn = Runs.Plug.chunked(conn)
+
+    case Plug.Conn.chunk(conn, "queued (on this host only: #{why})\n") do
+      {:ok, conn} -> {:ok, conn}
+      {:error, _} -> {:ok, conn}
+    end
+  end
+
+  # A wrapper whose connection was cut. A run always has one such cut when it outlives its wait: the bound of the
+  # wrapper's first `curl` is that wait, and only the asks after it have the job's timeout too. One that
+  # gets no answer here asks again.
   defp follow(conn, opts, ask, fields) do
     got =
       case Integer.parse(fields["got"] || "") do

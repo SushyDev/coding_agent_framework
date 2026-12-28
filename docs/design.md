@@ -6374,7 +6374,8 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   `<node home>/run-trees` that only the host's user reads. So the agent's repository gets no object and no ref, and nothing
   is left once the run is over. The run is the tree as it was when the agent asked: a whole snapshot is never made again.
   A node that lost its store removes the folders that no row names. A run whose tree went so is refused `tree_gone`, and
-  nothing ran. Nothing calls `Runs.RunTree` yet: a run still goes to its agent's host alone.
+  nothing ran. A run whose snapshot fails has its own host alone, and its wrapper says why. No instance uses the commit
+  yet: a run still goes to its agent's host alone.
 - **Where the instance keeps such a tree** (F-891, `RunFolder.tla`, `Runs.RunFolder`). Each agent has numbered folders under
   `<home>/run-folders`, each a repository of its own that reads the project's through git's alternates. A run
   holds the lowest free one by its row until it is over, so none waits for another. The folder's `HEAD` is the agent's own,

@@ -2704,6 +2704,8 @@ defmodule CodingAgentFramework do
           up?: fn -> link_up?(pid) end,
           fence: &node_fence(w, &1),
           logs: Path.join(c.home, "run-logs"),
+          trees: %{dir: Path.join(c.home, "run-trees"), programs: w.programs},
+          worktree: &node_worktree(w, &1),
           states: &Runs.states(w.runs, &1)}
        end},
       # Before `:orders`, since a start needs its token.
@@ -2881,6 +2883,10 @@ defmodule CodingAgentFramework do
   end
 
   # The fence of the start that an agent here runs under, or nil.
+  defp node_worktree(w, agent) do
+    with %{cwd: cwd} <- Sessions.Agents.get(w.agents, agent), do: cwd
+  end
+
   defp node_fence(w, agent), do: Sessions.Orders.fence(Sessions.Agents.get(w.agents, agent))
 
   # A page of the conversation of an agent here, for the instance (F-891, unit 11). Its queue is Claude

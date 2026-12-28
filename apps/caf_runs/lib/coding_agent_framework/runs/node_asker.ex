@@ -15,24 +15,29 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
     to a file here, `CodingAgentFramework.Runs.RunLog`. It is made before that order is stored, and removed
     before the run's end is, so a stop between the two does the step again. A log that no open run knows goes
     `keep:` ms after its last write.
+  - **Before the instance is told**, the caller makes the snapshot of the agent's worktree (`Runs.RunTree`), so
+    this process waits for no git. The snapshots that no open run has go at each look, and so at the start.
   - **With the link down** a run waits, and its connection hears `queued (no link to the instance since …)`.
 
   Options: `path:`, the node's store; `write:`, a function of a function, as `Link.Node.write/2`; `orders:`,
   a function that answers all orders there; `up?:`, whether the link is up; `fence:`, a function of an agent
   that answers the fence of its start, or nil; `states:`, as `CodingAgentFramework.Runs.states/2` of its keys;
-  `logs:`, the folder of the logs; `every:`, 2,000; `keep:`, 7 days; and `again_after:`, 5,000.
+  `logs:`, the folder of the logs; `trees:`, as `Runs.RunTree` takes it; `worktree:`, a function of an
+  agent that answers the folder of its worktree, or nil; `every:`, 2,000; `keep:`, 7 days; and `again_after:`, 5,000.
   """
 
   use GenServer
 
   require Logger
 
-  alias CodingAgentFramework.Runs.{NodeRuns, Plug, RunLog}
+  alias CodingAgentFramework.Runs.{NodeRuns, Plug, RunLog, RunTree}
   alias CodingAgentFramework.Store
   alias CodingAgentFramework.Store.Queued
 
   # Over the bound of the one `ps` that a look may run.
   @call 10_000
+  # A removal of a snapshot waits this long for a step that still writes it, and is tried again.
+  @removal [timeout: 3_000, lock_wait: 200]
 
   @typedoc """
   What is known of a run: the last `line`, or nil; `since`, when the link went down, or nil; and for a run on
@@ -54,10 +59,22 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
   @doc """
   Asks for `run`: `%{run, agent, pid, start, class, command, place, wait}`. Answers `{:ok, said}`, what is
   known of it. Until its end came, the caller then gets `{:node_run, id, said}` for each change.
+  `{:snapshot, trees, worktree}`: the caller makes the run's snapshot, and then calls `ready/3`.
   `{:refused, :used}` is an id of another process, `{:refused, :no_agent}` an agent that does not run here.
   """
-  @spec ask(pid, map) :: {:ok, said} | {:refused, term} | {:unknown, term}
+  @spec ask(pid, map) ::
+          {:ok, said}
+          | {:snapshot, RunTree.at(), String.t() | nil}
+          | {:refused, term}
+          | {:unknown, term}
   def ask(asker, run), do: call(asker, {:ask, run})
+
+  @doc """
+  Tells the instance of `run`, with the commit of its snapshot or nil, and joins it. The answers are `ask/2`'s. One
+  that was told before keeps the first commit.
+  """
+  @spec ready(pid, map, String.t() | nil) :: {:ok, said} | {:refused, term} | {:unknown, term}
+  def ready(asker, run, commit), do: call(asker, {:ready, run, commit})
 
   @doc """
   Joins the run `id` of `process` (`NodeRuns.process/1`) again, as `ask/2` does, and stores nothing. A run that
@@ -95,11 +112,18 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
     case NodeRuns.open(Keyword.fetch!(opts, :path)) do
       {:ok, db} ->
         send(self(), :look)
-        s = Map.new(~w(write orders up? fence states logs)a, &{&1, Keyword.fetch!(opts, &1)})
+
+        s =
+          Map.new(
+            ~w(write orders up? fence states logs trees worktree)a,
+            &{&1, Keyword.fetch!(opts, &1)}
+          )
+
         bounds = [every: 2_000, keep: 7 * 24 * 3_600_000, again_after: 5_000]
         s = for {key, usual} <- bounds, into: s, do: {key, Keyword.get(opts, key, usual)}
         # `waits`: the connection of each run with no answer, by the run's id.
-        {:ok, linked(Map.merge(s, %{db: db, waits: %{}, since: nil, timer: nil, again: nil}))}
+        {:ok,
+         linked(Map.merge(s, %{db: db, waits: %{}, since: nil, left: [], timer: nil, again: nil}))}
 
       {:refused, reason} ->
         {:stop, reason}
@@ -108,15 +132,12 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
 
   @impl true
   def handle_call({:ask, run}, {pid, _}, s) do
-    process = NodeRuns.process(run)
-
     with nil <- NodeRuns.get(s.db, run.run),
          {:fence, fence} when is_integer(fence) <- {:fence, s.fence.(run.agent)},
          {:ok, _} <- s.write.(&NodeRuns.ask(&1, run, fence)) do
-      {:reply, {:ok, said(s, nil)}, s |> waits(run.run, pid, process) |> watched()}
+      {:reply, {:snapshot, s.trees, s.worktree.(run.agent)}, watched(s)}
     else
-      %{state: "open"} = row -> joined(s, row, pid, process)
-      %{state: "over"} -> {:reply, {:refused, :used}, s}
+      row when is_map_key(row, :state) -> joined(s, row, pid, NodeRuns.process(run))
       {:fence, nil} -> {:reply, {:refused, :no_agent}, s}
       # One that may be stored is joined when its wrapper asks again.
       not_stored -> {:reply, not_stored, s}
@@ -125,12 +146,16 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
     e in Store.Busy -> {:reply, {:unknown, e}, s}
   end
 
+  def handle_call({:ready, run, commit}, {pid, _}, s) do
+    with {:ok, _} <- s.write.(&NodeRuns.ready(&1, run, commit)),
+         do: joined(s, NodeRuns.get(s.db, run.run), pid, NodeRuns.process(run)),
+         else: (not_stored -> {:reply, not_stored, s})
+  rescue
+    e in Store.Busy -> {:reply, {:unknown, e}, s}
+  end
+
   def handle_call({:follow, id, process}, {pid, _}, s) do
-    case NodeRuns.get(s.db, id) do
-      nil -> {:reply, {:unknown, :no_run}, s}
-      %{state: "over"} -> {:reply, {:refused, :used}, s}
-      row -> joined(s, row, pid, process)
-    end
+    joined(s, NodeRuns.get(s.db, id), pid, process)
   rescue
     e in Store.Busy -> {:reply, {:unknown, e}, s}
   end
@@ -150,9 +175,13 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
   def handle_info({:DOWN, ref, :process, _, _}, s),
     do: {:noreply, %{s | waits: Map.reject(s.waits, fn {_, {_, of, _}} -> of == ref end)}}
 
+  defp joined(s, nil, _pid, _process), do: {:reply, {:unknown, :no_run}, s}
+
   defp joined(s, row, pid, process) do
     cond do
-      NodeRuns.process(row) != process -> {:reply, {:refused, :used}, s}
+      row.state == "over" or NodeRuns.process(row) != process -> {:reply, {:refused, :used}, s}
+      # Its connection was cut before the instance was told.
+      row.tree == nil -> {:reply, {:snapshot, s.trees, s.worktree.(row.agent)}, s}
       answer?(row) -> {:reply, {:ok, said(s, row)}, s}
       true -> {:reply, {:ok, said(s, row)}, waits(s, row.run, pid, process)}
     end
@@ -195,14 +224,17 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
   defp look_now(s) do
     with {:ok, orders} <- s.orders.(),
          {:ok, s} <- take(s, NodeRuns.due(s.db, orders), orders),
-         {:ok, s} <- see_ends(s, NodeRuns.live(s.db)) do
-      watched(s)
+         {:ok, s} <- see_ends(s, NodeRuns.live(s.db)),
+         {:ok, %{left: left}} <- RunTree.sweep(s.trees, open(s), @removal) do
+      watched(%{s | left: left})
     else
       why -> again(s, why)
     end
   rescue
     e in Store.Busy -> again(s, e)
   end
+
+  defp open(s), do: Enum.map(NodeRuns.live(s.db), & &1.run)
 
   defp take(s, [], _orders), do: {:ok, s}
 
@@ -218,15 +250,16 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
          do: {:ok, due |> Enum.map(& &1.body["run"]) |> Enum.uniq() |> Enum.reduce(s, &tell/2)}
   end
 
-  # The file of a job that starts. For a run that is over there is none: its wrapper is gone.
+  # The file of a job that starts. For a run that is over there is none: its wrapper is gone. A name that no file
+  # can have never gets one, so its order is taken, and the run's end says that the log is missing.
   defp make(s, due) do
-    RunLog.sweep(s.logs, Enum.map(NodeRuns.live(s.db), & &1.run), s.keep)
+    RunLog.sweep(s.logs, open(s), s.keep)
 
     Enum.find_value(due, :ok, fn
       %{body: %{"job" => job, "run" => run} = body} when is_binary(job) ->
         over? = match?(%{state: "over"}, NodeRuns.get(s.db, run))
         made = if over? or body["size"], do: :ok, else: RunLog.make(s.logs, run, job)
-        if made != :ok, do: made
+        if not match?({:refused, {:bad, _}}, made) and made != :ok, do: made
 
       _on_this_host ->
         nil
@@ -279,7 +312,7 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
   end
 
   defp watched(%{timer: nil} = s) do
-    if NodeRuns.live(s.db) == [],
+    if NodeRuns.live(s.db) == [] and s.left == [],
       do: s,
       else: %{s | timer: Process.send_after(self(), :watch, s.every)}
   end
