@@ -138,7 +138,9 @@ defmodule CodingAgentFramework.Runs.RemoteBesideTest do
     assert {:ok, %{status: status, output: out}} = wrapped(c, "toolu_b21", command, [])
     assert status != 0
     assert {:ok, %{state: "refused", reason: reason}} = Jobs.row(c.jobs, "run-toolu_b21")
-    assert inspect(reason) =~ "sync", out
+    # F-1009: the row's reason names the step, and the wrapper's line is as before.
+    assert reason =~ "step: :push", out
+    assert out =~ "caf-run: not run (sync:timeout)\n"
   end
 
   test "ResolvesInGroup: a sibling's build finds the own tree at ../<checkout name>", c do

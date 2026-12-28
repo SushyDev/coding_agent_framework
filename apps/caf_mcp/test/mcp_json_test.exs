@@ -82,6 +82,16 @@ defmodule CodingAgentFramework.MCPJSONTest do
     end)
   end
 
+  # F-1009: what a refused start of a service answers when its copy's sync was cut.
+  test "a sync cut at its bound keeps its step, and the steps before it in order" do
+    why = {:timeout, %{ms: 59_613, step: :reset, took: [head: 41, index: 160]}}
+    data = MCP.json({:refused, {:sync, why}})
+
+    named = %{"ms" => 59_613, "step" => "reset", "took" => [["head", 41], ["index", 160]]}
+    assert data == %{"refused" => ["sync", ["timeout", named]]}
+    assert JSON.decode!(JSON.encode!(data)) == data
+  end
+
   property "json/1 then encode never raises, and decodes to what json/1 gave" do
     check all(t <- any_term(), max_runs: 500) do
       data = MCP.json(t)
