@@ -247,7 +247,8 @@ defmodule CodingAgentFramework.Runs.Remote do
   @doc """
   Runs `ask` (`Runs.ask/1`'s, with a host) on its host under `units`, writing its lines to `out`
   by `opts.write`: a function of `out` and a text that answers `{:ok, out}`, or `{:error, why}`
-  once nobody reads. Without one `out` is a conn with a chunked response. The other `opts` are
+  once nobody reads. Without one `out` is a conn with a chunked response. With `log: false` no line of
+  the job's log is read or written: `Runs.Elsewhere` copies it. The other `opts` are
   `Runs.Plug`'s. Answers the last `out`. `fallback`, a function of `out` or nil, takes the run on
   when its placement is refused `host_away` and `Jobs` has no
   row for it, so nothing was sent (F-304, `RemotePlace.tla`): never once the job may have
@@ -413,8 +414,10 @@ defmodule CodingAgentFramework.Runs.Remote do
           lease = Map.put(lease, :now, st.ask.class == :light)
           left = max(st.deadline - now(), 1)
           more = [timeout: st.timeout, lease: lease, lease_wait: left, run: pool.run, db: pool.db]
-          # F-619: a grant on the workstation is held as the wrapper's local run is.
-          more = [local: {"run", st.ask.holder}] ++ more
+
+          # F-619: a grant on the workstation is held as the wrapper's local run is. A wrapper on another
+          # host names its own (F-891).
+          more = [local: st.ask[:local] || {"run", st.ask.holder}] ++ more
           read = Map.get(opts, :lease_read)
           more = if read, do: [lease_read: read] ++ more, else: more
           {"#{pool.run}-#{pool.n}", Map.delete(where, :host), more}
@@ -649,6 +652,8 @@ defmodule CodingAgentFramework.Runs.Remote do
 
   # As much of the log as there is now; a failed read counts toward the away bound.
   defp read(%{started: false} = st, _opts), do: {:ok, st}
+  # F-891: the caller reads the log itself.
+  defp read(st, %{log: false}), do: {:ok, st}
 
   defp read(st, opts) do
     case Jobs.log(st.jobs, st.id, st.offset, timeout: @read, max: @max) do

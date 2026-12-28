@@ -12,8 +12,9 @@
 (*      was when the agent asked. A part of one is removed, and made again.*)
 (*   4. The instance hears of the run only with the snapshot's commit, in  *)
 (*      the same commit of the store as the row's `whole`. It keeps the    *)
-(*      first commit it hears of. Another, or a folder that is gone,       *)
-(*      refuses the run by name, and nothing ran.                          *)
+(*      first commit it hears of. Another, or a folder that is gone, means *)
+(*      that the tree is gone: the run then has its own host alone, as in  *)
+(*      rule 8. A fetch that failed for another reason is tried again.     *)
 (*   5. The folder goes once the run is over, and the row is forgotten     *)
 (*      only after it.                                                     *)
 (*   6. A step that writes or removes holds the folder's lock. It can      *)
@@ -44,7 +45,8 @@ Breaks == {
     "NoSweep",           \* the start removes no folder
     "WaitForTree",      \* a run whose snapshot failed is not told
     "AloneGoes",        \* the instance sends a run elsewhere that was told with no commit
-    "NewTree"            \* the instance takes another commit for a run it knows
+    "NewTree",           \* the instance takes another commit for a run it knows
+    "FetchedOnce"        \* a fetch that fails, as on a link that is cut, means that the tree is gone
 }
 
 ASSUME Break \in Breaks /\ {MaxEdits, MaxCrashes, MaxWipes} \subseteq Nat
@@ -63,7 +65,7 @@ VARIABLES
     dir,     \* the folder
     writer,  \* a step that writes the snapshot lives, and holds the lock
     fact,    \* the commit on its way to the instance, or None
-    inst,    \* its row: "none", "open", "alone", "has" (fetched) or "refused"
+    inst,    \* its row: "none", "open", "alone", "has" (fetched), or "gone": its tree is, and it has its own host alone
     want,    \* the commit in it
     got,     \* the commit it fetched
     first,   \* only to state rule 3: the first whole snapshot
@@ -177,14 +179,14 @@ Apply ==
          [] inst = "none" /\ fact # Alone -> inst' = "open" /\ want' = fact
          [] inst = "open" /\ fact \notin {want, Alone} ->
                 IF Break = "NewTree" THEN want' = fact /\ UNCHANGED inst
-                                     ELSE inst' = "refused" /\ UNCHANGED want
+                                     ELSE inst' = "gone" /\ UNCHANGED want
          [] OTHER -> UNCHANGED <<inst, want>>
     /\ UNCHANGED <<cur, wrap, node, got, first, bounds>>
 
 \* It asks for the commit by its id, so a folder with another tree answers as one that is gone.
 Fetch ==
     /\ inst = "open"
-    /\ IF dir = want THEN inst' = "has" /\ got' = want ELSE inst' = "refused" /\ UNCHANGED got
+    /\ IF dir = want /\ Break # "FetchedOnce" THEN inst' = "has" /\ got' = want ELSE inst' = "gone" /\ UNCHANGED got
     /\ UNCHANGED <<cur, wrap, node, fact, want, first, bounds>>
 
 -----------------------------------------------------------------------------
@@ -206,18 +208,18 @@ TypeOK ==
     /\ row \in {"none", "asked", "whole", "over", "gone"} /\ {up, writer} \subseteq BOOLEAN
     /\ dir \in Part..(MaxEdits + 1) /\ {want, got, first} \subseteq 0..(MaxEdits + 1)
     /\ fact \in Alone..(MaxEdits + 1) /\ fact # Part
-    /\ inst \in {"none", "open", "alone", "has", "refused"}
+    /\ inst \in {"none", "open", "alone", "has", "gone"}
 
 \* A run elsewhere has the first whole snapshot, whatever the agent changed since.
 FirstTree == inst = "has" => got = first /\ got # None
 
 \* A run that still asks finds its snapshot, unless the node's store was lost.
-Kept == inst = "refused" => wrap = "over" \/ wipes > 0
+Kept == inst = "gone" => wrap = "over" \/ wipes > 0
 
 \* No folder stays once its run is over.
 Gone == (wrap = "over") ~> [](dir = None)
 
-\* Each run that asks is fetched or refused, or it ends.
-Served == (wrap = "asks") ~> (inst \in {"alone", "has", "refused"} \/ wrap = "over")
+\* Each run that asks is fetched or has its own host alone, or it ends.
+Served == (wrap = "asks") ~> (inst \in {"alone", "has", "gone"} \/ wrap = "over")
 
 =============================================================================

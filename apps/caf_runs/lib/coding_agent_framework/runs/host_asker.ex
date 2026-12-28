@@ -11,6 +11,10 @@ defmodule CodingAgentFramework.Runs.HostAsker do
     and its history key are the app's own (`entry:`), never the node's word.
   - A place in the queue goes to the node once, as an order. The answer is kept with its order.
   - Once the run is over, or its host was removed, the process ends, and the request goes with it.
+  - A run with a snapshot of its worktree may go to any host of the pool, when `away:` is given
+    (`CodingAgentFramework.Runs.Elsewhere`). Its process stays until the job there ended and its log was copied.
+    One with no snapshot, or whose snapshot is gone, has its own host alone. It is refused `tree_gone` at once
+    when that host can never take it. A run that went without an end has its job ended, also after a restart.
 
   The queue is the `Scheduler`'s memory. When the `Scheduler` ends, or this process does, each run with no
   answer is asked for again, under its id and with the time of its first ask. A lease that was granted
@@ -31,10 +35,11 @@ defmodule CodingAgentFramework.Runs.HostAsker do
 
   Options: `path:`, the instance's store; `hosts:`, the names of the hosts with a node; `scheduler:`, a
   function that answers the `Scheduler`'s pid or nil; `entry:`, a function of a row that answers `{:ok,
-  %{needs, key, units}}` or a refusal; `write:`, as `CodingAgentFramework.MCP.HostCaller`
-  takes it; `max_wait:`, `CodingAgentFramework.Runs.max_wait/0` by default; `again_after:`, 5,000;
-  `keep:`, 7 days; `sweep:`, an hour; and `folders:`, `%{at: at, over: fun}`, with `RunFolder`'s `at`. `fun` is
-  called once for each look. It answers `{:ok, over?}`, which says of an agent whether it is over, or a refusal.
+  %{needs, key, units}}` or a refusal, and with `away:` its `pool`, `db` and `forwards` too;
+  `write:`, as `CodingAgentFramework.MCP.HostCaller` takes it; `max_wait:`,
+  `CodingAgentFramework.Runs.max_wait/0` by default; `again_after:`, 5,000; `keep:`, 7 days; `sweep:`, an hour; `away:`, as `Runs.Elsewhere` takes it, nil by default;
+  and `folders:`, `%{at: at, over: fun}`, with `RunFolder`'s `at`. `fun` is called once for
+  each look. It answers `{:ok, over?}`, which says of an agent whether it is over, or a refusal.
   """
 
   use GenServer
@@ -42,7 +47,7 @@ defmodule CodingAgentFramework.Runs.HostAsker do
   require Logger
 
   alias CodingAgentFramework.{Runs, Scheduler, Store}
-  alias CodingAgentFramework.Runs.{HostRuns, RunFolder}
+  alias CodingAgentFramework.Runs.{Elsewhere, HostRuns, RunFolder, RunLog}
   alias CodingAgentFramework.Store.Queued
 
   @hour 3_600_000
@@ -79,13 +84,15 @@ defmodule CodingAgentFramework.Runs.HostAsker do
           max_wait: Runs.max_wait(),
           again_after: 5_000,
           keep: 7 * 24 * @hour,
-          sweep: @hour
+          sweep: @hour,
+          away: nil
         ]
 
         s =
           for {key, by_default} <- bounds, into: s, do: {key, Keyword.get(opts, key, by_default)}
 
         Process.send_after(self(), :sweep, s.sweep)
+        if s.away, do: RunLog.clear(s.away.out)
 
         # `at`: the run that each process is at. `remover`: the process that removes folders, or nil.
         {:ok, Map.merge(s, %{db: db, at: %{}, again: nil, remover: nil})}
@@ -102,7 +109,8 @@ defmodule CodingAgentFramework.Runs.HostAsker do
     keys = Enum.map(due, &HostRuns.key/1)
     # A run that is over while it waits: its process ends, and the `Scheduler` drops the request.
     for {pid, key} <- s.at, key not in keys, do: send(pid, :over)
-    rows = Enum.reject(due, &(HostRuns.key(&1) in Map.values(s.at)))
+    left = if s.away, do: HostRuns.left(s.db), else: []
+    rows = Enum.reject(due ++ left, &(HostRuns.key(&1) in Map.values(s.at)))
     at = for row <- rows, into: s.at, do: {spawn_link(fn -> step(s, row) end), HostRuns.key(row)}
     {:noreply, %{s | at: at}}
   rescue
@@ -162,12 +170,20 @@ defmodule CodingAgentFramework.Runs.HostAsker do
   defp stay(why),
     do: Logger.warning("Runs: folders of runs stay until the next look: #{inspect(why)}")
 
+  defp step(s, %{state: "over"} = row) do
+    elsewhere(s, row, &Elsewhere.over/1)
+  rescue
+    e in Store.Busy -> not_done(row, e)
+  end
+
   defp step(s, row) do
     left = min(row.wait, s.max_wait + 1) - HostRuns.waited(row)
 
     answer =
       cond do
         row.wait > s.max_wait -> {:line, "refused long_wait -"}
+        # Its wait was for the lease, which it had.
+        row.job != nil -> elsewhere(s, row, &Elsewhere.follow/1)
         left <= 0 -> {:line, Runs.Plug.refused(:caller_gone, now())}
         true -> ask(s, row, left)
       end
@@ -178,29 +194,78 @@ defmodule CodingAgentFramework.Runs.HostAsker do
     e in Store.Busy -> not_done(row, e)
   end
 
-  defp ask(s, row, left) do
-    with {:ok, app} <- s.entry.(row) do
-      request = %{
-        id: "host_run:" <> HostRuns.key(row),
-        class: :heavy,
-        module: row.agent,
-        account: nil,
-        units: app.units,
-        holder: {"host_run", HostRuns.key(row)},
-        where: :pool,
-        needs: Map.put(app.needs, :host, row.host),
-        key: app.key,
-        place: row.place,
-        wait: left,
-        first: now() - HostRuns.waited(row)
-      }
+  defp at(%{away: away, folders: %{at: folders}} = s, row, db),
+    do: %{row: row, away: away, folders: folders, db: db, write: &s.write.(row.host, &1)}
 
-      case s.scheduler.() do
-        nil -> not_done(row, :no_scheduler)
-        pid -> wait(s, row, pid, request)
-      end
+  # On a connection of its own: a job may run for long.
+  defp elsewhere(s, row, fun) do
+    {:ok, db} = HostRuns.open(s.path)
+
+    case fun.(at(s, row, db)) do
+      # The cancel is kept by now. Until this is written, the next look asks for it again.
+      :over -> HostRuns.stopped(db, row)
+      {:unknown, why} -> not_done(row, why)
+      line_or_done -> line_or_done
+    end
+  end
+
+  defp ask(s, row, left) do
+    case s.entry.(row) do
+      {:refused, why} ->
+        {:line, "refused #{Runs.Plug.word(why)} -"}
+
+      {:ok, app} ->
+        cond do
+          s.away == nil or not Map.get(app, :pool, false) -> own(s, row, app, left, false)
+          row.tree != nil -> elsewhere(s, row, &ask_all(s, &1, app, left))
+          # Its host alone, which the entry does not mean.
+          app.needs[:host] not in [nil, row.host] -> {:line, "refused tree_gone -"}
+          true -> own(s, row, app, left, true)
+        end
+    end
+  end
+
+  defp ask_all(s, %{row: row} = at, app, left) do
+    if Elsewhere.sent?(at) do
+      Elsewhere.follow(at)
     else
-      {:refused, why} -> {:line, "refused #{Runs.Plug.word(why)} -"}
+      case Elsewhere.tree(at, left) do
+        {:ok, place} ->
+          Elsewhere.run(at, place, app, left)
+
+        :gone ->
+          line = "note here only (the copy of the worktree is gone)"
+          written(s, row, &HostRuns.alone(&1, row, line))
+          ask(s, %{row | tree: nil}, left)
+
+        unknown ->
+          unknown
+      end
+    end
+  end
+
+  # The run's own host alone. `gone?`: it could have gone elsewhere with its tree, which is not there.
+  defp own(s, row, app, left, gone?) do
+    request = %{
+      id: "host_run:" <> HostRuns.key(row),
+      class: :heavy,
+      module: row.agent,
+      account: nil,
+      units: app.units,
+      holder: {"host_run", HostRuns.key(row)},
+      where: :pool,
+      needs: Map.put(app.needs, :host, row.host),
+      key: app.key,
+      place: row.place,
+      wait: left,
+      first: now() - HostRuns.waited(row)
+    }
+
+    row = Map.put(row, :gone?, gone?)
+
+    case s.scheduler.() do
+      nil -> not_done(row, :no_scheduler)
+      pid -> wait(s, row, pid, request)
     end
   end
 
@@ -240,7 +305,10 @@ defmodule CodingAgentFramework.Runs.HostAsker do
   # Every other member is out by name. The run's own host says why it takes nothing.
   defp said(row, {:refused, {:no_member, whys}}) do
     why = with {_host, why} <- List.keyfind(whys, row.host, 0, :not_a_member), do: why
-    {:line, "refused no_member #{until(why)} #{Runs.Plug.word(why)}#{more(why)}"}
+
+    if row.gone? and (why == :not_a_member or match?({:lacks, _}, why)),
+      do: {:line, "refused tree_gone -"},
+      else: {:line, "refused no_member #{until(why)} #{Runs.Plug.word(why)}#{more(why)}"}
   end
 
   defp said(_row, {:refused, {reason, at}}) when is_integer(at),

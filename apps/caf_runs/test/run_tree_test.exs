@@ -112,6 +112,20 @@ defmodule CodingAgentFramework.Runs.RunTreeTest do
     assert RunTree.snap(c.at, "../x", c.tree, c.opts) == {:refused, {:bad, :run}}
   end
 
+  test "a snapshot is there until its folder or its commit is gone, and no answer is none", c do
+    {:ok, commit} = RunTree.snap(c.at, "toolu_1", c.tree, c.opts)
+    assert RunTree.there?(c.at, "toolu_1", commit, c.opts) == {:ok, true}
+    other = String.duplicate("1", 40)
+    assert RunTree.there?(c.at, "toolu_1", other, c.opts) == {:ok, false}
+    assert RunTree.there?(c.at, "toolu_2", commit, c.opts) == {:ok, false}
+    # As ssh ends when the way there is cut.
+    cut = Path.join(c.dir, "cut")
+    write(c.dir, %{"cut" => "#!#{program!(:sh)}\nexit 255\n"})
+    File.chmod!(cut, 0o755)
+    at = put_in(c.at.programs.paths[:git], cut).at
+    assert {:unknown, {:ok, %{status: 255}}} = RunTree.there?(at, "toolu_1", commit, c.opts)
+  end
+
   test "a removal waits for the lock, and leaves nothing (RemoveUnderWriter)", c do
     {:ok, _} = RunTree.snap(c.at, "toolu_1", c.tree, c.opts)
     folder = Path.join(c.at.dir, "toolu_1")

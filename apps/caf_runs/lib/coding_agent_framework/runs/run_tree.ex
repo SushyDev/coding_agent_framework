@@ -61,6 +61,12 @@ defmodule CodingAgentFramework.Runs.RunTree do
   say gone
   """
 
+  @no_folder 3
+  @there """
+  [ -d "$2" ] || exit #{@no_folder}
+  exec "$1" "--git-dir=$2" cat-file -e "$3"
+  """
+
   @doc "The repository of a run's snapshot, from which another host fetches its commit."
   @spec repo(at, String.t()) :: String.t()
   def repo(at, run), do: Path.join([at.dir, run, "repo.git"])
@@ -87,6 +93,25 @@ defmodule CodingAgentFramework.Runs.RunTree do
     else
       {:ok, "gone"} -> {:refused, :gone}
       other -> other
+    end
+  end
+
+  @doc """
+  Whether the host still has the snapshot `commit` of `run`. A fetch that failed does not say it: the way there may
+  be cut. `:timeout` is required.
+  """
+  @spec there?(at, String.t(), String.t(), keyword) :: {:ok, boolean} | {:unknown, term}
+  def there?(at, run, commit, opts) do
+    with {:ok, p} <- Programs.take(at.programs, [:env, :sh, :git]) do
+      args =
+        Shell.git_env([]) ++ [p.sh, "-c", @there, "caf-run-tree", p.git, repo(at, run), commit]
+
+      case Shell.run(at.programs.host, p.env, args, Keyword.take(opts, [:timeout])) do
+        {:ok, %{status: 0}} -> {:ok, true}
+        # The folder is not there, or git says that the commit is not.
+        {:ok, %{status: status}} when status in [1, @no_folder] -> {:ok, false}
+        other -> {:unknown, other}
+      end
     end
   end
 
