@@ -286,7 +286,7 @@ defmodule CodingAgentFramework.Config do
         {:refused, {:bad, :nice}}
 
   - `weight`: the processor weight of a run while it holds a lease (F-1004), by lease class, 101 to 10 000;
-    `heavy` is the one class it takes. `%{}` by default, which changes nothing. An agent's scope has systemd's
+    it takes `heavy` and `landing`. `%{}` by default, which changes nothing. An agent's scope has systemd's
     100. A granted run of a named class gets a scope of its own with its weight (`Runs.prepare/5`), and
     `Runs.Weights` takes it back. It needs `scope: :systemd_user`, and `programs` to name `busctl`. On any other
     host, such as a Mac, it does nothing, and the tree says so in its log at its start (`weights/1`). A node

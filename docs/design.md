@@ -3195,7 +3195,7 @@ any reply does (new-4).
     the scopes' weights first. There a niceness orders only the processes of one scope, and makes
     no run give way to another agent.
   - **The weight of a run that holds a lease** (F-1004, `RunWeight.tla`). The config's `weight`, such
-    as `%{heavy: 200}`, gives a granted heavy run a larger share of the processor than work that holds
+    as `%{heavy: 200, landing: 200}`, gives a granted run of a named class a larger share of the processor than work that holds
     no lease. A host that names none works as before. A weight belongs to a scope, so `caf-run` moves to
     a scope of its own before it starts its command. It is named by the agent and the lease, and bound
     to the agent's scope, so it never outlives it. `caf-run` asks the user's systemd once and waits at
@@ -3214,9 +3214,10 @@ any reply does (new-4).
     The scope and its weight go with the run's last process. `Runs.Weights` sets a scope back to 100 when
     its lease is not held any more but a process still lives in it. It lists the raised scopes first,
     then reads the lease of each, at its start, at a lease's change and every 30 s. A grant never waits for it.
-    Only a heavy run on the instance's own host has a weight. A node's config refuses it (`{:bad,
-    :weight, :node}`), and a job on another host has none. On a host with no `:systemd_user` scope, such
-    as a Mac, it does nothing, and the log says so at the start.
+    `heavy` and `landing` can have a weight, each its own. A landing's suite that a main starts holds a lease of
+    class `landing`, and people wait for it as well. Only a run on the instance's own host has one. A node's
+    config refuses it (`{:bad, :weight, :node}`), and a job on another host has none. On a host with no
+    `:systemd_user` scope, such as a Mac, it does nothing, and the log says so at the start.
   - **The pressure and budget checks.** Pressure has three states, read from the host (pressure
     stall time where the host has it, a memory-pressure level where it does not): `ok`; `high`,
     which admits no new heavy run; `severe`, which admits nothing new but a person's main session,

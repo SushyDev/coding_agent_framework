@@ -438,7 +438,7 @@ defmodule CodingAgentFramework.Runs do
   # weight, bound to the agent's. The unit is named by the lease, so the pass finds who holds it.
   # No failure here ends the run: it goes on where it is, and one line says so.
   weigh() {
-    case $class in heavy) v=$weight_heavy ;; *) v= ;; esac
+    case $class in heavy) v=$weight_heavy ;; landing) v=$weight_landing ;; *) v= ;; esac
     [ -n "$v" ] || return 0
     case $1 in ''|*[!0-9]*) return 0 ;; esac
     in_group() { g=; while IFS= read -r l; do case $l in 0::*) g=${l#0::} ;; esac; done 2>/dev/null </proc/$$/cgroup; }
@@ -1357,7 +1357,7 @@ defmodule CodingAgentFramework.Runs do
   runs at its class's, under `nice -n` with the difference from the wrapper's own, which is the
   agent's; a wrapper already at or past it keeps its own. `programs` then names nice. A class
   left out runs at the agent's niceness. Option `:weight` (F-1004): the processor weight, 101 to
-  10 000, by class, only `%{heavy: 200}`'s key so far, and none by default. A run of that class
+  10 000, by class, `heavy` and `landing` (`%{heavy: 200, landing: 200}`), and none by default. A run of a named class
   that is granted a lease here, in an agent's scope, moves to a scope of its own with that weight.
   `programs` then names busctl, and `:scopes` is how the agents' units begin (`Holder.unit/2` of
   an empty name). `CodingAgentFramework.Runs.Weights` takes the weight back. Answers `:ok`, `{:refused, reason}` for a program
@@ -1414,7 +1414,8 @@ defmodule CodingAgentFramework.Runs do
           busctl: Map.get(p, :busctl, ""),
           env_program: Map.get(p, :env, ""),
           scopes: Keyword.get(opts, :scopes, ""),
-          weight_heavy: "#{Map.get(weight, :heavy, "")}"
+          weight_heavy: "#{Map.get(weight, :heavy, "")}",
+          weight_landing: "#{Map.get(weight, :landing, "")}"
         ]
         |> Kernel.++(Enum.map(@classes, &{:"nice_#{&1}", "#{Map.get(nice, &1, "")}"}))
         |> Enum.map_join("", fn {k, v} -> "#{k}=#{sh_quote(v)}\n" end)
@@ -1428,7 +1429,7 @@ defmodule CodingAgentFramework.Runs do
   end
 
   @doc """
-  Whether `weight` is a map of processor weights that `prepare/5` takes: `heavy` alone, 101 to
+  Whether `weight` is a map of processor weights that `prepare/5` takes: `heavy` and `landing`, each 101 to
   10 000. systemd's own default is 100, so a smaller one would raise nothing.
 
       iex> CodingAgentFramework.Runs.weight?(%{heavy: 200})
@@ -1436,13 +1437,15 @@ defmodule CodingAgentFramework.Runs do
       iex> CodingAgentFramework.Runs.weight?(%{heavy: 100})
       false
       iex> CodingAgentFramework.Runs.weight?(%{landing: 200})
+      true
+      iex> CodingAgentFramework.Runs.weight?(%{delegate: 200})
       false
   """
   @spec weight?(term) :: boolean
   def weight?(weight) do
     is_map(weight) and
       Enum.all?(weight, fn {class, n} ->
-        class == :heavy and is_integer(n) and n in 101..10_000
+        class in [:heavy, :landing] and is_integer(n) and n in 101..10_000
       end)
   end
 
