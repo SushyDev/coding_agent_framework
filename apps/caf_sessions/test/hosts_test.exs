@@ -63,6 +63,24 @@ defmodule CodingAgentFramework.SessionsHostsTest do
   defp agent(db), do: Hosts.agent(db, "mac", "a")
   defp word(db, message), do: for(w <- Hosts.words(db, message), do: {w.host, w.word})
 
+  test "a turn is open from the message that went in until a turn names it, or its run is over",
+       %{db: db} do
+    open? = fn -> Hosts.turn_open?(db, "mac", "a") end
+    start = ordered(db, order("start", 1))
+    refute open?.()
+    settled(db, start, "done")
+    assert open?.()
+    refute Hosts.turn_open?(db, "mac", "b")
+    refute Hosts.turn_open?(db, "box", "a")
+    turn(db, 1)
+    refute open?.()
+
+    settled(db, ordered(db, order("message", 2)), "done")
+    assert open?.()
+    gone(db, body: ["m2"])
+    refute open?.()
+  end
+
   describe "the state" do
     test "comes from the agent's facts, and no order or outcome changes it", %{db: db} do
       first = ordered(db, order("start", 1))

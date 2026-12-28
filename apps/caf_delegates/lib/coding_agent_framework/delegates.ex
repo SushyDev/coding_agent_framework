@@ -394,10 +394,10 @@ defmodule CodingAgentFramework.Delegates do
 
   @doc """
   The topics of the cues it writes, each as its whole shape, `*` for a word it fills in
-  (`CodingAgentFramework.Cues`): `delegates:<host>`.
+  (`CodingAgentFramework.Cues`): `delegates:<host>`, and `host_agents:<host>` for an agent on another host.
   """
   @spec writes() :: [String.t()]
-  def writes, do: ~w(delegates:*)
+  def writes, do: ~w(delegates:* host_agents:*)
 
   @doc """
   Starts a delegate of `parent` (a main session's name) on `branch` of `project`, with `model`,
@@ -915,8 +915,10 @@ defmodule CodingAgentFramework.Delegates do
     keys = ~w(host sessions stream usage accounts transcripts mailbox projects launch)a
     s = Map.new(keys, &{&1, Keyword.fetch!(opts, &1)})
 
+    notify = Keyword.get(opts, :notify, fn _ -> :ok end)
+
     with {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)),
-         {:ok, on_host} <- OnHost.open(opts[:on_host], Keyword.fetch!(opts, :db)),
+         {:ok, on_host} <- OnHost.open(opts[:on_host], Keyword.fetch!(opts, :db), notify),
          {:ok, agents} <- Agents.open(Keyword.fetch!(opts, :sessions_db), s.host),
          {:ok, intake} <- Intake.reader(opts) do
       s =
@@ -924,7 +926,7 @@ defmodule CodingAgentFramework.Delegates do
           db: db,
           on_host: on_host,
           agents: agents,
-          notify: Keyword.get(opts, :notify, fn _ -> :ok end),
+          notify: notify,
           clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
           mcp: Keyword.get(opts, :mcp, fn _ -> {:ok, nil} end),
           head: Keyword.get(opts, :head),
@@ -1144,6 +1146,7 @@ defmodule CodingAgentFramework.Delegates do
     # `TrackerCue.tla`'s Started: the last start may have died after a row's write and before its
     # cue, so one cue with no ids, after this start's own writes, says to read every row.
     s.notify.(%{topic: "delegates:#{s.host}"})
+    OnHost.started(s.on_host)
     {:noreply, s}
   end
 
@@ -1461,6 +1464,7 @@ defmodule CodingAgentFramework.Delegates do
 
           with id when is_integer(id) <- Table.starting(s.db, row, claim) do
             announce(s, id)
+            OnHost.tell(s.on_host, name)
             superseded(s, old)
             # F-708 (`Later.tla`'s Claim): the row claims the name, so no refusal comes early now.
             claimed.(id, name)
@@ -1477,6 +1481,7 @@ defmodule CodingAgentFramework.Delegates do
 
           with id when is_integer(id) <- Table.waiting(s.db, Map.merge(row, fields), claim) do
             announce(s, id)
+            OnHost.tell(s.on_host, name)
             superseded(s, old)
             row = row_now(s, id)
             s = keep_deadline(s, row)

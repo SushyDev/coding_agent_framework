@@ -330,6 +330,29 @@ defmodule CodingAgentFramework.ViewOfRowsTest do
 
   @many 5_000
 
+  test "a row of an agent goes with each host's row of its name" do
+    there = fn id, host, fence ->
+      row = %{id: id, name: id, host: host, fence: fence, here: false, state: "idle"}
+
+      Map.merge(row, %{project: "a", parent: "m", why: nil, since: nil})
+      |> Map.merge(%{account: "a", session_id: nil})
+    end
+
+    fold =
+      empty()
+      |> Fold.source("host_agents:mac", {"mac", "host_agents"}, :host_agents)
+      |> Fold.source("host_agents:box", {"box", "host_agents"}, :host_agents)
+      |> put("sessions:h1", :all, [agent(1, %{kind: "delegate", parent: "m", status: "ended"})])
+      |> put("host_agents:mac", :all, [there.("n1", "mac", 1), there.("n2", "mac", 2)])
+      |> put("host_agents:box", :all, [there.("n1", "box", 3)])
+
+    whole = Tree.agents(Fold.view(fold, 1, :all)).agents |> Enum.filter(&(&1.name == "n1"))
+    assert [%{host: "box"}] = whole
+
+    for row <- [{"sessions:h1", 1}, {"host_agents:mac", "n1"}, {"host_agents:box", "n1"}],
+        do: assert(Tree.agents(Fold.view_of(fold, 1, :all, [row]).view).agents == whole)
+  end
+
   test "the work and the answer of one row do not grow with the fold" do
     agents = for i <- 1..@many, do: agent(i, %{})
     transcripts = for i <- 1..@many, do: %{id: i, account: "a", session_id: "s#{i}"}

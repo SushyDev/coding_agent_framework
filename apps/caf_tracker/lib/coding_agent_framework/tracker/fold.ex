@@ -343,7 +343,7 @@ defmodule CodingAgentFramework.Tracker.Fold do
       iex> alias CodingAgentFramework.Tracker.Fold
       iex> fold = Fold.source(Fold.new(), "t:h", {"h", "a"}, :stream)
       iex> Fold.needs(fold, [:events], [{"t:h", 1}])
-      {:ok, [:events, :agents, :stream]}
+      {:ok, [:events, :agents, :host_agents, :stream]}
       iex> Fold.needs(fold, [:events], [{"x:h", 1}])
       {:refused, {:unknown_topics, ["x:h"]}}
   """
@@ -353,9 +353,15 @@ defmodule CodingAgentFramework.Tracker.Fold do
     topics = named |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
 
     case Enum.reject(topics, &is_map_key(fold.sources, &1)) do
-      [] when kinds == :all or topics == [] -> {:ok, kinds}
-      [] -> {:ok, Enum.uniq(kinds ++ [:agents | Enum.map(topics, &fold.sources[&1].kind)])}
-      unknown -> {:refused, {:unknown_topics, Enum.sort(unknown)}}
+      [] when kinds == :all or topics == [] ->
+        {:ok, kinds}
+
+      [] ->
+        {:ok,
+         Enum.uniq(kinds ++ [:agents, :host_agents] ++ Enum.map(topics, &fold.sources[&1].kind))}
+
+      unknown ->
+        {:refused, {:unknown_topics, Enum.sort(unknown)}}
     end
   end
 
@@ -398,7 +404,7 @@ defmodule CodingAgentFramework.Tracker.Fold do
 
     {past_bound, missing} = Enum.split_with(absent, fn {t, _} -> fold.sources[t].bounded end)
 
-    sources = for {topic, %{kind: :agents}} <- fold.sources, do: topic
+    sources = for {topic, %{kind: k}} <- fold.sources, k in [:agents, :host_agents], do: topic
     joined = Map.new(held, &{&1, owners(fold, sources, &1)})
     agents = joined |> Map.values() |> Enum.concat() |> Enum.uniq()
     keys = agents |> Enum.flat_map(&keys(fold, &1)) |> Enum.uniq()
@@ -417,13 +423,17 @@ defmodule CodingAgentFramework.Tracker.Fold do
     }
   end
 
-  # The agent rows a held row belongs to: an agent's row to itself alone.
+  # The agent rows a held row belongs to: an agent's row to itself alone. Once a host has agents, the rows of
+  # its name go with it (F-891), since the tree can't say from one of them which has the name.
   defp owners(fold, sources, {topic, _id} = row) do
-    if topic in sources do
-      [row]
+    of = fn keys -> for t <- sources, id <- ids(fold, t, keys), do: {t, id} end
+    own = if topic in sources, do: [row], else: Enum.uniq(of.(keys(fold, row)))
+
+    if Enum.any?(sources, &(fold.sources[&1].kind == :host_agents)) do
+      names = for r <- own, {:agent, _} = key <- keys(fold, r), do: key
+      Enum.uniq(own ++ of.(names))
     else
-      keys = keys(fold, row)
-      for agents <- sources, id <- ids(fold, agents, keys), uniq: true, do: {agents, id}
+      own
     end
   end
 

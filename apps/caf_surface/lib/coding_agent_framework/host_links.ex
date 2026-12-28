@@ -61,16 +61,19 @@ defmodule CodingAgentFramework.HostLinks do
   instance's store and its reaper. The netcat is the one of the pool module's profile, by its full
   path, and the socket is the one in the home that the host's entry names. `notify` gets each event
   of a host's processes as `{host, {part, event}}`, which `cue/1` reads. `answers` gives what a host's
-  node may ask, by the host's name (`CodingAgentFramework.Link.Reads`).
+  node may ask, by the host's name (`CodingAgentFramework.Link.Reads`). `heard` is the table that says which
+  hosts are heard (`CodingAgentFramework.Link.Heard.table/0`).
   """
-  @spec options(map, Path.t(), pid, (term -> any), (String.t() -> map)) :: [keyword]
-  def options(c, path, reaper, notify, answers) do
+  @spec options(map, Path.t(), pid, (term -> any), (String.t() -> map), :ets.table()) ::
+          [keyword]
+  def options(c, path, reaper, notify, answers, heard) do
     for name <- hosts(c.hosts) do
       decl = Hosts.declare(c.hosts[name])
 
       [
         host: name,
         notify: &notify.({name, &1}),
+        heard: [table: heard],
         link: [
           path: path,
           commit: c.commit,
@@ -207,11 +210,19 @@ defmodule CodingAgentFramework.HostLinks do
       %{topic: "links", ids: ["box"]}
       iex> CodingAgentFramework.HostLinks.cue({"box", {:link, :removed}})
       %{topic: "links", ids: ["box"]}
+      iex> CodingAgentFramework.HostLinks.cue({"box", {:link, :started}})
+      %{topic: "host_agents:box"}
       iex> CodingAgentFramework.HostLinks.cue({"box", {:link, {:took, 3}}})
       nil
   """
   @spec cue({String.t(), term}) :: map | nil
   def cue({_host, {:link, {:cue, cue}}}), do: cue
+
+  # Only a process that ends between its commit and its cue can lose a cue, and the `Link` before this one may
+  # have (`TrackerCue.tla`'s Started). So one cue for each start of it, and none at a hello: a link that flaps
+  # ends no `Link`, and makes the `Tracker` read nothing.
+  def cue({host, {:link, :started}}), do: %{topic: "host_agents:#{host}"}
+  def cue({_host, {_part, :started}}), do: nil
   def cue({host, state}) when state in [:running, :ended], do: changed(host)
   def cue({host, {:heard, _}}), do: changed(host)
   def cue({host, {:link, {:state, _}}}), do: changed(host)

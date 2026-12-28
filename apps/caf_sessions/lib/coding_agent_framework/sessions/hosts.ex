@@ -96,6 +96,11 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   # The words that say that a message went in.
   @went_in ~w(done late)
   @here "host = ?1 AND agent = ?2"
+  # A message that went in, whose run is not over, and that no turn names yet, nor the message it went in with.
+  # The turns are read once, not once for each message.
+  @turned "(SELECT j.value FROM host_turns t, json_each(t.messages) j WHERE t.host = ?1 AND t.agent = ?2)"
+  @no_turn "word IN ('done', 'late') AND run_over IS NULL AND message NOT IN #{@turned} " <>
+             "AND (carrier IS NULL OR carrier NOT IN #{@turned})"
   # The reason of an `unknown` that only a start that is done clears.
   @left "store_lost"
 
@@ -595,6 +600,16 @@ defmodule CodingAgentFramework.Sessions.Hosts do
     end
   end
 
+  @doc """
+  Whether a turn of the agent on `host` is open, as far as its node told: a message of an order went in, its
+  run is not over, and no turn that ended names it. One that went in with another has that one's turn.
+  """
+  @spec turn_open?(Store.db(), String.t(), String.t()) :: boolean
+  def turn_open?(db, host, agent) do
+    sql = "SELECT 1 FROM host_messages WHERE #{@here} AND #{@no_turn} LIMIT 1"
+    Store.query(db, sql, [host, agent]) != []
+  end
+
   @doc "The rows of the agents on `host`, by name."
   @spec agents(Store.db(), String.t()) :: [map]
   def agents(db, host),
@@ -694,9 +709,7 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   @spec unread?(Store.db(), String.t(), String.t()) :: boolean
   def unread?(db, host, agent) do
     sql =
-      "SELECT 1 FROM host_messages m WHERE #{@here} AND (word IS NULL OR (word IN ('done', 'late') " <>
-        "AND run_over IS NULL AND NOT EXISTS (SELECT 1 FROM host_turns t, json_each(t.messages) j " <>
-        "WHERE t.host = ?1 AND t.agent = ?2 AND j.value IN (m.message, m.carrier)))) LIMIT 1"
+      "SELECT 1 FROM host_messages WHERE #{@here} AND (word IS NULL OR (#{@no_turn})) LIMIT 1"
 
     Store.query(db, sql, [host, agent]) != []
   end

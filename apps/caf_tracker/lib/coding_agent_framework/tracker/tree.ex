@@ -86,6 +86,15 @@ defmodule CodingAgentFramework.Tracker.Tree do
     `Waits`, oldest first, each `%{id, on, note, asked_at, until}`, the times in ms. A stopped
     session keeps them, as `Waits` does. `waits_on` is what the agent itself waits on.
 
+  - **An agent on another host** (F-891) is a delegate with that `host`, from the rows of kind `:host_agents`
+    (`HostSeats.Shown`). Its `state` is that row's, and `host_state` is `%{why, since}`: `starting`,
+    `working`, `idle`, `gone`, `unread` or `ended`. While its host is not heard, one that read `starting`,
+    `working` or `idle` is `unheard`: `host_state` then has that state as `last`, and `since` is when the host
+    fell silent, or nil when nobody can say. A host is `unheard` only 15 s after its cut was noticed, or after
+    the app's start, so for that time an old state looks current. All else that is read of an agent here is
+    empty for it. `host_state` is nil for an agent here. Each name is in the tree once, by the rule that
+    `Grants`' edges have too (`Sessions.Agents.with_hosts/2`).
+
   A delegate that ended keeps its place in the tree, but `agents/2` leaves it out unless asked
   (`all: true`): a busy day ends many (F-129's new-5).
 
@@ -111,7 +120,21 @@ defmodule CodingAgentFramework.Tracker.Tree do
   alias CodingAgentFramework.Sessions.{Agents, Compaction, Turn}
   alias CodingAgentFramework.Tracker.{Background, Join}
 
-  @read ["sessions:", "registry:", "stream:", "transcripts:", "waits"]
+  @read ["sessions:", "registry:", "stream:", "transcripts:", "waits", "host_agents:"]
+  # The states that only a host that is heard still vouches for.
+  @now ["starting", "working", "idle"]
+  # What is read of an agent here. Of one on a host nothing is, so each such field is empty.
+  @no_evidence %{
+    streams: %{},
+    transcripts: %{},
+    files: %{},
+    full: %{},
+    hooks: %{},
+    stops: %{},
+    groups: %{},
+    until_flags: [],
+    waits: %{}
+  }
   @subagent [:agent_id, :type, :description, :state, :status, :tokens]
 
   @doc """
@@ -119,10 +142,10 @@ defmodule CodingAgentFramework.Tracker.Tree do
   these alone (`Tracker.view/2`'s `parts:`) gives each the answer the whole view gives (F-299).
 
       iex> CodingAgentFramework.Tracker.Tree.kinds()
-      [:agents, :sessions, :stream, :transcripts, :events, :waits]
+      [:agents, :host_agents, :sessions, :stream, :transcripts, :events, :waits]
   """
   @spec kinds() :: [atom]
-  def kinds, do: [:agents, :sessions, :stream, :transcripts, :events, :waits]
+  def kinds, do: [:agents, :host_agents, :sessions, :stream, :transcripts, :events, :waits]
 
   @doc """
   The tree in `view`: `%{agents: rows, sources: ages, owing: topics, problems: problems}`.
@@ -132,7 +155,10 @@ defmodule CodingAgentFramework.Tracker.Tree do
   that agent's read of its process groups (`StuckBackgrounds.Groups.read/3`'s answer), for
   the agents `records/1` names, and `open_work: [until_flags: [{program, flag}]]` (the
   `Tracker`'s own, default none): the programs, by base name, whose `flag` takes whole
-  seconds, so `flag 30` or `flag=30` after one gives a background command's `until`.
+  seconds, so `flag 30` or `flag=30` after one gives a background command's `until`. `heard:` (the
+  `Tracker`'s own) is a function of a host's name, `:heard`, `:removed` or `{:unheard, since}`
+  (`Link.Heard.known/2`). It must not wait. Without it no host is heard. `hosts: false` leaves out the agents
+  on other hosts, so one that ended here and has its name on a host now is there as it ended.
   """
   @spec agents(map, keyword) :: %{
           agents: [map],
@@ -166,8 +192,18 @@ defmodule CodingAgentFramework.Tracker.Tree do
     ev = Map.put(ev, :hooks, hooks(entries.(:events)))
     ev = Map.merge(ev, %{stops: stops(entries.(:events)), groups: opts[:groups] || %{}})
     ev = Map.merge(ev, %{until_flags: until_flags(opts), waits: held_waits(entries.(:waits))})
-    shown = if opts[:all], do: good, else: Enum.reject(good, &Agents.ended?(&1.row))
-    rows = Enum.map(Agents.tree(Enum.map(shown, & &1.row)), &row(&1, ev))
+
+    # Each name once, before the ended ones are left out: one that ended here may be on a host now.
+    {there, here} =
+      good
+      |> Enum.map(& &1.row)
+      |> Agents.with_hosts(if(opts[:hosts] == false, do: [], else: there(entries.(:host_agents))))
+      |> Enum.split_with(&is_map_key(&1, :fence))
+
+    heard = opts[:heard] || fn _host -> {:unheard, nil} end
+    here = if opts[:all], do: here, else: Enum.reject(here, &Agents.ended?/1)
+    there = if opts[:all], do: there, else: Enum.reject(there, &(&1.state == "ended"))
+    rows = Enum.map(Agents.tree(here), &row(&1, ev)) ++ Enum.map(there, &on_host(&1, heard))
 
     read =
       for p <- parts,
@@ -212,6 +248,33 @@ defmodule CodingAgentFramework.Tracker.Tree do
 
   defp key(r), do: Join.session(r[:account], r[:session_id])
 
+  # The newest start of each name over all hosts. One that was started here since still hides the older ones
+  # of other hosts, so it goes only after them.
+  defp there(entries) do
+    for %{row: %{name: _, host: _, fence: _, here: _, state: _} = r} <- entries, reduce: %{} do
+      newest -> Map.update(newest, r.name, r, &if(r.fence > &1.fence, do: r, else: &1))
+    end
+    |> Map.values()
+    |> Enum.reject(& &1.here)
+  end
+
+  defp on_host(r, heard) do
+    {state, host_state} = heard_state(r, heard)
+    known = Map.take(r, [:name, :host, :project, :parent, :account, :session_id])
+    # The shape of any entry, with nothing in it that is read here.
+    empty = Map.merge(known, %{id: nil, kind: "delegate", role: "delegate", status: "ended"})
+    Map.merge(row(empty, @no_evidence), %{state: state, host_state: host_state})
+  end
+
+  defp heard_state(%{state: state} = r, heard) when state in @now do
+    case heard.(r.host) do
+      {:unheard, since} -> {"unheard", %{why: r.why, since: since, last: state}}
+      _ -> {state, %{why: r.why, since: r.since}}
+    end
+  end
+
+  defp heard_state(r, _heard), do: {r.state, %{why: r.why, since: r.since}}
+
   # `entry` is the tree's entry; its full row holds the process the evidence names.
   defp row(entry, ev) do
     full = Map.get(ev.full, {entry.host, entry.name}, entry)
@@ -219,6 +282,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
 
     Map.merge(Map.take(entry, [:name, :kind, :project, :parent, :account, :session_id, :host]), %{
       state: state,
+      host_state: nil,
       waits_on: waits,
       held_waits: Map.get(ev.waits, {entry.host, entry.name}, []),
       lost_login: lost_login(full, ev),

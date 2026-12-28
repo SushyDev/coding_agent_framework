@@ -6,6 +6,8 @@ defmodule CodingAgentFramework.LinkHeardTest do
 
   alias CodingAgentFramework.{Link, Link.Heard, Link.Wire}
 
+  doctest Heard
+
   # The clock is a number the test sets, and a timer comes when the test sends it.
   defp heard(opts \\ []) do
     me = self()
@@ -58,6 +60,38 @@ defmodule CodingAgentFramework.LinkHeardTest do
     assert %{state: :heard} = read(h)
     assert_received {:heard, {:heard, 1_000}}
     refute_received {:heard, _}
+  end
+
+  test "the table says it with no call, at the latest when the event comes, and none for a gone process" do
+    table = Heard.table()
+    me = self()
+    told = &send(me, {:heard, &1, Heard.known(table, "mac")})
+    h = heard(table: table, notify: told)
+    assert Heard.known(table, "mac") == :heard
+    assert_receive {:timer, first, 15_000}
+    at(h, 15_000)
+    send(h.pid, first)
+    assert_receive {:heard, {:unheard, 0}, {:unheard, 0}}
+
+    # A process that waits for something answers no call, and the table still says it.
+    :ok = :sys.suspend(h.pid)
+    assert Heard.known(table, "mac") == {:unheard, 0}
+    :ok = :sys.resume(h.pid)
+
+    Heard.event(h.pid, {:state, :up})
+    assert_receive {:heard, {:heard, 0}, :heard}
+    Heard.event(h.pid, :removed)
+    assert %{state: :removed} = read(h)
+    assert Heard.known(table, "mac") == :removed
+    Heard.event(h.pid, :returned)
+    assert %{state: :heard} = read(h)
+    assert Heard.known(table, "mac") == :heard
+
+    assert Heard.known(table, "box") == {:unheard, nil}
+    :ok = stop_supervised!(Heard)
+    assert Heard.known(table, "mac") == {:unheard, nil}
+    :ets.delete(table)
+    assert Heard.known(table, "mac") == {:unheard, nil}
   end
 
   test "a host never heard since the start is shown, and only a setting asks for a notice" do

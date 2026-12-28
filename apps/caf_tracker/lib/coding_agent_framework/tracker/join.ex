@@ -10,7 +10,8 @@ defmodule CodingAgentFramework.Tracker.Join do
   | `:stream`, `:turn_costs` | `stream/1`: the session id |
   | `:sessions` (session files) | `process/2`: the source's scope, the pid and its start time |
   | `:delegates` | the host and the agent's name |
-  | `:agents` | all four, from its own columns |
+  | `:host_agents` | the agent's name alone: it is an agent of another host, and no evidence here is its own |
+  | `:agents` | all five, from its own columns |
 
   A row of any other kind, such as a lease, has no key and belongs to no agent. An agent row names
   one session, its newest, and one account, so the rows of an earlier session, or of the account
@@ -40,7 +41,9 @@ defmodule CodingAgentFramework.Tracker.Join do
 
   defp own(:agents, _scope, row) do
     {host, account, session} = {row[:host], row[:account], row[:session_id]}
-    [name(row), session(account, session), stream(session), process({host, account}, row)]
+
+    [name(row), session(account, session), stream(session), process({host, account}, row)] ++
+      own(:host_agents, nil, row)
   end
 
   defp own(kind, _scope, row) when kind in [:transcripts, :events],
@@ -51,6 +54,7 @@ defmodule CodingAgentFramework.Tracker.Join do
   defp own(:stream, _scope, row), do: [stream(row[:session])]
   defp own(:sessions, scope, row), do: [process(scope, row)]
   defp own(:delegates, _scope, row), do: [name(row)]
+  defp own(:host_agents, _scope, row), do: [if(is_binary(row[:name]), do: {:agent, row.name})]
   defp own(_kind, _scope, _row), do: []
 
   defp name(%{host: host, name: name}) when is_binary(name), do: {:name, host, name}
