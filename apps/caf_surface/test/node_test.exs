@@ -1324,10 +1324,11 @@ defmodule CodingAgentFramework.NodeTest do
   test "look and transcript of an agent on a node read it there, and look answers without its host",
        ctx do
     %{node: node, tree: tree, c: c, parts: parts} = world = linked(ctx)
+    # The seat goes in first, as a start writes it: the tree reads it at a cue of the host.
+    seat(c, "d1")
     {_path, session} = ordered(ctx, world)
     there = CodingAgentFramework.parts(tree)
     idle(%{sid: session}, there)
-    seat(c, "d1")
 
     own = Path.join(ctx.dir, "agent-call")
     {:ok, accounts} = Accounts.new(node.home, node.accounts)
@@ -1341,11 +1342,13 @@ defmodule CodingAgentFramework.NodeTest do
     call = fn tool, args -> MCP.call(parts.mcp, "d1", tool, Map.put(args, "agent", "d1")) end
     all = %{"events" => true, "raw" => true}
 
-    # The tree has it once the cue of its host is read.
-    assert {:ok, %{host: "mac", state: "idle"} = look} =
+    # The tree has it, and its state, once the cues of its host are read.
+    assert {:ok, %{host: "mac"} = look} =
              await(fn ->
-               with {:unknown, {:not_in_tree, "d1"}} = no <- call.("look", all),
-                    do: {:not_yet, no}
+               case call.("look", all) do
+                 {:ok, %{state: "idle"}} = look -> look
+                 other -> {:not_yet, other}
+               end
              end)
 
     assert [%{text: "1"}, %{text: "2"}, %{text: "3"}] = look.entries
