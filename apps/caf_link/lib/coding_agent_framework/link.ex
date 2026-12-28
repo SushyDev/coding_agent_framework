@@ -171,10 +171,44 @@ defmodule CodingAgentFramework.Link do
           {:ok, term} | {:refused, term} | {:unknown, term}
   def remove(link, fun) when is_function(fun, 2), do: Side.call(link, {:remove, fun})
 
+  @doc """
+  The orders of one kind for an agent on `host` whose id is over `id`, the oldest first, as `%{id, n, fence, body,
+  at, outcome, detail}`. They are read in the store `db`, which a link has opened before. `outcome` is nil for an
+  open one. `detail` is the body of the fact that settled it, or `%{"reason" => word}` when none did.
+  """
+  @spec orders(Store.db(), String.t(), String.t(), String.t(), non_neg_integer) :: [map]
+  def orders(db, host, agent, kind, id) do
+    columns = [:id, :n, :fence, :body, :at, :outcome, :detail]
+    where = "host = ?1 AND agent = ?2 AND kind = ?3 AND id > ?4 ORDER BY id"
+
+    for o <- Store.select(db, "link_orders", columns, where, [host, agent, kind, id]),
+        do: %{o | body: JSON.decode!(o.body), detail: detail(o.detail)}
+  end
+
+  defp detail(nil), do: nil
+
+  # `close/2` writes a bare word.
+  defp detail(text) do
+    case JSON.decode(text) do
+      {:ok, %{} = body} -> body
+      _ -> %{"reason" => text}
+    end
+  end
+
   @doc "Whether `host` was removed, by the instance's store `db`, which a link has opened before."
   @spec removed?(Store.db(), String.t()) :: boolean
   def removed?(db, host),
     do: Store.query(db, "SELECT 1 FROM link_removed WHERE host = ?1", [host]) != []
+
+  @doc """
+  Whether `take_back/3` replaced orders of `host` at `since` or later, in wall-clock ms. An order that `orders/5`
+  does not have may be one of them, and the host may have had it.
+  """
+  @spec replaced?(Store.db(), String.t(), integer) :: boolean
+  def replaced?(db, host, since) do
+    sql = "SELECT 1 FROM link_replaced WHERE host = ?1 AND at >= ?2 LIMIT 1"
+    Store.query(db, sql, [host, since]) != []
+  end
 
   @doc """
   A person takes a removed host back (`model/tla/LinkReturn.tla`). In one commit:

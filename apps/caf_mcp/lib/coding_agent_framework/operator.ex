@@ -125,6 +125,9 @@ defmodule CodingAgentFramework.Operator do
   `Delegates`, a main session's through `Mains.interrupt/3` (F-258). Answers `{:ok, %{done:
   :sent, claim, settled}}` once the turn has ended; refused `{:screen, reading}` when no turn
   runs (an interactive session's), and `{:unknown, reason}` when the screen still shows it.
+
+  An agent on another host answers as `CodingAgentFramework.HostInterrupts.ask/4`, and `MCP.text/1` has the words.
+  After a `late` one, `look/2` has its outcome under `interrupt`.
   """
   @spec interrupt(GenServer.server(), String.t()) :: answer
   def interrupt(mcp, agent), do: fix(mcp, "interrupt", agent)

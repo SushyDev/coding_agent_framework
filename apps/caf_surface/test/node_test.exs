@@ -1209,6 +1209,47 @@ defmodule CodingAgentFramework.NodeTest do
       await(fn -> if ["message"] in sent.(), do: {:ok, sent.()}, else: {:not_yet, sent.()} end)
   end
 
+  # `host_interrupts_test.exs` has the rules. `acts` starts before `host_reports`, so its restart restarts both.
+  test "an instance settles the rows of interrupts on a host that no call waits for", ctx do
+    more = noded(lending(["work"]))
+    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), more)
+    {:ok, db} = HostSeats.open(Path.join(c.home, "caf.db"))
+    seat(c, "d1")
+    :ok = Sessions.Hosts.fence(db, "mac", "d1", 1)
+    parts = CodingAgentFramework.parts(start(c))
+    {:ok, link} = await(fn -> Link.Hosts.part(parts.links, "mac", :link) end)
+
+    # Two calls that were cut, one after its order and one before it.
+    asked = fn turn, within ->
+      until = System.os_time(:millisecond) + within
+      asked = %{"host" => "mac", "fence" => 1, "turn" => turn, "after" => 0, "until" => until}
+      {:ok, id} = Acts.claim(parts.acts, "main", "d1", nil, "interrupt", detail: asked)
+      {:ok, :acted} = Acts.acted(parts.acts, id)
+      asked
+    end
+
+    sent = asked.("m1", scaled(60_000))
+    write = &HostSeats.Interrupts.order(&1, "d1", sent, "c")
+    assert {:ok, [_]} = await(fn -> Link.write(link, write) end)
+    asked.("m2", -1)
+
+    settled = fn ->
+      {:ok, rows} = Acts.rows(parts.acts, act: "interrupt")
+      for r <- rows, do: r.outcome && {to_string(r.outcome), r.reason}
+    end
+
+    is = fn wanted ->
+      Delegates.HostReports.look(parts.host_reports)
+      await(fn -> if settled.() == wanted, do: {:ok, :so}, else: {:not_yet, settled.()} end)
+    end
+
+    not_sent = {"failed", ~s(["interrupt","mac","not_sent"])}
+    assert {:ok, :so} = is.([nil, not_sent])
+    # A give-up of the agent.
+    :ok = Sessions.Hosts.fence(db, "mac", "d1", 2)
+    assert {:ok, :so} = is.([{"unknown", ~s(["interrupt","mac","given_up"])}, not_sent])
+  end
+
   test "an instance knows an agent of a host as ended, and lets none start under a name there",
        ctx do
     c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"))

@@ -331,7 +331,7 @@ defmodule CodingAgentFramework.MCP do
   use GenServer
 
   alias CodingAgentFramework.{Acts, Extension, Grants, Screen, Tmux}
-  alias CodingAgentFramework.MCP.{AgentView, Later, Renamed, Table}
+  alias CodingAgentFramework.MCP.{AgentView, Interrupted, Later, Renamed, Table}
   alias CodingAgentFramework.Store.Skip
 
   require Logger
@@ -839,7 +839,12 @@ defmodule CodingAgentFramework.MCP do
     },
     %{
       name: "interrupt",
-      description: "Interrupts your delegate's turn, under a claim on its current state.",
+      description:
+        "Interrupts your delegate's turn, under a claim on its current state. On another host it stops the " <>
+          "turn of the last message that went in, and every background subagent of the agent. It is refused " <>
+          "(commands_open) while a command or a subagent of another message is open. The one turn that it can " <>
+          "hit instead is one that the agent began by itself right then (own_turn). It waits up to 5 s. After " <>
+          "that (late), look shows what came of it under interrupt, and asking again joins the same one.",
       inputSchema: %{type: "object", properties: %{agent: @str}, required: ["agent"]}
     },
     %{
@@ -1382,7 +1387,10 @@ defmodule CodingAgentFramework.MCP do
   list of questions, that answers one list of `{:ok, _}`, `{:refused, _}` or `{:unknown, _}`. A question is
   `{:page, opts}`, with those of `Transcripts.conversation/3`, or `{:bytes, "transcript" | "events", from}`,
   with the `from` of `Transcripts.text/5`. All of a list is of one run, and has one bound. Without it both
-  tools refuse such an agent `{:on_host, host}`, as every other tool does.
+  tools refuse such an agent `{:on_host, host}`, as every other tool does. `:host_interrupts` (optional, F-891) is
+  what `interrupt` does for one, `%{ask: ask, last: last}`: `ask` is a function of the host, the agent and the
+  caller, whose right was checked, and `last` one of the host and the agent, whose answer `look` shows. Both answer
+  as `CodingAgentFramework.HostInterrupts`, and `text/1` has the words.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -1764,8 +1772,8 @@ defmodule CodingAgentFramework.MCP do
          do: act(ctx, agent, id, tool, args)
   end
 
-  # F-891: no tool reaches an agent on another host yet, but for the answer to its request and the two that
-  # read it over the link. All others are refused here, so a new tool with an `agent` is too. It hides nothing
+  # F-891: no tool reaches an agent on another host yet, but for the answer to its request, its interrupt, and
+  # the two that read it over the link. All others are refused here, so a new tool with an `agent` is too. It hides nothing
   # from a stranger: every agent may read the whole tree. The act then goes on with the same reading. An app's
   # tool has its own words for its arguments.
   defp of_this_host(ctx, "answer", %{"request" => "permission:host:" <> _}), do: {:ok, ctx}
@@ -1777,6 +1785,7 @@ defmodule CodingAgentFramework.MCP do
     case Grants.on_host(ctx.grants, agent) do
       nil -> {:ok, ctx}
       host when tool in @host_reads and ctx.host_reads != nil -> read_from(ctx, host)
+      _host when tool == "interrupt" and ctx.host_interrupts != nil -> {:ok, ctx}
       host -> {:refused, {:on_host, host}}
     end
   end
@@ -1918,6 +1927,15 @@ defmodule CodingAgentFramework.MCP do
   end
 
   def text({:refused, ["read_from_host", host]}), do: text({:refused, {:read_from_host, host}})
+
+  def text({how, {:interrupt, _, _}} = answer) when how in [:refused, :unknown],
+    do: Interrupted.text(json(answer))
+
+  def text({how, ["interrupt", _, _]} = answer) when how in [:refused, :unknown],
+    do: Interrupted.text(json(answer))
+
+  def text({:ok, %{interrupted: _, host: _}} = answer), do: Interrupted.text(json(answer))
+  def text({:ok, %{"interrupted" => _, "host" => _}} = answer), do: Interrupted.text(json(answer))
 
   def text(_answer), do: nil
 
@@ -2789,6 +2807,7 @@ defmodule CodingAgentFramework.MCP do
          :ok <- forced_by(ctx, caller, fix),
          ctx = read_once(ctx),
          :ok <- may_fix(ctx, caller, agent, fix),
+         :here <- interrupt_there(ctx, caller, agent, tool),
          {:ok, by} <- fixer(ctx, agent, tool, a["model"]) do
       by = %{
         state: by.state,
@@ -2806,6 +2825,16 @@ defmodule CodingAgentFramework.MCP do
       end
     end
   end
+
+  # F-891: it has a row in `Acts` of its own, which claims no state, since the order for the turn is the claim.
+  defp interrupt_there(ctx, caller, agent, "interrupt") do
+    case Grants.on_host(ctx.grants, agent) do
+      nil -> :here
+      host -> ctx.host_interrupts.ask.(host, agent, caller)
+    end
+  end
+
+  defp interrupt_there(_ctx, _caller, _agent, _tool), do: :here
 
   # A main session's end is the operator's alone (Team.tla's MainEnds): no agent ends one.
   defp end_main(ctx, caller, name, a) do
@@ -3046,6 +3075,7 @@ defmodule CodingAgentFramework.MCP do
       |> Map.merge(host_state_of(a))
       |> Map.merge(held_of(mailbox_held(ctx), a.name))
       |> Map.merge(pending(ctx, a))
+      |> Map.merge(last_interrupt(ctx, host, a.name))
 
     {parts, questions} = Enum.unzip(asked)
     [read | raw] = ctx.host_reads.(host, a.name, questions)
@@ -3053,6 +3083,16 @@ defmodule CodingAgentFramework.MCP do
 
     {:ok,
      known |> Map.put(:entries, look_entries(read)) |> Map.merge(queue(read)) |> Map.merge(raw)}
+  end
+
+  # Who was told `late` reads the outcome here, a person too.
+  defp last_interrupt(%{host_interrupts: nil}, _host, _agent), do: %{}
+
+  defp last_interrupt(ctx, host, agent) do
+    case ctx.host_interrupts.last.(host, agent) do
+      nil -> %{}
+      answer -> %{interrupt: %{outcome: answer, text: text(answer)}}
+    end
   end
 
   # Those that `answer` takes by their id.
@@ -4173,6 +4213,7 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.put(ctx, :waits, Keyword.get(opts, :waits))
       ctx = Map.put(ctx, :widget_rules, Keyword.get(opts, :widget_rules))
       ctx = Map.put(ctx, :host_reads, Keyword.get(opts, :host_reads))
+      ctx = Map.put(ctx, :host_interrupts, Keyword.get(opts, :host_interrupts))
       ctx = Map.put(ctx, :release, Keyword.get(opts, :release, fn _ -> nil end))
       ctx = Map.merge(ctx, %{app_tools: app, app: Map.new(app, &{&1.name, &1})})
       # An act asks this process for the calls open now (F-781d).

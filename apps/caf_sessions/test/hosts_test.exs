@@ -4,6 +4,7 @@ defmodule CodingAgentFramework.SessionsHostsTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.LinkPair, except: [start: 0, start: 1, row: 1, row: 2]
+  import ExUnit.CaptureLog, only: [capture_log: 1]
 
   alias CodingAgentFramework.{Link, LinkPair, Store, TestHost}
   alias CodingAgentFramework.Sessions.Hosts
@@ -22,6 +23,7 @@ defmodule CodingAgentFramework.SessionsHostsTest do
         "start" -> %{"first" => %{"uuid" => "m#{n}", "text" => "hi"}}
         kind when kind in ["message", "now"] -> %{"uuid" => "m#{n}", "text" => "hi"}
         "end" -> %{"how" => "now"}
+        "interrupt" -> %{"turn" => "m1", "connection" => "c"}
       end
 
     Map.merge(%{n: n, agent: "a", kind: kind, fence: 1, body: body}, Map.new(more))
@@ -79,6 +81,42 @@ defmodule CodingAgentFramework.SessionsHostsTest do
     assert open?.()
     gone(db, body: ["m2"])
     refute open?.()
+  end
+
+  test "the open turn has the name of the newest message that began one, not of one that went in with it",
+       %{db: db} do
+    open = fn -> Hosts.open_turn(db, "mac", "a") end
+    start = ordered(db, order("start", 1))
+    assert open.() == nil
+    settled(db, start, "done")
+    assert open.() == "m1"
+    assert Hosts.open_turn(db, "box", "a") == nil
+
+    message = order("message", 2)
+    Hosts.orders(db, "mac", [Map.merge(message, %{hand: 1, rides: [{"r1", 1}]})])
+    assert open.() == "m1"
+    settled(db, message, "done")
+    assert open.() == "m2"
+    turn(db, 1, body: ["m1", "m2", "r1"])
+    assert open.() == nil
+  end
+
+  test "the outcome of an interrupt changes no row, and a line of the log has it, also after a give-up",
+       %{db: db} do
+    ordered(db, order("start", 1))
+    order = ordered(db, order("interrupt", 2))
+    before = agent(db)
+    body = %{"interrupted" => "turn", "reason" => nil}
+    more = [order: order, fence: 1]
+
+    log = capture_log(fn -> assert told(db, "done", body, more) == before end)
+    assert log =~ "the interrupt of a on mac, order 2: turn"
+    refute log =~ "give-up"
+
+    Hosts.fence(db, "mac", "a", 2)
+    refused = %{"reason" => "ended"}
+    log = capture_log(fn -> told(db, "refused", refused, more) end)
+    assert log =~ "order 2: refused, ended, after its give-up"
   end
 
   describe "the state" do
@@ -251,6 +289,7 @@ defmodule CodingAgentFramework.SessionsHostsTest do
       old = {:refused, {:old_fence, 2}}
       assert catch_throw(Hosts.orders(db, "mac", [order("message", 2)])) == old
       assert catch_throw(Hosts.orders(db, "mac", [order("start", 2)])) == old
+      assert catch_throw(Hosts.orders(db, "mac", [order("interrupt", 2)])) == old
       assert word(db, "m2") == []
       ordered(db, order("end", 2))
     end

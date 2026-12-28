@@ -6,6 +6,7 @@ defmodule CodingAgentFramework.MCPTest do
 
   doctest CodingAgentFramework.MCP.Table
   doctest CodingAgentFramework.MCP.Plug
+  doctest CodingAgentFramework.MCP.Interrupted
   doctest CodingAgentFramework.MCP.Renamed
   doctest CodingAgentFramework.MCP, only: [extensions: 3, tools: 1, text: 1]
 

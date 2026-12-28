@@ -7217,13 +7217,26 @@ agent's next tool call, or as a line at the turn's end when no call comes. The m
 - A subagent's call takes none: its hook's context goes to the subagent. `Intake` knows one by the
   `agent_id` in the hook's body.
 
-**An interrupt of an agent on another host** (F-891, `HostInterrupt.tla`; the node's half is built, the
-tool follows it). The line that Claude Code reads names no turn. So the order names one, by the message that began
+**An interrupt of an agent on another host** (F-891; `HostInterrupt.tla` has the node, `InterruptAsk.tla` the
+instance). The line that Claude Code reads names no turn. So the order names one, by the message that began
 it, and the node looks before it writes.
 
 - That turn is also each turn that the agent begins by itself while a command or a background subagent of that
-  message is open. The instance has one open order for a turn. The next one is refused as claimed until the
-  outcome of the first is known, or its host is given up.
+  message is open. The instance has one open order for a turn, and that order is the claim. A second call finds
+  it, waits for it too, and has its outcome.
+- The tool `interrupt` takes the newest message that went in and that no turn names yet. With none it is refused
+  `no_turn`. A link that is down and a node whose hello does not name `interrupt` are refused too. Nothing is
+  stored then. Who may ask is the same rule as for an agent here.
+- **Each call has its own row in `Acts`**, written before its order. The row has the turn, the last order for it that
+  had an outcome, and the end of the call's bound. The call's order is the first one after that. So the
+  outcome is found again without its process, and also when it came between the look and the order.
+- A call waits 5 s at most, and is `late` then. Nobody sends the outcome that comes later: `look` shows the last
+  interrupt's under `interrupt`, to an agent and to a person. To ask again joins the open order.
+- The pass of `Delegates.HostReports` settles the row of a call that was late or cut, with the order's outcome.
+  A row with no order ends as `not_sent` once its bound is over. The order is stored in a transaction that looks at
+  the bound, so none comes after that.
+- A give-up of the agent, a lost store and a removed host make the outcome `unknown`, and free the turn. A word that
+  comes after a give-up is only in a line of the log.
 - The node marks the order `begun`, in the order's connection. Then one step of `Stream` reads the log to its
   end, looks and writes one line. One interrupt of an agent goes at a time.
   It passes the messages before it, and those go in later. The line is written within 5 s of the mark, or the
@@ -7384,7 +7397,7 @@ tables too (`HostSeats.ended_names/3`), for `Services`, `Ends` and `Waits`; a st
 A name that two rows give two parents has no edge: a check that names it is `{:refused, {:two_parents,
 name}}`, and all others go on. Until its orders and its mail are wired, each tool with an `agent` refuses it
 `{:refused, {:on_host, host}}`, and so does a message to it. Nothing is stored then. The deny of its
-permission request works, and so do `look` and `transcript`.
+permission request works, and so do `look`, `transcript` and `interrupt`.
 
 The `Tracker`'s tree has these agents too, by the same rule, from one source for each host with a node
 (`HostAgentsSource`, topic `host_agents:<host>`). It reads the instance's own store and asks no host. The state

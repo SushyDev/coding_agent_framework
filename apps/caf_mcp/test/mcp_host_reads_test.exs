@@ -214,6 +214,46 @@ defmodule CodingAgentFramework.MCPHostReadsTest do
     assert outcomes == List.duplicate(elem(refused, 1), 4)
   end
 
+  # `host_interrupts_test.exs` of the surface has what comes of it.
+  test "interrupt is of the agent's parent and a person, and look shows what came of the last one" do
+    test = self()
+    stopped = {:ok, %{interrupted: :turn, host: "box", subagents: [], count: 0}}
+    late = {:unknown, {:interrupt, "box", :late}}
+
+    ask = fn host, agent, caller ->
+      send(test, {:interrupt, host, agent, caller})
+      stopped
+    end
+
+    last = fn "box", "app-far" -> Process.get(:last) end
+    mcp = start(%{}, host_interrupts: %{ask: ask, last: last})
+    args = %{"agent" => "app-far"}
+
+    assert call(mcp, "interrupt", args) == stopped
+    assert_received {:interrupt, "box", "app-far", "app-main"}
+
+    refused = {:refused, :only_parent_fixes}
+    assert MCP.call(mcp, "app-other", "interrupt", args) == refused
+    assert MCP.call(mcp, "app-near", "interrupt", args) == refused
+    refute_received {:interrupt, _, _, _}
+
+    # Every other tool that acts on an agent still refuses it.
+    assert call(mcp, "end", args) == {:refused, {:on_host, "box"}}
+
+    Process.put(:page, {:ok, %{entries: [], queue: []}})
+    assert {:ok, look} = call(mcp, "look", args)
+    refute is_map_key(look, :interrupt)
+
+    Process.put(:last, late)
+    assert {:ok, %{interrupt: said}} = call(mcp, "look", args)
+    assert said == %{outcome: late, text: MCP.text(late)}
+    assert said.text =~ "may still come"
+  end
+
+  test "with nothing that interrupts there, interrupt refuses it as each other tool does" do
+    assert call(start(), "interrupt", %{"agent" => "app-far"}) == {:refused, {:on_host, "box"}}
+  end
+
   test "the words for an answer that a host did not give come after it" do
     mcp = start()
     {:ok, path} = MCP.issue(mcp, "app-main")
