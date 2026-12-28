@@ -79,7 +79,7 @@ defmodule CodingAgentFramework.Cli.PaneLoginTest do
              fn ->
                if capture(ctx, ctx.main) =~ @press, do: {:not_yet, nil}, else: {:ok, true}
              end,
-             30_000
+             TestHost.scaled(30_000)
            ) == {:ok, true}
 
     await_screen!(ctx, ctx.main, "Login successful", 30_000)
@@ -140,7 +140,7 @@ defmodule CodingAgentFramework.Cli.PaneLoginTest do
             do: {:ok, true},
             else: {:not_yet, nil}
         end,
-        30_000
+        TestHost.scaled(30_000)
       )
 
     record_screen!(
@@ -206,7 +206,7 @@ defmodule CodingAgentFramework.Cli.PaneLoginTest do
           fn ->
             if capture(ctx, ctx.main) =~ "accept edits on", do: {:ok, true}, else: {:not_yet, nil}
           end,
-          3_000
+          TestHost.scaled(3_000)
         )
         |> then(&if(&1 == {:ok, true}, do: true))
       end)

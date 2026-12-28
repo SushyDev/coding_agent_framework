@@ -582,7 +582,7 @@ defmodule CodingAgentFramework.MCPTest do
     assert JSON.decode!(logged) == args
 
     send(mailbox, :go)
-    assert Task.await(call) == %{"ok" => ["queued", 7]}
+    assert Task.await(call, scaled(5_000)) == %{"ok" => ["queued", 7]}
     assert [%{state: "answered", outcome: ~s({"ok":["queued",7]})}] = MCP.calls(mcp)
   end
 
@@ -1041,7 +1041,7 @@ defmodule CodingAgentFramework.MCPTest do
     assert {:ok, %{done: :reconnected}} = Operator.reconnect_mcp(operator, "app-fix", "caf")
 
     send(acting, :go)
-    assert Task.await(call) == %{"ok" => ["queued", 7]}
+    assert Task.await(call, scaled(5_000)) == %{"ok" => ["queued", 7]}
 
     assert {:ok, %{done: :reconnected, server: "caf"}} =
              Operator.reconnect_mcp(operator, "app-main", "caf")
@@ -1442,7 +1442,9 @@ defmodule CodingAgentFramework.MCPTest do
     # The operator's forced end takes over the parent's settled claim and acts.
     forced = Task.async(fn -> Operator.end(operating, "app-idle", force: true) end)
     assert acted.({:ok, :stopped}) == {:end, :force}
-    assert {:ok, %{done: :stopped, settled: {:ok, :not_verified}}} = Task.await(forced)
+
+    assert {:ok, %{done: :stopped, settled: {:ok, :not_verified}}} =
+             Task.await(forced, scaled(5_000))
 
     assert {:ok, rows} = Acts.rows(acts, act: "end", target: "app-idle")
 

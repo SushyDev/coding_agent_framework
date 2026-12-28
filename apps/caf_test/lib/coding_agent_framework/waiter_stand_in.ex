@@ -18,7 +18,7 @@ defmodule CodingAgentFramework.WaiterStandIn do
   wrap it.
 
       task = WaiterStandIn.turn_end(settings, "s1", transcript, :idle)
-      Task.await(task)
+      Task.await(task, scaled(10_000))
       #=> {2, "a report is due"}
   """
 

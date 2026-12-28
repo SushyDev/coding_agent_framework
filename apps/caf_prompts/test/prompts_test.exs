@@ -234,7 +234,7 @@ defmodule CodingAgentFramework.PromptsTest do
     assert {:refused, :no_prompt} = Prompts.answer(prompts, "permission:999", "allow", "sam")
 
     assert {:ok, :sent} = Prompts.answer(prompts, id, "allow", "sam")
-    assert {:decision, decision} = Task.await(holder)
+    assert {:decision, decision} = Task.await(holder, scaled(5_000))
 
     assert %{"hookSpecificOutput" => %{"decision" => %{"behavior" => "allow"}}} =
              JSON.decode!(decision)
@@ -308,7 +308,7 @@ defmodule CodingAgentFramework.PromptsTest do
              Prompts.read(ctx.prompts)
 
     assert {:ok, :sent} = Prompts.answer(ctx.prompts, id, "go_on", "sam")
-    assert {:decision, block} = Task.await(holder)
+    assert {:decision, block} = Task.await(holder, scaled(5_000))
     assert %{"decision" => "block", "reason" => "Go on."} = JSON.decode!(block)
     assert {:refused, :settled} = Prompts.answer(ctx.prompts, id, "end", "sam")
   end
@@ -477,7 +477,7 @@ defmodule CodingAgentFramework.PromptsTest do
     assert_receive {:ending, holder}, scaled(5_000)
     assert {:refused, {:claimed, "main"}} = Prompts.answer(prompts, id, "leave", "sam")
     send(holder, :refuse)
-    assert {:refused, :held} = Task.await(ending)
+    assert {:refused, :held} = Task.await(ending, scaled(5_000))
 
     assert {:ok, :left} = Prompts.answer(prompts, id, "leave", "sam")
     assert {:refused, :settled} = Prompts.answer(prompts, id, "wait", "sam")
@@ -1241,7 +1241,7 @@ defmodule CodingAgentFramework.PromptsTest do
     assert p.tool_input == binary_part(whole, 0, 16 * 1024)
 
     assert {:ok, :sent} = Prompts.answer(ctx.prompts, id, "deny", "sam")
-    assert {:decision, _} = Task.await(holder)
+    assert {:decision, _} = Task.await(holder, scaled(5_000))
     Prompts.cue(ctx.prompts, %{topic: "intake"})
 
     assert {:ok, %{prompts: [closed]}} = Prompts.answered(ctx.prompts)
@@ -1270,7 +1270,7 @@ defmodule CodingAgentFramework.PromptsTest do
     assert %{id: ^id, text: "Read /a", tool_name: "Read", tool_input_cut: false} = p
     assert p.tool_input == ~s({"file_path":"/a"})
     assert {:ok, :sent} = Prompts.answer(ctx.prompts, id, "allow", "sam")
-    assert {:decision, _} = Task.await(holder)
+    assert {:decision, _} = Task.await(holder, scaled(5_000))
   end
 
   test "a permission's input is cut on a character's boundary at the configured bound", ctx do
@@ -1412,7 +1412,7 @@ defmodule CodingAgentFramework.PromptsTest do
     [id] = cued(ctx)
 
     # It expires: the inbox sees it go, and writes who closed it.
-    assert :released = Task.await(holder, 10_000)
+    assert :released = Task.await(holder, scaled(10_000))
     assert [^id] = cued(ctx)
 
     assert {:ok, %{prompts: [%{id: ^id, status: "closed", choice: nil} = live]}} =
@@ -1435,7 +1435,7 @@ defmodule CodingAgentFramework.PromptsTest do
     # The cue goes out before the prompt's `opened` fact is written, in the same step.
     _ = :sys.get_state(prompts, scaled(5_000))
     :ok = stop_supervised(Prompts)
-    assert :released = Task.await(holder, 10_000)
+    assert :released = Task.await(holder, scaled(10_000))
     prompts = start_supervised!({Prompts, popts})
 
     assert {:ok, %{prompts: [%{id: ^late, by: {:framework, :expired}, at: nil}, ^live]}} =
@@ -1616,7 +1616,7 @@ defmodule CodingAgentFramework.PromptsTest do
     before = {Prompts.read(ctx.prompts), Prompts.answered(ctx.prompts)}
 
     SlowSettle.go(slow)
-    assert {:ok, _} = Task.await(answer)
+    assert {:ok, _} = Task.await(answer, scaled(5_000))
     # The next cue that names it, with nothing but the settle to make it.
     assert cued(ctx) == [id]
     {id, before, {Prompts.read(ctx.prompts), Prompts.answered(ctx.prompts)}}
@@ -1652,7 +1652,7 @@ defmodule CodingAgentFramework.PromptsTest do
         assert_receive {:settling, slow}, scaled(5_000)
         assert cued(ctx) == ["ask:#{n}"]
         SlowSettle.go(slow)
-        assert {:ok, _} = Task.await(answer)
+        assert {:ok, _} = Task.await(answer, scaled(5_000))
         "ask:#{n}"
       end
 
@@ -1817,7 +1817,7 @@ defmodule CodingAgentFramework.PromptsTest do
       assert {:ok, [%{status: "claimed"}]} = Acts.rows(ctx.acts, act: "answer")
 
       :ok = :sys.resume(mailbox)
-      assert {:ok, _} = Task.await(caller)
+      assert {:ok, _} = Task.await(caller, scaled(5_000))
       :erlang.trace(mailbox, false, [:receive])
 
       assert {:ok, [%{status: "settled", outcome: "verified"}]} =
@@ -1921,7 +1921,7 @@ defmodule CodingAgentFramework.PromptsTest do
     prompts = start_supervised!({Prompts, ctx.popts ++ [refusals: refusals]})
     assert {:refused, {:bad, :choice}} = Prompts.answer(prompts, id, "retry", "sam")
     assert {:ok, :denied} = Prompts.answer(prompts, id, {"deny", "Not that script."}, "sam")
-    assert {:decision, body} = Task.await(holder)
+    assert {:decision, body} = Task.await(holder, scaled(5_000))
     assert JSON.decode!(body)["hookSpecificOutput"]["retry"] == false
     assert {:refused, :settled} = Prompts.answer(prompts, id, "allow", "sam")
   end

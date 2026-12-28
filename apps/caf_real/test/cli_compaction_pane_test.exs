@@ -122,7 +122,7 @@ defmodule CodingAgentFramework.Cli.CompactionPaneTest do
               row -> {:ok, Map.take(row, [:status, :reason])}
             end
           end,
-          60_000
+          TestHost.scaled(60_000)
         )
 
       Timeline.add(ctx.timeline, :note, "the row after the kill", ended)
@@ -240,7 +240,7 @@ defmodule CodingAgentFramework.Cli.CompactionPaneTest do
             do: {:not_yet, nil},
             else: idle(ctx)
         end,
-        90_000
+        TestHost.scaled(90_000)
       )
 
     Timeline.add(ctx.timeline, :note, "#{what}: the spinner is gone and the box idle", ended)

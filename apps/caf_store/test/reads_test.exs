@@ -229,7 +229,7 @@ defmodule CodingAgentFramework.Store.ReadsTest do
           Process.put(:clock, 0)
           read(db, 120)
         end)
-        |> Task.await()
+        |> Task.await(TestHost.scaled(5_000))
       end)
 
     assert log =~ ", 1 in 120.0 ms"

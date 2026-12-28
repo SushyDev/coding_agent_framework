@@ -6,6 +6,7 @@ defmodule CodingAgentFramework.Cli.SettingsTest do
   # Run by `mix test.cli`, never by the gates.
   use CodingAgentFramework.CliCase, async: true
 
+  import CodingAgentFramework.TestHost, only: [scaled: 1]
   alias CodingAgentFramework.Example.Run
   alias CodingAgentFramework.Intake.Background
 
@@ -69,7 +70,7 @@ defmodule CodingAgentFramework.Cli.SettingsTest do
 
     CodingAgentFramework.TestHost.await(
       fn -> if File.exists?(background), do: {:ok, true}, else: {:not_yet, nil} end,
-      15_000
+      scaled(15_000)
     )
 
     found = marks |> File.ls!() |> Enum.sort()

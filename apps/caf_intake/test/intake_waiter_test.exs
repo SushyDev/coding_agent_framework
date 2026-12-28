@@ -53,7 +53,7 @@ defmodule CodingAgentFramework.IntakeWaiterTest do
     assert {:ok, true} = await_waiter(intake, true)
     assert {:refused, :empty_text} = Intake.deliver(intake, "work", "s1", " \n")
     assert {:ok, :sent} = Intake.deliver(intake, "work", "s1", "hello")
-    conn = Task.await(task)
+    conn = Task.await(task, scaled(5_000))
     assert conn.status == 200
     assert String.trim(conn.resp_body) == "hello"
     assert {:ok, false} = waiter?(intake)
@@ -70,7 +70,7 @@ defmodule CodingAgentFramework.IntakeWaiterTest do
     task = Task.async(fn -> post(intake, @stop, path: "/hooks/work/waiter") end)
     assert {:ok, true} = await_waiter(intake, true)
     assert {:ok, :passed} = Intake.pass_waiter(intake, "work", "s1")
-    conn = Task.await(task)
+    conn = Task.await(task, scaled(5_000))
     assert {conn.status, String.trim(conn.resp_body)} == {200, ""}
     assert {:ok, false} = waiter?(intake)
     assert {:refused, :no_waiter} = Intake.pass_waiter(intake, "work", "s1")
@@ -80,7 +80,7 @@ defmodule CodingAgentFramework.IntakeWaiterTest do
     assert_receive {:got, ^first, {^ref, {:decision, "one"}}}, scaled(5_000)
     assert {:refused, :in_flight} = Intake.pass_waiter(intake, "work", "s1")
     Intake.written(intake, key, ref)
-    assert {:ok, :sent} = Task.await(task)
+    assert {:ok, :sent} = Task.await(task, scaled(5_000))
     refute_received {:got, ^first, {_, :release}}
   end
 
@@ -109,7 +109,7 @@ defmodule CodingAgentFramework.IntakeWaiterTest do
     task = Task.async(fn -> Intake.deliver(intake, "work", "s1", "one") end)
     assert_receive {:got, ^second, {^ref2, {:decision, "one"}}}, scaled(5_000)
     Intake.written(intake, key2, ref2)
-    assert {:ok, :sent} = Task.await(task)
+    assert {:ok, :sent} = Task.await(task, scaled(5_000))
     refute_received {:got, ^first, {_, {:decision, _}}}
     assert {:ok, false} = waiter?(intake)
   end
@@ -127,12 +127,12 @@ defmodule CodingAgentFramework.IntakeWaiterTest do
     assert_receive {:got, ^second, {^ref2, :release}}, scaled(5_000)
     assert {:refused, :no_waiter} = Intake.deliver(intake, "work", "s1", "two")
     Intake.written(intake, key1, ref1)
-    assert {:ok, :sent} = Task.await(task)
+    assert {:ok, :sent} = Task.await(task, scaled(5_000))
 
     task = Task.async(fn -> Intake.deliver(intake, "work", "s1", "two") end)
     assert_receive {:got, ^third, {^ref3, {:decision, "two"}}}, scaled(5_000)
     send(third, {:stop})
-    assert {:unknown, {:request_closed, _}} = Task.await(task)
+    assert {:unknown, {:request_closed, _}} = Task.await(task, scaled(5_000))
   end
 
   # F-123's new-3: Mailbox tries a due row on the cue of the session's waiter coming and going.
@@ -148,7 +148,7 @@ defmodule CodingAgentFramework.IntakeWaiterTest do
     task = Task.async(fn -> Intake.deliver(intake, "work", "s1", "one") end)
     assert_receive {:got, ^second, {^ref2, {:decision, "one"}}}, scaled(5_000)
     Intake.written(intake, key2, ref2)
-    assert {:ok, :sent} = Task.await(task)
+    assert {:ok, :sent} = Task.await(task, scaled(5_000))
     assert_receive ^waiters, scaled(5_000)
     assert {:ok, false} = waiter?(intake)
   end
@@ -161,7 +161,7 @@ defmodule CodingAgentFramework.IntakeWaiterTest do
 
     # The text's own write fails: it may have been read, so it is unknown, never sent again.
     Intake.closed(intake, key1, ref1)
-    assert {:unknown, {:request_closed, :closed}} = Task.await(task)
+    assert {:unknown, {:request_closed, :closed}} = Task.await(task, scaled(5_000))
     assert {:ok, false} = waiter?(intake)
   end
 
@@ -178,7 +178,7 @@ defmodule CodingAgentFramework.IntakeWaiterTest do
     task = Task.async(fn -> post(intake, @stop, path: "/hooks/work/waiter") end)
     assert {:ok, true} = await_waiter(intake, true)
     stop_supervised!(Intake)
-    assert %{status: 200} = Task.await(task)
+    assert %{status: 200} = Task.await(task, scaled(5_000))
     intake = start.([])
     assert {:ok, false} = waiter?(intake)
   end
@@ -310,7 +310,7 @@ defmodule CodingAgentFramework.IntakeWaiterTest do
       task = run_hook(command(c), c.input, dir)
       assert {:ok, true} = await_waiter(c.intake, true)
       assert {:ok, :sent} = Intake.deliver(c.intake, "work", "s1", "a report is due")
-      assert Task.await(task, 15_000) == {2, "a report is due\n"}
+      assert Task.await(task, scaled(15_000)) == {2, "a report is due\n"}
     end
 
     test "the secret is in no process's arguments while it waits", %{dir: dir} = c do
@@ -322,7 +322,7 @@ defmodule CodingAgentFramework.IntakeWaiterTest do
       held = String.contains?(ps, c.secret)
       refute held, "a process's arguments hold the secret"
       assert {:ok, :sent} = Intake.deliver(c.intake, "work", "s1", "done")
-      assert {2, _} = Task.await(task, 15_000)
+      assert {2, _} = Task.await(task, scaled(15_000))
     end
 
     defp secret_file!(c, secret) do
@@ -333,8 +333,8 @@ defmodule CodingAgentFramework.IntakeWaiterTest do
     end
 
     test "the deadline, and a wrong secret, exit 0 with nothing on stderr", %{dir: dir} = c do
-      assert Task.await(run_hook(command(c, "wrong"), c.input, dir), 15_000) == {0, ""}
-      assert Task.await(run_hook(command(c), c.input, dir), 15_000) == {0, ""}
+      assert Task.await(run_hook(command(c, "wrong"), c.input, dir), scaled(15_000)) == {0, ""}
+      assert Task.await(run_hook(command(c), c.input, dir), scaled(15_000)) == {0, ""}
     end
   end
 end

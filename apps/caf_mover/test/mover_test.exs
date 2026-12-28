@@ -301,7 +301,7 @@ defmodule CodingAgentFramework.MoverTest do
 
     # The old process's waiter is handed row one, and the text never reached a turn.
     turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :lost)
-    assert {2, _} = Task.await(turn, 10_000)
+    assert {2, _} = Task.await(turn, scaled(10_000))
     assert %{status: "sending", uuid: u1} = mrow(ctx, one)
 
     assert {:ok, _} = move(ctx, "main")
@@ -413,7 +413,7 @@ defmodule CodingAgentFramework.MoverTest do
     held = hold_launch(ctx)
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d0", "main", "report one")
     turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :lost)
-    assert {2, text} = Task.await(turn, 10_000)
+    assert {2, text} = Task.await(turn, scaled(10_000))
     assert %{status: "sending"} = mrow(ctx, one)
     assert {:ok, _} = move(ctx, "main")
 
@@ -1410,7 +1410,7 @@ defmodule CodingAgentFramework.MoverTest do
     assert_receive {:usable_held, ^ref, holder}, scaled(10_000)
 
     # The call answers while the check is held, well within its own bound.
-    assert {:ok, %{act: act, from: "work"}} = Task.await(call, 2_000)
+    assert {:ok, %{act: act, from: "work"}} = Task.await(call, scaled(2_000))
     assert {:ok, %{status: "acted"}} = Acts.get(ctx.acts, act)
     assert {:refused, {:moving, :begin}} = Mover.move(mover(), "operator", "main", to: "spare")
 
@@ -2515,7 +2515,7 @@ defmodule CodingAgentFramework.MoverTest do
         row = row(ctx, name)
         if row && ready?.(row), do: {:ok, row}, else: row
       end,
-      20_000
+      scaled(20_000)
     )
   end
 
@@ -2538,7 +2538,7 @@ defmodule CodingAgentFramework.MoverTest do
         row = mrow(ctx, id)
         if ready?.(row), do: {:ok, row}, else: row
       end,
-      15_000
+      scaled(15_000)
     )
   end
 
@@ -2569,7 +2569,7 @@ defmodule CodingAgentFramework.MoverTest do
   # runs no pass: a cue that came during one starts the next before this one ends.
   defp cued(mailbox, cue) do
     Mailbox.cue(mailbox, cue)
-    {:ok, _} = await(fn -> if passed?(mailbox), do: {:ok, :passed} end, 10_000)
+    {:ok, _} = await(fn -> if passed?(mailbox), do: {:ok, :passed} end, scaled(10_000))
   end
 
   # A Mailbox the test stopped or restarted runs no pass of this cue: its successor settles on

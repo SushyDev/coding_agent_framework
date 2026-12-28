@@ -164,7 +164,7 @@ defmodule CodingAgentFramework.Cli.LiveSettings do
       if screen =~ pattern, do: {:ok, screen}, else: {:not_yet, screen}
     end
 
-    {_, screen} = TestHost.await_or_timeout(check, 5_000)
+    {_, screen} = TestHost.await_or_timeout(check, TestHost.scaled(5_000))
     screen
   end
 
@@ -179,7 +179,7 @@ defmodule CodingAgentFramework.Cli.LiveSettings do
 
       TestHost.await_or_timeout(
         fn -> if capture(ctx, ctx.main) == before, do: {:not_yet, :same}, else: {:ok, :drawn} end,
-        2_000
+        TestHost.scaled(2_000)
       )
 
       close(ctx, row, left - 1)
@@ -198,6 +198,7 @@ defmodule CodingAgentFramework.Cli.LiveSettingsTest do
   use CodingAgentFramework.CliCase, async: true
 
   import CodingAgentFramework.Cli.LiveSettings
+  import CodingAgentFramework.TestHost, only: [scaled: 1]
 
   @moduletag cli: :record, live_settings: :short
 
@@ -322,7 +323,7 @@ defmodule CodingAgentFramework.Cli.LiveSettingsTest do
         fn ->
           if File.read!(user_file(ctx)) == before, do: {:not_yet, :same}, else: {:ok, key}
         end,
-        3_000
+        scaled(3_000)
       )
     end
   end

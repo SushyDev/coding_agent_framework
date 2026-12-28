@@ -432,7 +432,7 @@ defmodule CodingAgentFramework.MailboxLaunchTest do
         row = Table.get(ctx.mtable, id)
         if ready?.(row), do: {:ok, row}, else: row
       end,
-      10_000
+      scaled(10_000)
     )
   end
 
@@ -441,7 +441,7 @@ defmodule CodingAgentFramework.MailboxLaunchTest do
   # runs no pass: a cue that came during one starts the next before this one ends.
   defp cued(mailbox, cue) do
     Mailbox.cue(mailbox, cue)
-    {:ok, _} = await(fn -> if passed?(mailbox), do: {:ok, :passed} end, 10_000)
+    {:ok, _} = await(fn -> if passed?(mailbox), do: {:ok, :passed} end, scaled(10_000))
   end
 
   # A Mailbox the test stopped or restarted runs no pass of this cue: its successor settles on

@@ -187,8 +187,8 @@ defmodule CodingAgentFramework.SessionsWorktreeTest do
     pids = for name <- ["w7", "w8"], do: setup_pid(ctx, name)
 
     Process.exit(ctx.sessions, :kill)
-    assert {:unknown, {:exit, :killed}} = Task.await(clean)
-    assert {:unknown, {:exit, :killed}} = Task.await(dirty)
+    assert {:unknown, {:exit, :killed}} = Task.await(clean, scaled(5_000))
+    assert {:unknown, {:exit, :killed}} = Task.await(dirty, scaled(5_000))
     # The reaper ended each setup with the task that ran it.
     for pid <- pids, do: assert({:ok, :gone} = await(fn -> gone(pid) end))
 
@@ -203,13 +203,13 @@ defmodule CodingAgentFramework.SessionsWorktreeTest do
     assert File.exists?(Path.join([ctx.root, "w8", "work.txt"]))
   end
 
-  defp start(ctx, name, branch, setup \\ nil, timeout \\ 10_000),
+  defp start(ctx, name, branch, setup \\ nil, timeout \\ scaled(10_000)),
     do: Sessions.start(ctx.sessions, name, ctx.account, tree_launch(ctx, branch, setup, timeout))
 
   defp task(ctx, name, branch, setup),
     do: Task.async(fn -> start(ctx, name, branch, setup) end)
 
-  defp tree_launch(ctx, branch, setup \\ nil, timeout \\ 10_000) do
+  defp tree_launch(ctx, branch, setup \\ nil, timeout \\ scaled(10_000)) do
     setup = setup || [[program!(:sh), "-c", "echo built >> built.log"]]
 
     project = %{
@@ -237,7 +237,7 @@ defmodule CodingAgentFramework.SessionsWorktreeTest do
 
   defp setup_pid(ctx, name) do
     path = Path.join(ctx.dir, "#{name}.setup")
-    {:ok, text} = await(fn -> if File.exists?(path), do: File.read(path) end, 10_000)
+    {:ok, text} = await(fn -> if File.exists?(path), do: File.read(path) end, scaled(10_000))
     String.trim(text)
   end
 
@@ -256,7 +256,7 @@ defmodule CodingAgentFramework.SessionsWorktreeTest do
         row = row(ctx, name)
         if row && ready?.(row), do: {:ok, row}, else: row
       end,
-      10_000
+      scaled(10_000)
     )
   end
 

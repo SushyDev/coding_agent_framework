@@ -159,7 +159,7 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
     s = start(ctx)
     {:ok, _} = Scheduler.request(s, req("held"))
     caller = Task.async(fn -> Scheduler.request(s, req("a1", place: "fix-1.run-42")) end)
-    {:queued, _} = Task.await(caller)
+    {:queued, _} = Task.await(caller, scaled(5_000))
     later(ctx, 10)
     {:queued, _} = Scheduler.request(s, req("b"))
 

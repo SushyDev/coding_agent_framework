@@ -94,7 +94,7 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
   # The job's start waits on its copy's sync and its clone, so the wait is a run's.
   defp await_seen(c, id) do
     file = Path.join(c.dir, "seen-#{id}")
-    await(fn -> if File.exists?(file), do: {:ok, seen(c, id)} end, 30_000)
+    await(fn -> if File.exists?(file), do: {:ok, seen(c, id)} end, scaled(30_000))
   end
 
   defp job(c, id), do: "caf_#{c.inst}_job_" <> id
@@ -189,7 +189,7 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
     refute File.exists?(Path.join(c.dir, "seen-b2"))
 
     File.rm!(Path.join(c.dir, "hold"))
-    assert {:ok, %{exit: 0}} = Task.await(first, scaled(30_000))
+    assert {:ok, %{exit: 0}} = Task.await(first, scaled(40_000))
     assert {:ok, %{exit: 0}} = run(c, "b3")
     assert length(migrated(c)) == 1
   end
@@ -434,7 +434,7 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
     end
 
     assert {:ok, []} =
-             await_cued(c.jobs, fn -> Jobs.cue(c.jobs, %{topic: :f408}) end, gone, 30_000)
+             await_cued(c.jobs, fn -> Jobs.cue(c.jobs, %{topic: :f408}) end, gone, scaled(30_000))
 
     assert TestPostgres.databases(c.pg, job(c, "e3")) == []
   end
@@ -452,7 +452,7 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
     assert TestPostgres.databases(c.pg, prefix) == [prefix <> "a", prefix <> "b"]
 
     File.rm!(Path.join(c.dir, "hold-c17439"))
-    assert {:ok, %{exit: 0}} = Task.await(first, scaled(30_000))
+    assert {:ok, %{exit: 0}} = Task.await(first, scaled(40_000))
     assert {:ok, []} = dropped(c, "c17439")
     assert TestPostgres.databases(c.pg, prefix) == []
   end

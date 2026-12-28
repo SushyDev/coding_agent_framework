@@ -48,7 +48,7 @@ defmodule CodingAgentFramework.IntakeDrainTest do
 
     assert {:ok, %{passed: 1, lost: 0}} = Intake.drain(intake)
     assert [%{hold: "passed"}] = rows(db)
-    assert %{status: 200, resp_body: ""} = Task.await(task)
+    assert %{status: 200, resp_body: ""} = Task.await(task, scaled(5_000))
   end
 
   test "a drain with no held request settles nothing", %{db: db, start: start} do
@@ -92,7 +92,7 @@ defmodule CodingAgentFramework.IntakeDrainTest do
     assert {:ok, :open} = Intake.reopen(intake)
     {task, id} = hold(intake, "t2")
     assert {:ok, :sent} = Intake.answer(intake, id, :allow)
-    assert %{status: 200} = Task.await(task)
+    assert %{status: 200} = Task.await(task, scaled(5_000))
     assert Enum.map(rows(intake, db), & &1.hold) == ~w(passed answered)
   end
 
@@ -110,7 +110,7 @@ defmodule CodingAgentFramework.IntakeDrainTest do
     assert_receive {:asked, 0}, scaled(5_000)
 
     assert {:ok, %{passed: 1, lost: 0}} = Intake.drain(intake)
-    assert %{status: 200, resp_body: ""} = Task.await(task)
+    assert %{status: 200, resp_body: ""} = Task.await(task, scaled(5_000))
     assert [%{event: "Stop", hold: "passed"}] = rows(db)
   end
 
@@ -121,7 +121,7 @@ defmodule CodingAgentFramework.IntakeDrainTest do
 
     :ok = Supervisor.stop(sup)
     assert [%{hold: "passed"}] = rows(db)
-    assert %{status: 200, resp_body: ""} = Task.await(task)
+    assert %{status: 200, resp_body: ""} = Task.await(task, scaled(5_000))
   end
 
   # F-721: the reopen runs after the child's start, so an `Intake` that answers late never fails

@@ -159,7 +159,7 @@ defmodule CodingAgentFramework.HomeTest do
     path = Path.join(ctx.dir, "mailbox.db")
     # A file of the Mailbox's own, so only its start meets the lock.
     c = %{c | parts: %{mailbox: %{db: path}}, slow_start: 0}
-    holder = hold_until_quiet(path, 3_000)
+    holder = hold_until_quiet(path, scaled(3_000))
     config = %{to: holder, parent: self()}
     :ok = :logger.add_handler(:busy_start, Starts, %{config: config})
     on_exit(fn -> :logger.remove_handler(:busy_start) end)
@@ -174,7 +174,7 @@ defmodule CodingAgentFramework.HomeTest do
   test "a home whose database is held as its tree starts is marked once it is let go", ctx do
     c = agentless(Path.join(ctx.dir, "held"))
     File.mkdir_p!(c.home)
-    hold_until_quiet(db(c), 3_000)
+    hold_until_quiet(db(c), scaled(3_000))
     assert Home.mark(c) == :ok
     assert_receive :let_go, scaled(5_000)
     assert mark(c) == [%{id: 1, kind: "agentless"}]
@@ -300,7 +300,7 @@ defmodule CodingAgentFramework.HomeTest do
       # At most one kind wins, and the other is told which: SQLite's lock may also refuse a
       # first open that came at the same instant (`Store.open/3` has no retry), and then that
       # start did not go on. Never both.
-      case Task.await_many(tasks) do
+      case Task.await_many(tasks, scaled(5_000)) do
         [:ok, {:refused, {:home_kind, :agents}}] ->
           assert CodingAgentFramework.home_kind(full) == {:ok, :agents}
 

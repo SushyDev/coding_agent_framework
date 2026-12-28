@@ -85,7 +85,7 @@ defmodule CodingAgentFramework.Real.BackgroundCommandTest do
               some -> {:ok, some}
             end
           end,
-          60_000
+          TestHost.scaled(60_000)
         )
 
       path =

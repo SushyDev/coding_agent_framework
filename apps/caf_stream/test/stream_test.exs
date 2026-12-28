@@ -210,7 +210,7 @@ defmodule CodingAgentFramework.StreamTest do
     assert HeadlessStandIn.taken(ctx.dir) == ["message #{u}"]
     assert Task.yield(waiting, 0) == nil
     assert {^stale, 0} = System.cmd(program!(:cat), [in0])
-    assert {"", 0} = Task.await(waiting)
+    assert {"", 0} = Task.await(waiting, scaled(5_000))
   end
 
   test "a follow again ends the line a death cut, so the resumed process's init is read",
@@ -606,7 +606,7 @@ defmodule CodingAgentFramework.StreamTest do
   defp kill_held!(ctx, session) do
     [pid | _] = File.read!(Holder.Process.record_path(ctx.procs, session)) |> String.split(" ")
     kill(pid)
-    {:ok, :absent} = await(fn -> absent(Holder.state(ctx.holder, session)) end, 10_000)
+    {:ok, :absent} = await(fn -> absent(Holder.state(ctx.holder, session)) end, scaled(10_000))
   end
 
   # The host's programs the wrapper runs: its shell, and the keeper's `ps` and `sleep`.

@@ -895,7 +895,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert deadline == Agent.get(ctx.clock, & &1) + wait
     assert wait > Sessions.start_wait(30_000, %{project: %{setup_timeout: 1}})
     :ok = :sys.resume(ctx.sessions)
-    assert {:ok, _} = Task.await(held, 30_000)
+    assert {:ok, _} = Task.await(held, scaled(30_000))
   end
 
   test "a start Sessions takes past its caller's deadline is refused and makes nothing", ctx do
@@ -908,7 +908,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     tick(ctx, deadline - 120_000 - Agent.get(ctx.clock, & &1))
     :ok = :sys.resume(ctx.sessions)
 
-    assert {:refused, :caller_gone} = Task.await(late, 10_000)
+    assert {:refused, :caller_gone} = Task.await(late, scaled(10_000))
     assert %{status: "refused"} = Table.get(ctx.dtable, id)
     assert session_row(ctx, "app-unit-one") == nil
     assert File.ls(Path.join(ctx.dir, "pids")) in [{:error, :enoent}, {:ok, []}]
@@ -1139,7 +1139,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     File.write!(Path.join(ctx.dir, "logged_out"), "expired")
     assert {:ok, %{id: id, name: name}} = start(ctx, "app", "unit/one")
     assert {:ok, _} = cue_until(ctx, id, &(&1.status == "failed"))
-    assert {:ok, %{logged_out: true}} = await(fn -> freed(ctx, name) end, 10_000)
+    assert {:ok, %{logged_out: true}} = await(fn -> freed(ctx, name) end, scaled(10_000))
     ended_here(ctx, name)
     assert {:ok, %{start_id: _}} = start_with(ctx, host: "mac")
 
@@ -1258,7 +1258,7 @@ defmodule CodingAgentFramework.DelegatesTest do
              start(ctx, "app", "unit/two")
 
     :ok = __MODULE__.HeldStart.release(standin)
-    assert {:ok, %{name: "app-unit-one"}} = Task.await(first, 30_000)
+    assert {:ok, %{name: "app-unit-one"}} = Task.await(first, scaled(30_000))
   end
 
   # F-511: the parent of a start under way at Sessions finds it as starting, and no other agent
@@ -1273,7 +1273,7 @@ defmodule CodingAgentFramework.DelegatesTest do
              Delegates.fix_state(current(ctx), "other", "app-unit-one")
 
     :ok = __MODULE__.HeldStart.release(standin)
-    assert {:ok, %{name: "app-unit-one"}} = Task.await(first, 30_000)
+    assert {:ok, %{name: "app-unit-one"}} = Task.await(first, scaled(30_000))
   end
 
   # F-620 (`Delegate.tla`'s Wakes and StartedSettles; F-592's new-4): the delegate's turn ends,
@@ -1295,7 +1295,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     stream_row(ctx, id, &match?({:result, _}, Stream.Fold.outcome(&1, u)))
 
     :ok = __MODULE__.HeldAnswer.release(standin)
-    assert {:ok, %{id: ^id}} = Task.await(first, 30_000)
+    assert {:ok, %{id: ^id}} = Task.await(first, scaled(30_000))
 
     text = "done #{u}"
 
@@ -2404,7 +2404,7 @@ defmodule CodingAgentFramework.DelegatesTest do
              Delegates.fix(delegates, "main", name, :interrupt, state)
 
     assert {:ok, :stopped} = Delegates.fix(delegates, "main", name, :end, state)
-    assert {:refused, :stopped} = Task.await(call)
+    assert {:refused, :stopped} = Task.await(call, scaled(5_000))
     assert [%{status: "refused", reason: "stopped"}] = Table.rows(ctx.dtable, "test")
     assert %{status: "refused", reason: "stopped"} = session_row(ctx, name)
 
@@ -2460,7 +2460,7 @@ defmodule CodingAgentFramework.DelegatesTest do
                end)
 
       GenServer.stop(scheduler)
-      assert {:refused, {:lease, :scheduler_ended}} = Task.await(task)
+      assert {:refused, {:lease, :scheduler_ended}} = Task.await(task, scaled(5_000))
       assert %{status: "refused"} = Table.get(ctx.dtable, id)
       assert work_state(work, "test:#{id}") == :ended
     end
@@ -2723,7 +2723,10 @@ defmodule CodingAgentFramework.DelegatesTest do
       # It finishes in turn, and the waiting start is answered its lease.
       reported(ctx, two.id)
       {:ok, _} = freed(ctx, scheduler, two.id)
-      assert {:ok, %{name: "app-unit-three", session_id: sid}} = Task.await(waits, @started)
+
+      assert {:ok, %{name: "app-unit-three", session_id: sid}} =
+               Task.await(waits, scaled(@started))
+
       assert is_binary(sid)
       assert length(granted(scheduler)) == 3
     end
@@ -2853,7 +2856,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
       assert [_one] = Table.rows(ctx.dtable, "test")
       :ok = __MODULE__.HeldStart.release(standin)
-      assert {:ok, %{id: ^id}} = Task.await(first, 30_000)
+      assert {:ok, %{id: ^id}} = Task.await(first, scaled(30_000))
     end
   end
 
@@ -2922,7 +2925,9 @@ defmodule CodingAgentFramework.DelegatesTest do
 
       # The refusal's write meets the held store, so its answer has to come round again.
       # The hold tries once, and a part may be writing the file just then.
-      assert {:ok, held} = await(fn -> Store.hold(Path.join(ctx.dir, "caf.db")) end, 10_000)
+      assert {:ok, held} =
+               await(fn -> Store.hold(Path.join(ctx.dir, "caf.db")) end, scaled(10_000))
+
       send(delegates, {:lease, request, {:refused, :no_room}})
       assert %{busy: %{skipped: n}, pending: pending} = :sys.get_state(delegates, scaled(30_000))
       assert n >= 1 and is_map_key(pending, request)
@@ -3911,7 +3916,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert [%{id: id, status: "refused", reason: ^why}] = Table.latest(ctx.dtable, "test")
 
     # The process exited by itself; its agent row ends once free, and the start is not retried.
-    assert {:ok, _} = await(fn -> ended_agent(ctx, "app-unit-one") end, 10_000)
+    assert {:ok, _} = await(fn -> ended_agent(ctx, "app-unit-one") end, scaled(10_000))
     assert %{status: "refused", resumes: 0} = Table.get(ctx.dtable, id)
     assert ["message " <> _] = HeadlessStandIn.taken(ctx.dir)
     refute_received {:lost, _, _}
@@ -4000,7 +4005,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert text =~ "Once the account is logged in again, resume it, once, to go on."
 
     # The stand-in's process exits after its lost turn; the parent resumes once it is free.
-    assert {:ok, %{logged_out: true} = state} = await(fn -> freed(ctx, name) end, 10_000)
+    assert {:ok, %{logged_out: true} = state} = await(fn -> freed(ctx, name) end, scaled(10_000))
     assert {:refused, {:login, :lost}} = Delegates.fix(current(ctx), "main", name, :resume, state)
     assert %{status: "failed", resumes: 0} = Table.get(ctx.dtable, id)
 
@@ -4312,7 +4317,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     {:ok, _} = await(fn -> ok(session_row(ctx, "slow-unit-slow")) end)
 
     Process.exit(ctx.delegates, :kill)
-    assert {:unknown, {:exit, :killed}} = Task.await(task)
+    assert {:unknown, {:exit, :killed}} = Task.await(task, scaled(5_000))
     delegates = restart(ctx)
     assert %{status: "starting"} = Table.get(ctx.dtable, id)
 
@@ -4355,7 +4360,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     # The whole tree ends: Delegates, the Sessions it called, and Mailbox, whose mark of the
     # brief for that start is now out of hand.
     Process.exit(current(ctx), :kill)
-    assert {:unknown, {:exit, :killed}} = Task.await(cut)
+    assert {:unknown, {:exit, :killed}} = Task.await(cut, scaled(5_000))
     Process.exit(earlier, :kill)
     :ok = stop_supervised(:mailbox)
     Process.put(:mailbox, start_mailbox(ctx))
@@ -4382,7 +4387,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     {:ok, _} = await(fn -> ok(session_row(ctx, "slow-unit-slow")) end)
     Process.exit(current(ctx), :kill)
-    assert {:unknown, {:exit, :killed}} = Task.await(task)
+    assert {:unknown, {:exit, :killed}} = Task.await(task, scaled(5_000))
 
     delegates = restart(ctx, start_id: "second")
     state_of(delegates)
@@ -4396,7 +4401,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     {:ok, _} =
       await(
         fn -> if session_row(ctx, "slow-unit-slow").status == "running", do: {:ok, 1} end,
-        10_000
+        scaled(10_000)
       )
 
     Delegates.cue(delegates, %{topic: "sessions:test", ids: []})
@@ -4730,7 +4735,7 @@ defmodule CodingAgentFramework.DelegatesTest do
              Delegates.fix(current(ctx), "main", name, :end, again)
 
     :ok = __MODULE__.HeldStop.unknown(standin)
-    assert {:unknown, :stand_in} = Task.await(first, 10_000)
+    assert {:unknown, :stand_in} = Task.await(first, scaled(10_000))
   end
 
   # F-437, Delegate.tla's BoundPasses437 and DelegateEnds: FinishedEnds, with no stop called.
@@ -6119,7 +6124,7 @@ defmodule CodingAgentFramework.DelegatesTest do
         row = Mailbox.Table.get(ctx.mtable, id)
         if row && ready?.(row), do: {:ok, row}, else: row
       end,
-      10_000
+      scaled(10_000)
     )
   end
 
@@ -6198,7 +6203,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert_receive {:holding_open, next, ^standin}, scaled(@hold)
     assert next != held
 
-    case Task.yield(task, 4_000) do
+    case Task.yield(task, scaled(4_000)) do
       {:ok, {:unknown, {ran_out, _}}} when ran_out in [:timeout, :busy] and tries > 1 ->
         idle_between(delegates, standin, name, next, tries - 1)
 
@@ -6223,7 +6228,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     :ok = __MODULE__.HeldTranscripts.release(standin, true)
     assert_receive {:holding, ^standin}, scaled(@hold)
 
-    case Task.await(task, 70_000) do
+    case Task.await(task, scaled(70_000)) do
       {:unknown, {ran_out, _}} when ran_out in [:timeout, :busy] and tries > 1 ->
         between(delegates, standin, call, tries - 1)
 
@@ -6248,7 +6253,7 @@ defmodule CodingAgentFramework.DelegatesTest do
           {:ok, :queued} -> {:not_answered_while_held, Task.shutdown(task, :brutal_kill)}
         end
     after
-      scaled(@hold) -> {:settle_done, Task.await(task, 70_000)}
+      scaled(@hold) -> {:settle_done, Task.await(task, scaled(70_000))}
     end
   end
 
@@ -6350,7 +6355,7 @@ defmodule CodingAgentFramework.DelegatesTest do
           do: {:ok, row},
           else: row
       end,
-      10_000
+      scaled(10_000)
     )
   end
 
@@ -6667,7 +6672,7 @@ defmodule CodingAgentFramework.DelegatesTest do
         row = Table.get(ctx.dtable, id)
         if ready?.(row), do: {:ok, row}, else: row
       end,
-      10_000
+      scaled(10_000)
     )
   end
 
@@ -6693,7 +6698,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     [%{id: id, deadline: deadline}] = Table.latest(ctx.dtable, "test")
     assert by < deadline
 
-    assert {:ok, held} = await(fn -> Store.hold(Path.join(ctx.dir, "caf.db")) end, 10_000)
+    assert {:ok, held} = await(fn -> Store.hold(Path.join(ctx.dir, "caf.db")) end, scaled(10_000))
     File.write!(gate, "")
     tick(ctx, deadline - Agent.get(ctx.clock, & &1))
     assert {:ok, _} = await(fn -> owed_check(sessions, name) end, scaled(20_000))
@@ -6864,7 +6869,7 @@ defmodule CodingAgentFramework.DelegatesTest do
           row = Enum.find(rows, &(&1.session == sid))
           if row && safe(ok?, row), do: {:ok, row}, else: row
         end,
-        10_000
+        scaled(10_000)
       )
 
     row
@@ -6891,7 +6896,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   # runs no pass: a cue that came during one starts the next before this one ends.
   defp cued(mailbox, cue) do
     Mailbox.cue(mailbox, cue)
-    {:ok, _} = await(fn -> if passed?(mailbox), do: {:ok, :passed} end, 10_000)
+    {:ok, _} = await(fn -> if passed?(mailbox), do: {:ok, :passed} end, scaled(10_000))
   end
 
   # A Mailbox the test stopped or restarted runs no pass of this cue: its successor settles on

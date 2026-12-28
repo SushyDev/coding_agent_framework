@@ -194,7 +194,7 @@ defmodule CodingAgentFramework.Cli.CompactionStreamTest do
     asked = fn -> Enum.count(ScriptedApi.requests(ctx.api), &(&1.scenario == "compact")) end
     before = Process.get(:asked, 0)
     check = fn -> if asked.() > before, do: {:ok, asked.()}, else: {:not_yet, asked.()} end
-    assert {:ok, n} = TestHost.await_or_timeout(check, 60_000)
+    assert {:ok, n} = TestHost.await_or_timeout(check, TestHost.scaled(60_000))
     Process.put(:asked, n)
 
     Timeline.add(

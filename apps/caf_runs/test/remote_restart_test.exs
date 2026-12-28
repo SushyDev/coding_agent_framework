@@ -157,7 +157,7 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
 
   # The node again on its port, once the old listener's socket is closed: a stopped listener's
   # socket may close a moment after its supervisor reads it ended.
-  defp tree(c, port), do: {:ok, _sup} = await(fn -> start_tree(c, port) end, 10_000)
+  defp tree(c, port), do: {:ok, _sup} = await(fn -> start_tree(c, port) end, scaled(10_000))
 
   # The first start takes a port below the kernel's ephemeral range (32768 and up), so no
   # outgoing connection of the test (an ssh, a curl) takes it while the node is down; one in
@@ -222,7 +222,7 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
 
   # The wrapper's end, or a failure that shows what it wrote.
   defp finish(run, err) do
-    case Task.yield(run, 60_000) || Task.shutdown(run) do
+    case Task.yield(run, scaled(60_000)) || Task.shutdown(run) do
       {:ok, result} ->
         result
 
@@ -247,7 +247,7 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
       end
     end
 
-    assert {:ok, :asked} = await(asked, 30_000)
+    assert {:ok, :asked} = await(asked, scaled(30_000))
   end
 
   # A job's call that waits for its queued request's answer: it monitors the `Scheduler` from
@@ -291,7 +291,7 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
   # The wrapper's first line after the `Scheduler`'s end: told to ask again, never refused
   # (`not run: …`). Answers the wall-clock time it was read, after the first ask.
   defp told(err) do
-    assert {:ok, said} = await(fn -> File.read(err) end, &(&1 =~ "caf-run: not "), 30_000)
+    assert {:ok, said} = await(fn -> File.read(err) end, &(&1 =~ "caf-run: not "), scaled(30_000))
     assert said =~ "caf-run: not granted yet (scheduler_gone)"
     System.os_time(:millisecond)
   end
@@ -396,12 +396,12 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     {run, err} = wrapper(c, "toolu_r5", "--pool", ": suite; echo x >> #{marker}; echo ran")
     asked(c, "run-toolu_r5-1")
     scheduler = part(c.tab, :scheduler)
-    {:ok, _call} = await(fn -> queued(scheduler) end, 30_000)
+    {:ok, _call} = await(fn -> queued(scheduler) end, scaled(30_000))
     killed = System.os_time(:millisecond)
     Process.exit(scheduler, :kill)
 
     # Its first line after the end: told to ask again, never refused (`not run: …`).
-    assert {:ok, said} = await(fn -> File.read(err) end, &(&1 =~ "caf-run: not "), 30_000)
+    assert {:ok, said} = await(fn -> File.read(err) end, &(&1 =~ "caf-run: not "), scaled(30_000))
     assert said =~ "caf-run: not granted yet (scheduler_gone)"
     beat(c)
 
@@ -433,7 +433,7 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     scheduler = part(c.tab, :scheduler)
     :ok = :sys.suspend(scheduler)
     {run, err} = wrapper(c, "toolu_r6", "--pool", ": suite; echo x >> #{marker}; echo ran")
-    {:ok, _call} = await(fn -> requesting(scheduler) end, 30_000)
+    {:ok, _call} = await(fn -> requesting(scheduler) end, scaled(30_000))
     Process.exit(scheduler, :kill)
 
     told = told(err)
@@ -467,11 +467,11 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: scaled(5_000))
     command = ": suite; echo x >> #{gate}.ran; read -r x < #{gate}; echo after"
     {run, err} = wrapper(c, "toolu_r3", "--pool", command)
-    {:ok, _} = read_when(gate <> ".ran", "x\n", 30_000)
+    {:ok, _} = read_when(gate <> ".ran", "x\n", scaled(30_000))
     :ok = stop_supervised(:tree)
 
     # Sent, its end line lost at the stop: unknown (69), never 0 and never `retry`.
-    assert {:ok, %{status: 69}} = Task.await(run, 30_000)
+    assert {:ok, %{status: 69}} = Task.await(run, scaled(60_000))
     refute File.read!(err) =~ "asking again"
     assert File.read!(err) =~ "not followed to its end (stopping)"
 
@@ -479,7 +479,7 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     File.write!(gate, "go\n")
     jobs = part(c.tab, :jobs)
     ended = &match?(%{id: "run-toolu_r3-1", state: "exited"}, &1)
-    assert {:ok, _} = await(fn -> Jobs.result(jobs, "run-toolu_r3") end, ended, 20_000)
+    assert {:ok, _} = await(fn -> Jobs.result(jobs, "run-toolu_r3") end, ended, scaled(20_000))
 
     # F-759: the job's row keeps the wrapper that asked, its pid and start time.
     assert {:ok, %{caller: caller}} = row(c, "run-toolu_r3-1")
@@ -506,11 +506,11 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     marker = Path.join(c.dir, "ran")
     command = ": suite; echo x >> #{marker}"
     {run, _err} = wrapper(c, "toolu_r8", "--pool", command)
-    assert {:ok, %{status: 0}} = Task.await(run, 60_000)
+    assert {:ok, %{status: 0}} = Task.await(run, scaled(60_000))
     assert File.read!(marker) == "x\n"
 
     {reused, err} = wrapper(c, "toolu_r8", "--pool --fetch out.txt", command)
-    assert {:ok, %{status: 75, output: ""}} = Task.await(reused, 30_000)
+    assert {:ok, %{status: 75, output: ""}} = Task.await(reused, scaled(60_000))
     assert File.read!(err) == "caf-run: not run (run_exists)\n"
     assert File.read!(marker) == "x\n"
     assert {:refused, {:no_job, _}} = row(c, "run-toolu_r8-2")
@@ -548,7 +548,7 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     marker = Path.join(c.dir, "ran")
     {run, err} = wrapper(c, "toolu_r4", "--host box --wait 3", ": pinned; : > #{marker}")
 
-    assert {:ok, %{status: 75}} = Task.await(run, 30_000)
+    assert {:ok, %{status: 75}} = Task.await(run, scaled(60_000))
     log = File.read!(err)
     assert log =~ "caf-run: not granted yet (stopping)"
     # F-653: a run on a named host sends no place key, and its wait's end says none was kept.

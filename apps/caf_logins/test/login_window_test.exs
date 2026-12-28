@@ -220,7 +220,7 @@ defmodule CodingAgentFramework.LoginWindowTest do
     assert Logins.login_start(logins, "work") == {:refused, :login_starting}
     assert Logins.screen(logins, {:account, "work"}) == {:refused, :no_login}
     send(checker, :answer)
-    assert {:ok, id} = Task.await(start)
+    assert {:ok, id} = Task.await(start, scaled(5_000))
     assert {:ok, %{id: ^id}} = Logins.screen(logins, {:account, "work"})
   end
 
@@ -405,6 +405,6 @@ defmodule CodingAgentFramework.LoginWindowTest do
     assert_receive {:checking, checker}, scaled(5_000)
     assert Logins.screen(logins, "work-0", timeout: 1_000) == {:refused, :unknown_login}
     send(checker, :answer)
-    assert Task.await(check) == {:refused, {:login, :logged_out}}
+    assert Task.await(check, scaled(5_000)) == {:refused, {:login, :logged_out}}
   end
 end

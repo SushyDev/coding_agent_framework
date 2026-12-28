@@ -388,7 +388,7 @@ defmodule CodingAgentFramework.RunsTest do
       assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, scaled(5_000)
     end
 
-    defp wrapped(runs, id, command, timeout \\ 20_000) do
+    defp wrapped(runs, id, command, timeout \\ scaled(20_000)) do
       Shell.run(host(), Runs.wrapper(runs), ["heavy", id, "fix-1", "--", command],
         timeout: timeout
       )
@@ -456,8 +456,8 @@ defmodule CodingAgentFramework.RunsTest do
                read_when(err, "caf-run: queued (position 1)\n")
 
       File.write!(gate, "go\n")
-      assert {:ok, %{status: 0, output: "go\n"}} = Task.await(first, 20_000)
-      assert {:ok, %{status: 0, output: "second\n"}} = Task.await(second, 20_000)
+      assert {:ok, %{status: 0, output: "go\n"}} = Task.await(first, scaled(30_000))
+      assert {:ok, %{status: 0, output: "second\n"}} = Task.await(second, scaled(30_000))
       assert File.read!(err) == "caf-run: queued (position 1)\n"
       assert {:ok, _} = await(fn -> released?(s, "toolu_b") end)
     end
@@ -488,8 +488,8 @@ defmodule CodingAgentFramework.RunsTest do
         end)
 
       File.write!(q.gate, "go\n")
-      assert {:ok, %{status: 0, output: "go\n"}} = Task.await(q.first, 20_000)
-      assert {:ok, %{status: 0, output: "second\n"}} = Task.await(q.second, 20_000)
+      assert {:ok, %{status: 0, output: "go\n"}} = Task.await(q.first, scaled(20_000))
+      assert {:ok, %{status: 0, output: "second\n"}} = Task.await(q.second, scaled(20_000))
       assert File.read!(q.err) == "caf-run: queued (position 1)\n"
 
       assert [%{outcome: "granted"}] =
@@ -548,7 +548,7 @@ defmodule CodingAgentFramework.RunsTest do
       s2 = start_supervised!(Supervisor.child_spec({Scheduler, opts}, id: :s2))
       :ok = Agent.update(current, fn _ -> s2 end)
 
-      assert %{resp_body: body} = Task.await(second, 20_000)
+      assert %{resp_body: body} = Task.await(second, scaled(20_000))
       assert body == "queued (position 1)\ngranted #{lease.id}\n"
       assert Scheduler.waiting(s2) == %{"slot" => 0}
 
@@ -600,8 +600,8 @@ defmodule CodingAgentFramework.RunsTest do
 
       # The first's place was kept all along: the slot goes to it.
       File.write!(gate, "go\n")
-      assert {:ok, %{status: 0, output: "go\n"}} = Task.await(first, 20_000)
-      assert {:ok, %{status: 0, output: out}} = Task.await(kept, 20_000)
+      assert {:ok, %{status: 0, output: "go\n"}} = Task.await(first, scaled(20_000))
+      assert {:ok, %{status: 0, output: out}} = Task.await(kept, scaled(20_000))
       assert out == "kept\n" and File.read!(err) == "caf-run: queued (position 1)\n"
 
       # A wait over the plug's bound is refused at once, and one out of shape is a usage error.
@@ -644,7 +644,7 @@ defmodule CodingAgentFramework.RunsTest do
 
       assert {:ok, _} = read_when(err, "caf-run: queued (position 2)\n")
 
-      assert {:ok, %{status: 75, output: out}} = Task.await(ended, 20_000)
+      assert {:ok, %{status: 75, output: out}} = Task.await(ended, scaled(20_000))
       assert out =~ "caf-run: not run: the lease was refused (caller_gone); try again after "
 
       assert out =~
@@ -659,9 +659,9 @@ defmodule CodingAgentFramework.RunsTest do
       assert {:ok, _} = read_when(again, "caf-run: queued (position 1)\n")
 
       File.write!(gate, "go\n")
-      assert {:ok, %{status: 0}} = Task.await(first, 20_000)
-      assert {:ok, %{status: 0, output: "q\n"}} = Task.await(asked, 20_000)
-      assert {:ok, %{status: 0, output: "l\n"}} = Task.await(later, 20_000)
+      assert {:ok, %{status: 0}} = Task.await(first, scaled(20_000))
+      assert {:ok, %{status: 0, output: "q\n"}} = Task.await(asked, scaled(20_000))
+      assert {:ok, %{status: 0, output: "l\n"}} = Task.await(later, scaled(20_000))
 
       [q, l] =
         for id <- ["run:toolu_q", "run:toolu_l"],
@@ -759,7 +759,7 @@ defmodule CodingAgentFramework.RunsTest do
       {:ok, _} = kill(pid, "-KILL")
 
       assert {:ok, %{released_by: "monitor"}} = await(fn -> released?(s, "toolu_k") end)
-      assert {:ok, %{status: status}} = Task.await(run, 20_000)
+      assert {:ok, %{status: status}} = Task.await(run, scaled(20_000))
       assert status != 0
       assert run_state(ctx.runs, key) == :ended
     end
@@ -800,7 +800,7 @@ defmodule CodingAgentFramework.RunsTest do
 
       {:ok, _} = kill(pid, "-KILL")
       assert {:ok, %{released_by: "monitor"}} = await(fn -> released?(seats, "own") end)
-      Task.await(run, 20_000)
+      Task.await(run, scaled(20_000))
     end
 
     # F-944: one ps for all the pids that /proc does not tell, however many.
@@ -894,7 +894,7 @@ defmodule CodingAgentFramework.RunsTest do
       assert run_state(%{broken | proc: nil}, key) == {:unknown, :ps}
 
       {:ok, _} = kill(pid, "-KILL")
-      Task.await(run, 20_000)
+      Task.await(run, scaled(20_000))
 
       if :os.type() == {:unix, :linux} do
         gone = fn -> if run_state(broken, key) == :ended, do: {:ok, :ended} end
@@ -1235,5 +1235,5 @@ defmodule CodingAgentFramework.RunsTest do
 
   defp run_state(runs, key), do: runs |> Runs.states([key]) |> Map.fetch!(key)
 
-  defp await(fun), do: CodingAgentFramework.TestHost.await(fun, 10_000)
+  defp await(fun), do: CodingAgentFramework.TestHost.await(fun, scaled(10_000))
 end

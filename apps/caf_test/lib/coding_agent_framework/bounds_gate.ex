@@ -10,6 +10,15 @@ defmodule CodingAgentFramework.BoundsGate do
       give `TestHost.scaled/1`.
     * `assert_receive`: give `TestHost.scaled/1`. With no bound it has the suite's
       `assert_receive_timeout:`, so it passes when the app's `test_helper.exs` scales that one.
+    * `Task.await` and `Task.await_many` (F-987): give `TestHost.scaled/1`. With no bound they
+      wait 5 s.
+    * `Task.yield` and `Task.yield_many`, when a number is given. `Task.yield(task, 0)` is a look,
+      not a wait, and passes.
+    * `TestHost.await`, `await_cued`, `await_or_timeout` and `read_when`, when a number is given; with none
+      their bound is scaled. In a file that defines its own function of that name, only a call
+      that names `TestHost` is judged.
+
+  A bound handed to a test's own helper (`until(row, 10_000)`) is not seen.
 
   A bound the test is about, one that must be met on every host, is a module attribute whose name
   starts with `subject_` (`@subject_answer 1_000`). Any other attribute is a number under a name,
@@ -36,6 +45,9 @@ defmodule CodingAgentFramework.BoundsGate do
   @endless ~r/\b(?:while \[ ! -[a-z]|until \[ -[a-z]) [^\]\n]*\]; do\b/
 
   @sys %{get_state: 1, get_status: 1, replace_state: 2}
+  @task [:await, :await_many, :yield, :yield_many]
+  # How many arguments each has at least before its bound, as `@sys` has.
+  @host %{await: 1, await_cued: 3, await_or_timeout: 1, read_when: 2}
 
   @type problem :: {:fixed_bound, Path.t(), line :: pos_integer(), call :: atom()}
 
@@ -50,12 +62,23 @@ defmodule CodingAgentFramework.BoundsGate do
       [{:fixed_bound, "a_test.exs", 1, :assert_receive}]
       iex> CodingAgentFramework.BoundsGate.check([file.("a_test.exs", ":sys.get_state(part)")])
       [{:fixed_bound, "a_test.exs", 1, :get_state}]
+      iex> CodingAgentFramework.BoundsGate.check([file.("a_test.exs", "Task.await(task)")])
+      [{:fixed_bound, "a_test.exs", 1, :await}]
+      iex> CodingAgentFramework.BoundsGate.check([file.("a_test.exs", "Task.yield(task, 0)")])
+      []
+      iex> CodingAgentFramework.BoundsGate.check([file.("a_test.exs", "await(check, 10_000)")])
+      [{:fixed_bound, "a_test.exs", 1, :await}]
+      iex> CodingAgentFramework.BoundsGate.check([file.("a_test.exs", "await(check, scaled(10_000))")])
+      []
   """
   @spec check([{Path.t(), Macro.t()}]) :: [problem()]
   def check(files) do
     scaled? = Enum.any?(files, fn {path, quoted} -> helper?(path) and scales?(quoted) end)
 
-    for {path, quoted} <- files, node <- calls(quoted), {line, call} <- fixed(node, scaled?) do
+    for {path, quoted} <- files,
+        own = own(quoted),
+        node <- calls(quoted),
+        {line, call} <- fixed(node, scaled?) ++ host(node, own) do
       {:fixed_bound, path, line, call}
     end
   end
@@ -97,16 +120,59 @@ defmodule CodingAgentFramework.BoundsGate do
   defp calls(quoted) do
     quoted
     |> Macro.prewalk(fn
-      {:|>, _, [left, {{:., _, [:sys, _]}, _, _} = call]} -> Macro.pipe(left, call, 0)
-      node -> node
+      {:|>, _, [left, {{:., _, [:sys, _]}, _, _} = call]} ->
+        Macro.pipe(left, call, 0)
+
+      {:|>, _, [left, {{:., _, [{:__aliases__, _, _}, name]}, _, _} = call]}
+      when name in @task or is_map_key(@host, name) ->
+        Macro.pipe(left, call, 0)
+
+      {:|>, _, [left, {name, _, args} = call]} when is_map_key(@host, name) and is_list(args) ->
+        Macro.pipe(left, call, 0)
+
+      node ->
+        node
     end)
     |> Macro.prewalker()
+  end
+
+  # The waits of `TestHost` whose name the file gives to a function of its own.
+  defp own(quoted) do
+    for {kind, _, [head | _]} when kind in [:def, :defp] <- Macro.prewalker(quoted),
+        {name, _, _} <- [with({:when, _, [head | _]} <- head, do: head)],
+        is_map_key(@host, name),
+        uniq: true,
+        do: name
+  end
+
+  defp host({{:., _, [{:__aliases__, _, mods}, name]}, meta, args}, _own)
+       when is_map_key(@host, name),
+       do: if(List.last(mods) == :TestHost, do: given(name, meta, args), else: [])
+
+  defp host({name, meta, [_ | _] = args}, own) when is_map_key(@host, name),
+    do: if(name in own, do: [], else: given(name, meta, args))
+
+  defp host(_, _), do: []
+
+  # A bound is always the last argument.
+  defp given(name, meta, args) do
+    bound = args |> Enum.drop(Map.get(@host, name, 1)) |> List.last()
+    if number?(bound), do: [{meta[:line], name}], else: []
   end
 
   defp fixed({{:., _, [:sys, call]}, meta, args}, _scaled?) when is_map_key(@sys, call) do
     case Enum.drop(args, @sys[call]) do
       [bound] -> if number?(bound), do: [{meta[:line], call}], else: []
       _ -> [{meta[:line], call}]
+    end
+  end
+
+  defp fixed({{:., _, [{:__aliases__, _, [:Task]}, call]}, meta, args}, _scaled?)
+       when call in @task do
+    case args do
+      [_, 0] when call in [:yield, :yield_many] -> []
+      [_, _ | _] -> given(call, meta, args)
+      _ -> if call in [:await, :await_many], do: [{meta[:line], call}], else: []
     end
   end
 

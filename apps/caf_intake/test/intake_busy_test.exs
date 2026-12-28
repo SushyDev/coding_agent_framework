@@ -12,6 +12,9 @@ defmodule CodingAgentFramework.IntakeBusyTest do
   import ExUnit.CaptureLog
 
   alias CodingAgentFramework.{Intake, Store}
+
+  # How long a call is watched for an answer that must not come.
+  @subject_silent 200
   alias CodingAgentFramework.Store.Skip
 
   @moduletag :capture_log
@@ -207,7 +210,7 @@ defmodule CodingAgentFramework.IntakeBusyTest do
     held = hold(db)
     send(callback, {:answer, :allow})
     assert {:ok, [{:owed_decision, ^id}]} = owed(intake)
-    assert Task.yield(task, 200) == nil
+    assert Task.yield(task, @subject_silent) == nil
 
     :ok = Store.let_go(held)
     conn = Task.await(task, deadline + scaled(5_000))

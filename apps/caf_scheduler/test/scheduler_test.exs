@@ -558,7 +558,7 @@ defmodule CodingAgentFramework.SchedulerTest do
           {:messages, m} = Process.info(s, :messages)
           if Enum.count(m, &match?({:deadline, _}, &1)) == 3, do: {:ok, m}, else: {:no, m}
         end,
-        10_000
+        scaled(10_000)
       )
 
     :sys.resume(s)
@@ -680,7 +680,7 @@ defmodule CodingAgentFramework.SchedulerTest do
             p -> {:no, p}
           end
         end,
-        20_000
+        scaled(20_000)
       )
 
     assert %{level: :ok, reading: nil, source: :psi, unread: nil, at: at} = p
@@ -949,8 +949,8 @@ defmodule CodingAgentFramework.SchedulerTest do
     assert_receive {:asking, "queued"}
     send(scheduler, :go)
 
-    assert {:ok, %{request_id: "in-time"}} = Task.await(granted, 30_000)
-    assert {:queued, %{id: "queued"}} = Task.await(queued, 30_000)
+    assert {:ok, %{request_id: "in-time"}} = Task.await(granted, scaled(30_000))
+    assert {:queued, %{id: "queued"}} = Task.await(queued, scaled(30_000))
     # The queued request's task has ended, so its caller is gone and it is refused later; only
     # the two read in time hold leases.
     granted = Enum.filter(Scheduler.leases(s), &(&1.outcome == "granted"))

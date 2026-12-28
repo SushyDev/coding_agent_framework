@@ -95,7 +95,7 @@ defmodule CodingAgentFramework.PromptsReaderTest do
     Process.exit(gone, :kill)
     await(fn -> if queued(reader) == 0, do: {:ok, 0}, else: {:not_yet, 1} end)
     GenServer.reply(held, :ok)
-    assert {:ok, %{prompts: [%{id: "ask:4"}]}} = Task.await(page)
+    assert {:ok, %{prompts: [%{id: "ask:4"}]}} = Task.await(page, scaled(5_000))
     # A started read of the dead caller would ask for the same close again, and hold the slot.
     assert {:ok, []} = Prompts.read(reader)
     refute_received {:"$gen_call", _, {:close_late, _}}

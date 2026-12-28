@@ -7,6 +7,7 @@ defmodule CodingAgentFramework.IntakeStopTest do
 
   import CodingAgentFramework.IntakeSetup
   import ExUnit.CaptureLog
+  import CodingAgentFramework.TestHost, only: [scaled: 1]
 
   alias CodingAgentFramework.{Intake, Store}
   alias CodingAgentFramework.Intake.Table
@@ -113,7 +114,7 @@ defmodule CodingAgentFramework.IntakeStopTest do
     [_, _, %{id: id}] = await(fn -> cap_row(db) end)
     assert {:refused, {:not_held, _}} = Intake.answer(intake, id, :allow)
     assert {:ok, :sent} = Intake.answer(intake, id, :go_on)
-    conn = Task.await(task)
+    conn = Task.await(task, scaled(5_000))
     assert reason(conn) == "keep going"
     assert blocks(intake, db) == 3
 
@@ -129,7 +130,7 @@ defmodule CodingAgentFramework.IntakeStopTest do
     task = Task.async(fn -> post(intake, @stop) end)
     [%{id: id}] = await(fn -> cap_row(db) end)
     assert {:ok, :sent} = Intake.answer(intake, id, :end)
-    assert %{status: 200, resp_body: ""} = Task.await(task)
+    assert %{status: 200, resp_body: ""} = Task.await(task, scaled(5_000))
     assert [%{hold: "passed", actor: "person"}] = rows(intake, db)
     assert blocks(intake, db) == 0
   end
@@ -174,7 +175,7 @@ defmodule CodingAgentFramework.IntakeStopTest do
     refute_received {:asked, _}
     assert {:refused, :not_paused} = Intake.lift(intake, {:agent, "builder-1"})
     assert {:ok, :lifted} = Intake.lift(intake, {:project, "web"})
-    assert reason(Task.await(task)) == "go on"
+    assert reason(Task.await(task, scaled(5_000))) == "go on"
     assert_received {:asked, _}
   end
 
@@ -239,7 +240,7 @@ defmodule CodingAgentFramework.IntakeStopTest do
 
         refute_received {:asked, _}
         assert {:ok, :lifted} = Intake.lift(intake, {:agent, "builder-1"})
-        assert reason(Task.await(task)) == "go on"
+        assert reason(Task.await(task, scaled(5_000))) == "go on"
       end)
 
     assert length(String.split(log, ~s("f982 later"))) == 2

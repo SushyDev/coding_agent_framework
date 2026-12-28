@@ -199,7 +199,7 @@ defmodule CodingAgentFramework.TranscriptsPassTest do
     File.write!(Path.join(ctx.dir, "s7.jsonl"), prompt("p7b"), [:append])
     :ok = :sys.suspend(ctx.t)
     late = Task.async(fn -> Transcripts.read(ctx.t, :known, timeout: 50) end)
-    assert {:unknown, {:timeout, 50}} = Task.await(late)
+    assert {:unknown, {:timeout, 50}} = Task.await(late, scaled(5_000))
     :ok = :sys.resume(ctx.t)
 
     # The reader took the late call before this one, and ran no shell for it.

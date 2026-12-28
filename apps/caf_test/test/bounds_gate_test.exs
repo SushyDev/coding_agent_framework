@@ -56,6 +56,58 @@ defmodule CodingAgentFramework.BoundsGateTest do
     assert found(source) == []
   end
 
+  # F-987: a wait for a task, and the helper's own waits.
+  test "a task's wait and a `TestHost` wait with a number are named with their line" do
+    source = """
+    Task.await(task)
+    Task.await(task, 10_000)
+    task |> Task.await()
+    tasks |> Task.await_many(@hold) |> Enum.sort()
+    Task.yield(task, 200)
+    Enum.map(tasks, &Task.await/1)
+    await(check, 5_000)
+    await(check, &match?({:ok, _}, &1), 5_000)
+    check |> TestHost.await_or_timeout(5_000)
+    await_cued(part, cue, check, 2 * 5_000)
+    read_when(path, "done\\n", 10_000)
+    """
+
+    assert found(source) == [
+             {1, :await},
+             {2, :await},
+             {3, :await},
+             {4, :await_many},
+             {5, :yield},
+             {6, :await},
+             {7, :await},
+             {8, :await},
+             {9, :await_or_timeout},
+             {10, :await_cued},
+             {11, :read_when}
+           ]
+  end
+
+  test "a look, a scaled wait, a subject's and a file's own `await` pass" do
+    source = """
+    Task.yield(task, 0)
+    Task.await(task, scaled(10_000))
+    task |> Task.await(TestHost.scaled(10_000) + 1_000)
+    Task.yield(task, @subject_silent)
+    await(check)
+    check |> await()
+    await(check, &(&1 == :done))
+    await(check, @subject_passes)
+    read_when(path, @text)
+    Jobs.await(jobs, 5_000)
+    """
+
+    assert found(source) == []
+
+    own = "defp await(check, tries) when tries > 0, do: check.()\nawait(check, 100)\n"
+    assert found(own) == []
+    assert found(own <> "TestHost.await(check, 100)") == [{3, :await}]
+  end
+
   # F-984: what a script counts to, in one line or more, and whatever its counter's name.
   test "a script's sleeping loop that counts to a number is named with its line" do
     lines = fn bound ->

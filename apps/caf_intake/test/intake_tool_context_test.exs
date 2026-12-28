@@ -144,7 +144,7 @@ defmodule CodingAgentFramework.IntakeToolContextTest do
 
     task = Task.async(fn -> post(intake, call("t1")) end)
     assert_receive {:taking, taker}, scaled(5_000)
-    assert %{status: 200, resp_body: ""} = Task.await(task)
+    assert %{status: 200, resp_body: ""} = Task.await(task, scaled(5_000))
     assert [%{hold: "expired"}] = rows(intake, db)
 
     send(taker, :go)
@@ -170,7 +170,7 @@ defmodule CodingAgentFramework.IntakeToolContextTest do
     assert_receive :past, scaled(5_000)
     :sys.resume(intake)
 
-    assert %{status: 200, resp_body: ""} = Task.await(task)
+    assert %{status: 200, resp_body: ""} = Task.await(task, scaled(5_000))
     assert_receive {:settle, [1], :put_back}, scaled(5_000)
     assert [%{hold: "expired"}] = rows(intake, db)
   end

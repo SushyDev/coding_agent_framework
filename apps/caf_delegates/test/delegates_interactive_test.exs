@@ -448,7 +448,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert {:ok, :sent} =
              Delegates.fix(ctx.delegates, "main", name, {:answer, id, "allow"}, state)
 
-    assert {:decision, decision} = Task.await(hold)
+    assert {:decision, decision} = Task.await(hold, scaled(5_000))
     assert decision =~ "allow"
 
     # The answer moved its state: a fix of the old one acts nothing.
@@ -4144,7 +4144,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
                  with [%{status: "running"}] = rows <- Table.rows(ctx.dtable, "test"),
                       do: {:ok, rows}
                end,
-               30_000
+               scaled(30_000)
              )
 
     text = "Go.\n\n[delivery #{u}]"

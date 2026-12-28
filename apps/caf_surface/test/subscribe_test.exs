@@ -108,7 +108,7 @@ defmodule CodingAgentFramework.SubscribeTest do
     sup = start_supervised!({CodingAgentFramework, ctx.a})
     parts = CodingAgentFramework.parts(sup)
     # The first start's announcements are over before the test subscribes.
-    assert {:ok, _} = await(fn -> Tracker.view(parts.tracker) end, 20_000)
+    assert {:ok, _} = await(fn -> Tracker.view(parts.tracker) end, scaled(20_000))
     {:ok, _} = Cues.subscriptions(parts.cues)
     {:ok, %{ref: _}} = CodingAgentFramework.subscribe(ctx.a.instance, ["tracker:loaded"])
     refute_received {:caf_cue, _}
@@ -165,7 +165,7 @@ defmodule CodingAgentFramework.SubscribeTest do
 
     # The test's supervisor starts the tree again: it holds no subscription of the old one's.
     {:ok, %{tree: again, ref: ref}} =
-      await(fn -> CodingAgentFramework.subscribe(i, ["sessions"]) end, 20_000)
+      await(fn -> CodingAgentFramework.subscribe(i, ["sessions"]) end, scaled(20_000))
 
     assert again != sup
     me = self()

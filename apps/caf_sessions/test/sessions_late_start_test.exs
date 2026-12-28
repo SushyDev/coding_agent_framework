@@ -66,7 +66,7 @@ defmodule CodingAgentFramework.SessionsLateStartTest do
     assert_receive {:held, :claim, {:ok, act}}, scaled(20_000)
 
     # The row's write waits on this lock, and the deadline passes meanwhile.
-    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, 10_000)
+    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, scaled(10_000))
     GateActs.go(ctx.gate)
     past_deadline(ctx)
     :ok = Store.let_go(held)
@@ -84,7 +84,7 @@ defmodule CodingAgentFramework.SessionsLateStartTest do
     assert_receive {:held, :claim, {:ok, act}}, scaled(20_000)
 
     past_deadline(ctx)
-    assert {:ok, held} = await(fn -> Store.hold(ctx.acts_db) end, 10_000)
+    assert {:ok, held} = await(fn -> Store.hold(ctx.acts_db) end, scaled(10_000))
     GateActs.go(ctx.gate)
 
     assert {:refused, :caller_gone} = Task.await(start, scaled(30_000))
@@ -105,7 +105,7 @@ defmodule CodingAgentFramework.SessionsLateStartTest do
       end
     end
 
-    assert {:ok, %{outcome: "failed", reason: why}} = await(settled, 20_000)
+    assert {:ok, %{outcome: "failed", reason: why}} = await(settled, scaled(20_000))
     assert why =~ "caller_gone"
     assert %{owed: []} = :sys.get_state(ctx.sessions, scaled(10_000))
     assert {:ok, %{name: "late"}} = start_again(ctx)
@@ -119,7 +119,7 @@ defmodule CodingAgentFramework.SessionsLateStartTest do
     start = late_start(ctx)
     assert_receive {:held, :claim, {:ok, act}}, scaled(20_000)
 
-    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, 10_000)
+    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, scaled(10_000))
     GateActs.go(ctx.gate)
 
     assert {:unknown, :store_busy} = Task.await(start, scaled(30_000))

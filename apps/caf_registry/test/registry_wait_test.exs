@@ -33,12 +33,12 @@ defmodule CodingAgentFramework.RegistryWaitTest do
     read = Task.async(fn -> timed(fn -> Registry.read(reg) end) end)
     {:ok, _} = TestHost.await(fn -> if File.exists?(Path.join(dir, "reading")), do: {:ok, 1} end)
     rows = timed(fn -> {:ok, _} = Registry.rows(reg, "a") end)
-    Task.await(read, 60_000)
+    Task.await(read, TestHost.scaled(60_000))
     row("rows during a read", [rows])
 
     # `@waiting` reads asked at once: each one's time from its own ask.
     tasks = for _ <- 1..@waiting, do: Task.async(fn -> timed(fn -> Registry.read(reg) end) end)
-    together = tasks |> Task.await_many(60_000) |> Enum.sort()
+    together = tasks |> Task.await_many(TestHost.scaled(60_000)) |> Enum.sort()
     row("#{@waiting} reads asked at once", together)
   end
 

@@ -178,7 +178,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
   end
 
   # The node again on its port, once the old listener's socket is closed.
-  defp tree(c, port), do: {:ok, _sup} = await(fn -> start_tree(c, port) end, 10_000)
+  defp tree(c, port), do: {:ok, _sup} = await(fn -> start_tree(c, port) end, scaled(10_000))
 
   # A port below the kernel's ephemeral range, so no outgoing connection takes it while the
   # node is down; the wrapper is written for it.
@@ -318,7 +318,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     File.write!(gate, "go\n")
 
     # The wrapper's follow asks read the run's real end, which the follow read from the host.
-    assert {:ok, %{status: 3, output: ""}} = Task.await(run, 60_000)
+    assert {:ok, %{status: 3, output: ""}} = Task.await(run, scaled(60_000))
     assert File.read!(Path.join(c.wt, "out.txt")) == "result\n"
 
     assert File.read!(err) ==
@@ -343,7 +343,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
 
     jobs = part(c.tab, :jobs)
     assert {:ok, %{cancel: "asked"}} = Jobs.row(jobs, "run-toolu_f10")
-    assert {:ok, %{status: 69, output: ""}} = Task.await(run, 30_000)
+    assert {:ok, %{status: 69, output: ""}} = Task.await(run, scaled(60_000))
 
     assert File.read!(err) ==
              started("toolu_f10") <>
@@ -358,7 +358,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
                    other -> {:running, other}
                  end
                end,
-               15_000
+               scaled(15_000)
              )
 
     refute File.exists?(gate <> ".after")
@@ -416,7 +416,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
           other -> {:waiting, other}
         end
       end,
-      15_000
+      scaled(15_000)
     )
   end
 
@@ -431,12 +431,12 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
       ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; echo result > out.txt; exit 3)
 
     run = Task.async(fn -> wrapped(c, "toolu_f11", command, err) end)
-    {:ok, _} = read_when(gate <> ".ran", "held\n", 30_000)
-    {:ok, _} = read_when(err, started("toolu_f11"), 10_000)
+    {:ok, _} = read_when(gate <> ".ran", "held\n", scaled(30_000))
+    {:ok, _} = read_when(err, started("toolu_f11"), scaled(10_000))
     File.write!(c.down, "")
 
     # The stream gave up at the away bound with no cancel: the wrapper follows the run's row.
-    {:ok, _} = read_when(err, started("toolu_f11") <> following("toolu_f11"), 15_000)
+    {:ok, _} = read_when(err, started("toolu_f11") <> following("toolu_f11"), scaled(15_000))
     jobs = part(c.tab, :jobs)
     assert {:ok, %{state: "running", cancel: nil}} = Jobs.row(jobs, "run-toolu_f11")
     follow = part(c.tab, :follow)
@@ -445,7 +445,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     File.write!(gate, "go\n")
     File.rm!(c.down)
 
-    assert {:ok, %{status: 3, output: ""}} = Task.await(run, 60_000)
+    assert {:ok, %{status: 3, output: ""}} = Task.await(run, scaled(60_000))
     assert File.read!(Path.join(c.wt, "out.txt")) == "result\n"
 
     assert File.read!(err) ==
@@ -463,8 +463,8 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
       ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; echo after > '#{gate}.after')
 
     {run, group} = grouped(c, "toolu_f12", command, err)
-    {:ok, _} = read_when(gate <> ".ran", "held\n", 30_000)
-    {:ok, _} = read_when(err, started("toolu_f12"), 10_000)
+    {:ok, _} = read_when(gate <> ".ran", "held\n", scaled(30_000))
+    {:ok, _} = read_when(err, started("toolu_f12"), scaled(10_000))
 
     # Only the run's own agent cancels it.
     plug =
@@ -489,7 +489,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     {:ok, %{status: 0}} =
       Shell.run(host(), program!(:kill), ["-INT", "--", "-" <> pgid], timeout: scaled(5_000))
 
-    assert {:ok, %{status: 130}} = Task.await(run, 30_000)
+    assert {:ok, %{status: 130}} = Task.await(run, scaled(30_000))
 
     assert File.read!(err) ==
              started("toolu_f12") <> "caf-run: interrupted; cancel asked run-toolu_f12\n"
@@ -505,7 +505,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
                    other -> {:open, other}
                  end
                end,
-               15_000
+               scaled(15_000)
              )
 
     refute File.exists?(gate <> ".after")
@@ -520,12 +520,12 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     {run, group} = grouped(c, "toolu_f13", command, err)
     assert_receive {:marked, relay}, scaled(30_000)
     cut(c, relay)
-    {:ok, _} = read_when(err, started("toolu_f13") <> following("toolu_f13"), 10_000)
+    {:ok, _} = read_when(err, started("toolu_f13") <> following("toolu_f13"), scaled(10_000))
 
     {:ok, pgid} = await(fn -> whole_line(group) end)
     kill = ["-INT", "--", "-" <> pgid]
     {:ok, %{status: 0}} = Shell.run(host(), program!(:kill), kill, timeout: scaled(5_000))
-    assert {:ok, %{status: 130}} = Task.await(run, 30_000)
+    assert {:ok, %{status: 130}} = Task.await(run, scaled(30_000))
 
     assert File.read!(err) ==
              started("toolu_f13") <>
@@ -706,16 +706,16 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
       ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; echo result > out.txt; exit 3)
 
     run = Task.async(fn -> wrapped(c, "toolu_f1", command, err) end)
-    {:ok, _} = read_when(gate <> ".ran", "held\n", 30_000)
-    {:ok, _} = read_when(err, started("toolu_f1"), 10_000)
+    {:ok, _} = read_when(gate <> ".ran", "held\n", scaled(30_000))
+    {:ok, _} = read_when(err, started("toolu_f1"), scaled(10_000))
 
     :ok = stop_supervised(:tree)
     # The drain ends the stream `follow`, never 69: the wrapper reads its run's row.
-    {:ok, _} = read_when(err, started("toolu_f1") <> following("toolu_f1"), 10_000)
+    {:ok, _} = read_when(err, started("toolu_f1") <> following("toolu_f1"), scaled(10_000))
     tree(c, port)
     File.write!(gate, "go\n")
 
-    assert {:ok, %{status: 3, output: ""}} = Task.await(run, 90_000)
+    assert {:ok, %{status: 3, output: ""}} = Task.await(run, scaled(90_000))
     assert File.read!(Path.join(c.wt, "out.txt")) == "result\n"
 
     assert File.read!(err) ==
@@ -749,16 +749,16 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
         ~s(echo lost > lost.txt; echo ended > '#{gate}.done'; exit 4)
 
     run = Task.async(fn -> wrapped(c, "toolu_f2", command, err) end)
-    {:ok, _} = read_when(gate <> ".ran", "held\n", 30_000)
-    {:ok, _} = read_when(err, started("toolu_f2"), 10_000)
+    {:ok, _} = read_when(gate <> ".ran", "held\n", scaled(30_000))
+    {:ok, _} = read_when(err, started("toolu_f2"), scaled(10_000))
 
     :ok = stop_supervised(:tree)
     # The job ends on its host while the framework is down.
     File.write!(gate, "go\n")
-    {:ok, _} = read_when(gate <> ".done", "ended\n", 10_000)
+    {:ok, _} = read_when(gate <> ".done", "ended\n", scaled(10_000))
     tree(c, port)
 
-    assert {:ok, %{status: 4, output: ""}} = Task.await(run, 90_000)
+    assert {:ok, %{status: 4, output: ""}} = Task.await(run, scaled(90_000))
     assert File.read!(Path.join(c.wt, "out.txt")) == "result\n"
     line = "ended exit 4 fetch done changed 1 lost.txt"
     assert_receive {:told, %{run: "run-toolu_f2", what: :ended, line: ^line}}, scaled(5_000)
@@ -830,7 +830,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     err = Path.join(c.dir, "f8.err")
     command = ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; kill -KILL 0)
     run = Task.async(fn -> wrapped(c, "toolu_f8", command, err) end)
-    {:ok, _} = read_when(gate <> ".ran", "held\n", 30_000)
+    {:ok, _} = read_when(gate <> ".ran", "held\n", scaled(30_000))
 
     {:ok, db} = Jobs.Table.open(Path.join([c.dir, "jobs", "jobs.db"]))
     job = Jobs.Table.get(db, "run-toolu_f8")
@@ -838,7 +838,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     :ok = Jobs.Table.put(db, Map.merge(job, Map.merge(next, %{lease: nil, began: nil})))
     File.write!(gate, "go\n")
 
-    assert {:ok, %{status: 69, output: ""}} = Task.await(run, 60_000)
+    assert {:ok, %{status: 69, output: ""}} = Task.await(run, scaled(60_000))
     assert_receive {:told, %{run: "run-toolu_f8", what: :lost, line: "ended unknown lost"}}
     assert {:ok, %{state: "lost"}} = Runs.Follow.row(part(c.tab, :follow), "run-toolu_f8")
   end
@@ -850,7 +850,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     err = Path.join(c.dir, "f5.err")
     command = ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; exit 0)
     run = Task.async(fn -> wrapped(c, "toolu_f5", command, err) end)
-    {:ok, _} = read_when(gate <> ".ran", "held\n", 30_000)
+    {:ok, _} = read_when(gate <> ".ran", "held\n", scaled(30_000))
     follow = part(c.tab, :follow)
 
     # Until its row reads sent, its deadline counts the run's own wait (F-874).
@@ -861,7 +861,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
       end
     end
 
-    {:ok, %{deadline_at: first}} = await(sent, 10_000)
+    {:ok, %{deadline_at: first}} = await(sent, scaled(10_000))
 
     assert {:ok, %{state: "sent", deadline_at: later}} =
              await(
@@ -871,12 +871,12 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
                    other -> {:same, other}
                  end
                end,
-               10_000
+               scaled(10_000)
              )
 
     assert later > first
     File.write!(gate, "go\n")
-    assert {:ok, %{status: 0}} = Task.await(run, 60_000)
+    assert {:ok, %{status: 0}} = Task.await(run, scaled(60_000))
   end
 
   test "a rerun is never sent while a start of the run may still land: the run is lost", c do
@@ -893,7 +893,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     err = Path.join(c.dir, "f6.err")
     command = ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; kill -KILL 0)
     run = Task.async(fn -> wrapped(c, "toolu_f6", command, err) end)
-    {:ok, _} = read_when(gate <> ".ran", "held\n", 30_000)
+    {:ok, _} = read_when(gate <> ".ran", "held\n", scaled(30_000))
 
     {:ok, db} = Jobs.Table.open(Path.join([c.dir, "jobs", "jobs.db"]))
     job = Jobs.Table.get(db, "run-toolu_f6")
@@ -903,7 +903,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     :ok = Jobs.Table.put(db, %{pending | worktree: other, start_until: later, deadline: later})
     File.write!(gate, "go\n")
 
-    assert {:ok, %{status: 69, output: ""}} = Task.await(run, 60_000)
+    assert {:ok, %{status: 69, output: ""}} = Task.await(run, scaled(60_000))
     assert_receive {:told, %{run: "run-toolu_f6", what: :lost, line: "ended unknown lost"}}
     refute_received {:told, %{what: :rerun}}
     assert {:refused, {:no_job, _}} = Jobs.row(part(c.tab, :jobs), "run-toolu_f6-2")
@@ -944,7 +944,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
                    other -> {:untold, other}
                  end
                end,
-               5_000
+               scaled(5_000)
              )
   end
 
@@ -962,11 +962,11 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     err = Path.join(c.dir, "f8.err")
     command = ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; exit 0)
     run = Task.async(fn -> wrapped(c, "toolu_f8", command, err) end)
-    {:ok, _} = read_when(gate <> ".ran", "held\n", 30_000)
-    {:ok, _} = read_when(err, started("toolu_f8"), 10_000)
+    {:ok, _} = read_when(gate <> ".ran", "held\n", scaled(30_000))
+    {:ok, _} = read_when(err, started("toolu_f8"), scaled(10_000))
     TestSshd.stop(sshd)
 
-    assert {:ok, %{status: 69, output: ""}} = Task.await(run, 60_000)
+    assert {:ok, %{status: 69, output: ""}} = Task.await(run, scaled(60_000))
     assert_receive {:told, %{run: "run-toolu_f8", what: :unknown, line: line}}
     assert {:ok, %{lease: lease}} = Jobs.row(part(c.tab, :jobs), "run-toolu_f8")
     assert line =~ ~r/^ended unknown not_stopped \w+ job run-toolu_f8 host box lease #{lease}$/
@@ -997,7 +997,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     assert_receive {:marked, relay}, scaled(30_000)
     cut(c, relay)
 
-    assert {:ok, %{status: 137, output: ""}} = Task.await(run, 60_000)
+    assert {:ok, %{status: 137, output: ""}} = Task.await(run, scaled(60_000))
 
     assert File.read!(err) ==
              started("toolu_f11") <>

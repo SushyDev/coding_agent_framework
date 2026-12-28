@@ -432,7 +432,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
 
       # The job held the other host's slot, its row the holder, and its end released it.
       assert %{units: %{"slot@mac" => 1}} = job_lease(c, "run-toolu_r1")
-      assert {:ok, _} = await(fn -> released(c, "run-toolu_r1") end, 10_000)
+      assert {:ok, _} = await(fn -> released(c, "run-toolu_r1") end, scaled(10_000))
     end
 
     test "fresh_copy has the next run build from nothing", c do
@@ -480,7 +480,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
       begun(w, "toolu_r3")
 
       File.write!(Path.join(c.dir, "down"), "")
-      assert {69, "begun\n", err} = Task.await(task, 20_000)
+      assert {69, "begun\n", err} = Task.await(task, scaled(20_000))
       assert err =~ "caf-run: the run on mac has no end (host_away); its job may still run there"
 
       # The job may still run there: its slot is held until its end is read (NoRunUnleased).
@@ -489,7 +489,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
       # Nobody reads it any more: once the host is back, it is ended there (F-308), and its
       # gate is never written.
       File.rm!(Path.join(c.dir, "down"))
-      assert {:ok, _} = await(fn -> settled(c, "run-toolu_r3") end, 15_000)
+      assert {:ok, _} = await(fn -> settled(c, "run-toolu_r3") end, scaled(15_000))
       assert {:ok, %{state: "canceled", cancel: "asked"}} = Jobs.row(c.jobs, "run-toolu_r3")
     end
 
@@ -537,11 +537,11 @@ defmodule CodingAgentFramework.RemoteHostTest do
       {:ok, %{status: 0}} =
         Shell.run(host(), program!(:kill), ["-KILL", "--", "-" <> group], timeout: scaled(5_000))
 
-      assert Task.await(task, 20_000) == 128 + 9
+      assert Task.await(task, scaled(20_000)) == 128 + 9
 
       # Ended on the host, not run to its end: its row reads canceled, its slot is freed, and
       # nothing after its gate ran.
-      assert {:ok, _} = await(fn -> settled(c, "run-toolu_g1") end, 15_000)
+      assert {:ok, _} = await(fn -> settled(c, "run-toolu_g1") end, scaled(15_000))
       assert {:ok, %{state: "canceled", code: nil}} = Jobs.row(c.jobs, "run-toolu_g1")
       refute File.exists?(after_gate)
       assert [%{id: "run-toolu_g1"}] = Jobs.rows(c.jobs)
@@ -575,7 +575,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
              ] = Enum.sort_by(Jobs.rows(c.jobs), & &1.id)
 
       File.write!(gate, "go\n")
-      assert {0, "begun\ngo\n", _} = Task.await(task, 20_000)
+      assert {0, "begun\ngo\n", _} = Task.await(task, scaled(20_000))
     end
 
     test "a command with no host runs on the workstation as before", c do

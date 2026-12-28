@@ -162,7 +162,7 @@ defmodule CodingAgentFramework.SessionsSweepTest do
     # This Sessions' uses waits for the test, so the sweep holds the path meanwhile.
     uses = fn place ->
       send(me, {:holding, place})
-      {:ok, _} = await(fn -> Agent.get(gate, & &1) end, 10_000)
+      {:ok, _} = await(fn -> Agent.get(gate, & &1) end, scaled(10_000))
       {:ok, []}
     end
 
@@ -468,7 +468,7 @@ defmodule CodingAgentFramework.SessionsSweepTest do
         {:ok, rows} = Acts.rows(ctx.acts, target: name, act: "remove_worktree")
         if length(rows) == n and List.last(rows).status == "settled", do: {:ok, rows}
       end,
-      15_000
+      scaled(15_000)
     )
   end
 
@@ -480,7 +480,7 @@ defmodule CodingAgentFramework.SessionsSweepTest do
         rows = Enum.filter(rows, &(&1.act == act))
         if length(rows) == n and Enum.all?(rows, &(&1.status == "settled")), do: {:ok, rows}
       end,
-      15_000
+      scaled(15_000)
     )
   end
 

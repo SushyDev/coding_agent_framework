@@ -295,7 +295,7 @@ defmodule CodingAgentFramework.Real.MCPListenerGapTest do
                    {:not_yet, other}
                end
              end,
-             5_000
+             TestHost.scaled(5_000)
            ) do
         {:ok, _} -> true
         _ -> nil

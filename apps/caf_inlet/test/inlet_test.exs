@@ -230,7 +230,7 @@ defmodule CodingAgentFramework.InletTest do
         opts = [release: @release, buffer: buffer, turn: ok]
         Task.async(fn -> Inlet.type(inlet, session, text, opts) end)
       end)
-      |> Task.await_many(30_000)
+      |> Task.await_many(scaled(30_000))
 
     assert {:ok, :sent} = one
     assert {:ok, :sent} = two

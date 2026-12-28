@@ -137,8 +137,8 @@ defmodule CodingAgentFramework.TranscriptsPassMeasureTest do
     queued(t, 2)
     released = now()
     :ok = :sys.resume(t)
-    {:ok, _} = Task.await(pass, 3_000_000)
-    {{:ok, _}, answered} = Task.await(read, 3_000_000)
+    {:ok, _} = Task.await(pass, scaled(3_000_000))
+    {{:ok, _}, answered} = Task.await(read, scaled(3_000_000))
     answered - released
   end
 

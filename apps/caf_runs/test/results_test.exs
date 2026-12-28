@@ -308,7 +308,7 @@ defmodule CodingAgentFramework.Runs.ResultsTest do
     :ok = Follow.mark_cut(follow, [@caller])
     :ok = ended(follow)
     %{results_by: by} = row(follow)
-    {:ok, _} = await(fn -> passed(by) end, 5_000)
+    {:ok, _} = await(fn -> passed(by) end, scaled(5_000))
     results(c, follow, fn _ -> send(me, :called) end)
     assert %{results: "unwritten", results_why: "timeout"} = settled(follow)
     refute_received :called

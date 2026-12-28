@@ -234,7 +234,7 @@ defmodule CodingAgentFramework.MailboxPassMeasureTest do
     {:ok, _} =
       await(
         fn -> if match?(%{pass: nil, again: nil}, state_of(mailbox)), do: {:ok, true} end,
-        600_000
+        scaled(600_000)
       )
   end
 

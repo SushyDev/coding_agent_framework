@@ -46,7 +46,7 @@ defmodule CodingAgentFramework.FoldWriteMeasureTest do
       :trace.function(trace, {Store, :transaction, 2}, [{:_, [], [{:return_trace}]}], [])
       :trace.process(trace, task.pid, true, [:call, :monotonic_timestamp])
       send(task.pid, :go)
-      {whole, _results} = Task.await(task, 600_000)
+      {whole, _results} = Task.await(task, scaled(600_000))
       assert_receive {:trace_ts, _, :call, {Store, :transaction, _}, began}, scaled(10_000)
 
       assert_receive {:trace_ts, _, :return_from, {Store, :transaction, 2}, _, ended},

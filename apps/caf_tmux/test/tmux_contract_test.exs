@@ -205,7 +205,7 @@ defmodule CodingAgentFramework.TmuxContractTest do
                      other -> {:not_yet, other}
                    end
                  end,
-                 15_000
+                 scaled(15_000)
                )
     end
 
@@ -265,7 +265,7 @@ defmodule CodingAgentFramework.TmuxContractTest do
                      other -> {:not_yet, other}
                    end
                  end,
-                 15_000
+                 scaled(15_000)
                )
 
       assert {:ok, :killed} = Tmux.kill_session(ctx.server, "alpha")

@@ -176,7 +176,7 @@ defmodule CodingAgentFramework.MailboxHeldTest do
   defp cue(ctx) do
     {:ok, _} = Stream.read(ctx.stream)
     Mailbox.cue(ctx.mailbox, %{topic: "stream:test", ids: []})
-    await(fn -> if state_of(ctx.mailbox).pass == nil, do: {:ok, 1} end, 10_000)
+    await(fn -> if state_of(ctx.mailbox).pass == nil, do: {:ok, 1} end, scaled(10_000))
   end
 
   defp until(ctx, id, ready?) do
@@ -186,7 +186,7 @@ defmodule CodingAgentFramework.MailboxHeldTest do
         row = Table.get(ctx.mtable, id)
         if ready?.(row), do: {:ok, row}, else: row
       end,
-      30_000
+      scaled(30_000)
     )
   end
 end

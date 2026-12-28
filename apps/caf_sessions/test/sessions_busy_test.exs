@@ -95,7 +95,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
 
     :ok = Store.let_go(held)
     send(ctx.sessions, :look)
-    assert {:ok, %{name: "w1"}} = Task.await(start, 30_000)
+    assert {:ok, %{name: "w1"}} = Task.await(start, scaled(30_000))
     assert %{status: "running", worktree: "added; not trusted: " <> _} = row(ctx, "w1")
     assert %{owed: [], pending: %{}} = state_of(ctx.sessions)
   end
@@ -108,7 +108,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
 
     Agent.update(ctx.clock, &(&1 + 3_600_000))
     send(ctx.sessions, :look)
-    assert {:unknown, :deadline} = Task.await(start, 30_000)
+    assert {:unknown, :deadline} = Task.await(start, scaled(30_000))
     assert Process.alive?(ctx.sessions)
 
     :ok = Store.let_go(held)
@@ -126,16 +126,16 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     launch = Keyword.put(headless(ctx, :on_message), :claude, claude)
     start = Task.async(fn -> Sessions.start(ctx.sessions, "late", ctx.account, launch) end)
     # Held, its first line written; no init comes before the gate opens.
-    assert {:ok, %{deadline: deadline}} = await(fn -> held_start(ctx, "late") end, 20_000)
+    assert {:ok, %{deadline: deadline}} = await(fn -> held_start(ctx, "late") end, scaled(20_000))
 
-    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, 10_000)
+    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, scaled(10_000))
     File.write!(gate, "")
     Agent.update(ctx.clock, &max(&1, deadline))
     assert {:ok, owed} = owed(ctx)
     assert {:check, "late"} in owed
 
     send(ctx.sessions, :look)
-    assert {:unknown, :deadline} = Task.await(start, 30_000)
+    assert {:unknown, :deadline} = Task.await(start, scaled(30_000))
     assert %{status: "starting", session_id: sid} = row(ctx, "late")
     # The answer also sent `Sessions` its own `:deadline` settle, made owed by the held store.
     # Suspended past it, `Sessions` settles nothing at the let-go, before the init is read.
@@ -143,7 +143,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
 
     :ok = Store.let_go(held)
     # Read before the settle: a row past its deadline with no init read becomes an orphan.
-    stream_until(ctx, sid, &(&1.session_id == sid), 20_000)
+    stream_until(ctx, sid, &(&1.session_id == sid), scaled(20_000))
     assert %{status: "starting"} = row(ctx, "late")
     :ok = :sys.resume(ctx.sessions, 20_000)
 
@@ -156,7 +156,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
                  :sys.get_state(ctx.sessions, scaled(20_000))
                  if (r = row(ctx, "late")).status == "running", do: {:ok, r}, else: r
                end,
-               20_000
+               scaled(20_000)
              )
 
     assert alive?(pid)
@@ -177,18 +177,22 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     Agent.update(ctx.clock, &(&1 + 60_000))
     assert {:ok, [{:check, "deaf"}]} = owed(ctx)
     send(ctx.sessions, :look)
-    assert {:unknown, :deadline} = Task.await(stop, 30_000)
+    assert {:unknown, :deadline} = Task.await(stop, scaled(30_000))
     # The same look sent the late write again, which met the busy store and stays owed.
     assert {:ok, %{owed: [{:stop_late, "deaf", _, _}]}} = await(fn -> round_ended(ctx) end)
 
     assert {:ok, %{status: 0}} = kill(pid, "-CONT")
     assert {:ok, :gone} = await(fn -> if not alive?(pid), do: {:ok, :gone} end)
     # Its socket gone too, so the first settle decides the row.
-    assert {:ok, :absent} = await(fn -> absent(Holder.state(ctx.holder, "deaf")) end, 10_000)
+    assert {:ok, :absent} =
+             await(fn -> absent(Holder.state(ctx.holder, "deaf")) end, scaled(10_000))
+
     :ok = Store.let_go(held)
 
     # A cue settles the row first; the look then sends the owed write, which finds it moved on.
-    assert {:ok, _} = await(fn -> cued(ctx, "deaf", &(&1.status == "stopped")) end, 20_000)
+    assert {:ok, _} =
+             await(fn -> cued(ctx, "deaf", &(&1.status == "stopped")) end, scaled(20_000))
+
     assert [{:stop_late, "deaf", _, _}] = state_of(ctx.sessions).owed
     send(ctx.sessions, :look)
     assert {:ok, _} = await(fn -> if state_of(ctx.sessions).owed == [], do: {:ok, []} end)
@@ -475,13 +479,13 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     start = tree_start(ctx, "w4")
     {:ok, held} = await(fn -> Store.hold(acts_db) end)
     go(ctx, "w4")
-    assert {:ok, %{name: "w4"}} = Task.await(start, 30_000)
+    assert {:ok, %{name: "w4"}} = Task.await(start, scaled(30_000))
     assert {:ok, [{:act_answer, act, {:ok, _}}]} = owed(ctx)
     assert {:ok, %{status: "claimed"}} = Acts.get(acts, act)
 
     :ok = Store.let_go(held)
     send(ctx.sessions, :look)
-    assert {:ok, _} = await(fn -> settled(acts, act) end, 10_000)
+    assert {:ok, _} = await(fn -> settled(acts, act) end, scaled(10_000))
     assert %{owed: []} = state_of(ctx.sessions)
   end
 
@@ -540,12 +544,12 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     assert {:ok, _} = Sessions.start(ctx.sessions, "d1", ctx.account, headless(ctx, :on_message))
     HeadlessStandIn.kill_all(ctx.dir)
     gone = fn -> if Holder.state(ctx.holder, "d1") == {:ok, :absent}, do: {:ok, :gone} end
-    assert {:ok, :gone} = await(gone, 10_000)
+    assert {:ok, :gone} = await(gone, scaled(10_000))
 
     start = tree_start(ctx, "w5")
     %{skipped: before} = Skip.count(:sys.get_state(ctx.sessions, scaled(10_000)))
     # The hold tries once, and a write of this test's own Sessions may hold the lock just then.
-    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, 10_000)
+    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, scaled(10_000))
 
     try do
       go(ctx, "w5")
@@ -563,7 +567,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     end
 
     send(ctx.sessions, :look)
-    assert {:ok, %{name: "w5"}} = Task.await(start, 30_000)
+    assert {:ok, %{name: "w5"}} = Task.await(start, scaled(30_000))
     Sessions.cue(ctx.sessions, %{topic: "registry:test:other", ids: []})
     state = :sys.get_state(ctx.sessions, scaled(20_000))
     assert %{cued: [], owed: [], pending: %{}} = state
@@ -745,7 +749,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
       |> Keyword.put(:worktree, %{project: project, branch: "unit/#{name}"})
 
     task = Task.async(fn -> Sessions.start(ctx.sessions, name, ctx.account, launch) end)
-    {:ok, _} = await(fn -> if File.exists?(ready), do: {:ok, :ready} end, 20_000)
+    {:ok, _} = await(fn -> if File.exists?(ready), do: {:ok, :ready} end, scaled(20_000))
     task
   end
 
@@ -759,7 +763,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
           owed -> {:ok, owed}
         end
       end,
-      20_000
+      scaled(20_000)
     )
   end
 
@@ -812,7 +816,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
         row = row(ctx, name)
         if row && ready?.(row), do: {:ok, row}
       end,
-      20_000
+      scaled(20_000)
     )
   end
 

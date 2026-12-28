@@ -268,7 +268,7 @@ defmodule CodingAgentFramework.Cli.StartLinesTest do
       end
     end
 
-    assert {:ok, true} = TestHost.await_or_timeout(gone, 60_000)
+    assert {:ok, true} = TestHost.await_or_timeout(gone, TestHost.scaled(60_000))
     Timeline.add(ctx.timeline, :note, "the process is gone", nil)
   end
 

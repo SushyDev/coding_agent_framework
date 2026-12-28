@@ -52,8 +52,8 @@ defmodule CodingAgentFramework.PromptsAnsweredMeasureTest do
     answer =
       Task.async(fn -> ms(fn -> Prompts.answer(inbox, "ask:none", "yes", "sam", @long) end) end)
 
-    {took, {:refused, _}} = Task.await(answer, 3_000_000)
-    Task.await(page, 3_000_000)
+    {took, {:refused, _}} = Task.await(answer, scaled(3_000_000))
+    Task.await(page, scaled(3_000_000))
     took
   end
 
@@ -81,8 +81,8 @@ defmodule CodingAgentFramework.PromptsAnsweredMeasureTest do
       # A page's read of the open prompts, asked while another caller's `answered/3` runs.
       page = Task.async(fn -> ms(fn -> Prompts.answered(inbox, [limit: 200], @long) end) end)
       behind = Task.async(fn -> ms(fn -> Prompts.read(inbox, [], @long) end) end)
-      {together, _} = Task.await(page, 3_000_000)
-      {waited, _} = Task.await(behind, 3_000_000)
+      {together, _} = Task.await(page, scaled(3_000_000))
+      {waited, _} = Task.await(behind, scaled(3_000_000))
 
       # An answer asked while a 200-row page is read: the page on the inbox (before F-785's
       # reader), then on the reader. The answer names no prompt, so it times only its wait.

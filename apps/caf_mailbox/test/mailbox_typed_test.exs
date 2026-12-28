@@ -45,9 +45,10 @@ defmodule CodingAgentFramework.MailboxTypedTest do
       registry: ctx.registry,
       transcripts: transcripts,
       accounts: accounts,
-      # A test writes a typed row's user line only after the stand-in's turn for it, which a
-      # loaded host makes longer: past this bound the row is typed again (F-397).
-      take_bound: scaled(1_000),
+      # The default, longer on a loaded host. A test writes a typed row's user line only after the
+      # stand-in's turn for it, and past this bound the row is typed again (F-397). One store open took
+      # 2 to 9 s under load. A test that needs the bound to pass has a short one by its tag.
+      take_bound: scaled(ctx[:take_bound] || 10_000),
       home: ctx.dir
     ]
 
@@ -230,7 +231,7 @@ defmodule CodingAgentFramework.MailboxTypedTest do
 
     set_turn(ctx, main, "idle")
     assert {:ok, []} = Mailbox.awaited(ctx.mailbox, "main")
-    assert {:unknown, :turn_ended} = Task.await(wait)
+    assert {:unknown, :turn_ended} = Task.await(wait, scaled(5_000))
 
     # The report it waited for goes in as any row does.
     {:ok, {:queued, id}} = Mailbox.report(ctx.mailbox, "d1", "main", key, {:reply, "Done.", %{}})
@@ -291,12 +292,14 @@ defmodule CodingAgentFramework.MailboxTypedTest do
   # (F-503c, `Inlet.tla`'s Open). The row is due again past the take bound, and the spell
   # refuses it with no key; the wake line and the row behind it are refused the same way. Each
   # ends undelivered at the wait bound.
+  @tag take_bound: 1_000
   test "a pane still unrecognized after one redraw: unknown, one prompt, no second key", ctx do
     blind(ctx, garbled: true)
   end
 
   # F-548: a dialog with no hook event that Screen does not know reads as a garbled pane does.
   # It gets exactly one key, which leaves it, and no more.
+  @tag take_bound: 1_000
   test "an unknown dialog with no hook gets exactly one key", ctx do
     blind(ctx, unknown_dialog: true)
   end
@@ -338,6 +341,7 @@ defmodule CodingAgentFramework.MailboxTypedTest do
   # screen refuses too, then undelivered at the wait bound, its sender told, and the row behind
   # it goes the same way. Before F-540, each pass marked and refused the row again, for hours,
   # and the row behind it waited.
+  @tag take_bound: 1_000
   test "a row the screen refuses is not typed again, and the wait bound settles it", ctx do
     main(ctx, garbled: true)
     stop_supervised!(Mailbox)
@@ -371,6 +375,7 @@ defmodule CodingAgentFramework.MailboxTypedTest do
   # Break_Delivery_SettleEarly's guard (the take bound): with no user line past it, the row is
   # due again, first, under its same uuid, and typed again. The row stored behind it waits only
   # that long, and goes with the retry (F-277, F-638).
+  @tag take_bound: 1_000
   test "a typed row with no user line past the take bound is due again", ctx do
     main = main(ctx)
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "lost one")
@@ -418,8 +423,9 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     %{uuid: u1} = Table.get(ctx.mtable, one)
     text1 = "From operator (message): #{wide} [delivery #{u1}]"
     assert {:ok, [^text1]} = submitted(ctx, 1)
-    {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "operator", "main", lines)
+    # Its line comes before anything else: past the take bound with none, it is typed again.
     user_line(main, text1)
+    {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "operator", "main", lines)
     assert {:ok, %{status: "delivered"}} = until(ctx, one, &(&1.status == "delivered"))
 
     %{uuid: u2} = Table.get(ctx.mtable, two)

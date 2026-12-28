@@ -131,7 +131,7 @@ defmodule CodingAgentFramework.MailboxTest do
             fn ->
               with %{pass: nil, hands: h} = s when h == %{} <- state_of(m), do: {:ok, s}
             end,
-            10_000
+            scaled(10_000)
           )
 
         assert %{busy: %{skipped: skipped}} = state
@@ -190,7 +190,7 @@ defmodule CodingAgentFramework.MailboxTest do
             with %{pass: nil, pass_timer: t} = s when t != nil <- state_of(m), do: {:ok, s}
           end
 
-          {:ok, _} = await(idle, 10_000)
+          {:ok, _} = await(idle, scaled(10_000))
           assert %{status: "queued"} = Table.get(ctx.mtable, second)
           {m, second, held}
         end)
@@ -349,7 +349,7 @@ defmodule CodingAgentFramework.MailboxTest do
           cue(ctx)
           match?([_], answers(ctx, u2)) && {:ok, 1}
         end,
-        10_000
+        scaled(10_000)
       )
 
     # The turn's one result, to each waking message's sender; a quiet row asks for none.
@@ -665,7 +665,7 @@ defmodule CodingAgentFramework.MailboxTest do
           cue(ctx)
           match?([_], answers(ctx, u)) && {:ok, 1}
         end,
-        10_000
+        scaled(10_000)
       )
 
     [r] = answers(ctx, u)
@@ -692,7 +692,7 @@ defmodule CodingAgentFramework.MailboxTest do
           cue(ctx)
           match?([_], answers(ctx, wu)) && {:ok, 1}
         end,
-        10_000
+        scaled(10_000)
       )
 
     assert [%{from_agent: "d1", to_agent: "main"}] = answers(ctx, wu)
@@ -714,7 +714,7 @@ defmodule CodingAgentFramework.MailboxTest do
           cue(ctx)
           match?([_], answers(ctx, u)) && {:ok, 1}
         end,
-        10_000
+        scaled(10_000)
       )
 
     [n] = answers(ctx, u)
@@ -749,7 +749,7 @@ defmodule CodingAgentFramework.MailboxTest do
           cue(ctx)
           match?([_], answers(ctx, u)) && {:ok, 1}
         end,
-        10_000
+        scaled(10_000)
       )
 
     assert [%{from_agent: "d1", text: "done " <> ^u}] = answers(ctx, u)
@@ -770,7 +770,7 @@ defmodule CodingAgentFramework.MailboxTest do
           cue(ctx)
           match?([_], answers(ctx, u)) && {:ok, 1}
         end,
-        10_000
+        scaled(10_000)
       )
 
     [r] = answers(ctx, u)
@@ -789,7 +789,7 @@ defmodule CodingAgentFramework.MailboxTest do
     {:ok, _} =
       await(
         fn -> if Mailbox.await(m, "main", key, 0) == {:refused, :awaited}, do: {:ok, 1} end,
-        10_000
+        scaled(10_000)
       )
 
     {:ok, {:queued, id}} = Mailbox.report(m, "d1", "main", key, {:reply, "Done.", %{}})
@@ -847,7 +847,10 @@ defmodule CodingAgentFramework.MailboxTest do
     pid = spawn(fn -> Mailbox.await(m, "main", key, 60_000) end)
 
     waits = fn keys ->
-      await(fn -> if Mailbox.awaited(m, "main") == {:ok, keys}, do: {:ok, keys} end, 10_000)
+      await(
+        fn -> if Mailbox.awaited(m, "main") == {:ok, keys}, do: {:ok, keys} end,
+        scaled(10_000)
+      )
     end
 
     assert {:ok, _} = waits.([key])
@@ -1187,7 +1190,7 @@ defmodule CodingAgentFramework.MailboxTest do
 
   defp settle(wait, said) do
     send(wait.pid, {:settle, said})
-    Task.await(wait)
+    Task.await(wait, scaled(5_000))
   end
 
   defp restart(mopts) do
@@ -1238,7 +1241,7 @@ defmodule CodingAgentFramework.MailboxTest do
           row = Sessions.Table.get(ctx.table, "test", name)
           if row.status == "stopped", do: {:ok, row}, else: row
         end,
-        10_000
+        scaled(10_000)
       )
 
     {:ok, _} = with_first(ctx, name, &Sessions.resume(ctx.sessions, name, ctx.account, sid, &1))
@@ -1260,7 +1263,7 @@ defmodule CodingAgentFramework.MailboxTest do
           cue(ctx)
           HeadlessStandIn.taken(ctx.dir) == taken && idle?.() && {:ok, 1}
         end,
-        10_000
+        scaled(10_000)
       )
   end
 
@@ -1279,7 +1282,7 @@ defmodule CodingAgentFramework.MailboxTest do
         cue(ctx)
         check.(Table.get(ctx.mtable, id))
       end,
-      10_000
+      scaled(10_000)
     )
   end
 
@@ -1295,7 +1298,7 @@ defmodule CodingAgentFramework.MailboxTest do
   # runs no pass: a cue that came during one starts the next before this one ends.
   defp cued(mailbox, cue) do
     Mailbox.cue(mailbox, cue)
-    {:ok, _} = await(fn -> if passed?(mailbox), do: {:ok, :passed} end, 10_000)
+    {:ok, _} = await(fn -> if passed?(mailbox), do: {:ok, :passed} end, scaled(10_000))
   end
 
   # A Mailbox the test stopped or restarted runs no pass of this cue: its successor settles on

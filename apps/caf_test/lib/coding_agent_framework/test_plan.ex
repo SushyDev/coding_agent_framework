@@ -24,7 +24,7 @@ defmodule CodingAgentFramework.TestPlan do
     1 = :trace.function(session, {store, :query, 3}, true, [:local])
     1 = :trace.process(session, pid, true, [:call])
     send(pid, :read)
-    Task.await(reader)
+    Task.await(reader, scaled(5_000))
 
     # Trace messages arrive on their own time: every one sent is in once this answer is.
     ref = :trace.delivered(session, pid)
