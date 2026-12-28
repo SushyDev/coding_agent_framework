@@ -933,7 +933,8 @@ defmodule CodingAgentFramework.Mailbox do
   @doc """
   The reply to message `id`, or the notice in its place, as `status/3` answers a row and with
   its `text`: how the app reads the answer to the operator's message, which is `kept` for it
-  and never delivered ("Agents working together"). `{:refused, :no_message}` for no such row,
+  and never delivered ("Agents working together"). For a message that its agent ended without
+  taking, it is the notice that says so. `{:refused, :no_message}` for no such row,
   `{:refused, :no_answer}` while none has come.
 
       Mailbox.reply(mailbox, 12)
@@ -2042,8 +2043,8 @@ defmodule CodingAgentFramework.Mailbox do
 
   defp handle_request({:reply, id}, _from, s) do
     case Table.get(s.db, id) do
-      %{uuid: uuid} ->
-        case Table.answer(s.db, uuid) do
+      %{uuid: uuid} = m ->
+        case Table.answer(s.db, uuid) || never_taken(s, m) do
           nil -> {:reply, {:refused, :no_answer}, s}
           answer -> {:reply, with_text(shown(answer), answer), s}
         end
@@ -2440,6 +2441,12 @@ defmodule CodingAgentFramework.Mailbox do
      Map.take(m, keys)
      |> Map.merge(%{from: m.from_agent, to: m.to_agent, is_error: bool(m.is_error)})}
   end
+
+  # The notice of `end_row/3`. A row that was read after all is `ended` no more, and only a reply answers it.
+  defp never_taken(s, %{status: "ended", uuid: uuid}),
+    do: Table.answer(s.db, "key:ended:" <> uuid)
+
+  defp never_taken(_s, _m), do: nil
 
   defp with_text({:ok, shown}, m), do: {:ok, Map.put(shown, :text, m.text)}
 

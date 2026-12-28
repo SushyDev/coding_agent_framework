@@ -51,7 +51,7 @@ defmodule CodingAgentFramework.MCPHostReadsTest do
     opts = [
       dir: Path.join(test_dir(), "mcp"),
       port: 4791,
-      grants: Grants.new(tree),
+      grants: Grants.new(tree, operator: "op"),
       acts: :unused,
       mailbox: known,
       delegates: known,
@@ -78,7 +78,15 @@ defmodule CodingAgentFramework.MCPHostReadsTest do
 
   test "an agent there: its end is of its own, and `agents` and `look` show it as finished" do
     test = self()
-    {:ok, acts} = Acts.start_link(db: Path.join(test_dir(), "acts.db"), host: "ws")
+
+    {:ok, acts} =
+      Acts.start_link(
+        db: Path.join(test_dir(), "acts.db"),
+        host: "ws",
+        start_id: "s1",
+        instance: "i"
+      )
+
     at = System.os_time(:millisecond) - 120_000
     state = %{start: 1, ending: nil}
 
@@ -86,7 +94,10 @@ defmodule CodingAgentFramework.MCPHostReadsTest do
       by: fn agent ->
         %{
           state: fn -> {:ok, state} end,
-          check: fn fix, ^state -> send(test, {:check, agent, fix}) && :ok end,
+          check: fn fix, ^state ->
+            send(test, {:check, agent, fix})
+            :ok
+          end,
           fix: fn _fix, _state -> {:ok, %{end: :ordered, host: "box"}} end
         }
       end,
@@ -98,7 +109,7 @@ defmodule CodingAgentFramework.MCPHostReadsTest do
 
     mcp = start(%{host: "box", kind: "delegate"}, acts: acts, host_ends: ends)
     assert {:ok, %{agents: [far, main]}} = call(mcp, "agents", %{})
-    assert far =~ "app-far delegate idle" and far =~ "host=box finished=2m"
+    assert far == "app-far delegate idle account=work host=box finished=2m"
     refute main =~ "finished="
 
     Process.put(:page, {:ok, %{entries: []}})

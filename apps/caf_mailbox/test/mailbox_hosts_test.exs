@@ -391,6 +391,36 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     assert text =~ "not delivered: message #{m.id} to d1: its session ended (exit 0)"
   end
 
+  # An end that went out before the message came to the node. No agent reads a person's mail: the app does.
+  test "a person reads by their message's id that its agent ended without it", ctx do
+    :ok = stop_supervised(:mailbox)
+
+    grants =
+      Grants.new(
+        fn ->
+          [
+            %{name: "main", project: "app", parent: nil},
+            %{name: "d1", project: "app", parent: "main"}
+          ]
+        end,
+        operator: "operator"
+      )
+
+    mailbox = start(ctx, grants: grants)
+    ctx = Map.put(ctx, :mailbox, mailbox)
+    {:ok, {:queued, id}} = Mailbox.message(mailbox, "operator", "d1", "hi")
+    said(ctx, ordered(), "refused", "ended")
+    becomes(ctx, %{id: id}, "queued")
+    assert Mailbox.reply(mailbox, id) == {:refused, :no_answer}
+    fact(ctx, "agent", %{"status" => "ended", "run" => "s:1:1", "reason" => "exit 0"})
+    becomes(ctx, %{id: id}, "ended")
+
+    assert {:ok, %{kind: "notice", to: "operator", status: "kept", text: text}} =
+             Mailbox.reply(mailbox, id)
+
+    assert text =~ "not delivered: message #{id} to d1: its session ended (exit 0)"
+  end
+
   test "a refusal of a run that lives on has the deliver bound", ctx do
     stop_supervised!(:mailbox)
     ctx = %{ctx | mailbox: start(ctx, deliver_bound: 500)}

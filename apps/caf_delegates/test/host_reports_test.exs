@@ -1126,8 +1126,11 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
       {ctx, _} = linked(ctx)
       runs(ctx)
       id = HostSeats.newest(ctx.db, "mac", "a").id
+      assert early(judged(ctx, {:end, :unreported})) == {"none", "turn"}
+      turn(ctx, 1, ["brief"])
+      pass(ctx)
       message(ctx)
-      assert early(judged(ctx, {:end, :unreported})) == {"none", "message"}
+      assert early(judged(ctx, :end)) == {"taken", "message"}
       assert %{ending: nil} = HostSeats.get(ctx.db, id)
       assert {:ok, %{end: :ordered, host: "mac"}} = judged(ctx, {:end, :force})
       assert_received {:cue, %{topic: "host_agents:mac", ids: ["a"]}}
@@ -1148,7 +1151,7 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
       {ctx, _} = linked(ctx)
       id = finished(ctx)
       assert {:ok, %{end: :ordered, earlier: nil}} = judged(ctx, :end)
-      assert [%{body: %{"how" => "now"}}] = ends(ctx)
+      assert [%{"how" => "now"}] = ends(ctx)
       assert judged(ctx, :end) == {:ok, {:on_its_way, "mac"}}
 
       doubt = JSON.encode!(["refused", "busy"])
@@ -1160,9 +1163,30 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
       assert judged(ctx, :end) == {:ok, :already_stopped}
     end
 
+    test "an end by the parent beside an own one: one order `now`, and the parent hears nothing twice",
+         ctx do
+      {ctx, _} = linked(ctx)
+      id = finished(ctx)
+      later(ctx)
+      pass(ctx)
+      assert %{ending: "own"} = HostSeats.get(ctx.db, id)
+      before = told(ctx)
+      assert {:ok, %{end: :ordered}} = judged(ctx, :end)
+      assert judged(ctx, :end) == {:ok, {:on_its_way, "mac"}}
+      assert ["now"] = for(%{"how" => "now"} <- ends(ctx), do: "now")
+
+      gone(ctx)
+      assert %{state: "over"} = HostSeats.get(ctx.db, id)
+      fact(ctx, "done", %{}, %{agent: "a", kind: "end", fence: 1, body: %{"how" => "now"}})
+      pass(ctx)
+      assert told(ctx) == before
+      assert judged(ctx, :end) == {:ok, :already_stopped}
+    end
+
     test "an end with no report needs the parent's word, and one with no link is refused", ctx do
       runs(ctx)
-      # The brief went in nowhere yet, so no turn is open.
+      # A turn that stopped at a limit is no report.
+      turn(ctx, 1, ["brief"], %{"stopped" => "limit"})
       assert early(judged(ctx, :end)) == {"none", "none"}
       assert judged(ctx, {:end, :unreported}) == {:refused, {:no_link, "mac"}}
     end

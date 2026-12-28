@@ -2827,8 +2827,13 @@ defmodule CodingAgentFramework.MCP do
 
       case Acts.fix(ctx.acts, caller, agent, tool, by, [claimed: claimed] ++ claim_opts(fix)) do
         {:ok, %{done: _} = done} when fix == {:end, :force} ->
-          with {:ok, ids} <- unknown_rows(ctx, caller, agent),
-               do: {:ok, Map.put(done, :unknown, ids)}
+          # The link tells what became of each message to an agent on another host (F-891).
+          if Grants.on_host(ctx.grants, agent) != nil do
+            {:ok, done}
+          else
+            with {:ok, ids} <- unknown_rows(ctx, caller, agent),
+                 do: {:ok, Map.put(done, :unknown, ids)}
+          end
 
         other ->
           other
@@ -3818,7 +3823,11 @@ defmodule CodingAgentFramework.MCP do
   # a running screen's `menu`; the newest of an agent's is the one shown. With no inbox, or one
   # that did not answer, the field is that refusal or unknown, never left out.
   defp with_dialogs(ctx, agents) do
-    agents = Enum.map(agents, &Map.drop(&1, [:session_id, :host]))
+    # The host is said of an agent on another one alone.
+    agents =
+      Enum.map(agents, fn a ->
+        Map.drop(a, if(a[:host_state], do: [:session_id], else: [:session_id, :host]))
+      end)
 
     if Enum.any?(agents, &(&1.state == "dialog")) do
       prompts = dialog_prompts(ctx)

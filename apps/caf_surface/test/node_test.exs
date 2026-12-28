@@ -1095,9 +1095,8 @@ defmodule CodingAgentFramework.NodeTest do
   test "the instance's tree has a node's agent, moves on its host's cues, and says when it is unheard",
        ctx do
     %{c: c, parts: parts} = world = linked(ctx)
-    # The seat goes in first, as a start writes it with its order.
-    id = seat(c, "d1")
-    ordered(ctx, world)
+    ordered(ctx, world, nil, fn -> send(self(), {:seat, seat(c, "d1")}) end)
+    assert_received {:seat, id}
 
     there = fn state ->
       await(
@@ -1146,9 +1145,9 @@ defmodule CodingAgentFramework.NodeTest do
   test "an agent on a node is ended by the tool of the instance, and its node tells the end",
        ctx do
     %{c: c, parts: parts} = world = linked(ctx)
-    ordered(ctx, world)
-    # A start through the instance writes it. The tool is not asked for one yet.
-    id = seat(c, "d1")
+    # The tool starts none there yet, so the test writes the seat.
+    ordered(ctx, world, nil, fn -> send(self(), {:seat, seat(c, "d1")}) end)
+    assert_received {:seat, id}
     {:ok, db} = HostSeats.open(Path.join(c.home, "caf.db"))
     running = fn -> Sessions.Hosts.agent(db, "mac", "d1") end
     {:ok, _} = await(fn -> {:ok, running.()} end, &(&1.status == "running"))
@@ -1158,7 +1157,7 @@ defmodule CodingAgentFramework.NodeTest do
     {:ok, _} =
       await(fn -> {:ok, HostSeats.get(db, id)} end, &(&1.state == "over"), scaled(20_000))
 
-    assert %{gone: true} = running.()
+    assert %{status: "stopped"} = running.()
 
     assert {:ok, %{agents: [line]}} =
              MCP.operate(parts.mcp, "agents", %{"name" => "d1", "all" => true})
@@ -1310,10 +1309,14 @@ defmodule CodingAgentFramework.NodeTest do
 
   # An agent `d1` on the node, that the instance knows with its fence. The instance orders its start. The node
   # refuses that one, since it has no such project, and the test starts the agent under the order's key itself.
-  defp ordered(ctx, %{node: node, tree: tree, parts: parts}, cwd \\ nil) do
+  # `seated` writes the seat. A real start writes it with its order, but the node refuses this order, since it has
+  # no such project, and a refusal ends its seat. So the seat goes in between that and the start by hand.
+  defp ordered(ctx, %{node: node, tree: tree, parts: parts}, cwd \\ nil, seated \\ fn -> nil end) do
     {:ok, link} = Link.Hosts.part(parts.links, "mac", :link)
     assert {:ok, [1]} = Link.write(link, &Sessions.Hosts.orders(&1, "mac", [start_order("d1")]))
     assert_receive {:caf_cue, %{topic: "host_agents:mac", ids: ["d1"]}}, scaled(10_000)
+    {:ok, _} = await(fn -> Link.open_orders(link) end, &(&1 == []))
+    seated.()
 
     own = Path.join(ctx.dir, "agent-call")
     claude = HeadlessStandIn.write!(own)
@@ -1522,9 +1525,8 @@ defmodule CodingAgentFramework.NodeTest do
   test "look and transcript of an agent on a node read it there, and look answers without its host",
        ctx do
     %{node: node, tree: tree, c: c, parts: parts} = world = linked(ctx)
-    # The seat goes in first, as a start writes it: the tree reads it at a cue of the host.
-    seat(c, "d1")
-    {_path, session} = ordered(ctx, world)
+    # The tree reads the seat at a cue of the host.
+    {_path, session} = ordered(ctx, world, nil, fn -> seat(c, "d1") end)
     there = CodingAgentFramework.parts(tree)
     idle(%{sid: session}, there)
 
@@ -1794,7 +1796,7 @@ defmodule CodingAgentFramework.NodeTest do
     {:ok, _} = Logins.Table.open(path)
     {:ok, _} = Runs.HostRuns.open(path)
     {:ok, _} = Prompts.Hosts.open(path)
-    {:ok, db} = Sessions.Hosts.open(path)
+    {:ok, db} = HostSeats.open(path)
     fact = &%{kind: &1, n: 1, agent: "d1", fence: 1, body: &2, order: nil}
     tell = &HostLinks.apply_fact(db, "ws", "mac", &1)
 
@@ -1933,7 +1935,7 @@ defmodule CodingAgentFramework.NodeTest do
   # F-891, unit 10.
   test "a run of an agent on a host goes to the table of the runs, and a removal ends it", ctx do
     path = Path.join(ctx.dir, "runs.db")
-    parts = [Logins.Table, Sessions.Hosts, MCP.HostCalls, Prompts.Hosts]
+    parts = [Logins.Table, HostSeats, MCP.HostCalls, Prompts.Hosts]
     for part <- parts, do: {:ok, _} = part.open(path)
     {:ok, db} = Runs.HostRuns.open(path)
     [_] = Sessions.Hosts.orders(db, "mac", [start_order("d1")])

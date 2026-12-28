@@ -1150,7 +1150,17 @@ ran out.
   command hangs (new-11). The check has seen no turn and no open message. A message stored after it may not be taken,
   as `design.md` says of an own end.
 - `agents` and `look` show `HostIdle.finished/1`. `look` has the brief and the resume's word (`HostEnds.told/3`).
+- The links give each fact to `HostSeats` now, and it gives it to `Sessions.Hosts`, as 7d planned. Before, an end that
+  the node told left the seat taken here.
+- A forced end of one here settles the messages in its hand. For one on a host the link tells what became of each, so
+  the tool leaves its mail alone. It answered `refused` before, though the end had gone out.
 - No tool waits for an agent's end. The waits of the framework read `ended_names/3`.
+- A message that the end left behind is told by the text "not delivered: message <id> to <agent>: its session ended
+  (<why>), and no process of it runs. Start <agent> again, then send the message again." To an agent it goes as mail.
+  For a person it is `kept`, and `Mailbox.reply/2` of their message now answers it. Until now that read said `no_answer`,
+  also for an agent here.
+- A second `end` answers `{:on_its_way, host}` and orders nothing. One beside an own end goes out as `now`, and finds
+  the run over at worst. The parent gets no second notice.
 - `interrupt`, `resume` and `answer` of a delegate there are still refused `{:on_host, host}`.
 
 One test makes its start through `HostSeats` and not through the tool: `node_test`, "an agent on a node is ended by the
@@ -1312,3 +1322,13 @@ its own ends is `stale`, and an end `after_messages` waits too. Only an end `now
 `StuckBackgrounds` finds such commands from this host's processes and logs, and sees none on another host. What I
 did: named it. `finished/1` lists the agent with its idle time, so a parent sees it. What the design should change:
 the node runs that check for its own agents and tells it as a fact, and the symptom is shown here with the host.
+
+What remains of it: an `end` by a parent or a person goes out as `now`, so it gets such an agent out. Left is the
+finished one that nobody ends. It keeps its seat, and no symptom names it.
+
+### new-12. A person does not find each word on their message
+
+`Mailbox.reply/2` is how an app reads the answer to a person's message. A notice on a message that is `unknown`,
+`undelivered` or not sent has a key of its own (`key:host-out:`, `key:host-unknown:` and others), or none at the deliver
+bound. So `reply/2` says `no_answer`, and the person sees the status alone. This unit repaired it for `ended`. The
+design should say which of the others stand in the place of an answer.
