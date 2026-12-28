@@ -70,6 +70,63 @@ defmodule CodingAgentFramework.RunsTest do
       assert {:allow, _} = crash.(bash("make"))
     end
 
+    # F-992: `Intake` takes a correction with no decision too, and its heavy command took no lease.
+    test "a pass with options is rewritten as an allow with them is", %{runs: runs} do
+      wrapped = &"'/srv/the home/bin/caf-run' heavy 'toolu_01A' 'fix-1' -- '#{&1}'"
+      fixed = %{"command" => "make -j2", "timeout" => 9}
+
+      for word <- [:pass, :allow] do
+        answer = fn opts, command ->
+          Runs.pre_tool_use(runs, fn _ -> {word, opts} end).(bash(command))
+        end
+
+        # The command that would run is judged, not the one the agent sent.
+        assert answer.([updated_input: fixed, additional_context: "c"], "ls") ==
+                 {:allow,
+                  updated_input: %{fixed | "command" => wrapped.("make -j2")},
+                  additional_context: "c"}
+
+        assert answer.([additional_context: "c"], "make") ==
+                 {:allow,
+                  updated_input: %{"command" => wrapped.("make")}, additional_context: "c"}
+
+        # An unknown key costs no lease.
+        assert answer.([other: 1], "make") ==
+                 {:allow, updated_input: %{"command" => wrapped.("make")}}
+      end
+    end
+
+    test "an answer whose command is not heavy is the app's, options and all", %{runs: runs} do
+      light = [updated_input: %{"command" => "ls"}, additional_context: "c"]
+
+      for word <- [:pass, :allow, :ask],
+          {opts, command} <- [
+            {light, "make"},
+            {[additional_context: "c"], "ls"},
+            {[other: 1], "ls"}
+          ] do
+        pre = Runs.pre_tool_use(runs, fn _ -> {word, opts} end)
+        assert pre.(bash(command)) == {word, opts}
+      end
+    end
+
+    test "a deny, an ask and an answer out of shape stand for a heavy command", %{runs: runs} do
+      heavy = [updated_input: %{"command" => "make -j2"}]
+
+      for answer <- [
+            {:deny, "no"},
+            {:deny, "no", additional_context: "c"},
+            :ask,
+            {:ask, heavy},
+            {:pass, [1]},
+            {:pass, %{}},
+            {:allow, [1]},
+            :other
+          ] do
+        assert Runs.pre_tool_use(runs, fn _ -> answer end).(bash("make")) == answer
+      end
+    end
+
     test "what is not heavy, not Bash, or of no known agent is the app's answer",
          %{runs: runs} do
       pre = Runs.pre_tool_use(runs, fn _ -> :ask end)
