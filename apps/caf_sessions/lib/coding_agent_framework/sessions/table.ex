@@ -396,7 +396,7 @@ defmodule CodingAgentFramework.Sessions.Table do
   """
   @spec starting(db, map) :: integer
   def starting(db, %{} = start) do
-    {:ok, id} = starting(db, start, nil, fn -> 0 end)
+    {:ok, id} = starting(db, start, nil, fn -> 0 end, fn _db, _name -> :ok end)
     id
   end
 
@@ -406,14 +406,16 @@ defmodule CodingAgentFramework.Sessions.Table do
   lock, and at or past `by` nothing is written. A check before the write would not do: the
   write may wait up to `Store.busy_bound/0` for the lock and then land after its caller read
   the row free and went on. Answers `{:ok, id}` or `{:refused, :caller_gone}`. A `by` of nil
-  always writes.
+  always writes. `here` is a function of `db` and the name: it marks the name as one of this host in the same
+  transaction, or refuses it, and then nothing is written.
 
-      Table.starting(db, start, by, fn -> System.os_time(:millisecond) end)
+      here = fn _db, _name -> :ok end
+      Table.starting(db, start, by, fn -> System.os_time(:millisecond) end, here)
       #=> {:refused, :caller_gone}
   """
-  @spec starting(db, map, integer | nil, (-> integer)) ::
-          {:ok, integer} | {:refused, :caller_gone}
-  def starting(db, %{} = start, by, clock) do
+  @spec starting(db, map, integer | nil, (-> integer), (db, String.t() -> :ok | {:refused, term})) ::
+          {:ok, integer} | {:refused, :caller_gone | term}
+  def starting(db, %{} = start, by, clock, here) do
     now = System.os_time(:millisecond)
 
     start =
@@ -439,9 +441,8 @@ defmodule CodingAgentFramework.Sessions.Table do
 
     Store.transaction(db, fn ->
       # The lock is held here, so no write of this row can come after this read of the clock.
-      if by && clock.() >= by do
-        {:refused, :caller_gone}
-      else
+      with false <- by != nil and clock.() >= by,
+           :ok <- here.(db, start.name) do
         keep_end(db, get(db, start.host, start.name), now)
 
         tail = "ON CONFLICT (host, name) DO UPDATE SET #{sets} RETURNING id"
@@ -449,6 +450,9 @@ defmodule CodingAgentFramework.Sessions.Table do
         write = fn -> Store.insert(db, "agents", fields, tail) end
         [[id]] = Clock.write(db, "agents", key, @fed, write)
         {:ok, id}
+      else
+        true -> {:refused, :caller_gone}
+        {:refused, _} = refused -> refused
       end
     end)
   end
@@ -682,6 +686,10 @@ defmodule CodingAgentFramework.Sessions.Table do
 
   # As `Agents.ended?/1`; the IN lets a read use `agents_status`.
   @ended "status IN ('ended', 'refused') AND NOT (status = 'refused' AND kind <> 'delegate')"
+
+  @doc "What `Agents.ended?/1` asks of a row of `agents`, as SQL, for a statement that reads another table too."
+  @spec ended() :: String.t()
+  def ended, do: @ended
 
   @doc "The names of the host's rows of agents that have ended, every one (F-860d): one column."
   @spec ended_names(db, String.t()) :: [String.t()]

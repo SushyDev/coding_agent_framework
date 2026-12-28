@@ -1139,6 +1139,40 @@ defmodule CodingAgentFramework.NodeTest do
     assert said.(start(c)) == {:refused, {:on_host, "mac"}}
   end
 
+  test "an instance knows an agent of a host as ended, and lets none start under a name there",
+       ctx do
+    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"))
+    id = seat(c, "d1")
+    parts = CodingAgentFramework.parts(start(c))
+    {:ok, accounts} = Accounts.new(c.home, c.accounts)
+    {:ok, account} = Accounts.ready(accounts, "work")
+    own = Path.join(ctx.dir, "agent-ws")
+    claude = HeadlessStandIn.write!(own)
+    on_exit(fn -> HeadlessStandIn.kill_all(own) end)
+    launch = [role: :delegate, parent: "main", project: "app", cwd: own, claude: claude]
+    launch = launch ++ [model: "opus", env: c.env, tool_timeout: 3_600_000]
+    launch = launch ++ [first: %{uuid: Stream.uuid(), text: "begin"}]
+    begin = fn -> Sessions.start(parts.sessions, "d1", account, launch) end
+    assert begin.() == {:refused, {:taken, "mac"}}
+
+    asks = fn ->
+      {state_of(parts.waits).ended.(["d1"]), state_of(parts.services).config.ended.("d1")}
+    end
+
+    assert asks.() == {{:ok, []}, false}
+    {:ok, db} = HostSeats.open(Path.join(c.home, "caf.db"))
+    :ok = Store.update(db, "host_seats", id, state: "over")
+    assert asks.() == {{:ok, ["d1"]}, true}
+    assert state_of(parts.ends).ended.(:all) == ["d1"]
+
+    # It starts here now, and the parts that show the hosts' agents are told so.
+    {:ok, _} = CodingAgentFramework.subscribe(c.instance, ["host_agents"])
+    assert {:ok, _} = begin.()
+    assert_receive {:caf_cue, %{topic: "host_agents:mac", ids: ["d1"]}}, scaled(10_000)
+    assert HostSeats.home(db, "d1") == :here
+    assert asks.() == {{:ok, []}, false}
+  end
+
   # An agent `d1` on the node, that the instance knows with its fence. The instance orders its start. The node
   # refuses that one, since it has no such project, and the test starts the agent under the order's key itself.
   defp ordered(ctx, %{node: node, tree: tree, parts: parts}, cwd \\ nil) do

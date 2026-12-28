@@ -1177,6 +1177,26 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   @tag :on_host
+  test "an ended agent that a move resumes here keeps its name from a host", ctx do
+    with_host(ctx)
+
+    agent = %{
+      host: "test",
+      name: "app-unit-one",
+      role: "delegate",
+      parent: "main",
+      project: "app"
+    }
+
+    agent = Map.merge(agent, %{account: "work", session_id: "s1", socket: "app-unit-one"})
+    id = Sessions.Table.starting(ctx.table, agent)
+    Sessions.Table.update(ctx.table, id, status: "ended", move: "draining")
+    assert {:refused, {:taken, :here}} = start_with(ctx, host: "mac")
+    Sessions.Table.update(ctx.table, id, move: nil)
+    assert {:ok, %{host: "mac"}} = start_with(ctx, host: "mac")
+  end
+
+  @tag :on_host
   test "an agent here holds its name and its parent's cap for a start on another host", ctx do
     with_host(ctx)
     agent = %{host: "test", name: "app-unit-one", kind: "delegate", parent: "main"}

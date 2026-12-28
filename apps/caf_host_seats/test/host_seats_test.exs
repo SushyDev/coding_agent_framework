@@ -216,7 +216,7 @@ defmodule CodingAgentFramework.HostSeatsTest do
 
     row = Keyword.merge(row ++ [socket: name, started_at: 1, updated_at: 1], more)
     Store.query(db, "DELETE FROM agents WHERE name = ?1", [name])
-    Store.insert(db, "agents", row)
+    Store.insert(db, "agents", row, "RETURNING id")
   end
 
   defp edges(db) do
@@ -271,6 +271,49 @@ defmodule CodingAgentFramework.HostSeatsTest do
     {:ok, []} = stop(db, id)
     :ok = HostSeats.here(db, "a")
     assert edges(db) == %{"a" => {"main", nil}}
+  end
+
+  test "ended_names: an agent has ended where it was last, here or on a host", %{db: db} do
+    ended = &HostSeats.ended_names(db, "ws", &1)
+    [run, old] = for {n, s} <- [{"run", "running"}, {"old", "ended"}], do: hd(hd(here(db, n, s)))
+    here(db, "far", "ended", host: "another")
+    main = hd(hd(here(db, "main", "stopped", kind: "main", parent: nil)))
+    [waits, over, gave] = for n <- ["waits", "over", "gave"], do: asked(db, n)
+    {:ok, []} = stop(db, over)
+    {:ok, [_]} = order(db, gave)
+
+    assert ended.(:all) == ["old", "over"]
+    {:ok, [_]} = write(db, &HostSeats.give_up(&1, gave))
+    assert ended.(:all) == ["gave", "old", "over"]
+    assert ended.({:names, ["gave", "waits", "none", "old", "old"]}) == ["gave", "old"]
+    assert ended.([run, old, main, 99]) == ["old"]
+
+    # One that ended here and has a newer start there has not ended, until that is over.
+    id = asked(db, "old")
+    assert ended.([old]) == []
+    assert ended.(:all) == ["gave", "over"]
+    {:ok, []} = stop(db, id)
+    assert ended.([old]) == ["old"]
+
+    # One that was there and runs here now has not ended.
+    :ok = HostSeats.here(db, "over")
+    refute "over" in ended.(:all)
+    here(db, "over", "running")
+    refute "over" in ended.(:all)
+    here(db, "over", "ended")
+    assert "over" in ended.(:all)
+
+    # A main session declared here has no start yet, so nothing marked its name.
+    here(db, "gave", "declared", kind: "main", parent: nil)
+    assert ended.({:names, ["gave"]}) == []
+
+    # A main session that was there and is stopped here can go on.
+    id = asked(db, "waits2")
+    {:ok, []} = stop(db, id)
+    here(db, "waits2", "stopped", kind: "main", parent: nil)
+    :ok = HostSeats.here(db, "waits2")
+    assert ended.({:names, ["waits2"]}) == []
+    assert %{state: "waiting"} = HostSeats.get(db, waits)
   end
 
   test "an agent that is over keeps its place in the tree", %{db: db} do

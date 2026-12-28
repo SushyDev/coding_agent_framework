@@ -410,6 +410,13 @@ defmodule CodingAgentFramework do
     end
   end
 
+  # The agents among `of` that ended for good, here or on a host. One with no row, stopped or moving has not. A read
+  # that fails raises, which `Waits` takes as no answer, so no wait is canceled by it.
+  defp ended_names(%{host_seats: db, c: c}, of) when db != nil,
+    do: HostSeats.ended_names(db, c.workstation, of)
+
+  defp ended_names(w, of), do: Sessions.Agents.ended_names(w.agents, of)
+
   # What `Grants` reads at each check. A node's tree is its own agents.
   defp edges(%{host_seats: db, c: c}) when db != nil, do: HostSeats.edges(db, c.workstation)
   defp edges(w), do: Sessions.Agents.read_edges(w.agents)
@@ -3261,13 +3268,27 @@ defmodule CodingAgentFramework do
              refused_models: c.refused_models,
              nice: %{main: Config.nice(c, :main), delegate: Config.nice(c, :delegate)},
              acts: pid.(:acts),
-             size: c.viewer
+             size: c.viewer,
+             on_hosts: on_hosts(w, notify)
            ]
 
            {Sessions, own ++ instance_sessions(w, hosts, pid)}
          end}
       ]
   end
+
+  defp on_hosts(%{host_seats: db}, notify) when db != nil do
+    on = %{db: db, notify: notify}
+
+    tell = fn
+      :all -> Delegates.OnHost.started(on)
+      name -> Delegates.OnHost.tell(on, name)
+    end
+
+    %{here: &HostSeats.here/2, tell: tell}
+  end
+
+  defp on_hosts(_w, _notify), do: nil
 
   # What `Sessions` asks the parts and the config of an instance. A node has none of them: its
   # agents are delegates, with no pane to press in, and mail, leases, projects and copies are the
@@ -3756,7 +3777,7 @@ defmodule CodingAgentFramework do
             dir: Config.path(c, Places.part(:services)),
             copies: pid.(:copies),
             grants: grants,
-            ended: &Sessions.Agents.ended?(Sessions.Agents.get(w.agents, &1)),
+            ended: &(ended_names(w, {:names, [&1]}) != []),
             hosts: hosts.(pid),
             workstation: host,
             acts: pid.(:acts),
@@ -3852,7 +3873,7 @@ defmodule CodingAgentFramework do
          end},
         {:ends,
          fn pid ->
-           ended = &Sessions.Agents.ended_names(w.agents, &1)
+           ended = &ended_names(w, &1)
            sweep = &Sessions.sweep(pid.(:sessions), &1)
            tokens = &tidy_tokens(pid.(:mcp), &1)
            act = &owner_ended(pid.(:services), &1)
@@ -4923,7 +4944,7 @@ defmodule CodingAgentFramework do
        host: c.workstation,
        kinds: Map.merge(Waits.Kind.all(c.wait_kinds), kinds),
        tell: &Mailbox.notify(mailbox, &1, &2, key: &3, mode: :now),
-       ended: &waits_ended(w.agents, &1),
+       ended: &{:ok, ended_names(w, {:names, &1})},
        notify: notify,
        name: {:via, Elixir.Registry, {names(c.instance), :waits}}}
     end
@@ -4931,11 +4952,6 @@ defmodule CodingAgentFramework do
 
   # The file of the held waits' table, named here alone.
   defp waits_db(c), do: home_db(c)
-
-  # The agents among `names` that ended for good. One with no row, stopped or moving has not. A
-  # read that fails raises, which `Waits` takes as no answer, so no wait is canceled by it.
-  defp waits_ended(agents, names),
-    do: {:ok, Enum.filter(names, &Sessions.Agents.ended?(Sessions.Agents.get(agents, &1)))}
 
   # F-705: each project's `test_dbs` server, on this host, under `Jobs`' instance name,
   # whose prefixes are `x`'s where an agent's are `a`'s; nil when no project declares one.

@@ -230,7 +230,7 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     again = HostSeats.get(c.db, id)
     assert again.reason != first.reason
     assert again.since == first.since
-    refute_received {:cue, _}
+    refute_received {:cue, %{ids: _}}
   end
 
   test "a store that is held delays a start, and ends nothing", c do
@@ -955,6 +955,35 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
 
     assert log =~ "no_such_call"
     refute log =~ @brief
+  end
+
+  test "its start and a pass that ended early cue the whole host, since a cue may be lost", c do
+    asked(c, "a")
+    asked(c, "b", %{host: "box"})
+    held = Map.merge(Agent.get(c.known, & &1)["mac"], %{held: "off"})
+    Agent.update(c.known, &Map.merge(&1, %{"mac" => held, "box" => held}))
+    {:ok, crash} = Agent.start_link(fn -> false end)
+
+    host = fn name ->
+      if name == "mac" and Agent.get_and_update(crash, &{&1, false}), do: raise("broke")
+      Agent.get(c.known, &{:ok, Map.fetch!(&1, name)})
+    end
+
+    moves = moves(c, host: host)
+    all = fn host -> %{topic: "host_agents:" <> host} end
+
+    for name <- ["box", "mac"] do
+      want = all.(name)
+      assert_receive {:cue, ^want}, scaled(20_000)
+    end
+
+    Agent.update(crash, fn _ -> true end)
+
+    assert capture_log(fn ->
+             Moves.look(moves, "mac")
+             want = all.("mac")
+             assert_receive {:cue, ^want}, scaled(20_000)
+           end) =~ "the pass of mac ended early"
   end
 
   test "a pass that crashes prints no brief, and the next one goes on", c do
