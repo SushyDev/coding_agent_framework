@@ -11,6 +11,7 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
+  import ExUnit.CaptureLog
 
   alias CodingAgentFramework.{Acts, Intake, Refusals}
   alias CodingAgentFramework.Refusals.{Rule, Settings}
@@ -285,8 +286,18 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
     # which the delivery replaced, ends nothing.
     send(c.refusals, {:grant, hold, undelivered})
     assert %{armed: true} = state_of(c.refusals).grants[hold]
-    send(c.refusals, {:grant, hold, window})
-    assert grant_end(c) == "expired_unused"
+
+    log =
+      capture_log(fn ->
+        send(c.refusals, {:grant, hold, window})
+        assert grant_end(c) == "expired_unused"
+        # The line is written after the fact, in the same step.
+        state_of(c.refusals)
+      end)
+
+    assert log =~
+             ~r/allow once of refusal:work:\S+:toolu_1 ended expired_unused, \d+ ms after its message/
+
     assert output(post(c, "PreToolUse", "toolu_2", @star)) == ""
     assert state_of(c.intake).grants == %{}
     refute File.exists?(Settings.path(c.work))
@@ -297,6 +308,7 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
     {task, hold} = deny(c, "toolu_1", @star)
     assert {:ok, :allowed_once} = allow_once(c, hold)
     assert output(task)["retry"] == true
+
     assert grant_end(c) == "expired_unused"
     assert {:refused, :no_grant} = Intake.grant(c.intake, hold, :read)
   end

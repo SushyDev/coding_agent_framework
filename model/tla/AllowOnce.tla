@@ -37,6 +37,20 @@
 (* other call asks the person. What runs is the input the person allowed, *)
 (* once.                                                                  *)
 (*                                                                         *)
+(* The app's rules answer each `PreToolUse` first (F-1001), and what they  *)
+(* say of the call's input decides whether the grant may be bound:         *)
+(*   - "plain" (pass, allow or ask) and "note", the same with a text for   *)
+(*     the agent, leave the input: the grant is bound;                     *)
+(*   - "wrap", the framework's own line around a heavy command, runs the   *)
+(*     same command once it has its lease: the grant is bound, and from    *)
+(*     then on it is looked for by the wrapped input, which the request    *)
+(*     carries. That line names its call, so no two calls share one;       *)
+(*   - "none", no answer by the hold's deadline or a crash of the rules, is  *)
+(*     a pass, as it is with no grant: the grant is bound;                 *)
+(*   - "correct", an input of the app's own, is not what the person        *)
+(*     allowed: the grant stays free.                                      *)
+(* A deny makes no request and leaves the grant, so it is left out.        *)
+(*                                                                         *)
 (* The call may be a subagent's (F-995). Then two agents get a word: the  *)
 (* `retry` goes to the subagent, which waits in its call, and the message *)
 (* to the session's main agent, which is asked to pass it on. So the      *)
@@ -48,7 +62,8 @@
 (*                                                                         *)
 (* Rules: a grant runs at most one call, only one of the allowed input,   *)
 (* only after a call was asked, and nothing past its window; a call made  *)
-(* once the grant was spent runs nothing on it, relayed or not; a request *)
+(* once the grant was spent runs nothing on it, relayed or not; no input  *)
+(* that the app corrected runs on it; a request                           *)
 (* with an id takes no other call's grant; a matching call made within    *)
 (* `Window` of the delivery is asked; the asked call's request in the     *)
 (* window is allowed, so the person gets no second question; the card     *)
@@ -56,7 +71,8 @@
 (* did and none can; and the card always ends in one of the two.          *)
 (*                                                                         *)
 (* Models the grant of CodingAgentFramework.Intake (`answer/4`'s           *)
-(* `:retry_once`, `grant/3`, a request's spend), a request with no id as   *)
+(* `:retry_once`, `grant/3`, a request's spend), the framework's wrap as   *)
+(* CodingAgentFramework.Runs tells it (`wraps?/3`), a request with no id as *)
 (* CodingAgentFramework.Intake.Event reads it (`unnamed/1`), its wait in   *)
 (* CodingAgentFramework.Refusals (`decide_held/6`'s `:allow_once`), and    *)
 (* the `grant` of a closed `denied` prompt in                              *)
@@ -95,7 +111,11 @@ Breaks == {
     "DropNoId",    \* a request with no id spends nothing, as before F-994
     "Unasked",     \* a request spends a grant that no call was asked under
     "AskSpent",    \* a call made once the grant was spent is asked again
-    "OtherId"      \* a request with an id spends another call's grant
+    "OtherId",     \* a request with an id spends another call's grant
+    "NoteDrops",   \* an answer with a note binds no grant, as before F-1001
+    "SilenceDrops", \* a call with no answer of the rules binds no grant, as before F-1001
+    "CorrectSpends", \* a call whose input the app corrected is asked under the grant
+    "KeepInput"    \* a wrapped call's grant is still looked for by the input it was denied with
 }
 
 ASSUME Break \in Breaks
@@ -110,6 +130,13 @@ MaxTime == DeliveryBound + Window
 Calls == Inputs \X (1..MaxRepeats)
 NoCall == <<"none", 0>>
 
+\* What the app's rules, and the framework after them, answer a `PreToolUse`.
+Answers == {"plain", "note", "none", "wrap", "correct"}
+
+\* The input a call's request carries: the call's own, the framework's line
+\* around it, or the app's.
+Carried(answer) == IF answer \in {"plain", "note", "none"} THEN "own" ELSE answer
+
 VARIABLES
     now,         \* the clock
     msg,         \* the message: "queued", "delivered", "given_up"
@@ -119,6 +146,7 @@ VARIABLES
     armed,       \* Refusals armed the grant at delivery
     deadline,    \* the grant's deadline: no call runs at or past it
     made,        \* input -> how many calls the agent made with it
+    carries,     \* call -> the input its request carries: "own", "wrap" or "correct"
     posts,       \* call -> how many times its request was posted
     runs,        \* input -> how many requests the grant allowed
     spends,      \* each spend: its call, whether the post had an id, and the grant before
@@ -129,7 +157,7 @@ VARIABLES
     late,        \* the calls made once the grant was spent: a relay's second repeat
     card         \* the closed card's grant: "open", "ran", "expired_unused"
 
-callVars == <<bound, made, posts, runs, spends, ranAt, ranBy, missed, again, late>>
+callVars == <<bound, made, carries, posts, runs, spends, ranAt, ranBy, missed, again, late>>
 
 vars == <<now, msg, deliveredAt, grant, armed, deadline, card, callVars>>
 
@@ -145,6 +173,7 @@ Init ==
     /\ armed = FALSE
     /\ deadline = IF Break = "ArmAtPress" THEN Window ELSE DeliveryBound + Window
     /\ made \in {[x \in Inputs |-> IF x = Allowed THEN n ELSE 0] : n \in {0, 1}}
+    /\ carries = [c \in Calls |-> "own"]
     /\ posts = [c \in Calls |-> 0]
     /\ runs = [x \in Inputs |-> 0]
     /\ spends = {}
@@ -181,31 +210,50 @@ Arm ==
 Matches(x) == x = Allowed \/ Break = "AnyCall"
 InTime == now < deadline \/ Break = "NoExpiry"
 
-\* The agent makes a call with input `x`. Its `PreToolUse` is answered `ask`
-\* and the grant bound to it when the input matches, the grant is free and
+\* Whether an answer of the rules lets the grant be bound.
+Takes(answer) ==
+    \/ answer \in {"plain", "wrap"}
+    \/ answer = "note" /\ Break # "NoteDrops"
+    \/ answer = "none" /\ Break # "SilenceDrops"
+    \/ answer = "correct" /\ Break = "CorrectSpends"
+
+\* The agent makes a call with input `x`, and the rules answer it. Its
+\* `PreToolUse` is answered `ask` and the grant bound to it when the input
+\* matches, the answer leaves the grant a call to run, the grant is free and
 \* its deadline has not come; else the classifier checks the call.
-Make(x) ==
+Make(x, answer) ==
     /\ made[x] < MaxRepeats
     /\ made' = [made EXCEPT ![x] = @ + 1]
+    /\ carries' = [carries EXCEPT ![<<x, made[x] + 1>>] = Carried(answer)]
     /\ late' = IF grant = "spent" THEN late \cup {<<x, made[x] + 1>>} ELSE late
     /\ IF /\ grant = "free" \/ (Break = "AskSpent" /\ grant = "spent")
           /\ Matches(x)
+          /\ Takes(answer)
           /\ InTime
          THEN /\ grant' = "asked"
               /\ bound' = <<x, made[x] + 1>>
               /\ UNCHANGED missed
          ELSE /\ missed' = (missed \/ (x = Allowed /\ grant = "free"
+                                       /\ answer # "correct"
                                        /\ deliveredAt # None
                                        /\ now < deliveredAt + Window))
               /\ UNCHANGED <<grant, bound>>
     /\ UNCHANGED <<now, msg, deliveredAt, armed, deadline, card, posts, runs, spends,
                    ranAt, ranBy, again>>
 
+\* Whether the request of call `c` carries the input the grant is looked for
+\* by: the asked call's. A wrapped line names its call, so only that call has it.
+SameInput(c) ==
+    LET asked == IF bound = NoCall \/ Break = "KeepInput" THEN "own" ELSE carries[bound]
+    IN  /\ Matches(c[1])
+        /\ carries[c] = asked
+        /\ asked # "own" => c = bound
+
 \* Whether Intake allows the request of call `c`, posted with its id or not.
 Allows(c, named) ==
     /\ grant = "asked" \/ (Break = "Unasked" /\ grant = "free")
     /\ InTime
-    /\ Matches(c[1])
+    /\ SameInput(c)
     /\ IF named THEN c = bound \/ Break = "OtherId" ELSE Break # "DropNoId"
 
 \* A menu of a call made posts its request, once or twice. The grant's allow
@@ -224,7 +272,8 @@ Request(c, named) ==
               /\ UNCHANGED again
          ELSE /\ again' = (again \/ (c = bound /\ grant = "asked" /\ now < deadline))
               /\ UNCHANGED <<grant, runs, spends, ranAt, ranBy>>
-    /\ UNCHANGED <<now, msg, deliveredAt, armed, deadline, card, bound, made, missed, late>>
+    /\ UNCHANGED <<now, msg, deliveredAt, armed, deadline, card, bound, made, carries,
+                   missed, late>>
 
 \* Refusals ends the grant and writes the card's end: on Intake's cue once
 \* it was spent, or at its timer once the deadline passed, the message was
@@ -256,7 +305,10 @@ Tick ==
 
 Next ==
     \/ Deliver \/ GiveUp \/ Arm \/ Close \/ Tick
-    \/ \E x \in Inputs : Make(x)
+    \/ \E x \in Inputs, answer \in Answers :
+         \* Another input takes no grant whatever the rules say, so one answer stands for all.
+         /\ x = Allowed \/ answer = "plain"
+         /\ Make(x, answer)
     \/ \E c \in Calls, named \in BOOLEAN : Request(c, named)
 
 \* Refusals' steps and the clock are fair; the agent, its menus and Mailbox
@@ -272,6 +324,7 @@ TypeOK ==
     /\ armed \in BOOLEAN
     /\ deadline \in Nat
     /\ made \in [Inputs -> 0..MaxRepeats]
+    /\ carries \in [Calls -> {"own", "wrap", "correct"}]
     /\ posts \in [Calls -> 0..MaxPosts]
     /\ runs \in [Inputs -> Nat]
     /\ spends \subseteq [call: Calls, named: BOOLEAN, grant: {"free", "asked"}]
@@ -290,6 +343,10 @@ Total == LET S[s \in SUBSET Inputs] ==
 \* A grant runs at most one call, and only one of the allowed input.
 RunsOne == Total <= 1
 OnlyMatching == \A x \in Inputs : runs[x] > 0 => x = Allowed
+
+\* What it runs is the call the person allowed, in the framework's line at
+\* most: never an input that the app put in its place.
+OnlyAsAllowed == \A s \in spends : carries[s.call] # "correct"
 
 \* It runs one only after a call was asked under it, and a request that names
 \* its call takes no other call's grant.

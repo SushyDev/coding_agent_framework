@@ -1211,6 +1211,42 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert_receive {:after, %{tool_name: "Read", agent: nil}, ^mailbox}, scaled(5_000)
   end
 
+  # F-1001: the tree tells `Intake` which input is the framework's own wrap of a heavy command.
+  test "a heavy command allowed once is asked for in its wrapper", ctx do
+    {:ok, config} = Config.new(ctx.fields ++ [heavy: [%{match: "^make", class: :heavy}]])
+    parts = start(config)
+    %{id: row} = Table.get(ctx.sessions, "ws", "app-main")
+    :ok = Table.update(ctx.sessions, row, account: "work", session_id: "once")
+
+    held = fn event, id ->
+      call = %{"tool_name" => "Bash", "tool_input" => %{"command" => "make it"}}
+      hook = %{"hook_event_name" => event, "session_id" => "once", "tool_use_id" => id}
+      body = JSON.encode!(Map.merge(hook, call))
+
+      {:ok, {:held, hold, ref, _wait}} =
+        CodingAgentFramework.Intake.post(parts.intake, "work", body)
+
+      {hold, ref}
+    end
+
+    decided = fn {hold, ref} ->
+      assert_receive {^ref, {:decision, decision}}, scaled(10_000)
+      CodingAgentFramework.Intake.written(parts.intake, hold, ref)
+      JSON.decode!(decision)["hookSpecificOutput"]
+    end
+
+    {hold, _} = denied = held.("PermissionDenied", "t1")
+    once = {:retry_once, scaled(60_000)}
+    answer = Task.async(CodingAgentFramework.Intake, :answer, [parts.intake, hold, once])
+    assert %{"retry" => true} = decided.(denied)
+    assert {:ok, :sent} = Task.await(answer, scaled(10_000))
+
+    assert %{"permissionDecision" => "ask", "updatedInput" => %{"command" => line}} =
+             decided.(held.("PreToolUse", "t2"))
+
+    assert line =~ "/bin/caf-run' heavy 't2' 'app-main' -- 'make it'"
+  end
+
   # A session's start through the app's hook (F-236).
   defmodule StartHooks do
     @behaviour CodingAgentFramework.ToolHooks

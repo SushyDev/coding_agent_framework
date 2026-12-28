@@ -2218,7 +2218,21 @@ F-994: the person who allowed a call once is not asked again (`AllowOnce.tla`'s 
 invariants `NoSecondQuestion`, `OnlyAsked`, `OwnId`). The menu that our `ask` draws posts a
 `PermissionRequest` with no `tool_use_id`, and with exactly the input of the repeated call. It
 spends the grant by that input. When two identical calls are up at once, one runs and the other
-asks the person. A call that the app's callback corrects takes no grant, so it still asks again.
+asks the person.
+
+F-1001: what the app's callback answers decides whether the repeat takes the grant
+(`AllowOnce.tla`'s `Takes`, invariant `OnlyAsAllowed`). An answer that leaves the call's input
+takes it, with an `additional_context:` or without, and the `ask` carries that note. So does a
+heavy command that the framework puts in its own wrapper: the person allowed that command, and
+the wrapper only makes it wait for its lease. The `ask` carries the wrapped input, and the grant
+is then looked for by it. `Intake` knows that wrap by `Runs.wraps?/3`, which makes the rewrite
+of the call again and compares the two. A deny and an input of the app's own take no grant.
+No answer by the callback's deadline, or a crash of it, is a pass with a grant as without one,
+so the repeat is asked. A deny given in time still wins over that `ask` (`Intake.Plug`). An
+`Intake` that comes to a call after its request ended binds no grant to it.
+The log says how a grant ended and how long after the delivery (`Refusals`). While a grant is
+free, it also names what differs in a call of the same session, subagent and tool (`Intake`, at
+most 5 lines for each grant), and never shows any text of the input.
 
 F-691: allow once tells the agent to repeat the call (`AllowOnce.tla`). The denial's hold is
 Claude Code's `PermissionDenied` hook, which it waits on inside the tool call, so the call is

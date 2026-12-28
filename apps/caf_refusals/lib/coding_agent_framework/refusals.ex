@@ -82,6 +82,7 @@ defmodule CodingAgentFramework.Refusals do
   """
 
   use GenServer
+  require Logger
 
   alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Acts, Intake, PhysicalPath, Transcripts}
@@ -226,7 +227,8 @@ defmodule CodingAgentFramework.Refusals do
     which is told whose call it was and what to pass on. The grant's window starts when that message is
     delivered (`Intake.grant/4`'s `:arm`); a message not delivered by `grant_wait:` ms, or given
     up, ends it. Its end is a fact in `Acts`, act `grant_end`, keyed `grant:<refusal_id>`, its
-    detail's `end` `"ran"`, `"expired_unused"` or `"unknown"`. Answers `{:ok, :allowed_once}`,
+    detail's `end` `"ran"`, `"expired_unused"` or `"unknown"`, and a line in the log, with the
+    ms since the delivery (F-1001). Answers `{:ok, :allowed_once}`,
     or `{:unknown, {:notice, reason}}` when the message was not stored.
     Refused, before the claim, as `Rule.once/1` refuses (`:classifier_only`, `:input_cut`) and
     `:headless` for a delegate's session, which reads a hook's ask as a deny (F-659). Refused
@@ -869,7 +871,7 @@ defmodule CodingAgentFramework.Refusals do
 
     case {grant.armed, message(s, grant.row)} do
       {true, _} -> if timer, do: end_grant(s, hold), else: s
-      {false, :delivered} -> arm_grant(s, hold, grant)
+      {false, :delivered} -> arm_delivered(s, hold, grant)
       {false, :on_its_way} -> if timer, do: end_grant(s, hold), else: s
       {false, :given_up} -> end_grant(s, hold)
     end
@@ -887,6 +889,12 @@ defmodule CodingAgentFramework.Refusals do
       # Mailbox did not answer: the timer reads it again, and the end then is the bound's.
       _ -> :on_its_way
     end
+  end
+
+  # When the message was first read as delivered, for the log of the grant's end.
+  defp arm_delivered(s, hold, grant) do
+    grant = Map.put_new(grant, :delivered, System.monotonic_time(:millisecond))
+    arm_grant(put_in(s.grants[hold], grant), hold, grant)
   end
 
   defp arm_grant(s, hold, grant) do
@@ -929,8 +937,14 @@ defmodule CodingAgentFramework.Refusals do
       state: "grant:" <> grant.refusal_id
     )
 
+    Logger.info("Refusals: the allow once of #{grant.refusal_id} ended #{word}, #{since(grant)}")
     %{s | grants: Map.delete(s.grants, hold)}
   end
+
+  defp since(%{delivered: at}),
+    do: "#{System.monotonic_time(:millisecond) - at} ms after its message was delivered"
+
+  defp since(_grant), do: "its message not seen delivered"
 
   # A held `PermissionDenied` row of this host, as the call it holds.
   defp held(s, id) do

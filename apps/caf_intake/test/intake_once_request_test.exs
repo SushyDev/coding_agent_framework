@@ -9,6 +9,7 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
 
   import CodingAgentFramework.IntakeSetup
   import CodingAgentFramework.TestHost, only: [scaled: 1, state_of: 1]
+  import ExUnit.CaptureLog
 
   alias CodingAgentFramework.Intake
 
@@ -16,17 +17,49 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
 
   setup {CodingAgentFramework.IntakeSetup, :intake}
 
-  setup %{start: start} do
-    {:ok, intake: start.(pre_tool_use: fn _ -> :pass end)}
+  # Tag `answer:` is what the app's callback answers each call. `:wrap` plays the framework's own
+  # wrapper around a heavy command, and `wraps:` knows that line alone.
+  setup %{start: start} = context do
+    answer = context[:answer] || :pass
+    test = self()
+
+    pre = fn event ->
+      case answer do
+        :wrap -> wrap(event)
+        :raise -> raise "boom"
+        :by_hand -> by_hand(test)
+        answer -> answer
+      end
+    end
+
+    wraps = fn event, input -> {:allow, updated_input: input} == wrap(event) end
+    deadline = List.wrap(context[:tool_deadline] && {:tool_deadline, context.tool_deadline})
+    {:ok, intake: start.([pre_tool_use: pre, wraps: wraps] ++ deadline)}
   end
+
+  # Rules that answer when the test says so, or never.
+  defp by_hand(test) do
+    mon = Process.monitor(test)
+    send(test, {:asked, self()})
+
+    receive do
+      {:answer, answer} -> answer
+      {:DOWN, ^mon, :process, _, _} -> :pass
+    end
+  end
+
+  defp wrap(%{tool_use_id: id, tool_input: input}),
+    do: {:allow, updated_input: wrapped(id, input)}
+
+  defp wrapped(id, input), do: Map.update!(input, "command", &"caf-run heavy '#{id}' -- '#{&1}'")
 
   # The hook's output that Claude Code reads for one post, or "" for an empty body.
   defp out(intake, event, more \\ %{}) do
-    case post(intake, call(event, more)).resp_body do
-      "" -> ""
-      body -> JSON.decode!(body)["hookSpecificOutput"]
-    end
+    output(post(intake, call(event, more)))
   end
+
+  defp output(%{resp_body: ""}), do: ""
+  defp output(%{resp_body: body}), do: JSON.decode!(body)["hookSpecificOutput"]
 
   defp call(event, more),
     do: body(event, Map.merge(%{"tool_name" => "Bash", "tool_input" => @input}, more))
@@ -76,6 +109,154 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
     # The hook posted twice, or a second menu of the same input: the grant is spent.
     assert out(intake, "PermissionRequest") == ""
     assert [_] = unheld(db)
+  end
+
+  # F-1001: a warning rule of the app's changes nothing of the call the person allowed.
+  for word <- [:allow, :pass, :ask] do
+    @tag answer: {word, additional_context: "`build` is shared."}
+    test "an answer {#{inspect(word)}, note} runs the allowed call, and the ask carries the note",
+         %{intake: intake} do
+      hold = allow_once(intake)
+
+      assert %{
+               "permissionDecision" => "ask",
+               "permissionDecisionReason" => "The operator allowed this call once.",
+               "additionalContext" => "`build` is shared."
+             } = asked = out(intake, "PreToolUse", %{"tool_use_id" => "t2"})
+
+      refute is_map_key(asked, "updatedInput")
+      assert allowed?(out(intake, "PermissionRequest"))
+      assert spent?(intake, hold)
+    end
+  end
+
+  @tag answer: :wrap
+  test "a call in the framework's own wrapper runs, found by the wrapped input",
+       %{intake: intake} do
+    hold = allow_once(intake)
+    line = wrapped("t2", @input)
+
+    assert %{"permissionDecision" => "ask", "updatedInput" => ^line} =
+             out(intake, "PreToolUse", %{"tool_use_id" => "t2"})
+
+    # Neither the bare call nor the wrapped line of another call is the one that was asked.
+    for input <- [@input, wrapped("t3", @input)] do
+      assert out(intake, "PermissionRequest", %{"tool_input" => input}) == ""
+      refute spent?(intake, hold)
+    end
+
+    assert allowed?(out(intake, "PermissionRequest", %{"tool_input" => line}))
+    assert spent?(intake, hold)
+  end
+
+  for {name, answer, decision} <- [
+        {"a correction of the app's own", {:allow, updated_input: %{"command" => "ls"}}, "allow"},
+        {"a deny", {:deny, "Not here."}, "deny"},
+        {"a note out of shape", {:allow, additional_context: 7}, nil}
+      ] do
+    @tag answer: answer
+    test "#{name} goes out as the app's, and the grant stays free", %{intake: intake} do
+      hold = allow_once(intake)
+      assert ask(intake, "t2") == unquote(decision)
+      assert %{call: nil, spent: false} = state_of(intake).grants[hold]
+    end
+  end
+
+  # F-1001: no word of the rules is a pass, so the call the person allowed runs.
+  @tag answer: :by_hand, tool_deadline: 200
+  test "rules that give no answer by the deadline leave the allowed call its ask",
+       %{db: db, intake: intake} do
+    # The log is the whole VM's, so the call is of a tool that no other test names.
+    silent = %{"tool_name" => "Silent"}
+    hold = allow_once(intake, silent)
+
+    log =
+      capture_log(fn ->
+        assert ask(intake, "t2", silent) == "ask"
+        # The next one finds no free grant, so it goes to the classifier.
+        assert ask(intake, "t3", silent) == nil
+      end)
+
+    assert [_, _] = Regex.scan(~r/no answer on hold \d+, a "Silent" call, in \d+ ms\n/, log)
+    assert %{call: "t2"} = state_of(intake).grants[hold]
+    assert allowed?(out(intake, "PermissionRequest", silent))
+    assert spent?(intake, hold)
+
+    assert ["answered", "expired"] =
+             for(%{event: "PreToolUse", hold: hold} <- rows(intake, db), do: hold) |> Enum.sort()
+  end
+
+  @tag answer: :raise, capture_log: true
+  test "rules that crash leave the allowed call its ask", %{intake: intake} do
+    hold = allow_once(intake)
+    assert ask(intake, "t2") == "ask"
+    assert allowed?(out(intake, "PermissionRequest"))
+    assert spent?(intake, hold)
+  end
+
+  # The callback tells the plug first, so the deadline's message can reach `Intake` before its deny.
+  @tag answer: :by_hand
+  test "a deny given in time goes out though the deadline comes first", %{intake: intake} do
+    allow_once(intake)
+    {task, callback, id} = by_hand!(intake, "t2")
+    :ok = :sys.suspend(intake)
+    send(intake, {:expire, id})
+    answer!(callback, {:deny, "Not here."})
+    :ok = :sys.resume(intake)
+    assert %{"permissionDecision" => "deny"} = output(Task.await(task, scaled(10_000)))
+  end
+
+  # The hold must still be open when the test stops `Intake`, which a loaded host may take long to do.
+  @tag answer: :by_hand, tool_deadline: 2_000
+  test "an Intake that is behind binds no grant to a request that ended without it",
+       %{intake: intake} do
+    hold = allow_once(intake)
+    {task, _callback, _id} = by_hand!(intake, "t2")
+    :ok = :sys.suspend(intake)
+    # The plug ends the request at its own bound.
+    assert output(Task.await(task, scaled(10_000))) == ""
+    :ok = :sys.resume(intake)
+    assert %{call: nil, spent: false} = state_of(intake).grants[hold]
+  end
+
+  # Posts the call, whose rules wait for the test: its request, their process and its hold.
+  defp by_hand!(intake, id) do
+    task = Task.async(fn -> post(intake, call("PreToolUse", %{"tool_use_id" => id})) end)
+    assert_receive {:asked, callback}, scaled(5_000)
+    {task, callback, held(intake, :tool)}
+  end
+
+  defp answer!(callback, answer) do
+    mon = Process.monitor(callback)
+    send(callback, {:answer, answer})
+    assert_receive {:DOWN, ^mon, :process, _, :normal}, scaled(5_000)
+  end
+
+  # F-1001: the log tells a repeat that was changed from one that never came.
+  test "a call that differs from the one allowed once is logged by what differs, without its text",
+       %{intake: intake} do
+    allow_once(intake, %{"tool_use_id" => "near"})
+
+    said = fn id, more ->
+      log = capture_log(fn -> assert ask(intake, id, more) != "deny" end)
+      for line <- String.split(log, "\n"), line =~ "refusal:work:s1:near", do: line
+    end
+
+    longer = %{"command" => "rm -rf build/* secret", "timeout" => 5}
+    assert [line] = said.("n1", %{"tool_input" => longer})
+
+    assert line =~
+             "a Bash call is not the one allowed once by refusal:work:s1:near: it differs in " <>
+               "command (14 bytes allowed, 21 came, the same up to byte 14), description, timeout"
+
+    refute line =~ "secret"
+    assert said.("n2", %{"tool_name" => "Monitor"}) == []
+    assert said.("n3", %{"agent_id" => "a1"}) == []
+    for n <- 4..7, do: assert([_] = said.("n#{n}", %{"tool_input" => longer}))
+    # Five lines for each grant, and then no more.
+    assert said.("n8", %{"tool_input" => longer}) == []
+    assert said.("n9", %{}) == []
+    assert allowed?(out(intake, "PermissionRequest"))
   end
 
   test "of two identical calls up at once, one runs", %{db: db, intake: intake} do
