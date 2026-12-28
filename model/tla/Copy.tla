@@ -214,6 +214,13 @@
 (* side has exited, so the turn goes back at once (sideExit, LockSettled). *)
 (* A drop's ssh status (255) says nothing of the side, nor does a status   *)
 (* that never came: the turn waits for until (Break_Copy_ExitOn255).       *)
+(*                                                                         *)
+(* No time left (F-1012): LockSettled reads until as the time after which  *)
+(* no host side can take the lock. That holds only when each is sent       *)
+(* before until less the lock wait. So a command with no time left in the  *)
+(* sync's bound is not sent (Begins, Done). The earlier sides answered 0,  *)
+(* so none is on the host, and the turn goes back at once                  *)
+(* (Break_Copy_SendAtBound).                                               *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
@@ -281,7 +288,8 @@ Breaks == {
     "HolderUnwatched",      \* the end of the turn holder's process leaves the turn as it is
     "StartingBeforeRow",    \* the turn reads starting while the job's row still reads synced
     "GiveBackLive",         \* a start gives back a turn whose holder's row is live or owed
-    "ExitOn255"             \* ssh's 255 of a cut sync step is read as its host side's own exit
+    "ExitOn255",            \* ssh's 255 of a cut sync step is read as its host side's own exit
+    "SendAtBound"           \* a command is sent with no time left, so its side may lock past `until`
 }
 
 ASSUME Break \in Breaks
@@ -660,18 +668,24 @@ Edit(p) ==
 ----------------------------------------------------------------------------
 \* The sync and the start
 
+\* Whether a sync's next command is sent. Under SendAtBound, one with no time left
+\* is, and the framework takes its side as gone while it still waits for the lock.
+Sends(late) == ~late \/ Break = "SendAtBound"
+
 \* The run takes the turn (written before rsync starts), records its named
 \* paths, reads the worktree's head, and sends the push of that commit, whose
 \* host side first waits for the copy's lock. Every sync pushes and resets,
 \* whatever an earlier sync left: under TrustHead, a sync whose row says the
 \* copy has the head goes to the files at once.
-SyncBegins(r) ==
+\* When `late`, the sync has no time left for the command (F-1012): slow reads of
+\* the worktree or earlier commands took its whole bound.
+Begins(r, late) ==
     /\ Link /\ row[r] = "asked" /\ call[r] = "waiting" /\ cmd[r] = None
     /\ turn = None \/ Break = "NoTurn"
     /\ row' = [row EXCEPT ![r] = "syncing"]
     /\ turn' = r
-    /\ cmd' = [cmd EXCEPT ![r] = "busy"]
-    /\ hs' = [hs EXCEPT ![r] = "waiting"]
+    /\ cmd' = [cmd EXCEPT ![r] = IF late THEN "cut" ELSE "busy"]
+    /\ hs' = [hs EXCEPT ![r] = IF Sends(late) THEN "waiting" ELSE None]
     /\ cover' = [cover EXCEPT ![r] = {q \in Runs : ~fresh[q]}]
     /\ IF Break = "RecordAfterSync" THEN UNCHANGED stale ELSE Record(r)
     /\ since' = IF r \in Jobs THEN [since EXCEPT ![r] = {}] ELSE since
@@ -685,8 +699,10 @@ SyncBegins(r) ==
     /\ UNCHANGED <<whead, known, cobjs, chead, badHead>>
     /\ callerGone' = callerGone \ {r}
     /\ early' = early \ {r}
-    /\ sideExit' = sideExit \ {r}
+    /\ sideExit' = IF late THEN sideExit \cup {r} ELSE sideExit \ {r}
     /\ UNCHANGED <<callerEnds, boot>>
+
+SyncBegins(r) == \E late \in BOOLEAN : Begins(r, late)
 
 \* Under SkipSync, a copy whole from an earlier sync is taken as in step.
 SyncSkipped(r) ==
@@ -769,18 +785,23 @@ GitRefuses(r) ==
 \* The push or the reset answered 0: its host side exits, freeing the lock,
 \* and the next command is sent, whose host side waits for the lock again.
 \* The turn, held all along, keeps every other sync out between the two.
-StepDone(r) ==
+\* With no time left (`late`), it is not sent, and the sync is cut.
+Done(r, late) ==
     /\ cmd[r] = "busy" /\ hs[r] = "wrote" /\ ph[r] \in {"push", "reset"}
-    /\ hs' = [hs EXCEPT ![r] = "waiting"]
+    /\ hs' = [hs EXCEPT ![r] = IF Sends(late) THEN "waiting" ELSE None]
+    /\ cmd' = [cmd EXCEPT ![r] = IF late THEN "cut" ELSE "busy"]
+    /\ sideExit' = IF late THEN sideExit \cup {r} ELSE sideExit
     /\ lock' = IF lock = r THEN None ELSE lock
     /\ ph' = [ph EXCEPT ![r] = IF ph[r] = "push" THEN "reset" ELSE "rsync"]
     \* Under TrustHead, the row takes the copy as at the head once the reset is sent.
     /\ known' = IF Break = "TrustHead" /\ ph[r] = "push" THEN scommit[r] ELSE known
-    /\ UNCHANGED <<row, rcode, turn, owner, keep, alive, call, cmd, rd, fetchLeft, skipped, stale,
+    /\ UNCHANGED <<row, rcode, turn, owner, keep, alive, call, rd, fetchLeft, skipped, stale,
                    up, fw, inflight, held, grp, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED <<whead, scommit, cobjs, chead, badHead, hvars>>
+    /\ UNCHANGED <<whead, scommit, cobjs, chead, badHead, callerEnds, callerGone, early, boot>>
+
+StepDone(r) == \E late \in BOOLEAN : Done(r, late)
 
 \* The agent commits in the worktree: its head moves, and the index is the new
 \* head's tree; its files stay.
