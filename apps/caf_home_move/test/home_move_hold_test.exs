@@ -212,6 +212,12 @@ defmodule CodingAgentFramework.HomeMoveHoldTest do
 
   defp ino(path), do: File.lstat!(path).inode
 
+  # Erlang's chmod sets the time to now. A mode that is set for the test alone changes no time.
+  defp mode(path, mode) do
+    File.chmod!(path, mode)
+    File.touch!(path, @pinned)
+  end
+
   test "F-912: a prepared move gives today's trees, and keeps what did not change", c do
     early = Path.join(Prepare.early(c.a.new), "tree")
 
@@ -308,12 +314,12 @@ defmodule CodingAgentFramework.HomeMoveHoldTest do
     moved(c, fn side ->
       if side == c.a do
         streams = Path.join(side.old, "streams")
-        File.chmod!(streams, 0o555)
+        mode(streams, 0o555)
         assert {:unknown, {"move 0", _}} = HomeMove.run(side.move, until: "move 0")
         assert File.exists?(Path.join(side.new, "see.txt"))
         refute File.exists?(Path.join(side.new, "streams"))
-        File.chmod!(streams, 0o755)
-        File.chmod!(Path.join(Prepare.early(side.new), "tree/streams"), 0o755)
+        mode(streams, 0o755)
+        mode(Path.join(Prepare.early(side.new), "tree/streams"), 0o755)
       end
     end)
   end
@@ -421,11 +427,11 @@ defmodule CodingAgentFramework.HomeMoveHoldTest do
   # its mode is 0555, so the run stops there, `notes.txt` and `see.txt` in.
   defp cut(side) do
     streams = Path.join(side.old, "streams")
-    File.chmod!(streams, 0o555)
+    mode(streams, 0o555)
     assert {:unknown, {"move 0", _}} = HomeMove.run(side.move, until: "move 0")
     assert File.exists?(Path.join(side.new, "notes.txt"))
-    File.chmod!(streams, 0o755)
-    File.chmod!(Path.join(Prepare.early(side.new), "tree/streams"), 0o755)
+    mode(streams, 0o755)
+    mode(Path.join(Prepare.early(side.new), "tree/streams"), 0o755)
   end
 
   # The way on after a refusal of a half-placed move, as the refusals' docs give it: each new
