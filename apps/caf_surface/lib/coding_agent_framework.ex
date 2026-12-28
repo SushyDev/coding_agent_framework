@@ -122,6 +122,7 @@ defmodule CodingAgentFramework do
   alias CodingAgentFramework.{
     Cues,
     DepsBump,
+    HostReads,
     HostRules,
     Intake,
     Jobs,
@@ -730,6 +731,11 @@ defmodule CodingAgentFramework do
   bound. When it raises or runs past the bound, each call whose result is read has
   `widget_problems: [{:version, why}]` and no widgets.
 
+  **An agent on a host with a node** (F-891) is read there, over the host's link, also once it ended.
+  `CodingAgentFramework.HostReads` has the bounds and the smaller defaults of such a page, what to do
+  when it is `{:refused, :too_large}`, what it lacks, and each reason why
+  there is none, with a text for a person. A host that is off is refused at once.
+
   `{:refused, :no_instance}`; `{:refused, :unknown_agent}` for a name with no agent row;
   `{:refused, :no_file}` for a cursor whose file is gone; `{:refused, {:bad, key}}`; `{:unknown, {:host, reason}}` when the host's shell fails, or
   `{:no_reader, host}` for a host the tree reads no transcript on; or the store's refusal.
@@ -744,19 +750,79 @@ defmodule CodingAgentFramework do
           {:ok, map} | {:refused, term} | {:unknown, term}
   def conversation(instance, agent, opts \\ []) when is_binary(agent) do
     with {:ok, c} <- config(instance),
-         {:ok, row, queued, compaction} <-
+         {:ok, at, queued, compaction} <-
            conversation_rows(c, agent, Keyword.get(opts, :before) == nil),
-         {:ok, path} <- conversation_path(c, row),
-         {:ok, reader} <- transcript_reader(instance, c, row.host),
          app = &AppWidgets.read(Config.path(c, Places.caf_db()), agent, &1),
-         {:ok, read} <-
-           Transcripts.conversation(
-             reader,
-             path,
-             [app_widgets: app, no_file: :empty] ++ opts ++ widget_opts(c, row, opts)
-           ) do
+         {:ok, read} <- conversation_page(instance, c, {agent, at}, [app_widgets: app] ++ opts) do
       {queue, read} = Map.pop(read, :queue)
-      {:ok, Map.merge(read, %{queued: queue && queued ++ queue, compaction: compaction})}
+      # A page from a node has the compaction that the node knows.
+      {:ok,
+       Map.merge(%{compaction: compaction}, Map.put(read, :queued, queue && queued ++ queue))}
+    end
+  end
+
+  defp conversation_page(instance, c, {_agent, %{} = row}, opts) do
+    with {:ok, reader} <- transcript_reader(instance, c, row.host),
+         do: row_page(c, reader, row, opts ++ widget_opts(c, row, opts))
+  end
+
+  # The node reads the page, and what the app posted is in this host's store.
+  defp conversation_page(instance, _c, {agent, at}, opts) do
+    with {:ok, part, run} <- on_host(instance, agent, at),
+         {:ok, page, read} <- HostReads.page(part, run, opts),
+         do: Transcripts.with_widgets(page, Keyword.merge(opts, read))
+  end
+
+  defp row_page(c, reader, row, opts) do
+    with {:ok, path} <- conversation_path(c, row),
+         do: Transcripts.conversation(reader, path, [no_file: :empty] ++ opts)
+  end
+
+  # An agent's run on a host with a node, and what gives a process of that host's link.
+  defp on_host(instance, agent, {:host, host, fence}) do
+    with {:ok, links} <- tree_part(instance, :links),
+         do: {:ok, &Link.Hosts.part(links, host, &1), %{host: host, agent: agent, fence: fence}}
+  end
+
+  defp on_host(_instance, _agent, {:unknown, {:removed, host}}),
+    do: {:refused, {:host_removed, host}}
+
+  defp on_host(_instance, _agent, {:unknown, _} = no), do: no
+
+  @doc """
+  A part of a file in the worktree of agent `agent`, on the host where the agent is (F-891, unit 11):
+  `{:ok, %{bytes: bytes, size: size, at: ms}}`, with the size of the whole file and the time of its last
+  change. A relative `path` counts from the worktree, which is the folder that the agent was started in.
+  An agent that ended is read too, as long as its worktree is there.
+
+  `offset:` is where to begin (0 by default), and `limit:` how many bytes to read at most, up to
+  128 KiB, the default. The next part begins at `offset` plus the bytes that came.
+
+  `CodingAgentFramework.WorktreeFile` has the rules of a path and its refusals: `:outside_worktree`,
+  `:no_worktree`, `:no_file`, `:not_a_file`, `:changed`, `{:file, word}` and `{:bad, key}`.
+  `CodingAgentFramework.HostReads` has those of a host. `{:refused, :unknown_agent}` for a name with no
+  agent.
+
+      {:ok, %{bytes: text, size: 812}} = CodingAgentFramework.read_file("a", "app-unit", "NOTES.md")
+  """
+  @spec read_file(String.t(), String.t(), String.t(), keyword) ::
+          {:ok, %{bytes: binary, size: non_neg_integer, at: integer}}
+          | {:refused, term}
+          | {:unknown, term}
+  def read_file(instance, agent, path, opts \\ []) when is_binary(agent) do
+    with {:ok, c} <- config(instance),
+         {:ok, at, _queued, _none} <- conversation_rows(c, agent, false) do
+      case at do
+        %{host: host} = row when host == c.workstation ->
+          HostReads.own_file(row, path, opts)
+
+        %{host: host} ->
+          {:unknown, {:host, {:no_reader, host}}}
+
+        _ ->
+          with {:ok, part, run} <- on_host(instance, agent, at),
+               do: HostReads.file(part, run, path, opts)
+      end
     end
   end
 
@@ -795,31 +861,40 @@ defmodule CodingAgentFramework do
   # The agent's row on any host of the config (a name is unique on its host) and the rows
   # queued to it, in one read of the store at one instant (F-267). The row names the transcript,
   # so every read needs it; a `before:` read answers no queue, so it reads no message (F-453),
-  # and no compaction. A headless session's compaction is in its `Stream` row (F-884).
+  # and no compaction. In place of the row, what `HostSeats.home/2` says of an agent on a host
+  # with a node.
   defp conversation_rows(c, agent, queued?) do
     hosts = [c.workstation | Map.keys(c.hosts)]
 
     read = fn db, tables ->
-      row = if "agents" in tables, do: Sessions.Table.first(db, hosts, agent)
+      home = if "host_seats" in tables, do: HostSeats.home(db, agent), else: :here
+
+      at =
+        with :here <- home,
+             do: if("agents" in tables, do: Sessions.Table.first(db, hosts, agent))
 
       queued =
         if queued? and "messages" in tables,
           do: for(%{to_agent: ^agent} = m <- Mailbox.Table.not_delivered_rows(db), do: m),
           else: []
 
-      stream =
-        if queued? and row != nil and Sessions.Agents.headless?(row) and
-             "stream_delegates" in tables,
-           do: %{compacting: Stream.Table.compacting(db, row.host, row.session_id)}
-
-      {row, queued, if(queued?, do: Compaction.of(row, stream))}
+      {at, queued, if(queued? and is_map(at), do: compaction(db, tables, at))}
     end
 
     case Store.snapshot(Config.path(c, Places.caf_db()), read) do
       {:ok, {nil, _queued, _none}} -> {:refused, :unknown_agent}
-      {:ok, {row, queued, compaction}} -> {:ok, row, queued(queued), compaction}
+      {:ok, {at, queued, compaction}} -> {:ok, at, queued(queued), compaction}
       refused -> refused
     end
+  end
+
+  # A headless session's compaction is in its `Stream` row (F-884).
+  defp compaction(db, tables, row) do
+    stream =
+      if Sessions.Agents.headless?(row) and "stream_delegates" in tables,
+        do: %{compacting: Stream.Table.compacting(db, row.host, row.session_id)}
+
+    Compaction.of(row, stream)
   end
 
   # `PaneWatch`'s `locate` (F-768): the running row's release and session, and its transcript's
@@ -2584,7 +2659,14 @@ defmodule CodingAgentFramework do
          {Link.Node, path: db, commit: c.commit, notify: told}
        end},
       # What the node asks the instance: `:intake`'s hooks look it up at each call.
-      {:reads, fn pid -> {Link.Reads, link: pid.(:link), asks: HostRules.asks()} end},
+      # What the instance asks it is read by the parts below, which it looks up at each question.
+      {:reads,
+       fn pid ->
+         answers =
+           HostReads.answers(&Sessions.Agents.get(w.agents, &1), &node_page(c, pid, &1, &2))
+
+         {Link.Reads, link: pid.(:link), asks: HostRules.asks(), answers: answers}
+       end},
       # The calls that the instance makes for the agents here.
       {:calls,
        fn pid ->
@@ -2781,6 +2863,16 @@ defmodule CodingAgentFramework do
 
   # The fence of the start that an agent here runs under, or nil.
   defp node_fence(w, agent), do: Sessions.Orders.fence(Sessions.Agents.get(w.agents, agent))
+
+  # A page of the conversation of an agent here, for the instance (F-891, unit 11). Its queue is Claude
+  # Code's own alone: the framework's messages wait in the instance's store.
+  defp node_page(c, pid, row, opts) do
+    now = fn -> Store.snapshot(home_db(c), &compaction(&1, &2, row)) end
+
+    with {:ok, compaction} <- if(opts[:before], do: {:ok, nil}, else: now.()),
+         {:ok, page} <- row_page(c, pid.(:transcripts), row, opts),
+         do: {:ok, Map.put(page, :compaction, compaction)}
+  end
 
   # What this host adds to a start that the instance decided. The login is the account's own copy
   # here, and the order names the account alone. A new start of a project that this node's config does

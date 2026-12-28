@@ -22,6 +22,7 @@ defmodule CodingAgentFramework.HostLinks do
   alias CodingAgentFramework.{
     Acts,
     Host,
+    HostReads,
     Hosts,
     Link,
     Logins,
@@ -77,7 +78,7 @@ defmodule CodingAgentFramework.HostLinks do
           lost: &lost(&1, name, &2),
           passed: &passed(&1, name, &2)
         ],
-        reads: [answers: answers.(name)],
+        reads: [asks: HostReads.asks(), answers: answers.(name)],
         carrier: [
           host: decl.host,
           nc: Path.join(Host.caf_path(), "nc"),

@@ -698,9 +698,38 @@ defmodule CodingAgentFramework.Transcripts do
          {:ok, got} <- read_conversation(state, path, cursor, read),
          {:ok, got} <- AppPages.merge(got, cursor, path, read.limit, app),
          {:ok, got} <- joined(shown(got, read, path, state.shows), widgets) do
-      older = got.older && encode_cursor(got.older)
-      {:ok, %{got | next: got.next && encode_cursor(got.next), older: older}}
+      {:ok, closed(got)}
     end
+  end
+
+  @doc """
+  Adds to `page`, which another host's reader answered (F-891), what only this host has: the widgets of
+  `app_widgets:` and of `widgets:`. `opts` are those of that read, with these two, and both do as in
+  `conversation/3`. The cursors that it answers hold where both reads go on. The `show.*` widgets of
+  `widget_rules:` are not made here: they need each call's whole input, which only the reader holds.
+
+      {:ok, page} = Transcripts.with_widgets(page, limit: 50, app_widgets: posted)
+  """
+  @spec with_widgets(map, keyword) :: {:ok, map} | {:refused, term} | {:unknown, term}
+  def with_widgets(page, opts) do
+    app = Keyword.get(opts, :app_widgets)
+
+    with {:ok, read} <- conversation_opts(opts),
+         {:ok, cursor} <- cursor(read),
+         {:ok, next} <- cursor(%{from: page.next, before: nil}),
+         {:ok, older} <- cursor(%{from: nil, before: page.older}),
+         # A page back has no `next`, and its own cursor names the file.
+         %{path: path} = next || cursor,
+         page = %{page | next: next, older: older},
+         {:ok, got} <- AppPages.merge(page, cursor, path, read.limit, app),
+         {:ok, got} <- joined(got, Keyword.get(opts, :widgets)) do
+      {:ok, closed(got)}
+    end
+  end
+
+  defp closed(got) do
+    older = got.older && encode_cursor(got.older)
+    %{got | next: got.next && encode_cursor(got.next), older: older}
   end
 
   # A cursor of a session not known yet read no file, so it goes on in the one now known.

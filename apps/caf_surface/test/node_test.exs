@@ -16,6 +16,7 @@ defmodule CodingAgentFramework.NodeTest do
     Host,
     HostGit,
     HostLinks,
+    HostSeats,
     Hosts,
     Link,
     LinkPair,
@@ -1132,6 +1133,97 @@ defmodule CodingAgentFramework.NodeTest do
     assert {"deny", "A newer run" <> _} = ask(node, sid, "land")
     # A rule that reads nothing of the instance is the node's own still.
     assert ask(node, sid, "ls") == %{}
+  end
+
+  # F-891, unit 11.
+  test "the conversation and the files of an agent on a node are read there, also once it ended",
+       ctx do
+    %{node: node, tree: tree, c: c} = world = linked(ctx)
+    {_path, session} = ordered(ctx, world)
+    there = CodingAgentFramework.parts(tree)
+    read = fn opts -> CodingAgentFramework.conversation(c.instance, "d1", opts) end
+    file = fn path -> CodingAgentFramework.read_file(c.instance, "d1", path) end
+    # No start through the instance gave it a seat, so it is none of its agents.
+    assert read.([]) == {:refused, :unknown_agent}
+    seat = seat(c, "d1")
+
+    # No line yet, as for an agent here.
+    assert {:ok, %{entries: [], file: false, compaction: nil, queued: []}} = read.([])
+
+    own = Path.join(ctx.dir, "agent-call")
+    {:ok, accounts} = Accounts.new(node.home, node.accounts)
+    row = %{account: "work", cwd: own, session_id: session}
+    {:ok, transcript} = Sessions.Agents.transcript(accounts, row)
+    File.mkdir_p!(Path.dirname(transcript))
+    File.write!(transcript, Enum.map_join(1..3, &prompt_line/1))
+    assert {:ok, :posted} = CodingAgentFramework.post_widget(c.instance, "d1", posted())
+    File.write!(Path.join(own, "notes.txt"), <<"a note", 255>>)
+
+    all = fn ->
+      {:ok, %{entries: [%{text: "3"}, %{kind: "widget"}], older: older} = page} = read.(limit: 1)
+
+      assert {:ok, %{entries: [%{text: "2"}], next: nil, queued: nil}} =
+               read.(before: older, limit: 1)
+
+      assert {:ok, %{entries: [], reset: nil}} = read.(from: page.next)
+      assert {:ok, %{bytes: <<"a note", 255>>, size: 7, at: at}} = file.("notes.txt")
+      assert is_integer(at)
+      assert file.("../ssh-mac") == {:refused, :outside_worktree}
+    end
+
+    all.()
+    assert {:ok, _} = Sessions.stop(there.sessions, "d1", press: 60_000)
+    assert row(node).status == "stopped"
+    all.()
+
+    # A newer run that this node does not have yet.
+    {:ok, db} = HostSeats.open(Path.join(c.home, "caf.db"))
+    :ok = Store.update(db, "host_seats", seat, fence: 2)
+    assert read.([]) == {:refused, {:old_run, "mac"}}
+    assert file.("notes.txt") == {:refused, {:old_run, "mac"}}
+    :ok = Store.update(db, "host_seats", seat, fence: 1)
+
+    # The transcript is the account's, so it is there without the worktree.
+    HeadlessStandIn.kill_all(own)
+    File.rm_rf!(own)
+    assert file.("notes.txt") == {:refused, :no_worktree}
+    assert {:ok, %{entries: [_, _, _, _]}} = read.([])
+
+    stop(node)
+    row_when(c, "mac", &(not up?(&1)))
+    assert read.([]) == {:refused, {:host_cut, "mac"}}
+    assert file.("notes.txt") == {:refused, {:host_cut, "mac"}}
+  end
+
+  # A seat of `d1` under the fence that `ordered/2` gave it, as a start through the instance has one.
+  defp seat(c, agent) do
+    {:ok, db} = HostSeats.open(Path.join(c.home, "caf.db"))
+    first = %{"uuid" => "m1", "text" => "begin"}
+    work = %{"account" => "work", "model" => "opus", "permission_mode" => "auto"}
+    work = Map.merge(work, %{"viewer" => [200, 50], "first" => first})
+
+    ask = %{
+      project: "app",
+      agent: agent,
+      branch: "fix/a",
+      host: "mac",
+      base: String.duplicate("a", 40)
+    }
+
+    none = [cap: 9, taken: fn _, _ -> false end, holding: fn _, _ -> [] end]
+    {:ok, %{id: id}} = HostSeats.ask(db, Map.merge(ask, %{parent: "main", work: work}), none)
+    :ok = Store.update(db, "host_seats", id, state: "ordered", fence: 1)
+    id
+  end
+
+  defp prompt_line(n) do
+    line = %{type: "user", uuid: "p#{n}", timestamp: "2026-12-28T10:00:0#{n}.000Z"}
+    JSON.encode!(Map.put(line, :message, %{content: "#{n}"})) <> "\n"
+  end
+
+  defp posted do
+    {:ok, at, _} = DateTime.from_iso8601("2026-12-28T10:00:05.000Z")
+    %{at: DateTime.to_unix(at, :millisecond), kind: "show.event", data: %{"s" => 1}}
   end
 
   # Posts a call as the agent's Claude Code does, by the config that its start was given.

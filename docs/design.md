@@ -893,11 +893,12 @@ instance's own host. On another host the node answers `PreToolUse`, with `onFail
 a node that is down, hangs or has no row for the agent refuses the call (`Intake.tla`'s closed
 tool hook, F-891 unit 5). The app's rules run there (`NodeRules`). A heavy command goes through its
 wrapper, as on the instance. A call that the app says it decides from the instance's state
-(`reads_instance/2`) is asked over the link (`HostRules`, `LinkRead.tla`). The rule runs at the instance, for the run that its
-row names by host and fence. The call runs only on that answer, and any other end denies it. The wait
-is the node's `tool_deadline` less 500 ms, with a cut link in it. The rule may run and its answer be
-lost, so it must only read. **Limit**: a call over 256 KiB can't be asked, so it is always denied where
-such a rule applies to it. Its text tells the agent to write a large file in parts.
+(`reads_instance/2`) is asked over the link (`HostRules`, `LinkRead.tla`). The rule runs at the
+instance, for the run that its row names by host and fence. The call runs only on that answer, and any
+other end denies it. The wait is the node's `tool_deadline` less 500 ms. It covers a link that is down
+before the question is sent. A cut after that denies the call at once. The rule may run and its answer
+be lost, so it must only read. **Limit**: a call over 256 KiB can't be asked, so it is always denied
+where such a rule applies to it. Its text tells the agent to write a large file in parts.
 
 A person's allow of one call is a row there (`Intake.Once`), since a node restarts under its agents.
 The call takes it in the transaction that stores its allow. A node cannot know that its allow arrived.
@@ -2419,8 +2420,14 @@ lists no subagent file. The read runs in the caller's process, through the reade
 programs, which the reader sets once at its start in its table: it reads files and no row, so it
 never waits behind the reader's reads of the folds, and `timeout:` bounds the whole call. A
 `before:` read reads no message row, since it answers no queue. The
-agent's row names its host; only the workstation has a `Transcripts`
-today, so a session on another host answers `{:unknown, {:host, {:no_reader, host}}}`. F-266
+agent's row names its host. An agent on a host with a node is read there over the link, at the fence of
+its run, by the node's own `Transcripts` (`HostReads`, `LinkRead.tla`, F-891 unit 11), also once it
+ended. The instance adds the messages that wait and the app's widgets. A page has at most 100 entries,
+no `show.*` widgets and 256 KiB over the link. One too large is refused, and the app asks again with
+half the `limit:`. `read_file/4` reads a file of an agent's worktree, here or there, and a
+path that leads outside is refused (`WorktreeFile`). A host that is off is refused at once with the
+time since when, and `HostReads.text/2` has the words for a person. A host with no node answers
+`{:unknown, {:host, {:no_reader, host}}}`. F-266
 added `holds/2`, an app's panel of what holds the machine: every unreleased lease and the last
 `ended:` released ones (at most 200), each with its class, module, holder, capacity units, grant and
 release times, and for a job's lease the job's command, copy, log path (both on its host),
