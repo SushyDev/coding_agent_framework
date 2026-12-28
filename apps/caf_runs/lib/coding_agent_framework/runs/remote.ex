@@ -245,15 +245,18 @@ defmodule CodingAgentFramework.Runs.Remote do
   def say, do: @say
 
   @doc """
-  Runs `ask` (`Runs.ask/1`'s, with a host) on its host under `units`, streaming on `conn`, a
-  chunked response. `opts` are `Runs.Plug`'s. Answers the conn. `fallback`, a function of the
-  conn or nil, takes the run on when its placement is refused `host_away` and `Jobs` has no
+  Runs `ask` (`Runs.ask/1`'s, with a host) on its host under `units`, writing its lines to `out`
+  by `opts.write`: a function of `out` and a text that answers `{:ok, out}`, or `{:error, why}`
+  once nobody reads. Without one `out` is a conn with a chunked response. The other `opts` are
+  `Runs.Plug`'s. Answers the last `out`. `fallback`, a function of `out` or nil, takes the run on
+  when its placement is refused `host_away` and `Jobs` has no
   row for it, so nothing was sent (F-304, `RemotePlace.tla`): never once the job may have
   started.
   """
-  @spec run(Plug.Conn.t(), map, map, map, (Plug.Conn.t() -> Plug.Conn.t()) | nil) ::
-          Plug.Conn.t()
-  def run(conn, opts, ask, units, fallback \\ nil) do
+  @spec run(out, map, map, map, (out -> out) | nil) :: out when out: term
+  def run(out, opts, ask, units, fallback \\ nil) do
+    to = %{out: out, write: Map.get(opts, :write, &chunk/2)}
+
     with {:jobs, jobs} when jobs != nil <- {:jobs, opts.jobs.()},
          {:ok, place} <- ask.place,
          {:ok, dir} <- inside(place.worktree, ask.cwd),
@@ -274,7 +277,7 @@ defmodule CodingAgentFramework.Runs.Remote do
       run_opts = run_opts ++ [beside: Map.get(ask, :beside) || [], caller: ask.holder]
       job = %{where: where, worktree: place.worktree, argv: argv, lease: lease, opts: run_opts}
 
-      st = %{conn: conn, jobs: jobs, id: run, run: run, host: ask.host, job: job, pool: nil}
+      st = Map.merge(to, %{jobs: jobs, id: run, run: run, host: ask.host, job: job, pool: nil})
       st = Map.merge(st, %{beat: now() + opts.beat, fallback: fallback, drain: drain, ref: ref})
       st = Map.merge(st, %{deadline: now() + ask.wait, wait: ask.wait, ask: ask})
       st = Map.merge(st, %{follow: follower(opts), timeout: run_timeout(ask, opts)})
@@ -283,32 +286,29 @@ defmodule CodingAgentFramework.Runs.Remote do
       # F-913: where a read of the lost job's host answers, and the process of the last one.
       st = Map.merge(st, %{lost_reads: Process.alias(), reading: nil})
 
-      conn =
-        case next(st) do
-          {:ok, n} ->
-            case register(st, ask, opts) do
-              {:ok, st} ->
-                st = begin(st, ask, n, opts)
-                conn = loop(st, opts)
-                leave(st)
-                conn
+      case next(st) do
+        {:ok, n} ->
+          case register(st, ask, opts) do
+            {:ok, st} ->
+              st = begin(st, ask, n, opts)
+              out = loop(st, opts)
+              leave(st)
+              out
 
-              # The row is another wrapper's: this one never attached to it.
-              {:refused, why} ->
-                unfollow(st)
-                last(conn, "refused #{Runs.Plug.word(why)} -")
-            end
+            # The row is another wrapper's: this one never attached to it.
+            {:refused, why} ->
+              unfollow(st)
+              last(to, "refused #{Runs.Plug.word(why)} -")
+          end
 
-          {:end, line} ->
-            leave(st)
-            last(conn, line)
-        end
-
-      conn
+        {:end, line} ->
+          leave(st)
+          last(to, line)
+      end
     else
-      {:jobs, nil} -> last(conn, "unknown no_jobs")
-      {:drain, :stopping} -> last(conn, Runs.Plug.retry(:stopping, ask))
-      {:refused, why} -> last(conn, "refused #{Runs.Plug.word(why)} -")
+      {:jobs, nil} -> last(to, "unknown no_jobs")
+      {:drain, :stopping} -> last(to, Runs.Plug.retry(:stopping, ask))
+      {:refused, why} -> last(to, "refused #{Runs.Plug.word(why)} -")
     end
   end
 
@@ -520,16 +520,16 @@ defmodule CodingAgentFramework.Runs.Remote do
       # and its slot held, as a restart leaves them; the wrapper reads its end unknown, or that
       # nothing ran when its job was never sent (F-359).
       {:caf_runs_stop, ref, from} when ref == st.ref ->
-        conn = done(st, stopped(st))
+        out = done(st, stopped(st))
         send(from, {:caf_runs_stopped, ref})
-        conn
+        out
 
       # F-562: the run's row holds its cancel. Its wrapper is gone, or, when the owner asked it
       # (F-879), still reads: told `follow`, it ends as the row does.
       {:caf_runs_cancel, from, ref} ->
         stop(st)
         send(from, {:caf_runs_canceled, ref})
-        last(st.conn, "follow")
+        last(st, "follow")
     after
       opts.poll ->
         case tick(st, opts) do
@@ -542,7 +542,7 @@ defmodule CodingAgentFramework.Runs.Remote do
 
           {:gone, st} ->
             cut(st)
-            st.conn
+            st.out
         end
     end
   end
@@ -682,8 +682,8 @@ defmodule CodingAgentFramework.Runs.Remote do
   end
 
   defp send_text(st, text, opts \\ nil) do
-    case chunk(st.conn, text) do
-      {:ok, conn} -> {:ok, %{st | conn: conn, beat: next_beat(st, opts)}}
+    case st.write.(st.out, text) do
+      {:ok, out} -> {:ok, %{st | out: out, beat: next_beat(st, opts)}}
       # F-562: why the write failed is kept on the run's row (`cut/1`).
       {:error, why} -> {:gone, Map.put(st, :why, why)}
     end
@@ -733,7 +733,7 @@ defmodule CodingAgentFramework.Runs.Remote do
 
       # F-465: an operator's hold ended the job on its host; the run is not asked again.
       {:unknown, {:held, _}} ->
-        last(st.conn, "ended unknown lost held")
+        last(st, "ended unknown lost held")
 
       {:refused, {:run_ended, _}} when pool != nil ->
         run_ended(st, opts)
@@ -942,14 +942,14 @@ defmodule CodingAgentFramework.Runs.Remote do
   defp local(st, lease) do
     line = "granted #{lease.id}"
     if st.follow, do: Follow.ended(st.follow, st.run, "ended", line)
-    last(st.conn, line)
+    last(st, line)
   end
 
   # F-894: a light run's wrapper runs it here, told why. Its row ends as a local grant's does.
   defp here(st, whys) do
     line = "here " <> Scheduler.Pool.none_now(whys)
     if st.follow, do: Follow.ended(st.follow, st.run, "ended", line)
-    last(st.conn, line)
+    last(st, line)
   end
 
   # A setup step's refusal as one word (F-647): a status the side ended with goes in it, since
@@ -1026,7 +1026,7 @@ defmodule CodingAgentFramework.Runs.Remote do
 
         case send_text(st, "note #{st.id} #{why}; asking the pool again\n") do
           {:ok, st} -> loop(send_job(%{st | pool: pool}, opts), opts)
-          {:gone, st} -> st.conn
+          {:gone, st} -> st.out
         end
     end
   end
@@ -1107,7 +1107,7 @@ defmodule CodingAgentFramework.Runs.Remote do
 
       {:gone, st} ->
         cut(st)
-        st.conn
+        st.out
     end
   end
 
@@ -1180,7 +1180,7 @@ defmodule CodingAgentFramework.Runs.Remote do
       # The next host's run is followed on its own.
       {next, false, {:refused, {:no_job, _}}} when next != nil ->
         leave(st)
-        next.(st.conn)
+        next.(st.out)
 
       _ ->
         done(st, "refused #{Runs.Plug.word(why)} -")
@@ -1194,7 +1194,7 @@ defmodule CodingAgentFramework.Runs.Remote do
       if st.rest == "", do: done(st, line), else: done(st, "p " <> st.rest <> "\n" <> line)
     else
       {:away, st} -> done(st, "ended unknown log_cut")
-      {:gone, st} -> st.conn
+      {:gone, st} -> st.out
     end
   end
 
@@ -1374,13 +1374,13 @@ defmodule CodingAgentFramework.Runs.Remote do
       Jobs.release(st.jobs, st.run)
     end
 
-    last(st.conn, unknown(st, line))
+    last(st, unknown(st, line))
   end
 
-  defp last(conn, line) do
-    case chunk(conn, line <> "\n") do
-      {:ok, conn} -> conn
-      {:error, _} -> conn
+  defp last(to, line) do
+    case to.write.(to.out, line <> "\n") do
+      {:ok, out} -> out
+      {:error, _} -> to.out
     end
   end
 
