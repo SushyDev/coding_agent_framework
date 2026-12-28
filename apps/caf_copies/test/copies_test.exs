@@ -363,6 +363,19 @@ defmodule CodingAgentFramework.CopiesTest do
     end
   end
 
+  # F-1012: this machine's git takes longer than the 1 ms bound before the push is due.
+  test "SendAtBound: a sync with no time left sends nothing, and its turn is back at once", c do
+    assert {:ok, :taken} = Copies.take(c.copies, c.remote, "r1")
+
+    assert {:refused, {:sync, {:timeout, %{ms: 0, step: :push, took: took}}}} =
+             sync(c, c.remote, "r1", timeout: 1, lock_wait: scaled(20_000))
+
+    assert Keyword.keys(took) == ~w(config head index list begin)a
+    assert File.ls!(Path.join(c.dir, "ssh-pids")) == []
+    # Kept as a cut one, the turn would be held for the lock wait.
+    assert {:ok, :taken} = Copies.take(c.copies, c.remote, "r2")
+  end
+
   for {step, at} <- [reset: "update-ref", rsync: "--server"] do
     test "TrustHead: a sync cut at its #{step} is repaired by the next one", c do
       synced(c, c.remote, "r1")

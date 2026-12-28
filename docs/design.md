@@ -4522,7 +4522,13 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   whole history over a slow link (F-662). The fetch copies the objects and never names the
   sibling as an alternate, since the sibling may be removed; it only reads the sibling, so it
   takes no lock of the sibling's. A seed that fails, or finds no sibling, leaves the copy as it
-  was, and the push sends everything. The sync then resets the copy's HEAD, detached, and its
+  was, and the push sends everything. The push starts git's own upkeep of the copy's `.git`,
+  which packs its objects. It runs inside the push (`gc.autoDetach=false`, F-1012): one in the
+  background keeps the copy's lock after the push has answered. It leaves each pack over 256 MB
+  as it is (`gc.bigPackThreshold=256m`), since git 2.44 and 2.51 rewrite the whole copy, 20 s
+  for 2.4 GB, and a cut rewrite begins again at the next push. A copy is a throwaway, so what
+  such a pack no longer needs costs only disk. The seed's fetch starts no upkeep. The sync then
+  resets the copy's HEAD, detached, and its
   index to that commit, leaving its
   files alone; the rsync then lays the worktree's files over them, and its list never names
   `.git`. When the worktree's index differs from its head's tree, the sync writes the index as
@@ -4571,7 +4577,9 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   A sync cut at its bound names the step that ran then (F-1009, `Copies.Steps`): the refusal is
   `{:sync, {:timeout, %{ms: ms, step: step, took: took}}}`, `ms` the time that step had and
   `took` the time of each step before it, in order. The log line of the kept turn says the
-  same, such as `sync:timeout in reset; head 41 ms, list 9 ms`. What `caf-run` prints stays
+  same, such as `sync:timeout in reset; head 41 ms, list 9 ms`. A step on the host that has no
+  time left is not sent (F-1012, `Copy.tla`'s SendAtBound): the refusal names it with `ms: 0`,
+  and the turn goes back at once, since every earlier host side has answered. What `caf-run` prints stays
   `sync:timeout`, and the job's row keeps the whole reason.
   A copy is removed with its worktree, by the sweep that removed the tree (F-323, "The
   worktree"), and so are the copies of the git worktrees nested in it, `<name>+…` (F-460). A

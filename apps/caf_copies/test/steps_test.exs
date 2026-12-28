@@ -142,6 +142,7 @@ defmodule CodingAgentFramework.Copies.StepsTest do
 
   test "a removal of sibling trees cut at its bound names its step, and so does the log", c do
     copy = c.remote.("+copy-2")
+    bound = scaled(1_000)
     opts = [timeout: scaled(20_000), lock_wait: scaled(5_000)]
     assert {:ok, :taken} = Copies.take(c.copies, copy, "r1")
     assert {:ok, _} = Copies.sync(c.copies, %{copy | tree: "q"}, "r1", c.wt, opts)
@@ -151,11 +152,11 @@ defmodule CodingAgentFramework.Copies.StepsTest do
 
     {answer, log} =
       with_log([level: :info], fn ->
-        Copies.only_trees(c.copies, copy, "r2", ["p"], timeout: 300, lock_wait: 100)
+        Copies.only_trees(c.copies, copy, "r2", ["p"], timeout: bound, lock_wait: 100)
       end)
 
     assert {:refused, {:sync, {:timeout, %{ms: ms, step: :trees, took: []}}}} = answer
-    assert ms in 1..300
+    assert ms in 1..bound
     assert log =~ ~r/turn of box\/p\/\+copy-2 kept for r2 until \S+ \(sync:timeout in trees\)/
   end
 
