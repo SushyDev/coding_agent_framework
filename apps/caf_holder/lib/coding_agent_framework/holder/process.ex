@@ -252,7 +252,7 @@ defmodule CodingAgentFramework.Holder.Process do
   already at that niceness or above keeps its own: nothing is raised, and nothing running is
   reniced. The pid stays the wrapper's, since nice execs the program. A `nice:` with no `nice`
   program is refused `{:no_program, :nice}`, and one out of range `{:bad, :nice}`, before
-  anything runs.
+  anything runs. The other options are `Holder.hold/4`'s.
   """
   @spec hold(t, String.t(), [String.t()], keyword) ::
           {:ok, String.t()} | {:refused, term} | {:unknown, term}
@@ -355,8 +355,8 @@ defmodule CodingAgentFramework.Holder.Process do
   args: command}]}}}`. A unit not loaded is `{:ok, :not_loaded}`, and then nothing is stopped.
 
   A live socket is `{:refused, {:live, name}}`, as the hold refuses it. A live agent, a dtach
-  master in the unit, or a unit already stopping is `{:refused, {:scope_loaded, unit}}`, and
-  nothing is stopped. A read that fails or reads anything else (no record, a cgroup that cannot
+  master in the unit, a unit already stopping, or one loaded and `inactive` (a unit that is
+  bound to it is still ending) is `{:refused, {:scope_loaded, unit}}`, and nothing is stopped. A read that fails or reads anything else (no record, a cgroup that cannot
   be read) is `{:unknown, reason}`, and nothing is stopped; so is a stop that failed or did not
   answer in time, which may still end the unit. The record is the holder's own: it is not
   removed until a hold goes on (`hold/4`), so a refused start keeps it for the next.
@@ -375,13 +375,9 @@ defmodule CodingAgentFramework.Holder.Process do
   def settle_scope(%__MODULE__{holder: h} = p, name, opts) do
     with {:ok, _} <- Holder.hold_argv(h, name, [], []) do
       socket = Path.join(h.dir, name <> ".sock")
-      unit = Holder.unit(h, name)
-      cgroup = Keyword.get(opts, :cgroup, "/sys/fs/cgroup")
-      args = [h.systemctl, unit <> ".scope", socket, record_path(p, name), p.ps, cgroup]
-      read = Shell.run(h.host, h.sh, ["-c", @scope, h.dtach | args], timeout: h.timeout)
-      ctx = %{unit: unit, name: name, dtach: h.dtach, socket: socket}
+      ctx = %{unit: Holder.unit(h, name), name: name, dtach: h.dtach, socket: socket}
 
-      case judge_scope(read, ctx) do
+      case judge_scope(scope_read(p, name, opts), ctx) do
         {:stop, stopped} ->
           stop_scope(h, stopped, Keyword.get(opts, :stop_timeout, @stop_timeout))
 
@@ -389,6 +385,73 @@ defmodule CodingAgentFramework.Holder.Process do
           other
       end
     end
+  end
+
+  @doc """
+  Ends what the ended session `name` left in its scope unit (F-1016, `Scope.tla`'s SettleStop):
+  `settle_scope/3`, and when that did not empty the unit, one read of what is still in it.
+
+  Answers `{:ok, procs}`, the processes it stopped, `[]` when the unit was gone or the host has
+  none. Otherwise `{:unknown, {:left, left}}`. `left` holds the `unit`, the `count` of processes
+  in it, and the `pids` of the first five. `count` is nil when they could not be read. `says` is
+  a text for a person or an agent.
+
+      Holder.Process.empty_scope(p, "alpha")
+      #=> {:ok, [%{pid: 9, args: "node serve.js"}]}
+      #=> {:unknown, {:left, %{unit: "caf-0a1b2c3d4e5f-alpha", count: 1, pids: [9], says: "…"}}}
+  """
+  @spec empty_scope(t, String.t(), keyword) :: {:ok, [map]} | {:unknown, {:left, map}}
+  def empty_scope(%__MODULE__{} = p, name, opts \\ []) do
+    case settle_scope(p, name, opts) do
+      {:ok, {:stopped, %{procs: procs}}} -> {:ok, procs}
+      {:ok, _} -> {:ok, []}
+      _refused_or_unknown -> left_in(Holder.unit(p.holder, name), scope_read(p, name, opts))
+    end
+  end
+
+  defp left_in(unit, read) do
+    case scope_fields(read) do
+      %{load: "not-found"} ->
+        {:ok, []}
+
+      fields ->
+        pids = fields[:pids]
+        left = %{unit: unit, count: pids && length(pids), pids: Enum.take(pids || [], 5)}
+        {:unknown, {:left, Map.put(left, :says, left_text(left))}}
+    end
+  end
+
+  @doc """
+  What a person or a parent reads about a scope that is not empty after its session's stop.
+
+      iex> CodingAgentFramework.Holder.Process.left_text(%{unit: "caf-1-alpha", count: 1, pids: [9]})
+      "The session's program ended, but 1 process it started still runs in caf-1-alpha.scope " <>
+        "(pid 9). The framework tries again to end it, at most a minute apart, until the scope " <>
+        "is gone. Until then the row stays stopping and the name can't start."
+  """
+  @spec left_text(map) :: String.t()
+  def left_text(%{unit: unit, count: count, pids: pids}) do
+    {what, them} =
+      case count do
+        n when n in [nil, 0] -> {"its scope #{unit}.scope is not gone", "it"}
+        1 -> {"1 process it started still runs in #{unit}.scope (pid #{hd(pids)})", "it"}
+        n -> {"#{n} processes it started still run in #{unit}.scope (#{some(pids, n)})", "them"}
+      end
+
+    "The session's program ended, but #{what}. The framework tries again to end #{them}, at " <>
+      "most a minute apart, until the scope is gone. Until then the row stays stopping and the " <>
+      "name can't start."
+  end
+
+  defp some(pids, n) when n > length(pids), do: "pids #{Enum.join(pids, ", ")} and others"
+  defp some(pids, _n), do: "pids #{Enum.join(pids, ", ")}"
+
+  defp scope_read(%{holder: h} = p, name, opts) do
+    socket = Path.join(h.dir, name <> ".sock")
+    cgroup = Keyword.get(opts, :cgroup, "/sys/fs/cgroup")
+    unit = Holder.unit(h, name) <> ".scope"
+    args = [h.systemctl, unit, socket, record_path(p, name), p.ps, cgroup]
+    Shell.run(h.host, h.sh, ["-c", @scope, h.dtach | args], timeout: h.timeout)
   end
 
   defp stop_scope(h, %{unit: unit} = stopped, timeout) do
@@ -424,6 +487,9 @@ defmodule CodingAgentFramework.Holder.Process do
       {:stop, %{unit: "caf-0a1b2c3d4e5f-alpha", procs: [%{pid: 9, args: "node serve.js"}]}}
       iex> CodingAgentFramework.Holder.Process.judge_scope(read.(["load not-found"]), ctx)
       {:ok, :not_loaded}
+      iex> bound = ["load loaded", "active inactive", "socket absent", "record -"]
+      iex> CodingAgentFramework.Holder.Process.judge_scope(read.(bound), ctx)
+      {:refused, {:scope_loaded, "caf-0a1b2c3d4e5f-alpha"}}
       iex> live = List.replace_at(left, 4, "ps Sat Nov 7 09:00:00 2026")
       iex> CodingAgentFramework.Holder.Process.judge_scope(read.(live), ctx)
       {:refused, {:scope_loaded, "caf-0a1b2c3d4e5f-alpha"}}
@@ -432,8 +498,8 @@ defmodule CodingAgentFramework.Holder.Process do
   """
   @spec judge_scope(Shell.outcome(), map) ::
           {:stop, map} | {:ok, :not_loaded} | {:refused, term} | {:unknown, term}
-  def judge_scope({:ok, %{status: 0, output: out}}, ctx) do
-    read = out |> String.split("\n", trim: true) |> Enum.reduce(%{procs: []}, &scope_line/2)
+  def judge_scope({:ok, %{status: 0}} = answer, ctx) do
+    read = scope_fields(answer)
     record = parse(Map.get(read, :record, ""))
 
     cond do
@@ -446,7 +512,7 @@ defmodule CodingAgentFramework.Holder.Process do
       read[:load] != "loaded" ->
         {:unknown, {:scope_load, read[:load]}}
 
-      read[:active] == "deactivating" ->
+      read[:active] in ["deactivating", "inactive"] ->
         {:refused, {:scope_loaded, ctx.unit}}
 
       read[:active] != "active" ->
@@ -479,6 +545,11 @@ defmodule CodingAgentFramework.Holder.Process do
   end
 
   def judge_scope(other, _ctx), do: {:unknown, {:scope_read, other}}
+
+  defp scope_fields({:ok, %{status: 0, output: out}}),
+    do: out |> String.split("\n", trim: true) |> Enum.reduce(%{procs: []}, &scope_line/2)
+
+  defp scope_fields(_unread), do: %{}
 
   defp scope_line("failed " <> what, read), do: Map.put(read, :failed, what)
   defp scope_line("load " <> v, read), do: Map.put(read, :load, v)

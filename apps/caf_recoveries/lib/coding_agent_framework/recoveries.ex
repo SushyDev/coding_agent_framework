@@ -74,6 +74,11 @@ defmodule CodingAgentFramework.Recoveries do
   `Sessions` settles its own row at the next cue, once the process is gone and its socket dead.
   `Sessions` itself never kills.
 
+  **A stop whose scope is not empty** (F-1016) is told, never acted on: `Sessions` goes on trying to
+  end what is left. `Sessions.stops_left/2` names each that is so for 2 minutes. It is a symptom of
+  kind `end_owed`, asked at once, so a person has one prompt for one stop, also over a restart. The
+  prompt passes when the scope is empty. A delegate's parent gets the same words as a notice.
+
       iex> read = %{generation: 2, read_at: 50, rows: [
       ...>   %{kind: :held, name: "alpha", socket: :live, status: :unviewed, written_at: 40}]}
       iex> [state] = CodingAgentFramework.Recoveries.lost_viewers(read, %{})
@@ -102,7 +107,8 @@ defmodule CodingAgentFramework.Recoveries do
   Starts a `Recoveries`. Options: `sampler:` (the host's `TmuxSampler`), `holder:` (its `Holder`), `programs:` (its `Programs`, with ps, kill and sleep,
   for `Holder.Process`), `sessions:` (its `Sessions`, which answers each viewer's command and
   the ends owed), `server:` (its `Tmux` server, for the key and the viewers it opens), `acts:` (the instance's `Acts`), `watch:` (the instance's `Watch`: the symptom record and the allow-list),
-  and optionally `size:` (a viewer's `{columns, rows}`, default `{200, 50}`), `max_age:` (ms,
+  and optionally `word:` (`(name, text, key) ->` `Mailbox.notify/4`'s answer, by which a delegate's
+  parent is told; with none it is not), `size:` (a viewer's `{columns, rows}`, default `{200, 50}`), `max_age:` (ms,
   default 30 000), `window:` (ms, default 60 000), `end_grace:` (ms between an end's TERM and
   its KILL, default 5 000), `again_after:` (ms after a check that could not read before the next
   one, default 5 000) and `clock:` (a function answering the time in ms, by default the
@@ -212,6 +218,7 @@ defmodule CodingAgentFramework.Recoveries do
          watch: watch,
          procs: procs,
          end_grace: Keyword.get(opts, :end_grace, 5_000),
+         word: Keyword.get(opts, :word, fn _name, _text, _key -> :ok end),
          sampler: Keyword.fetch!(opts, :sampler),
          sessions: Keyword.fetch!(opts, :sessions),
          tmux: Keyword.fetch!(opts, :server),
@@ -326,30 +333,43 @@ defmodule CodingAgentFramework.Recoveries do
   # record alone, then the row settles; an end whose outcome is unknown is asked, never tried
   # again in its state. Answers how the reads of `ends_owed/2` went, and the acts of the ends.
   defp end_owed(state) do
-    case Sessions.ends_owed(state.sessions) do
-      {:ok, owed} ->
-        ends =
-          for o <- owed,
-              {:ok, rows} <- [
-                Acts.rows(state.acts, actor: state.actor, act: "end", target: o.socket)
-              ],
-              key = end_key(state, o, rows),
-              read = if(claimed?(rows, key), do: :ok, else: still_owed(state, o)),
-              read != :passed do
-            evidence = %{name: o.name, pid: o.record.pid, start: o.record.start}
-            sym = %{kind: "end_owed", target: o.socket, state: key, evidence: evidence}
-            act = &end_one(state, o, key, sym, &1)
-            {key, read, if(read == :ok, do: heal(state, sym, "end", act))}
-          end
+    with {:ok, owed} <- Sessions.ends_owed(state.sessions),
+         {:ok, left} <- Sessions.stops_left(state.sessions) do
+      ends =
+        for o <- owed,
+            {:ok, rows} <- [
+              Acts.rows(state.acts, actor: state.actor, act: "end", target: o.socket)
+            ],
+            key = end_key(state, o, rows),
+            read = if(claimed?(rows, key), do: :ok, else: still_owed(state, o)),
+            read != :passed do
+          evidence = %{name: o.name, pid: o.record.pid, start: o.record.start}
+          sym = %{kind: "end_owed", target: o.socket, state: key, evidence: evidence}
+          act = &end_one(state, o, key, sym, &1)
+          {key, read, if(read == :ok, do: heal(state, sym, "end", act))}
+        end
 
-        present = %{targets: Enum.map(owed, & &1.socket), states: Enum.map(ends, &elem(&1, 0))}
-        Watch.pass(state.watch, {state.actor, "end_owed"}, present)
-        read = Enum.find_value(ends, :ok, fn {_, read, _} -> if read != :ok, do: read end)
-        {read, for({_, _, id} <- ends, is_integer(id), do: id)}
-
-      unread ->
-        {unread, []}
+      states = Enum.map(ends, &elem(&1, 0)) ++ Enum.map(left, &tell_left(state, &1))
+      present = %{targets: Enum.map(owed ++ left, & &1.socket), states: states}
+      Watch.pass(state.watch, {state.actor, "end_owed"}, present)
+      read = Enum.find_value(ends, :ok, fn {_, read, _} -> if read != :ok, do: read end)
+      {read, for({_, _, id} <- ends, is_integer(id), do: id)}
+    else
+      unread -> {unread, []}
     end
+  end
+
+  # Told to a person once: a symptom asked before is not open. The notice's key makes it one too,
+  # so it is sent at each check, and one that `Mailbox` did not take is made up for.
+  defp tell_left(state, %{name: name, parent: parent, since: since, says: says} = left) do
+    key = scoped(state, "left:#{name}:#{since}")
+    sym = %{kind: "end_owed", target: left.socket, state: key, source: state.actor, since: since}
+
+    with {:ok, %{status: "open"}} <- Watch.record(state.watch, sym),
+         do: ask(state.watch, sym, {:left, says})
+
+    if parent, do: state.word.(parent, "The stop of delegate #{name} is not done. #{says}", key)
+    key
   end
 
   # A state claimed before is not ended again, so it costs no second read (F-953).

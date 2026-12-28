@@ -4813,6 +4813,37 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:unknown, :stand_in} = Task.await(first, scaled(10_000))
   end
 
+  # F-1016: `Sessions` keeps such a row `stopping` until the delegate's scope is empty.
+  test "a delegate whose stop is left holds its place, and its parent's end is told by no notice",
+       ctx do
+    standin = start_supervised!({__MODULE__.HeldStop, {ctx.sessions, self()}})
+    restart(ctx, sessions: standin)
+    {id, name} = delivered(ctx)
+    stream_row(ctx, id, & &1.idle)
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+    delegates = current(ctx)
+    stop = Task.async(fn -> Delegates.fix(delegates, "main", name, :end, state) end)
+    assert_receive {:stop_held, ^name}, scaled(10_000)
+    told = rows(ctx)
+    session = session_row(ctx, name).id
+    :ok = Sessions.Table.update(ctx.table, session, status: "stopping", reason: "left")
+    :ok = __MODULE__.HeldStop.unknown(standin)
+    assert {:unknown, _} = Task.await(stop, scaled(10_000))
+    cue(ctx, current(ctx))
+    assert %{status: "stopping"} = session_row(ctx, name)
+
+    # Its report was taken, so it holds no place. One with no report does.
+    :ok = Table.update(ctx.dtable, id, report: "none")
+    full = {:refused, {:cap, 1, [%{name: name, why: :active}]}}
+    assert start(ctx, "app", "unit/two") == full
+    :ok = Table.update(ctx.dtable, id, report: "taken")
+
+    :ok = Sessions.Table.update(ctx.table, session, status: "stopped", reason: nil)
+    cue(ctx, current(ctx))
+    ended(ctx, name)
+    assert rows(ctx) == told
+  end
+
   # F-437, Delegate.tla's BoundPasses437 and DelegateEnds: FinishedEnds, with no stop called.
   # The end is a stop's: its claim in Acts, then Sessions' stop, and the agent row `ended`.
   test "a delegate whose report was taken ends by itself past its bound, with no stop", ctx do

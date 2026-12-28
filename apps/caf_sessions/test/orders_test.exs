@@ -329,6 +329,7 @@ defmodule CodingAgentFramework.Sessions.OrdersTest do
             {row("stopped"), {:done, nil}},
             {row("refused", "exit 1"), {:done, nil}},
             {row("stopping"), :wait},
+            {row("stopping", "left"), :wait},
             {row("stopping", "no exit"), {:unknown, "no exit"}},
             {row("orphan", "no socket"), {:unknown, "no socket"}},
             {row("unknown", "deadline"), {:unknown, "deadline"}}
@@ -351,6 +352,7 @@ defmodule CodingAgentFramework.Sessions.OrdersTest do
           {message, {:refused, :turn_running}, @view, :wait},
           {message, {:refused, :too_long}, @view, {:refused, :too_long}},
           {message, {:unknown, :deadline}, @view, :wait},
+          {{:end, false}, {:unknown, {:left, %{}}}, @view, :wait},
           {{:take_back, "u1"}, {:unknown, :deadline}, @view, :wait},
           {{:take_back, "u1"}, {:ok, :back}, %{@view | boot: "boot2"}, {:unknown, :power_lost}},
           {{:end, :now}, {:ok, :stopped}, @view, {:done, nil}},

@@ -1066,9 +1066,9 @@ defmodule CodingAgentFramework.Mover do
   # cue brings the next step.
   defp refresh_step(s, %{move: "stopping"} = row) do
     cond do
-      Agents.free?(row) -> forward(s, row)
+      Agents.free?(row) -> forward(s, scope_empty(s, row))
       Agents.running?(row) -> refresh_stop(s, row)
-      true -> :ok
+      true -> scope_left(s, row)
     end
   end
 
@@ -1602,7 +1602,7 @@ defmodule CodingAgentFramework.Mover do
         copy(s, row)
 
       not Agents.running?(row) ->
-        :ok
+        scope_left(s, row)
 
       true ->
         row = bounded(s, row)
@@ -1628,10 +1628,10 @@ defmodule CodingAgentFramework.Mover do
   defp stopping(s, row, why) do
     cond do
       Agents.free?(row) ->
-        copy(s, row)
+        copy(s, scope_empty(s, row))
 
       not Agents.running?(row) ->
-        :ok
+        scope_left(s, row)
 
       true ->
         row = bounded(s, row)
@@ -1699,6 +1699,22 @@ defmodule CodingAgentFramework.Mover do
     if given_up?(s, row, held),
       do: give_up(s, row, timeout(s, :stopping, held)),
       else: timed(s, row, held)
+  end
+
+  # F-1016: the stop is done but for its scope. The row names that as what holds the move, until the
+  # scope is empty. `Recoveries` tells a person.
+  defp scope_left(s, %{reason: "left"} = row),
+    do: waits(s, row, [%{"kind" => "scope", "started_at" => row.deadline}], %{}, false)
+
+  defp scope_left(_s, _row), do: :ok
+
+  defp scope_empty(s, row) do
+    if match?([%{"kind" => "scope"}], waits_of(row)["blockers"]) do
+      waits(s, row, [], %{}, false)
+      Map.put(row, :move_waits, JSON.encode!(Map.put(waits_of(row), "blockers", [])))
+    else
+      row
+    end
   end
 
   defp refusal({:refused, why}), do: why

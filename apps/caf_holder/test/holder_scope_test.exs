@@ -268,6 +268,37 @@ defmodule CodingAgentFramework.HolderSystemdTest do
     assert {:ok, :live} = Holder.state(h, "alpha")
   end
 
+  # F-1016: what a stop does with a child that ignores TERM. The unit's own bound ends it. A
+  # settle that gives up first says what is left, and one after it finds the unit gone.
+  test "an ended agent's child that ignores TERM is told as left, then ended by its unit", ctx do
+    %{dir: dir, systemd: systemd} = ctx
+    {_h, p, unit} = real_holder!(dir, systemd)
+    child_file = Path.join(dir, "child")
+
+    File.write!(Path.join(dir, "child.sh"), """
+    trap '' HUP TERM
+    echo $$ > "$1.tmp" && #{program!(:mv)} "$1.tmp" "$1"
+    exec #{program!(:sleep)} 600
+    """)
+
+    left =
+      ~s(#{program!(:sh)} "$0" "$1" >/dev/null 2>&1 </dev/null &) <>
+        " " <> shell_until_file(child_file)
+
+    argv = [program!(:sh), "-c", left, Path.join(dir, "child.sh"), child_file]
+    assert {:ok, _} = Holder.Process.hold(p, "alpha", argv, stop_within: scaled(3_000))
+    assert {:ok, _} = Holder.Process.await_dead(p, "alpha", scaled(5_000))
+    child = String.to_integer(String.trim(File.read!(child_file)))
+
+    assert {:unknown, {:left, %{unit: ^unit, count: 1, pids: [^child], says: says}}} =
+             Holder.Process.empty_scope(p, "alpha", stop_timeout: 500)
+
+    assert says =~ "(pid #{child})"
+    empty = fn -> Holder.Process.empty_scope(p, "alpha") end
+    assert {:ok, []} = await(empty, scaled(10_000))
+    refute alive?(child)
+  end
+
   # F-695: while the agent runs, its scope is never stopped: by its live socket, or, with the
   # socket's file gone, by the agent's pid in the unit.
   test "a scope whose agent still runs is refused, and nothing is stopped", ctx do

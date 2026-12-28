@@ -281,9 +281,11 @@ defmodule CodingAgentFramework.Watch do
 
   @doc """
   The choices symptom row `sym`'s remedy prompt offers: `["act", "leave"]` when it was asked
-  for its bound (`for_bound?/1`), else `["approve", "leave"]`.
+  for its bound (`for_bound?/1`), `["leave"]` for a stop whose scope is not empty (F-1016: no
+  remedy is a person's to allow), else `["approve", "leave"]`.
   """
   @spec choices(map) :: [String.t()]
+  def choices(%{reason: ~s(["left",) <> _}), do: ["leave"]
   def choices(sym), do: if(for_bound?(sym), do: ~w(act leave), else: ~w(approve leave))
 
   @doc """

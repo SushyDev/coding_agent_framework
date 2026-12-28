@@ -69,7 +69,7 @@ defmodule CodingAgentFramework.Watch.Words do
       iex> Words.symptom("lost_viewer", "d1")
       "d1's viewer is gone."
       iex> Words.symptom("end_owed", "d1")
-      "d1's process should have ended and has not."
+      "d1 should have ended and has not."
       iex> Words.symptom("absent_main", "main-a")
       "main-a is not running."
       iex> Words.symptom("stuck_background", "d1")
@@ -109,7 +109,7 @@ defmodule CodingAgentFramework.Watch.Words do
   """
   @spec symptom(String.t(), String.t()) :: String.t()
   def symptom("lost_viewer", target), do: "#{target}'s viewer is gone."
-  def symptom("end_owed", target), do: "#{target}'s process should have ended and has not."
+  def symptom("end_owed", target), do: "#{target} should have ended and has not."
   def symptom("absent_main", target), do: "#{target} is not running."
 
   def symptom("stuck_background", target),
@@ -195,6 +195,8 @@ defmodule CodingAgentFramework.Watch.Words do
       "Ending its quiet command was refused: the command's process group was already gone."
       iex> Words.reason(~s(["unknown","agent_gone"]), "stuck_background", "end")
       "Ending its quiet command has an unknown outcome: the agent is gone."
+      iex> Words.reason(~s(["left","1 process still runs."]), "end_owed", "end")
+      "1 process still runs."
       iex> Words.reason("repeating", "lost_viewer", "reopen")
       "It was lost three times within its window, so the healer stopped reopening its viewer."
       iex> Words.reason(~s(["waited","left"]), "absent_main", "resume")
@@ -244,6 +246,9 @@ defmodule CodingAgentFramework.Watch.Words do
 
   defp sentence("repeating", _kind, doing),
     do: "It was lost three times within its window, so the healer stopped #{doing}."
+
+  # What `Sessions` found in a stop's scope, as it says it (F-1016).
+  defp sentence(["left", says], _kind, _doing) when is_binary(says), do: says
 
   defp sentence(["waited", "left"], _kind, doing),
     do: up(doing) <> " waited for a usage limit's reset, and a person left it."

@@ -128,27 +128,40 @@ defmodule CodingAgentFramework.Host do
   `--expand-environment=no` keeps the command's words as given: `systemd-run --scope` would
   otherwise read `$$` or `"$@"` in a script as its own variables.
 
+  `stop_within`, in ms, is the unit's own stop bound (F-1016): systemd kills what still runs in
+  the scope that long after a stop's TERM. With nil, the default, the unit has the bound of the
+  host's user manager.
+
       iex> host = CodingAgentFramework.Host.local("box", "/run/bin/kill", scope: :systemd_user)
       iex> CodingAgentFramework.Host.scope_argv(host, "/usr/bin/systemd-run", "caf-1-alpha")
       ["/usr/bin/systemd-run", "--user", "--scope", "--collect", "--quiet",
        "--expand-environment=no", "--unit=caf-1-alpha"]
+      iex> host |> CodingAgentFramework.Host.scope_argv("/bin/sr", "u", 10_000) |> List.last()
+      "--property=TimeoutStopSec=10000ms"
       iex> CodingAgentFramework.Host.scope_argv(%{host | scope: :none}, nil, "caf-1-alpha")
       []
   """
-  @spec scope_argv(t, String.t() | nil, String.t()) :: [String.t()]
-  def scope_argv(%__MODULE__{scope: :none}, _systemd_run, _unit), do: []
+  @spec scope_argv(t, String.t() | nil, String.t(), pos_integer | nil) :: [String.t()]
+  def scope_argv(host, systemd_run, unit, stop_within \\ nil)
+  def scope_argv(%__MODULE__{scope: :none}, _systemd_run, _unit, _stop_within), do: []
 
-  def scope_argv(%__MODULE__{scope: :systemd_user}, systemd_run, unit)
+  def scope_argv(%__MODULE__{scope: :systemd_user}, systemd_run, unit, stop_within)
       when is_binary(systemd_run),
-      do: [
-        systemd_run,
-        "--user",
-        "--scope",
-        "--collect",
-        "--quiet",
-        "--expand-environment=no",
-        "--unit=" <> unit
-      ]
+      do:
+        [
+          systemd_run,
+          "--user",
+          "--scope",
+          "--collect",
+          "--quiet",
+          "--expand-environment=no",
+          "--unit=" <> unit
+        ] ++ stop_property(stop_within)
+
+  defp stop_property(nil), do: []
+
+  defp stop_property(ms) when is_integer(ms) and ms > 0,
+    do: ["--property=TimeoutStopSec=#{ms}ms"]
 
   @doc """
   The words that start a command on `host` under a sleep-preventing assertion for exactly the

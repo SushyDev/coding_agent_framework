@@ -131,7 +131,7 @@ defmodule CodingAgentFramework.MoverTest do
 
   alias CodingAgentFramework.{Accounts, Acts, Mailbox, MailboxGate, Mover, MoverSetup, Sessions}
   alias CodingAgentFramework.{HeadlessStandIn, Holder, Stream, Transcripts, WaiterStandIn, Watch}
-  alias CodingAgentFramework.ScreenStandIn
+  alias CodingAgentFramework.{ScopeStandIn, ScreenStandIn}
   alias CodingAgentFramework.StuckBackgrounds.Groups
   alias CodingAgentFramework.Sessions.Agents
 
@@ -1526,6 +1526,55 @@ defmodule CodingAgentFramework.MoverTest do
              Acts.get(ctx.acts, act)
 
     refute detail && Map.has_key?(JSON.decode!(detail), "waits_on")
+  end
+
+  # F-1016: a move waits first for the session's background work, then for what is left in its
+  # scope. The settle of the scope never cuts the first wait short. A scope not empty at the
+  # stop's deadline, nor at the move's, ends no move: it goes on once the scope is gone, as a
+  # child of a scope from before the 10 s bound may take 90 s.
+  @tag scope: true
+  test "a move waits for its background work, then for the old scope, and never fails for it",
+       ctx do
+    main = main(ctx)
+    before = ScopeStandIn.reads(ctx.dir)
+    File.write!(ScopeStandIn.left(ctx.dir), "")
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "shell")
+    assert {:ok, _} = file_says(ctx, "work", "shell")
+    assert {:ok, %{act: act}} = move(ctx, "main")
+    assert {:ok, _} = row_when(ctx, "main", &(&1.move == "stopping"))
+    {:ok, _} = CodingAgentFramework.Registry.read(ctx.registry)
+    state_of(mover())
+    assert alive?(main.pid)
+    assert ScopeStandIn.reads(ctx.dir) == before
+
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "idle")
+    reads = fn -> if ScopeStandIn.reads(ctx.dir) != before, do: {:ok, :read} end
+    assert {:ok, :read} = await(reads, scaled(20_000))
+    refute alive?(main.pid)
+
+    # Past the stop's deadline, then past the move's.
+    Agent.update(ctx.clock, &(&1 + 6_000))
+    assert {:ok, _} = row_when(ctx, "main", &(&1.reason == "left"))
+    Agent.update(ctx.clock, &(&1 + 120_000))
+    Mover.cue(mover(), %{topic: "sessions"})
+    state_of(mover())
+    # The move's own view names what holds it.
+    scope? = &match?([%{"kind" => "scope"}], Agents.move(&1).waits["blockers"])
+    assert {:ok, %{status: "stopping"} = row} = row_when(ctx, "main", scope?)
+    assert %{move: "stopping", move_to: "spare"} = row
+    assert [%{"started_at" => since}] = Agents.move(row).waits["blockers"]
+    assert since == row.deadline
+    assert {:ok, %{status: status}} = Acts.get(ctx.acts, act)
+    assert status != "settled"
+
+    File.rm!(ScopeStandIn.left(ctx.dir))
+    assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
+
+    settled = fn ->
+      with {:ok, %{status: "acted"}} = open <- Acts.get(ctx.acts, act), do: {:open, open}
+    end
+
+    assert {:ok, %{outcome: "verified"}} = await(settled, scaled(20_000))
   end
 
   # F-692 (`Move.tla`'s ResumeRowRefused, Stranded, MoveLeavesResumable, ClearsSession): the

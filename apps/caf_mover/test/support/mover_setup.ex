@@ -20,7 +20,18 @@ defmodule CodingAgentFramework.MoverSetup do
   import ExUnit.Callbacks, only: [on_exit: 1, start_supervised!: 1]
 
   alias CodingAgentFramework.{Accounts, Acts, ClaudeStandIn, Cues, Grants}
-  alias CodingAgentFramework.{HeadlessStandIn, Holder, Host, Inlet, Intake, Mailbox, Mover}
+
+  alias CodingAgentFramework.{
+    HeadlessStandIn,
+    Holder,
+    Host,
+    Inlet,
+    Intake,
+    Mailbox,
+    Mover,
+    ScopeStandIn
+  }
+
   alias CodingAgentFramework.{Registry, Sessions, Shell, Stream, Tmux, Transcripts}
   alias CodingAgentFramework.Sessions.Agents
   alias CodingAgentFramework.Tmux.CLI
@@ -28,6 +39,8 @@ defmodule CodingAgentFramework.MoverSetup do
   @doc """
   An ExUnit setup; `take_bound:` in the test's tags sets `Mailbox`'s (1 s by default). With
   `scope: true`, `Sessions` holds each process on a scoped host through `scope_stand_in/1`.
+  Its `systemctl` is `CodingAgentFramework.ScopeStandIn`'s, whose `left/1` keeps a stopped agent's
+  scope loaded, and a settle tries such a one again after 50 ms, then up to 200 ms.
   With `inlet: true`, `Sessions` has an `Inlet`, so it reads a start's pane and its dialogs.
   """
   def mover(ctx) do
@@ -111,6 +124,7 @@ defmodule CodingAgentFramework.MoverSetup do
          reaper: reaper,
          notify: notify,
          poll: 50,
+         wake: if(ctx[:scope], do: {50, 200}, else: {5_000, 60_000}),
          clock: now,
          inlet: inlet,
          press: press,
@@ -263,20 +277,11 @@ defmodule CodingAgentFramework.MoverSetup do
     path
   end
 
-  # `systemctl` for a test: it reads every unit as not loaded, so a start settles no scope and
-  # `scope_stand_in/1` alone answers for a unit still loaded.
-  defp unit_stand_in(dir) do
-    path = Path.join(dir, "systemctl")
-    File.write!(path, "#!#{program!(:sh)}\necho not-found\n")
-    File.chmod!(path, 0o755)
-    path
-  end
-
   defp held_programs(%{scope: true}, dir),
     do:
       programs(Host.local("test", program!(:kill), scope: :systemd_user), %{
         systemd_run: scope_stand_in(dir),
-        systemctl: unit_stand_in(dir)
+        systemctl: ScopeStandIn.systemctl(dir)
       })
 
   defp held_programs(_ctx, _dir), do: programs()

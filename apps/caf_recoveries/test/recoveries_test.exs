@@ -365,6 +365,45 @@ defmodule CodingAgentFramework.RecoveriesTest do
     assert {:ok, [%{id: ^sid, reason: "interrupted"}]} = Watch.read(ctx.watch, status: "asked")
   end
 
+  # F-1016. `Sessions` reads the rows; what the last try found is its own test's.
+  test "a stop whose scope stays not empty is told once, also over a restart, then withdrawn",
+       ctx do
+    me = self()
+    opts = [word: &send(me, {:word, &1, &2, &3})] ++ ctx.opts
+    {:ok, first} = Recoveries.start_link(opts)
+    # `Sessions` has the clock of the host here.
+    now = System.os_time(:millisecond)
+    main = left!(ctx, "lead", now - 200_000, nil)
+    left!(ctx, "unit", now - 200_000, "lead")
+    left!(ctx, "late", now - 20_000, "lead")
+    {:ok, _} = TmuxSampler.sample(ctx.sampler)
+
+    assert {:ok, %{ends: []}} = Recoveries.check(first)
+    assert {:ok, asked} = Watch.read(ctx.watch, status: "asked")
+    assert [%{target: "lead", kind: "end_owed"} = sym, %{target: "unit"}] = asked
+    assert Watch.choices(sym) == ["leave"]
+
+    assert Watch.Words.remedy(sym) =~
+             "lead should have ended and has not. The session's program ended"
+
+    assert_receive {:word, "lead", "The stop of delegate unit is not done. The session's" <> _,
+                    key}
+
+    # The key makes the parent's notice one in `Mailbox`.
+    GenServer.stop(first)
+    {:ok, again} = Recoveries.start_link(opts)
+    assert {:ok, %{ends: []}} = Recoveries.check(again)
+    assert {:ok, ^asked} = Watch.read(ctx.watch)
+    assert_receive {:word, "lead", _, ^key}
+    refute_received {:word, _, _, _}
+
+    Sessions.Table.update(sessions_db(ctx), main, status: "stopped", reason: nil)
+    assert {:ok, _} = Recoveries.check(again)
+
+    assert {:ok, [%{target: "lead", status: "passed"}, %{target: "unit", status: "asked"}]} =
+             Watch.read(ctx.watch)
+  end
+
   test "F-118 new-5: an end that settled unknown is asked, and its prompt's answer tries it again",
        ctx do
     {:ok, procs} = Holder.Process.new(programs(), ctx.holder)
@@ -406,7 +445,13 @@ defmodule CodingAgentFramework.RecoveriesTest do
   end
 
   # The orphan row Sessions' adoption leaves, with the held program's record.
-  defp orphan!(ctx, name, %{pid: pid, start: start}) do
+  defp orphan!(ctx, name, %{pid: pid, start: start}),
+    do: row!(ctx, name, status: "orphan", reason: "no_session_file", pid: pid, proc_start: start)
+
+  defp left!(ctx, name, since, parent),
+    do: row!(ctx, name, status: "stopping", reason: "left", deadline: since, parent: parent)
+
+  defp row!(ctx, name, fields) do
     db = sessions_db(ctx)
 
     row = %{
@@ -421,12 +466,9 @@ defmodule CodingAgentFramework.RecoveriesTest do
       deadline: nil
     }
 
-    Sessions.Table.update(db, Sessions.Table.starting(db, row),
-      status: "orphan",
-      reason: "no_session_file",
-      pid: pid,
-      proc_start: start
-    )
+    id = Sessions.Table.starting(db, row)
+    Sessions.Table.update(db, id, fields)
+    id
   end
 
   defp sessions_db(ctx) do
