@@ -2440,7 +2440,7 @@ defmodule CodingAgentFramework do
     history = &Jobs.Work.history(work, &1)
     has = Hosts.pool_has(c.hosts)
     pool = [hosts: hosts, beats: read, history: history, has: has]
-    pool = pool ++ [lost: p.lost, whole_after: p.whole_after]
+    pool = pool ++ [lost: p.lost, interval: p.interval, whole_after: p.whole_after]
     # F-820: each pool host's most runs at once, from its entry's `runs:`.
     pool = pool ++ [runs: Hosts.pool_runs(c.hosts)]
 

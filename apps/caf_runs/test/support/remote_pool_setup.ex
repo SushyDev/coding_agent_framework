@@ -22,7 +22,8 @@ defmodule CodingAgentFramework.RemotePoolSetup do
 
   @doc """
   An ExUnit setup. Tags: `no_reply`, no start of a job on b is answered; `start_timeout`, the
-  plug's bound of a start in ms, before `scaled/1`; `follow`, `pool_units`, `say` and `whole_after`
+  plug's bound of a start in ms, before `scaled/1`; `no_facts`, no host's facts can be read;
+  `copy_name`, the name of the run's copy; `follow`, `pool_units`, `say` and `whole_after`
   as the parts take them.
   """
   def pool(tags) do
@@ -65,7 +66,9 @@ defmodule CodingAgentFramework.RemotePoolSetup do
 
     hosts =
       start_supervised!(
-        {Hosts, hosts: decls, dir: hosts_dir, pool: %{revision: "r1"}, retry: 200}
+        {Hosts,
+         [hosts: decls, dir: hosts_dir, pool: %{revision: "r1"}, retry: 200] ++
+           if(tags[:no_facts], do: [facts: Path.join(dir, "no-facts")], else: [])}
       )
 
     {:ok, world} = Agent.start_link(fn -> %{beats: %{}, now: System.os_time(:millisecond)} end)
@@ -172,7 +175,9 @@ defmodule CodingAgentFramework.RemotePoolSetup do
       host: "ws",
       policy: runs,
       jobs: fn -> jobs end,
-      where: fn "fix-1", _cwd -> {:ok, %{project: "p", name: "fix-1", worktree: wt}} end,
+      where: fn "fix-1", _cwd ->
+        {:ok, %{project: "p", name: Map.get(tags, :copy_name, "fix-1"), worktree: wt}}
+      end,
       away: 300,
       poll: 50,
       beat: 200,

@@ -13,6 +13,8 @@ defmodule CodingAgentFramework.OwnHostPoolTest do
   alias CodingAgentFramework.Scheduler
 
   @gb 1_000_000_000
+  # How long a mark on the workstation holds.
+  @subject_mark 300
 
   setup tags do
     {:ok, world} =
@@ -39,6 +41,7 @@ defmodule CodingAgentFramework.OwnHostPoolTest do
         # host_b is the faster one for the key "suite".
         history: fn "suite" -> [%{host: "host_b", duration: 1_000}] end,
         lost: 10_000,
+        interval: @subject_mark,
         workstation: ws
       ]
     ]
@@ -104,6 +107,30 @@ defmodule CodingAgentFramework.OwnHostPoolTest do
              Scheduler.request(ctx.s, run("r2"))
 
     assert [_, _] = Scheduler.leases(ctx.s)
+  end
+
+  # Nothing cues the `Scheduler` once the mark's time has passed: its own timer looks again.
+  @tag other_hosts: true
+  test "WsMarkEnds: the workstation takes a run again once its mark's time has passed", ctx do
+    ask = fn id, run -> Scheduler.request(ctx.s, Map.put(run(id), :run, run)) end
+    pass = fn -> Agent.update(ctx.world, &%{&1 | now: &1.now + @subject_mark}) end
+
+    # It refused the run: another run is granted it.
+    assert {:ok, %{id: id, host: "ws"}} = ask.("r1", "one")
+    assert {:ok, "ws"} = Scheduler.bar(ctx.s, id)
+    ended(ctx, "job-r1")
+    assert {:queued, %{members: members}} = ask.("r2", "one")
+    assert {"ws", :refused} in members
+    pass.()
+    assert_receive {:lease, "r2", {:ok, %{id: id, host: "ws"}}}, scaled(5_000)
+
+    # A start there had no reply: no run is.
+    assert {:ok, "ws"} = Scheduler.away(ctx.s, id)
+    ended(ctx, "job-r2")
+    assert {:queued, %{members: members}} = ask.("r3", "two")
+    assert {"ws", :no_reply} in members
+    pass.()
+    assert_receive {:lease, "r3", {:ok, %{host: "ws"}}}, scaled(5_000)
   end
 
   test "WsAsked: without the entry's yes the workstation takes no run of another host", ctx do

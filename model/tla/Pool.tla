@@ -51,10 +51,23 @@
 (* to it until its next beat (`away`; F-394). A host whose sshd stopped    *)
 (* keeps a fresh beat until its next beat fails, and without the mark a    *)
 (* run asked again is granted it at once, refused, and granted again.      *)
-(* A placement refused for another reason (the host answered and refused)  *)
-(* marks nothing. `AwayOncePerBeat` bounds the grants a run gets on a      *)
-(* host while it is away to one per beat, by a record (`tried`) the code   *)
-(* does not keep.                                                          *)
+(* `AwayOncePerBeat` bounds the grants a run gets on such a host to one    *)
+(* per beat, by `tried`. For a host that did not answer the code keeps the *)
+(* mark alone, which bars every run.                                       *)
+(*                                                                         *)
+(* A placement may be refused for two other reasons (F-891).               *)
+(* "run": every host would refuse the run, such as for a project with no   *)
+(* checkout. The run is refused at once, and never asked for again         *)
+(* (`RefusedIsLast`; Break RunAskedAgain).                                 *)
+(* "pair": any other name, also one the code does not know. The host       *)
+(* answered, so the cause may be the host's (a program is gone) or this    *)
+(* one run's (its tree can't be copied). So the refusal bars this run from *)
+(* this host until its next beat (`tried`; Break PairUnread), and no other *)
+(* run (`FreeHostTaken`; Break PairMarksHost). The run goes back to the    *)
+(* queue, a landing too (`RefusalEndsNone`; Break PairEndsRun). A held     *)
+(* host and a busy copy refuse in this way too.                            *)
+(* Models CodingAgentFramework.Jobs (`refused_by/1`) and the Scheduler,    *)
+(* which keeps the pairs in its memory by the run's own id.                *)
 (*                                                                         *)
 (* A run takes no grant on a host where a lease of its copy is (F-400):    *)
 (* the job of that lease, running or not yet read ended, holds the copy,   *)
@@ -72,7 +85,7 @@
 (* The one copy refusal left is a lease released past the bound           *)
 (* (`ReleaseLost`) whose job's end is not yet read: its copy still reads   *)
 (* busy to the placement, which the grant no longer sees, so a run alone   *)
-(* granted that host when it beats again is refused there ("other").       *)
+(* granted that host when it beats again is refused there ("pair").        *)
 (*                                                                         *)
 (* A lost lease whose host never answers again is released once the host   *)
 (* has been expired for a bound (`Gone`, `ReleaseLost`; F-370). The bound  *)
@@ -137,7 +150,7 @@
 (* holds only those, as the code marks each granted lease with no          *)
 (* release). A marked lease not yet placed is refused (`Place` reads the   *)
 (* mark: Jobs reads the lease just before the start, and refuses the       *)
-(* placement `held`, Refuse's "other"). The job of a marked lease that     *)
+(* placement `held`, Refuse's "pair"). The job of a marked lease that      *)
 (* runs is ended on its host (`End`, fair for such a lease: Jobs reads     *)
 (* the mark at each slice of the job's wait, and, once its waiter is gone  *)
 (* or a restart cut it, at each settle of its owed row, and cancels the    *)
@@ -341,6 +354,17 @@
 (* one is too large to check. The test "NoGrantBesideOwn: a run of another *)
 (* host waits for its copy on the workstation" in own_host_pool_test.exs   *)
 (* has two runs of one agent.                                              *)
+(* A start there with no reply marks the workstation (`wsaway`; Break      *)
+(* WsUnmarked), and a refusal bars the pair (`wstried`; Breaks             *)
+(* WsPairUnread, WsPairMarks), as on any host. With no beat, both end when *)
+(* a bound has passed, a beat's period by the Scheduler's clock            *)
+(* (`WsMarkEnds`). So a run gets one grant there per period                *)
+(* (`WsOncePerMark`), and a mark does end (`WsMarkIsShort`; Break          *)
+(* WsMarkStays). The code counts the bound of each from its own refusal.   *)
+(* The shape "wsmark" has the workstation alone, as no host registers, and *)
+(* two runs of other hosts, so that it can give many grants and stay       *)
+(* small. The other shapes leave these out. The shape "wsone" is           *)
+(* "elsewherews" with host a alone, the wrapper's own, for the fast set.   *)
 (* Models CodingAgentFramework.Scheduler (`ranked`, `member`) and          *)
 (* CodingAgentFramework.Jobs (a pool job on its own host).                 *)
 (*                                                                         *)
@@ -367,7 +391,9 @@ CONSTANTS
                \* with load from outside the pool; "own": run 1 is host a's own, with no timeout;
               \* "elsewhere": run 1 only, whose wrapper is on host a, and which fits b too;
                \* "elsewherews": the same, and the workstation may take it as a job;
-               \* "elsewhereoff": the same, and the config does not let it
+               \* "elsewhereoff": the same, and the config does not let it;
+               \* "wsone": as "elsewherews", and host a alone registers;
+               \* "wsmark": as "elsewherews", with two runs, and no host registers
 
 Breaks == {
     "none",
@@ -413,24 +439,34 @@ Breaks == {
     "WsUnasked",        \* the workstation takes a run of another host without the config's yes
     "WsForWrapper",     \* its lease there is the wrapper's, which is not there to run it
     "WsWaitsFull",      \* it waits for a host that is only alive, while the workstation is free
-    "WsRunAgain"        \* it is asked for again after a restart of the workstation ended its job
+    "WsRunAgain",       \* it is asked for again after a restart of the workstation ended its job
+    "PairUnread",       \* the grant does not read that the host refused this run
+    "PairMarksHost",    \* that refusal bars every run from the host
+    "PairEndsRun",      \* that refusal ends the run
+    "RunAskedAgain",    \* a run that every host would refuse is asked for again
+    "WsUnmarked",       \* a start with no reply does not mark the workstation
+    "WsPairUnread",     \* the grant does not read that the workstation refused this run
+    "WsPairMarks",      \* that refusal bars every run from the workstation
+    "WsMarkStays"       \* the workstation's marks never end
 }
 
 ASSUME Break \in Breaks
 ASSUME MaxGrants \in Nat
 ASSUME Shape \in {"whole", "shared", "copy", "mixed", "held", "labels", "ws", "wswhole", "named",
                   "member", "runs", "faster", "turn", "turns", "load", "own", "elsewhere",
-                  "elsewherews", "elsewhereoff"}
+                  "elsewherews", "elsewhereoff", "wsone", "wsmark"}
 
 \* The shape "held" (F-465): host a may be held by the operator. The shape "member" (F-635)
 \* asks run 1 alone too, and may hold host a.
 HeldShape == Shape = "held"
 MemberShape == Shape = "member"
-ElsewhereShape == Shape \in {"elsewhere", "elsewherews", "elsewhereoff"}
+ElsewhereShape == Shape \in {"elsewhere", "elsewherews", "elsewhereoff", "wsone", "wsmark"}
 \* The workstation takes the run as a job, or is a member that the config does not let take it.
-WsJobShape == Shape = "elsewherews"
+WsMarkShape == Shape = "wsmark"
+WsOneShape == Shape = "wsone"
+WsJobShape == Shape = "elsewherews" \/ WsOneShape \/ WsMarkShape
 WsOffShape == Shape = "elsewhereoff"
-OneRun == HeldShape \/ MemberShape \/ ElsewhereShape
+OneRun == HeldShape \/ MemberShape \/ (ElsewhereShape /\ ~WsMarkShape)
 
 \* The shape "ws" (F-619): the workstation is a member, and host b the one remote member.
 \* The shape "named" (F-623) is "ws" with a slot request naming host b.
@@ -546,6 +582,10 @@ HostStates == {"none", "live", "expired", "gone"}
 Leases == [r : Runs, h : Hosts, f : 1..MaxGrants, st : {"granted", "running", "ended"},
            lost : BOOLEAN, stop : BOOLEAN, ws : BOOLEAN, own : BOOLEAN]
 
+\* What bars every run from a host: nothing, a host that did not answer, or, only under
+\* PairMarksHost and WsPairMarks, a refusal of one run.
+Marks == {"no", "silent", "pair"}
+
 VARIABLES
     rq,      \* r -> one of States
     waits,   \* r -> its caller still waits
@@ -557,8 +597,8 @@ VARIABLES
     age,     \* h -> beat periods since its last beat, 0 or 1
     meas,    \* h -> the free cores its last beat measured, less what was granted since
     veto,    \* h -> its pressure vetoed new work at its last beat
-    away,    \* h -> a placement found it away since its last beat (the Scheduler's mark)
-    tried,   \* h -> the runs whose placement there was refused away since its last beat (a record)
+    away,    \* h -> one of Marks since its last beat (the Scheduler's mark)
+    tried,   \* h -> the runs whose placement there was refused since its last beat
     held,    \* h -> one of Holds: the operator's hold, its `host_holds` row (F-465)
     seen,    \* h -> the grant reads h held: rebuilt from the rows at a restart
     wsp,     \* the runs whose pool lease on the workstation is unreleased (F-619)
@@ -572,11 +612,14 @@ VARIABLES
     idle,    \* h -> it has had no lease for long, and beats came since (F-969)
     ord,     \* the hosts granted a run but a landing, the last granted last (F-969)
     link,    \* the link to the wrapper's own host is up (F-891)
-    wsjob    \* run 1's job on the workstation; "gone": a restart ended it. "own": the wrapper's
+    wsjob,   \* run 1's job on the workstation; "gone": a restart ended it. "own": the wrapper's
+    wsaway,  \* one of Marks for the workstation, within the mark's bound
+    wstried  \* the runs whose placement there was refused within the bound
 
+mark == <<wsaway, wstried>>
 vars == <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held, seen, said,
-          wsp, lq, wsveto, quiet, worth, past, idle, ord, link, wsjob>>
-fvars == <<worth, past, idle, ord, link, wsjob>>
+          wsp, lq, wsveto, quiet, worth, past, idle, ord, link, wsjob, mark>>
+fvars == <<worth, past, idle, ord, link, wsjob, mark>>
 wsvars == <<wsp, lq, wsveto>>
 
 -----------------------------------------------------------------------------
@@ -667,9 +710,9 @@ Measure(h) ==
         /\ meas' = [meas EXCEPT ![h] = m]
         /\ veto' = [veto EXCEPT ![h] = v]
 
-\* A beat clears the host's away mark, and the record of who was refused there.
+\* A beat clears the host's away mark, and who was refused there.
 Cleared(h) ==
-    /\ away' = [away EXCEPT ![h] = FALSE]
+    /\ away' = [away EXCEPT ![h] = "no"]
     /\ tried' = [tried EXCEPT ![h] = {}]
 
 Init ==
@@ -683,7 +726,7 @@ Init ==
     /\ age = [h \in Hosts |-> 0]
     /\ meas = [h \in Hosts |-> 0]
     /\ veto = [h \in Hosts |-> FALSE]
-    /\ away = [h \in Hosts |-> FALSE]
+    /\ away = [h \in Hosts |-> "no"]
     /\ tried = [h \in Hosts |-> {}]
     /\ held = [h \in Hosts |-> "no"]
     /\ seen = [h \in Hosts |-> FALSE]
@@ -698,6 +741,8 @@ Init ==
     /\ ord = <<>>
     /\ link = TRUE
     /\ wsjob = "none"
+    /\ wsaway = "no"
+    /\ wstried = {}
 
 \* A run is asked for with its needs, into the one queue. The shapes "held" and "member" ask
 \* run 1 only. One no member can take before its deadline is refused at once (F-635).
@@ -716,7 +761,8 @@ Ask(r) ==
 \* (A missing beat keeps a run waiting there, F-635.)
 Register(h) ==
     /\ hs[h] \in {"none", "expired", "gone"}
-    /\ MemberShape \/ RunsShape \/ OwnShape \/ Shape = "turn" => h = "a"
+    /\ ~WsMarkShape
+    /\ WsOneShape \/ MemberShape \/ RunsShape \/ OwnShape \/ Shape = "turn" => h = "a"
     /\ hs' = [hs EXCEPT ![h] = "live"]
     /\ age' = [age EXCEPT ![h] = 0]
     /\ Measure(h)
@@ -769,8 +815,8 @@ ReleaseLost(l) ==
 
 \* Host f is out for run r only for its room, as a lease on it not lost holds that (F-904).
 OutForRoom(r, f) ==
-    /\ hs[f] = "live" /\ age[f] = 0 /\ ~veto[f] /\ ~away[f] /\ ~seen[f] /\ quiet[f] = "no"
-    /\ Fits(r, f) /\ CopyFree(r, f)
+    /\ hs[f] = "live" /\ age[f] = 0 /\ ~veto[f] /\ away[f] = "no" /\ ~seen[f] /\ quiet[f] = "no"
+    /\ Fits(r, f) /\ CopyFree(r, f) /\ r \notin tried[f]
     /\ ~DeclaredRoom(r, f)
     /\ \E l \in On(f) : ~l.lost
 
@@ -793,8 +839,8 @@ BehindHeld(r) == \E q \in Runs, h \in Hosts : q < r /\ rq[q] = "queued" /\ MayWa
 \* Host h may be kept for the whole run q: it fits, and is out for its room alone, or not at all.
 \* One with no lease for long and still no room by its measure has load from outside the pool.
 MayKeep(q, h) ==
-    /\ hs[h] = "live" /\ age[h] = 0 /\ ~veto[h] /\ ~away[h] /\ ~seen[h] /\ quiet[h] = "no"
-    /\ Fits(q, h) /\ CopyFree(q, h)
+    /\ hs[h] = "live" /\ age[h] = 0 /\ ~veto[h] /\ away[h] = "no" /\ ~seen[h] /\ quiet[h] = "no"
+    /\ Fits(q, h) /\ CopyFree(q, h) /\ q \notin tried[h]
     /\ On(h) = {} /\ idle[h] /\ Break # "LoadHeld" => MeasuredRoom(q, h)
 
 \* The place in `ord` of host h's newest grant that is not a landing's, 0 with none.
@@ -831,7 +877,9 @@ Grant(r, h) ==
     /\ FitsBare(r, h) \/ Break = "NeedsIgnored"
     /\ Covers(r, h) \/ Break \in {"NeedsIgnored", "LabelsIgnored"}
     /\ ~veto[h] \/ Break = "VetoIgnored"
-    /\ ~away[h]
+    /\ away[h] = "no"
+    \* `tried` holds the runs of a silent host too, which the code does not keep (AwayUnmarked).
+    /\ r \notin tried[h] \/ Break \in {"AwayUnmarked", "PairUnread"}
     /\ ~seen[h] \/ Break = "GrantWhileHeld"
     /\ quiet[h] = "no"
     /\ MeasuredRoom(r, h)
@@ -853,7 +901,7 @@ Grant(r, h) ==
     /\ meas' = [meas EXCEPT ![h] = IF @ < NeedCores[r] THEN 0 ELSE @ - NeedCores[r]]
     /\ idle' = [idle EXCEPT ![h] = FALSE]
     /\ ord' = IF TurnShape /\ ~Landing(r) THEN Append(SelectSeq(ord, LAMBDA g : g # h), h) ELSE ord
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, worth, past, link, wsjob, held, seen, said, waits, result, hs, age, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, worth, past, link, wsjob, mark, held, seen, said, waits, result, hs, age, veto, away, tried>>
 
 \* The placement on the granted host, sent once the host answers while it is live and its
 \* lease is not marked to end (F-465: Jobs reads the mark just before the start). A wrapper on its
@@ -872,21 +920,27 @@ Place(l) ==
 
 \* The placement refused, nothing sent: `why` "away" when the host did not answer at the send or
 \* is no longer live, which marks it away to the grant until its next beat (not under
-\* AwayUnmarked); "other" when it answered and refused, which marks nothing (a copy busy with a
-\* job of the run's copy is never granted, `NoGrantBesideOwn`).
+\* AwayUnmarked). "pair" when it answered and refused, which bars this run alone until then.
+\* "run" when every host would refuse the run, which ends it.
 \* The lease is released, and the run is back in the queue while its caller waits.
+RefusedRun(r, why) ==
+    LET ends == ~waits[r] \/ why = "run" \/ (why = "pair" /\ Break = "PairEndsRun") IN
+    /\ rq' = [rq EXCEPT ![r] = IF ends THEN "refused" ELSE "queued"]
+    /\ waits' = [waits EXCEPT ![r] = @ /\ ~ends]
+
 Refuse(l, why) ==
     /\ l \in leases
     /\ l.st = "granted"
     /\ Sends(l.r)
     /\ rq[l.r] = "granted"
     /\ leases' = IF Break = "PlaceKeepsLease" THEN leases ELSE leases \ {l}
-    /\ rq' = [rq EXCEPT ![l.r] = IF waits[l.r] THEN "queued" ELSE "refused"]
-    /\ IF why = "away"
-         THEN /\ away' = [away EXCEPT ![l.h] = Break # "AwayUnmarked"]
-              /\ tried' = [tried EXCEPT ![l.h] = @ \cup {l.r}]
-         ELSE UNCHANGED <<away, tried>>
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, waits, fence, result, next, hs, age, meas, veto>>
+    /\ RefusedRun(l.r, why)
+    /\ away' = [away EXCEPT ![l.h] =
+                  CASE why = "away" /\ Break # "AwayUnmarked" -> "silent"
+                    [] why = "pair" /\ Break = "PairMarksHost" -> "pair"
+                    [] OTHER -> @]
+    /\ tried' = IF why = "run" THEN tried ELSE [tried EXCEPT ![l.h] = @ \cup {l.r}]
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, fence, result, next, hs, age, meas, veto>>
 
 \* A job ends on its host, whether or not the host answers.
 End(l) ==
@@ -1034,7 +1088,7 @@ MemberNext ==
 Expect(r) ==
     /\ r \in WithHistory /\ rq[r] = "queued"
     /\ worth' = [worth EXCEPT ![r] = ~@]
-    /\ UNCHANGED <<past, idle, ord, link, wsjob, quiet>>
+    /\ UNCHANGED <<past, idle, ord, link, wsjob, mark, quiet>>
     /\ UNCHANGED <<wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto,
                    away, tried, held, seen, said>>
 
@@ -1043,7 +1097,7 @@ PastBound(r) ==
     /\ r \in WithHistory \/ (TurnShape /\ Whole[r])
     /\ rq[r] = "queued" /\ ~past[r]
     /\ past' = [past EXCEPT ![r] = TRUE]
-    /\ UNCHANGED <<worth, idle, ord, link, wsjob, quiet>>
+    /\ UNCHANGED <<worth, idle, ord, link, wsjob, mark, quiet>>
     /\ UNCHANGED <<wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto,
                    away, tried, held, seen, said>>
 
@@ -1066,7 +1120,7 @@ IdleLong(h) ==
     /\ TurnShape /\ hs[h] = "live" /\ On(h) = {} /\ ~idle[h]
     /\ meas[h] = CoresOf[h] - Load(h)
     /\ idle' = [idle EXCEPT ![h] = TRUE]
-    /\ UNCHANGED <<worth, past, ord, link, wsjob, quiet>>
+    /\ UNCHANGED <<worth, past, ord, link, wsjob, mark, quiet>>
     /\ UNCHANGED <<wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto,
                    away, tried, held, seen, said>>
 
@@ -1075,12 +1129,17 @@ TurnNext == (\E l \in leases : Finish(l)) \/ (\E h \in Hosts : IdleLong(h))
 -----------------------------------------------------------------------------
 \* The workstation as a member (F-619).
 
+\* The same without the mark that bars every run.
+Unbarred(r, h) ==
+    /\ rq[r] = "queued" /\ waits[r] /\ next <= MaxGrants
+    /\ hs[h] = "live" /\ age[h] = 0 /\ ~veto[h] /\ ~seen[h] /\ quiet[h] = "no"
+    /\ r \notin tried[h]
+    /\ Fits(r, h) /\ DeclaredRoom(r, h) /\ Alone(r, h) /\ CopyFree(r, h)
+
 \* Host h is open to queued run r: every guard of the grant but the measure and the wait for a
 \* faster host, whatever the break.
 Open(r, h) ==
-    /\ rq[r] = "queued" /\ waits[r] /\ next <= MaxGrants
-    /\ hs[h] = "live" /\ age[h] = 0 /\ ~veto[h] /\ ~away[h] /\ ~seen[h] /\ quiet[h] = "no"
-    /\ Fits(r, h) /\ DeclaredRoom(r, h) /\ Alone(r, h) /\ CopyFree(r, h)
+    /\ away[h] = "no" /\ Unbarred(r, h)
 
 \* Host h can take run r now. The wrapper's own host can't while its link is down (F-891).
 Able(r, h) == Open(r, h) /\ MeasuredRoom(r, h) /\ (h = Home(r) => link)
@@ -1152,6 +1211,8 @@ GrantWs(r) ==
     /\ NeedHas[r] \subseteq WsHas \/ Break \in {"NeedsIgnored", "LabelsIgnored"}
     /\ ~wsveto \/ Break = "VetoIgnored"
     /\ WsCopyFree(r)
+    /\ wsaway = "no"
+    /\ r \notin wstried \/ Break \in {"WsUnmarked", "WsPairUnread"}
     \* F-959: a whole run takes a remote member that can take it now before the workstation.
     /\ (Whole[r] \/ WsJobShape) /\ Break # "WsFirst" => ~\E h \in Hosts : Able(r, h)
     /\ Break = "WsWaitsFull" => ~\E h \in Hosts : hs[h] = "live" /\ Fits(r, h)
@@ -1163,7 +1224,7 @@ GrantWs(r) ==
     /\ wsp' = wsp \cup {r}
     /\ wsjob' = IF ~ElsewhereShape THEN wsjob
                 ELSE IF Break = "WsForWrapper" THEN "own" ELSE "granted"
-    /\ UNCHANGED <<lq, wsveto, quiet, worth, past, idle, ord, link>>
+    /\ UNCHANGED <<lq, wsveto, quiet, worth, past, idle, ord, link, mark>>
     /\ UNCHANGED <<held, seen, said, waits, result, leases, hs, age, meas, veto, away, tried>>
 
 \* The run's wrapper ends: its lease is released and its end is the run's, under its fence.
@@ -1180,37 +1241,52 @@ WsEnd(r) ==
 WsJobTurns(r, from, to) ==
     /\ r \in wsp /\ wsjob = from /\ wsjob' = to
     /\ UNCHANGED <<lq, wsveto, quiet, worth, past, idle, ord, link>>
-    /\ UNCHANGED <<held, seen, said, waits, fence, next, leases, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<held, seen, said, fence, next, leases, hs, age, meas, veto, away, tried>>
 
 \* The job is sent there. No link is needed: its log and its end wait for the link.
 WsPlace(r) ==
     /\ WsJobTurns(r, "granted", "running")
     /\ rq' = [rq EXCEPT ![r] = "sent"]
-    /\ UNCHANGED <<wsp, result>>
+    /\ UNCHANGED <<wsp, result, waits, mark>>
 
-\* The placement is refused, or cut before anything was sent: the lease goes, and the run waits
-\* again, as after any host's `Refuse`.
-WsRefuse(r) ==
+\* The placement is refused, or cut before anything was sent, as any host's `Refuse`. "away" is
+\* a start with no reply, whose fence was taken.
+WsRefuse(r, why) ==
     /\ WsJobTurns(r, "granted", "none")
     /\ wsp' = wsp \ {r}
-    /\ rq' = [rq EXCEPT ![r] = IF waits[r] THEN "queued" ELSE "refused"]
+    /\ RefusedRun(r, why)
+    /\ IF why \in {"away", "pair"} /\ WsMarkShape
+         THEN /\ wstried' = wstried \cup {r}
+              /\ wsaway' = CASE why = "away" /\ Break # "WsUnmarked" -> "silent"
+                             [] why = "pair" /\ Break = "WsPairMarks" -> "pair"
+                             [] OTHER -> wsaway
+         ELSE UNCHANGED mark
     /\ UNCHANGED result
+
+\* The marks' bound has passed.
+WsMarkEnds ==
+    /\ (wsaway # "no" \/ wstried # {}) /\ Break # "WsMarkStays"
+    /\ wsaway' = "no" /\ wstried' = {}
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, worth, past, idle, ord, link, wsjob>>
+    /\ UNCHANGED <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held,
+                   seen, said>>
 
 \* The job ends with an exit file, or the workstation restarts, and there is none.
 WsJobEnds(r) ==
     /\ WsJobTurns(r, "running", "over") \/ WsJobTurns(r, "running", "gone")
-    /\ UNCHANGED <<wsp, rq, result>>
+    /\ UNCHANGED <<wsp, rq, result, waits, mark>>
 
 \* Its end is read, and the lease is released.
 WsRead(r) ==
-    \/ /\ WsJobTurns(r, "over", "none")
-       /\ wsp' = wsp \ {r}
-       /\ result' = [result EXCEPT ![r] = fence[r]]
-       /\ rq' = [rq EXCEPT ![r] = "done"]
-    \/ /\ WsJobTurns(r, "gone", "none")
-       /\ wsp' = wsp \ {r}
-       /\ rq' = [rq EXCEPT ![r] = IF Break = "WsRunAgain" /\ waits[r] THEN "queued" ELSE "unknown"]
-       /\ UNCHANGED result
+    /\ UNCHANGED <<waits, mark>>
+    /\ \/ /\ WsJobTurns(r, "over", "none")
+          /\ wsp' = wsp \ {r}
+          /\ result' = [result EXCEPT ![r] = fence[r]]
+          /\ rq' = [rq EXCEPT ![r] = "done"]
+       \/ /\ WsJobTurns(r, "gone", "none")
+          /\ wsp' = wsp \ {r}
+          /\ rq' = [rq EXCEPT ![r] = IF Break = "WsRunAgain" /\ waits[r] THEN "queued" ELSE "unknown"]
+          /\ UNCHANGED result
 
 \* The workstation's pressure rises past the heavy class's level, or falls back.
 WsPressure ==
@@ -1223,7 +1299,9 @@ WsPressure ==
 WsNext ==
     \/ \E n \in Locals : AskLocal(n) \/ GrantLocal(n) \/ EndLocal(n)
     \/ \E r \in Runs : GrantWs(r) \/ WsEnd(r)
-    \/ \E r \in Runs : WsPlace(r) \/ WsRefuse(r) \/ WsJobEnds(r) \/ WsRead(r)
+    \/ \E r \in Runs : WsPlace(r) \/ WsJobEnds(r) \/ WsRead(r)
+    \/ \E r \in Runs, why \in {"away", "pair", "run"} : WsRefuse(r, why)
+    \/ WsMarkEnds
     \/ GrantNamed \/ RefuseNamed
     \/ WsPressure
 
@@ -1231,17 +1309,24 @@ WsNext ==
 LinkTurns ==
     /\ ElsewhereShape
     /\ link' = ~link
-    /\ UNCHANGED <<worth, past, idle, ord, wsjob, quiet>>
+    /\ UNCHANGED <<worth, past, idle, ord, wsjob, mark, quiet>>
     /\ UNCHANGED <<wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto, away,
                    tried, held, seen, said>>
 
+\* Only under RunAskedAgain: a run refused for its own reason goes back to the queue.
+AskAgain(r) ==
+    /\ Break = "RunAskedAgain" /\ rq[r] = "refused"
+    /\ rq' = [rq EXCEPT ![r] = "queued"]
+    /\ waits' = [waits EXCEPT ![r] = TRUE]
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, fence, result, next, leases, hs, age, meas, veto, away, tried>>
+
 Next ==
     \/ LinkTurns
-    \/ \E r \in Runs : Ask(r) \/ Requeue(r) \/ Deadline(r) \/ Leave(r) \/ Tell(r)
+    \/ \E r \in Runs : Ask(r) \/ Requeue(r) \/ Deadline(r) \/ Leave(r) \/ Tell(r) \/ AskAgain(r)
     \/ \E r \in Runs, h \in Hosts : Grant(r, h)
     \/ \E h \in Hosts : Register(h) \/ Beat(h) \/ Late(h) \/ Expire(h) \/ Gone(h)
     \/ \E l \in leases : Place(l) \/ End(l) \/ Read(l) \/ ReleaseLost(l)
-    \/ \E l \in leases, why \in {"away", "other"} : Refuse(l, why)
+    \/ \E l \in leases, why \in {"away", "pair", "run"} : Refuse(l, why)
     \/ \E h \in Hosts, how \in {"keep", "end"} : Hold(h, how)
     \/ \E h \in Hosts : Release(h) \/ Drained(h)
     \/ Restart
@@ -1260,6 +1345,9 @@ Spec ==
 MemberSpec ==
     /\ Init /\ [][Next]_vars
     /\ \A r \in Runs : WF_vars(\E h \in Hosts : Grant(r, h)) /\ WF_vars(NoMember(r))
+
+\* The shape "wsmark": the mark's bound passes.
+MarkSpec == Spec /\ WF_vars(WsMarkEnds)
 
 \* A whole run's turn (F-969): hosts register and are beaten, runs end, the bound passes. No
 \* deadline is fair, as a refusal is not the turn the whole run waits for.
@@ -1282,7 +1370,7 @@ TypeOK ==
     /\ age \in [Hosts -> 0..1]
     /\ \A h \in Hosts : meas[h] \in 0..CoresOf[h]
     /\ veto \in [Hosts -> BOOLEAN]
-    /\ away \in [Hosts -> BOOLEAN]
+    /\ away \in [Hosts -> Marks]
     /\ tried \in [Hosts -> SUBSET Runs]
     /\ held \in [Hosts -> Holds]
     /\ seen \in [Hosts -> BOOLEAN]
@@ -1296,6 +1384,7 @@ TypeOK ==
     /\ idle \in [Hosts -> BOOLEAN]
     /\ link \in BOOLEAN
     /\ wsjob \in {"none", "own", "granted", "running", "over", "gone"}
+    /\ wsaway \in Marks /\ wstried \subseteq Runs
     /\ Len(ord) <= Cardinality(Hosts) /\ \A i \in 1..Len(ord) : ord[i] \in Hosts
 
 \* A result written is the run's current grant's: a lost host's late result never overwrites
@@ -1326,6 +1415,12 @@ RunsHold == \A h \in Limited : Cardinality(On(h)) <= RunsOf[h]
 \* room for, whatever its last beat measured free (F-902).
 MeasureOnlyOrders ==
     \A r \in Runs, h \in Limited : Open(r, h) => ENABLED Grant(r, h)
+
+\* A host that answers takes every run that it did not refuse itself: a refusal of one run keeps
+\* off no other (F-891).
+FreeHostTaken ==
+    \A r \in Runs, h \in Hosts :
+        Unbarred(r, h) /\ MeasuredRoom(r, h) /\ away[h] # "silent" => ENABLED Grant(r, h)
 
 \* Host h would take run r now, but for a wait for a faster host (F-904).
 Free(r, h) == Open(r, h) /\ MeasuredRoom(r, h)
@@ -1392,6 +1487,19 @@ NoGrantUnderVeto == [][\A l \in New : ~veto[l.h]]_vars
 \* host's next beat: at most one such grant per beat, so no run spins on a host that is away.
 AwayOncePerBeat == [][\A l \in New : l.r \notin tried[l.h]]_vars
 
+\* A host's refusal, or its silence, ends no run whose caller waits.
+RefusalEndsNone ==
+    [][\A r \in Runs :
+         waits[r] /\ (r \in wstried' \ wstried \/ \E h \in Hosts : r \in tried'[h] \ tried[h])
+             => rq'[r] = "queued"]_vars
+
+\* A run that was refused is asked for no more.
+RefusedIsLast == [][\A r \in Runs : rq[r] = "refused" => rq'[r] = "refused"]_vars
+
+\* A run that the workstation refused gets no grant there while its mark holds, which ends.
+WsOncePerMark == [][\A r \in wsp' \ wsp : r \notin wstried]_vars
+WsMarkIsShort == wsaway # "no" \/ wstried # {} ~> wsaway = "no" /\ wstried = {}
+
 \* No grant goes to a run on a host where its own lease still is (F-399), nor to a run alone on
 \* a host where a lease of its copy still is: that lease's job, another run's alone (F-400) or
 \* not (F-402), running or not yet read ended, holds the copy, so the placement would be
@@ -1451,7 +1559,7 @@ WsIsLast ==
 FreeWsTaken ==
     \A r \in Runs :
         /\ WsJobShape /\ rq[r] = "queued" /\ waits[r] /\ next <= MaxGrants
-        /\ ~wsveto /\ WsUsed + 1 + Reserved <= WsRoom
+        /\ ~wsveto /\ wsaway # "silent" /\ r \notin wstried /\ WsUsed + 1 + Reserved <= WsRoom
         /\ ~\E h \in Hosts : Able(r, h)
         => ENABLED GrantWs(r)
 

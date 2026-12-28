@@ -9,7 +9,7 @@ defmodule CodingAgentFramework.JobsTest do
   doctest CodingAgentFramework.Jobs.History
   doctest CodingAgentFramework.Jobs.Holds
   doctest CodingAgentFramework.Jobs.Work
-  doctest CodingAgentFramework.Jobs, only: [refusal_class: 1, changed: 1]
+  doctest CodingAgentFramework.Jobs, only: [refusal_class: 1, refused_by: 1, changed: 1]
 
   import CodingAgentFramework.TestHost
 
@@ -504,6 +504,41 @@ defmodule CodingAgentFramework.JobsTest do
       assert Jobs.refusal_class(why) == :final
       assert %{state: "refused", began: nil} = row(c, "r-1")
       refute File.exists?(Path.join(c.dir, "box/copies/p"))
+    end
+
+    # Each reason a placement gives: `Hosts`' find, `Copies`' names, the grant's write and a hold.
+    test "every refusal of a placement ends the run, marks its host, or bars the run from it" do
+      run = [{:no_checkout, "p"}, {:bad_checkout, "p"}, {:bad_name, "p", ".."}, {:bad_tree, ".."}]
+
+      pair = [
+        {:no_facts, "a", ["/etc/caf"]},
+        {:no_program, "a", [:dtach]},
+        {:no_locale, "a", "C.UTF-8", "ANSI"},
+        {:other_locale, "a"},
+        {:old_rsync, "a"},
+        {:old_git, "a"},
+        {:other_netcat, "a"},
+        {:no_host, "a"},
+        :copy_busy,
+        :held
+      ]
+
+      unknown = [{:unknown, {:timeout, 5_000}}, {:made_up, "/a/path"}, :made_up, {}, "text"]
+
+      name = &if(is_tuple(&1), do: elem(&1, 0), else: &1)
+
+      for why <- run do
+        assert Jobs.refused_by({:placement, why}) == {:run, name.(why)}
+        assert Jobs.refusal_class({:placement, why}) == :final
+      end
+
+      for why <- pair, do: assert(Jobs.refused_by({:placement, why}) == {:pair, name.(why)})
+      for why <- unknown, do: assert(Jobs.refused_by({:placement, why}) == {:pair, :unknown})
+      assert Jobs.refused_by({:placement, :host_away}) == {:host, :host_away}
+      assert Jobs.refused_by({:start, :not_held}) == {:host, :not_held}
+
+      for why <- [:host_away | pair ++ unknown],
+          do: assert(Jobs.refusal_class({:placement, why}) == :wait)
     end
 
     test "the holds that ended go with the job history", c do

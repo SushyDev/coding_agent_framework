@@ -154,7 +154,8 @@ defmodule CodingAgentFramework.Scheduler do
   queue while it waits, when its requester is told `{:lease, id, {:refused, {:no_member,
   reasons}}}`. Its row's `reason` holds the same as JSON. `reasons` names each member with
   `Pool.Place.why_not/2`'s reason, from the same members the grant ranks (`{:held, why}`,
-  `{:quiet, until_ms}`, `:no_beat`, `:no_link`, `:busy`, `{:lacks, what}`, `{:vetoed, veto}`, `{:pressure,
+  `{:quiet, until_ms}`, `:no_beat`, `:no_reply`, `:refused`,
+  `:no_link`, `:busy`, `{:lacks, what}`, `{:vetoed, veto}`, `{:pressure,
   veto}`, `:full`), and `Pool.Place.final?/2` says which of them hold past the deadline. With no
   member at all it is `{:no_member, []}`. A request that some member may still take in time,
   one only full, busy, under pressure or quiet until before its deadline, waits, and its
@@ -393,6 +394,7 @@ defmodule CodingAgentFramework.Scheduler do
   @lost 3_600_000
   # How long a whole pool request waits before a host is kept for it (F-969).
   @whole_after 1_800_000
+  @beat_interval 15_000
   # The time an owner's answers about a lease stay unknown before its holder counts as gone
   # (F-442): a placeholder, which must pass the longest an owner cannot read live work.
   @unknown_bound 3_600_000
@@ -414,7 +416,7 @@ defmodule CodingAgentFramework.Scheduler do
   # F-941: the process's own facts a pass decides by, all of them (`own_facts/1`), and what it
   # takes from the options (`seat/2`). A pass reads nothing else of the state, so a fact it needs
   # is in its mark, or it stops with a missing key.
-  @own ~w(entries rot away draining landings landers pressure)a
+  @own ~w(entries rot away refusals draining landings landers pressure)a
   @declared ~w(host capacity short landing_reserve age max_wait landing_run)a
   @hold_ms 5_400_000
   @hold_max 10_800_000
@@ -443,7 +445,9 @@ defmodule CodingAgentFramework.Scheduler do
   host's name to its labels, `Pool.Place.labels?/1`'s shape; a host left out has none, and
   none by default), `runs:` (F-820, each pool host's name to the most runs it holds at once, a
   positive integer, against its unreleased leases, `Pool.Place`'s `runs`; a host left out has
-  no limit, and none by default), `lost:` (ms, one hour by default), `whole_after:` (F-969, ms, 30
+  no limit, and none by default), `lost:` (ms, one hour by default),
+  `interval:` (F-891, ms between two beats of a pool host, 15 000 by default: a mark on this host,
+  which has no beat, holds as long), `whole_after:` (F-969, ms, 30
   minutes by default) and `workstation:` (F-619, "The
   workstation as a member" above; nil by default); out of shape it stops `{:bad,
   :pool}`. The pool may also name `quiet:` (F-621, each member's name to its windows,
@@ -606,6 +610,25 @@ defmodule CodingAgentFramework.Scheduler do
   @spec away(GenServer.server(), integer, keyword) ::
           {:ok, String.t()} | {:refused, term} | {:unknown, term}
   def away(scheduler, id, opts \\ []), do: call(scheduler, {:away, id}, opts)
+
+  @doc """
+  Bars pool lease `id`'s run from the lease's host (F-891, `Pool.tla`'s `tried`): the host
+  answered, and refused the run's placement. The run is not granted that host until a beat of it
+  written after now. Every other run still is, as the cause may be this run's. `Jobs` calls it
+  before it answers such a refusal. This host has no beat: a mark or a bar on it ends when the
+  pool's `interval:` has passed. The bar is in this process's memory, by the run's own id, and a
+  restart forgets it (the host is then granted to the run at most once more before its next beat).
+
+  Answers `{:ok, host}`; `{:refused, {:no_lease, id}}`, `{:refused, {:not_pool, id}}` for a lease
+  with no pool host, or `{:refused, {:no_run, id}}` for one whose request named no `run:`. Option
+  `timeout:` (ms, default 5 000).
+
+      Scheduler.bar(s, 12)
+      #=> {:ok, "a"}
+  """
+  @spec bar(GenServer.server(), integer, keyword) ::
+          {:ok, String.t()} | {:refused, term} | {:unknown, term}
+  def bar(scheduler, id, opts \\ []), do: call(scheduler, {:bar, id}, opts)
 
   @doc """
   Holds `host` for the operator (F-465, `Pool.tla`'s `Hold`, `NoGrantWhileHeld`; F-624,
@@ -814,7 +837,8 @@ defmodule CodingAgentFramework.Scheduler do
       `Queue.why_not/6` with the grant's own gates: `{:turn, id}`, `{:full, keys}`, this host's
       `{:pressure, level, reading}` or `{:memory, reading}`, a named host's `{:held, why}`, or
       `{:members, [{host, why}]}`,
-      each member's `Pool.Place.why_not/2` (`{:held, why}`, `{:quiet, until}`, `:no_beat`, `:no_link`,
+      each member's `Pool.Place.why_not/2` (`{:held, why}`, `{:quiet, until}`, `:no_beat`,
+      `:no_reply`, `:refused`, `:no_link`,
       `:busy`, `{:lacks, what}`, `{:vetoed, veto}`, `{:pressure, veto}`, `:full`, `{:full, :kept}`,
       `{:full, :kept_landing}`, `{:kept, id}`). A lander row
       whose holder is gone says `:no_holder`, and one in a stop's drain `:stopping`;
@@ -954,6 +978,8 @@ defmodule CodingAgentFramework.Scheduler do
         pool: pool,
         # Each pool host a placement found away, to the ms of that mark (F-394).
         away: %{},
+        # Each `{host, run}` refused there, to the ms of that refusal (F-891).
+        refusals: %{},
         # A stop's drain has begun (F-340): nothing queues.
         draining: false,
         # F-810: the `:serve` timer, armed once after a serve skipped by a busy store.
@@ -1106,6 +1132,23 @@ defmodule CodingAgentFramework.Scheduler do
 
       _ ->
         {:reply, {:refused, {:not_pool, id}}, s}
+    end
+  end
+
+  # Pool.tla's Refuse with `why` pair.
+  defp handle_request({:bar, id}, _from, s) do
+    case Table.get(s.db, id) do
+      nil ->
+        {:reply, {:refused, {:no_lease, id}}, s}
+
+      %{host: host} when host in [nil, ""] ->
+        {:reply, {:refused, {:not_pool, id}}, s}
+
+      %{run: run} when run in [nil, ""] ->
+        {:reply, {:refused, {:no_run, id}}, s}
+
+      %{host: host, run: run} ->
+        {:reply, {:ok, host}, %{s | refusals: Map.put(s.refusals, {host, run}, now(s))}}
     end
   end
 
@@ -2164,7 +2207,7 @@ defmodule CodingAgentFramework.Scheduler do
       for e <- s.entries,
           do: if(is_map_key(held, e.seq), do: Map.put_new(e, :held_since, p.t), else: e)
 
-    s = %{s | entries: entries}
+    s = %{s | entries: entries, refusals: refusals(s, w.read.beats, p.t)}
     edge = Mark.edge(Enum.map(Map.values(held), & &1.again) ++ edges(w, p.t), p.t)
     s = %{s | said: said}
 
@@ -2200,7 +2243,31 @@ defmodule CodingAgentFramework.Scheduler do
     turns = for %{asked_at: at} = e <- w.entries, whole?(e), do: at + w.pool.whole_after
     outside = for {_host, %{ended: at}} <- w.read.last, at != nil, do: at + Turn.outside()
 
-    late ++ ages ++ turns ++ outside ++ quiet_edges(w, t)
+    late ++ ages ++ turns ++ outside ++ marks(w) ++ quiet_edges(w, t)
+  end
+
+  # When a mark or a bar ends by time alone (F-891, `Pool.tla`'s `WsMarkEnds`): on this host, which
+  # has no beat, and a bar on a host that does not beat again.
+  defp marks(%{host: ws, pool: %{interval: interval, lost: lost}} = w) do
+    bars =
+      for {{host, _run}, at} <- w.refusals, do: at + if(host == ws, do: interval, else: lost)
+
+    for(at <- List.wrap(w.away[ws]), do: at + interval) ++ bars
+  end
+
+  defp marks(_w), do: []
+
+  # The bars that still hold. One on a host that does not beat again goes once that host's leases
+  # would be released.
+  defp refusals(%{pool: nil} = s, _beats, _t), do: s.refusals
+
+  defp refusals(%{host: ws, pool: pool} = s, beats, t) do
+    beat_at = Map.new(beats, &{&1.host, &1.beat_at})
+
+    Map.filter(s.refusals, fn
+      {{^ws, _run}, at} -> t < at + pool.interval
+      {{host, _run}, at} -> t < at + pool.lost and Map.get(beat_at, host, at) <= at
+    end)
   end
 
   # A lift ends with its window, or before it when the config made the window longer.
@@ -2275,18 +2342,18 @@ defmodule CodingAgentFramework.Scheduler do
   # Every member, the pool hosts and this host when it is one (F-619), each marked `out` where
   # the grant passes it over before `Pool.Place.why_not/2` reads its fit and room (F-635): held
   # (F-465, the rows read in the grant's transaction), in a quiet window that holds `t` (F-621,
-  # `HostQuiet.tla`'s `Open`), with no fresh beat or marked away, or holding a lease of the
-  # request's run (F-399) or, alone, its copy (F-400, F-402).
+  # `HostQuiet.tla`'s `Open`), with no fresh beat or marked away, one that refused the request's
+  # run (F-891), or holding a lease of that run (F-399) or, alone, its copy (F-400, F-402).
   defp members(s, req, beats, {leases, holds}, t, room) do
     quiet = quiet_now(s, t)
-    own = own(req)
+    own = own(s, req)
 
     remote(s, req, beats, {leases, holds}, t, quiet) ++
       held_member(member(s, req, leases, own, room, quiet), holds)
   end
 
   defp remote(s, req, beats, {leases, holds}, t, quiet) do
-    for m <- Pool.members(beats, leases, s.pool.hosts, t, s.away, own(req)) do
+    for m <- Pool.members(beats, leases, s.pool.hosts, t, s.away, own(s, req)) do
       m = declared(s, m)
 
       cond do
@@ -2312,7 +2379,10 @@ defmodule CodingAgentFramework.Scheduler do
   defp declared(s, m),
     do: Map.merge(m, %{has: Map.get(s.pool.has, m.name, []), runs: s.pool.runs[m.name]})
 
-  defp own(req), do: Map.take(req, [:run, :copy, :alone])
+  defp own(s, req) do
+    refused = for {{host, run}, at} <- s.refusals, run == req[:run], into: %{}, do: {host, at}
+    req |> Map.take([:run, :copy, :alone]) |> Map.put(:refused, refused)
+  end
 
   # F-624 (`RemotePlace.tla`'s `NoPlaceOnHeld`): an operator's hold on this host passes it over
   # as a hold passes over a remote member, ahead of its quiet window and its room.
@@ -2325,7 +2395,8 @@ defmodule CodingAgentFramework.Scheduler do
   # Pool.tla's GrantWs: this host, for a request whose wrapper can run it here (`local:`), or
   # one of another host's wrapper where the entry lets it (WsAsked), while its units fit beside
   # every lease held here and the units the higher classes hold, and its pressure does not bar
-  # the request's class.
+  # the request's class. It is out for the pool's `interval:` after a start here had no reply, and
+  # for a run that it refused (F-891).
   defp member(%{pool: %{workstation: nil}}, _req, _leases, _own, _room, _quiet), do: []
 
   defp member(s, req, leases, own, {held, reserved}, quiet) do
@@ -2344,9 +2415,17 @@ defmodule CodingAgentFramework.Scheduler do
         veto = if bars?(s, %{req | host: s.host}), do: [barred(s)]
         member = Pool.member(s.host, ws, veto, leases, own)
 
-        if Queue.fits?(placed.check, held, reserved, s.capacity),
-          do: [member],
-          else: [Map.put_new(member, :out, :full)]
+        since? = &(&1 != nil and now(s) < &1 + s.pool.interval)
+
+        out =
+          cond do
+            since?.(s.away[s.host]) -> :no_reply
+            since?.(own.refused[s.host]) -> :refused
+            not Queue.fits?(placed.check, held, reserved, s.capacity) -> :full
+            true -> nil
+          end
+
+        if out, do: [Map.put_new(member, :out, out)], else: [member]
     end
   end
 
@@ -3410,6 +3489,7 @@ defmodule CodingAgentFramework.Scheduler do
       links: fn -> [] end,
       history: fn _ -> [] end,
       lost: @lost,
+      interval: @beat_interval,
       has: %{},
       runs: %{},
       workstation: nil,
@@ -3426,6 +3506,7 @@ defmodule CodingAgentFramework.Scheduler do
       :links,
       :history,
       :lost,
+      :interval,
       :has,
       :runs,
       :workstation,
@@ -3436,7 +3517,8 @@ defmodule CodingAgentFramework.Scheduler do
 
     if is_list(p[:hosts]) and Enum.all?(p.hosts, &key?/1) and is_function(p[:beats], 0) and
          is_function(p.links, 0) and
-         is_function(p.history, 1) and is_integer(p.lost) and p.lost > 0 and has?(p.has) and
+         is_function(p.history, 1) and is_integer(p.lost) and p.lost > 0 and
+         is_integer(p.interval) and p.interval > 0 and has?(p.has) and
          runs?(p.runs) and member?(p.workstation) and is_map(p.quiet) and
          is_atom(p.time_zone_database) and is_integer(p.whole_after) and p.whole_after > 0,
        do: {:ok, Map.take(p, keys)},
