@@ -251,10 +251,11 @@ defmodule CodingAgentFramework.MCP do
     operator reads every row. A main reads only its own project's: its query's project is set
     to its own, and another is refused `:own_project_only`. Any other caller is refused
     `:mains_only`. Refused `:no_costs` without `costs:`.
-  - `hold_host(host, why, end)` and `release_host(host)`: the operator's alone (F-465);
-    any other caller is refused `:operator_only`. `Scheduler.hold_host/4` and
-    `release_host/3`, as they answer: no new run is placed on the host until it is
-    released, and with `end: true` each job there is ended and its run ends `lost held`.
+  - `hold_host(host, why, end)`, `release_host(host)` and `resume_quiet(host)`: the operator's
+    alone (F-465, F-1003); any other caller is refused `:operator_only`. `Scheduler.hold_host/4`,
+    `release_host/3` and `resume_quiet/3`, as they answer: no new run is placed on the host until
+    it is released, and with `end: true` each job there is ended and its run ends `lost held`. A
+    release in the host's quiet window lifts that window until its end, and a resume sets it back.
     A hold answers `%{hold, state, open}`, the host's drain read after it
     (`Scheduler.held_hosts/2`, F-716; `Operator.hold_host/4`). Refused `:no_scheduler` without
     `scheduler:`.
@@ -311,8 +312,8 @@ defmodule CodingAgentFramework.MCP do
   operator's name, so each act it makes names it as the actor; `issue/2` never makes it a
   token. The operator's own tools (`answer_startup`, `withdraw`, `reload_plugins`,
   `set_model`, `set_effort`, `allow_action`, `remove_allowed`, `allowed_actions`, `hold_host`,
-  `release_host`, `login_start`, `login_screen`, `login_send`, `tidy_worktrees`) are refused
-  `:operator_only` to any other caller, and no agent's list names them (`tools/2`). The
+  `release_host`, `resume_quiet`, `login_start`, `login_screen`, `login_send`, `tidy_worktrees`)
+  are refused `:operator_only` to any other caller, and no agent's list names them (`tools/2`). The
   design's other tools come in later parts (`docs/build-notes/F-86.md`).
 
       {:ok, mcp} = MCP.start_link(dir: dir, port: 4791, grants: grants, acts: acts,
@@ -476,9 +477,9 @@ defmodule CodingAgentFramework.MCP do
 
   # The operator's alone: each is refused `:operator_only` to an agent, and listed to none.
   @operator ~w(answer_startup withdraw reload_plugins reconnect_mcp mcp_servers set_model set_effort allow_action
-               remove_allowed allowed_actions hold_host release_host login_start login_screen
+               remove_allowed allowed_actions hold_host release_host resume_quiet login_start login_screen
                login_send tidy_worktrees)
-  @holds ~w(hold_host release_host)
+  @holds ~w(hold_host release_host resume_quiet)
   @allow ~w(allow_action remove_allowed allowed_actions)
 
   # F-468: one text, in `answer_rule/0` and in the `ask` tool's description.
@@ -1162,7 +1163,8 @@ defmodule CodingAgentFramework.MCP do
     %{
       name: "hold_host",
       description:
-        "The operator's: no new run is placed on this host until it is released. Work " <>
+        "The operator's: no new run is placed on this host until it is released, past the " <>
+          "end of its quiet hours too. It takes a lift of those hours away. Work " <>
           "already there goes on, unless `end` is true: then each job there is ended, and its " <>
           "run ends lost, held. Answers the host's state: draining with its open leases, or " <>
           "drained once none is left, when it may be powered off. Hold again to read it.",
@@ -1199,10 +1201,30 @@ defmodule CodingAgentFramework.MCP do
     },
     %{
       name: "release_host",
-      description: "The operator's: releases a host's hold, so runs go there again.",
+      description:
+        "The operator's: new runs go to this host again. It takes the host's hold away and, " <>
+          "in its quiet hours, lifts them until they end; the next quiet hours hold again. " <>
+          "Answers `released`, `lifted` with the time they end (ms), or `not_held` when " <>
+          "nothing kept runs out.",
       inputSchema: %{
         type: "object",
-        properties: %{host: %{type: "string", description: "a held host's name"}},
+        properties: %{
+          host: %{type: "string", description: "the name of a host held or in its quiet hours"}
+        },
+        required: ["host"]
+      }
+    },
+    %{
+      name: "resume_quiet",
+      description:
+        "The operator's: sets back the quiet hours that `release_host` lifted, so no new run " <>
+          "is placed on this host until they end. Work already there goes on. Answers " <>
+          "`quiet` with the time they end (ms), or refuses `not_lifted`.",
+      inputSchema: %{
+        type: "object",
+        properties: %{
+          host: %{type: "string", description: "the name of a host whose quiet hours are lifted"}
+        },
         required: ["host"]
       }
     },
@@ -1320,7 +1342,8 @@ defmodule CodingAgentFramework.MCP do
   `:no_mains`. `:refusals` (optional, F-385) is `{CodingAgentFramework.Refusals, pid}`, which
   `allow_action`, `remove_allowed` and `allowed_actions` call; without it they are refused
   `:no_refusals`. `:scheduler` (optional, F-465) is `{CodingAgentFramework.Scheduler, pid}`,
-  which `hold_host` and `release_host` call; without it they are refused `:no_scheduler`.
+  which `hold_host`, `release_host` and `resume_quiet` call; without it they are refused
+  `:no_scheduler`.
   `:test_dbs` (optional, F-699) is `{CodingAgentFramework.TestDbs, t}`, which `test_db_reset`
   calls; without it that tool is refused `:no_test_dbs`.
   `:merge` (optional, F-481) is `{CodingAgentFramework.Merge, merge}`, which `merge` calls;
@@ -1396,8 +1419,8 @@ defmodule CodingAgentFramework.MCP do
   The tools `agent` sees, as its `tools/list` answers them: the framework's but the operator's
   own (`answer_startup`, `withdraw`, `reload_plugins`, `set_model`, `set_effort`,
   `allow_action`, `remove_allowed`, `allowed_actions`, `hold_host`, `release_host`,
-  `login_start`, `login_screen`, `login_send`, which only the operator sees, and `merge`, which
-  only a main session sees), then the app's
+  `resume_quiet`, `login_start`, `login_screen`, `login_send`, which only the operator sees,
+  and `merge`, which only a main session sees), then the app's
   that its scope holds (`Grants.may_call?/3`), in the order the app gave them. An agent the tree
   does not hold sees none of the app's.
 
@@ -2846,6 +2869,9 @@ defmodule CodingAgentFramework.MCP do
 
   defp hold(mod, server, "release_host", %{"host" => host}) when is_binary(host),
     do: mod.release_host(server, host, [])
+
+  defp hold(mod, server, "resume_quiet", %{"host" => host}) when is_binary(host),
+    do: mod.resume_quiet(server, host, [])
 
   defp hold(_mod, _server, _tool, _args), do: {:refused, {:bad, :args}}
 

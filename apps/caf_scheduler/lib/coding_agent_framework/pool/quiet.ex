@@ -134,17 +134,25 @@ defmodule CodingAgentFramework.Pool.Quiet do
   end
 
   # The window's `to` on the local day it is in, or the next day when `to` is not after the
-  # time; a `to` that a clock change skips or repeats is taken at the later or the first time.
+  # time. A `to` that a clock change skips is taken at the later time. One that it repeats is taken
+  # at the first time after the one asked: in the second of the two hours the first is past.
   defp ends(%{to: to, tz: tz}, {:ok, local}, db) do
     day = if minute(to) > local.hour * 60 + local.minute, do: 0, else: 1
     {:ok, time} = Time.from_iso8601(to <> ":00")
     naive = NaiveDateTime.new!(Date.add(DateTime.to_date(local), day), time)
 
     case DateTime.from_naive(naive, tz, db || Calendar.UTCOnlyTimeZoneDatabase) do
-      {:ok, at} -> DateTime.to_unix(at, :millisecond)
-      {:ambiguous, first, _} -> DateTime.to_unix(first, :millisecond)
-      {:gap, _, later} -> DateTime.to_unix(later, :millisecond)
-      {:error, _} -> nil
+      {:ok, at} ->
+        DateTime.to_unix(at, :millisecond)
+
+      {:ambiguous, first, second} ->
+        DateTime.to_unix(if(DateTime.after?(first, local), do: first, else: second), :millisecond)
+
+      {:gap, _, later} ->
+        DateTime.to_unix(later, :millisecond)
+
+      {:error, _} ->
+        nil
     end
   end
 

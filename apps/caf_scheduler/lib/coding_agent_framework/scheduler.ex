@@ -144,7 +144,9 @@ defmodule CodingAgentFramework.Scheduler do
   already granted there goes on. No cue marks a window's end, so the `interval:` tick serves the
   queue then, or the pass's own timer when a request waits (F-941): a request waiting only on a
   window is granted at the first tick after it ends at the latest, and a pool with a quiet window
-  and no `interval:` stops the `Scheduler` at its start.
+  and no `interval:` stops the `Scheduler` at its start. The operator lifts a running window until
+  its end with `release_host/3` and sets it back with `resume_quiet/3` (F-1003). The lift is a
+  `quiet_lifts` row, so a restart keeps it, and it never reaches into the next window.
 
   **No member in time** (F-635, `Pool.tla`'s shape "member"). A pool request that no member can
   take before its deadline (its caller's `wait` or its class's `max_wait`, whichever ends first)
@@ -606,10 +608,12 @@ defmodule CodingAgentFramework.Scheduler do
   `host` is any host this `Scheduler` leases for: a pool host, this host, or a host a `{name,
   host}` resource names. The pool's grant passes over a held member, this host included, and
   `Runs.Plug`'s host order reads the holds with `held_hosts/2` and passes a held host over.
-  A request that names its host is still granted: the hold keeps a host order off the host,
-  not this host's own local runs. `why` is a non-empty string the hosts' read shows. The hold
-  is a row, so a restart keeps it. Work already granted there goes on, unless `end: true`, which
-  only a remote pool host takes: then each unreleased lease on the host is marked to end (its
+  A request that names another host which is held is refused `{:held, why}` when it has a deadline,
+  at its ask or at the next pass, since a hold has no end; a lander's waits (F-1003). This host's
+  own leases are still granted. `why` is a non-empty string the hosts' read shows. The hold
+  is a row, so a restart keeps it, and it outlasts a quiet window. It takes a running lift of the
+  host's window away (`release_host/3`). Work already granted there goes on, unless `end: true`,
+  which only a remote pool host takes: then each unreleased lease on the host is marked to end (its
   row's `end_asked`), and `Jobs` ends its job on the host at its next read of the lease, and
   answers its caller `{:unknown, {:held, fence}}`. The lease is released once that end is read,
   as any.
@@ -636,15 +640,42 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   @doc """
-  Releases `host`'s hold (F-465, `Pool.tla`'s `Release`): grants go there again. Answers
-  `{:ok, :released}` or `{:ok, :not_held}`. Option `timeout:` (ms, default 5 000).
+  Lets new work go to `host` again (F-465, `Pool.tla`'s `Release`; F-1003, `HostQuiet.tla`'s): it
+  takes the hold away and, in a quiet window, lifts that window until its end, both in one
+  transaction, and serves the queue at once. The next window holds again. Answers:
+
+    * `{:ok, :released}`: a hold was taken away, and no window holds the host;
+    * `{:ok, {:lifted, until}}`: the window is lifted until `until`, wall-clock ms, held before or
+      not. Asked again while it is lifted, it answers the same;
+    * `{:ok, :not_held}`: neither a hold nor a window;
+    * `{:ok, {:quiet, nil}}`: the hold was taken away, but the host's window never ends (windows end
+      to end, or a zone that does not resolve), so it still keeps the host out;
+    * `{:refused, {:endless, host}}`: such a window, and no hold.
+
+  Option `timeout:` (ms, default 5 000).
 
       Scheduler.release_host(s, "laptop")
-      #=> {:ok, :released}
+      #=> {:ok, {:lifted, 1_796_020_200_000}}
   """
   @spec release_host(GenServer.server(), String.t(), keyword) ::
-          {:ok, :released | :not_held} | {:refused, term} | {:unknown, term}
+          {:ok, :released | :not_held | {:lifted, integer} | {:quiet, nil}}
+          | {:refused, term}
+          | {:unknown, term}
   def release_host(scheduler, host, opts \\ []), do: call(scheduler, {:release_host, host}, opts)
+
+  @doc """
+  Sets a quiet window back that `release_host/3` lifted (F-1003, `HostQuiet.tla`'s `Resume`): no new
+  grant goes to `host` until the window ends. Work already granted there goes on. Answers `{:ok,
+  {:quiet, until}}` (nil when the window never ends), `{:refused, :not_lifted}` for a host whose
+  window is not lifted now, or `{:refused, {:unknown_host, host}}` as `hold_host/4` does. Option
+  `timeout:` (ms, default 5 000).
+
+      Scheduler.resume_quiet(s, "laptop")
+      #=> {:ok, {:quiet, 1_796_020_200_000}}
+  """
+  @spec resume_quiet(GenServer.server(), String.t(), keyword) ::
+          {:ok, {:quiet, integer | nil}} | {:refused, term} | {:unknown, term}
+  def resume_quiet(scheduler, host, opts \\ []), do: call(scheduler, {:resume_quiet, host}, opts)
 
   @doc """
   The hosts held now (F-465), for the hosts' view: `{:ok, [%{host, why, since, end_work, state,
@@ -653,15 +684,21 @@ defmodule CodingAgentFramework.Scheduler do
   there are none (F-716, `Pool.tla`'s `Drained`): nothing runs there for this `Scheduler`, and
   nothing is granted there until its release, so it may be powered off. `notify` is told
   `%{topic: "scheduler:<host>", drained: host, ids: []}` once, at the release of the host's last lease,
-  or at the hold when it had none. Any other host takes the requests that name it while held,
-  so its `state` and `open` are nil. A member in a quiet window now and held by no row follows
-  the rows, with `why: :quiet`, `since: nil`, `end_work: false`, `state: nil` and `open: nil`
-  (F-621). Option `timeout:` (ms, default 5 000).
+  or at the hold when it had none. Any other host's `state` and `open` are nil: its leases are not
+  counted here. A member in a quiet window now and held by no row follows the rows, with `why:
+  :quiet`, `until` (when the window ends, or nil when it never does), `since: nil`, `end_work:
+  false`, `state: nil` and `open: nil` (F-621). One whose window is lifted has `why: :lifted`, the
+  lift's `until` and `since` (F-1003): **new work goes there**, so a reader that asks which hosts
+  are held leaves it out. Option `timeout:` (ms, default 5 000).
+
+  Each hold, release, lift and resume tells `notify` `%{topic: "scheduler:<this host>", host: host,
+  ids: []}`.
 
       Scheduler.held_hosts(s)
       #=> {:ok, [%{host: "pi", why: "power off", since: 1_796_000_000_000, end_work: false,
       #=>          state: :draining, open: 2},
-      #=>        %{host: "ws", why: :quiet, since: nil, end_work: false, state: nil, open: nil}]}
+      #=>        %{host: "ws", why: :quiet, since: nil, end_work: false, state: nil, open: nil,
+      #=>          until: 1_796_020_200_000}]}
   """
   @spec held_hosts(GenServer.server(), keyword) ::
           {:ok, [map]} | {:refused, term} | {:unknown, term}
@@ -728,9 +765,10 @@ defmodule CodingAgentFramework.Scheduler do
   Why the queue stands as it does now (F-729), in one bounded answer: a read that writes no row,
   takes no lease and serves nothing. `{:ok, %{at, hosts, leases, waiting, left}}`:
 
-    * `hosts`, each host it leases for: `host`, `state` (`:ready`, `:held`, `:quiet`, and for a
-      pool host `:away`, a late beat or an away mark, or `:lost`, no beat or an expired one),
-      `held` (the hold's why) and `quiet` (when its window ends). This host and a host a
+    * `hosts`, each host it leases for: `host`, `state` (`:ready`, `:held`, `:quiet`, `:lifted`, a
+      host ready in a window that is lifted, and for a pool host `:away`, a late beat or an away
+      mark, or `:lost`, no beat or an expired one), `held` (the hold's why), `quiet` (when its
+      window ends) and `lifted` (when its window's lift ends). This host and a host a
       resource names have `units`, each resource key to `%{declared, taken}`; this host has
       its `pressure` (`level`, `reading`, `free`) and `vetoes`, each class to what
       `Pressure.veto/3` holds it by now. A pool host has its beat's `veto`, its labels `has`, and
@@ -744,7 +782,8 @@ defmodule CodingAgentFramework.Scheduler do
     * `waiting`, the queued requests by class, then first ask: `id`, `class`, `owner`, `place`
       (its key), `age`, `to` (the hosts it may go to: its own, or each pool member) and `why`,
       `Queue.why_not/6` with the grant's own gates: `{:turn, id}`, `{:full, keys}`, this host's
-      `{:pressure, level, reading}` or `{:memory, reading}`, or `{:members, [{host, why}]}`,
+      `{:pressure, level, reading}` or `{:memory, reading}`, a named host's `{:held, why}`, or
+      `{:members, [{host, why}]}`,
       each member's `Pool.Place.why_not/2` (`{:held, why}`, `{:quiet, until}`, `:no_beat`, `:no_link`,
       `:busy`, `{:lacks, what}`, `{:vetoed, veto}`, `{:pressure, veto}`, `:full`, `{:full, :kept}`,
       `{:full, :kept_landing}`, `{:kept, id}`). A lander row
@@ -1044,13 +1083,11 @@ defmodule CodingAgentFramework.Scheduler do
   # grant's own transaction is ordered with.
   # F-624: any host it leases for; only a remote pool host's leases are read for the end mark.
   defp handle_request({:hold, host, why, end_work}, _from, s) do
-    pool_hosts = if s.pool, do: s.pool.hosts, else: []
-
     cond do
-      host not in [s.host | s.hosts ++ pool_hosts] ->
+      not leases_for?(s, host) ->
         {:reply, {:refused, {:unknown_host, host}}, s}
 
-      end_work and host not in pool_hosts ->
+      end_work and host not in pool_hosts(s) ->
         {:reply, {:refused, {:no_end, host}}, s}
 
       true ->
@@ -1058,6 +1095,7 @@ defmodule CodingAgentFramework.Scheduler do
           {:held, ids} ->
             Enum.each(ids, &announce(s, &1))
             drained(s, host)
+            paused(s, host)
             # F-904: a request that waited for this host waits for it no more.
             {:reply, {:ok, :held}, served(s)}
 
@@ -1067,22 +1105,64 @@ defmodule CodingAgentFramework.Scheduler do
     end
   end
 
-  # Pool.tla's Release: the queue is served at once, as a request may wait for the host.
+  # Pool.tla's Release and HostQuiet.tla's: the queue is served at once, as a request may wait for
+  # the host. A host no config names any more is released too, so an old hold can be taken away.
   defp handle_request({:release_host, host}, _from, s) do
-    case Table.release_hold(s.db, host) do
-      :released -> {:reply, {:ok, :released}, served(s)}
-      :not_held -> {:reply, {:ok, :not_held}, s}
+    t = now(s)
+    windows = windows_now(s, t)
+
+    case {Table.release_hold(s.db, host, windows[host], t), windows} do
+      {:not_held, %{^host => nil}} ->
+        {:reply, {:refused, {:endless, host}}, s}
+
+      {:not_held, windows} when not is_map_key(windows, host) ->
+        {:reply, {:ok, :not_held}, s}
+
+      {held, windows} ->
+        paused(s, host)
+
+        answer =
+          case windows do
+            %{^host => nil} -> {:quiet, nil}
+            %{^host => until} -> {:lifted, until}
+            _no_window -> held
+          end
+
+        {:reply, {:ok, answer}, served(s)}
+    end
+  end
+
+  # HostQuiet.tla's Resume. The queue is served: a request that waited may have no member left.
+  defp handle_request({:resume_quiet, host}, _from, s) do
+    t = now(s)
+
+    case {windows_now(s, t), lifts(s)} do
+      {%{^host => until}, %{^host => _}} ->
+        Table.unlift(s.db, host, t)
+        paused(s, host)
+        {:reply, {:ok, {:quiet, until}}, served(s)}
+
+      _not_lifted ->
+        why = if leases_for?(s, host), do: :not_lifted, else: {:unknown_host, host}
+        {:reply, {:refused, why}, s}
     end
   end
 
   defp handle_request(:held_hosts, _from, s) do
+    t = now(s)
     rows = Enum.map(Table.held_hosts(s.db), &Map.merge(&1, drain_of(s, &1.host)))
     held = Enum.map(rows, & &1.host)
+    lifts = Map.new(Table.lifts(s.db, t), &{&1.host, &1})
 
     quiet =
-      for {host, _until} <- quiet_now(s, now(s)),
-          host not in held,
-          do: %{host: host, why: :quiet, since: nil, end_work: false, state: nil, open: nil}
+      for {host, until} <- windows_now(s, t), host not in held do
+        row = %{host: host, end_work: false, state: nil, open: nil}
+
+        case lifts do
+          %{^host => l} -> Map.merge(row, %{why: :lifted, since: l.at, until: l.until})
+          _not_lifted -> Map.merge(row, %{why: :quiet, since: nil, until: until})
+        end
+      end
 
     {:reply, {:ok, rows ++ quiet}, s}
   end
@@ -1131,12 +1211,13 @@ defmodule CodingAgentFramework.Scheduler do
   # with the grant's own gates, so its reasons are the ones the grant decides by.
   defp handle_request({:view, {f, limit}}, _from, s) do
     beats = beats(s) |> listed()
-    holds = holds(s)
-    r = reading(s, %{beats: beats, holds: holds})
+    r = reading(s, %{beats: beats, holds: holds(s), lifts: lifts(s)})
     w = shown(s, r)
     %{held: held, t: t} = p = weigh(w)
     rows = r.leases
-    quiet = quiet_now(s, t)
+    quiet = quiet_now(w, t)
+    lifted = Map.take(r.lifts, Map.keys(windows_now(s, t)))
+    out = %{held: r.holds, quiet: quiet, lifted: lifted}
 
     leases = for row <- rows, line = lease_line(s, row, t), shown?(line, f), do: line
 
@@ -1148,8 +1229,7 @@ defmodule CodingAgentFramework.Scheduler do
 
     hosts =
       for line <-
-            local_lines(s, held, holds, quiet, p.landing) ++
-              pool_lines(s, beats, rows, {holds, quiet}, t),
+            local_lines(s, held, out, p.landing) ++ pool_lines(s, beats, rows, out, t),
           f[:host] in [nil, line.host],
           do: line
 
@@ -1314,9 +1394,9 @@ defmodule CodingAgentFramework.Scheduler do
         {:reply, {:refused, {why, at}}, s}
 
       # F-635, `Pool.tla`'s Ask: before a kept place is taken, so a refusal takes none.
-      reasons = unplaced(s, req) ->
-        refused(s, req, {:no_member, reasons}, nil)
-        {:reply, {:refused, {:no_member, reasons}}, s}
+      why = unplaced(s, req) ->
+        refused(s, req, why, nil)
+        {:reply, {:refused, why}, s}
 
       true ->
         asked = req.asked_at
@@ -1807,7 +1887,9 @@ defmodule CodingAgentFramework.Scheduler do
     leases = known[:leases] || Table.unreleased(s.db)
     beats = if pool?, do: known[:beats] || beats(s), else: []
     links = if Enum.any?(reqs, &match?(%{local: %{}}, &1)), do: links(s), else: []
-    holds = if pool?, do: known[:holds] || holds(s), else: %{}
+    away? = Enum.any?(reqs, &(&1.host != s.host))
+    holds = known[:holds] || if(away?, do: holds(s), else: %{})
+    lifts = known[:lifts] || if(pool?, do: lifts(s), else: %{})
     histories = if pool?, do: histories(s, reqs, leases), else: %{}
     accounts = for %{account: account} when account != nil <- reqs, uniq: true, do: account
     rooms = Map.new(accounts, &{&1, room(s, &1)})
@@ -1828,6 +1910,7 @@ defmodule CodingAgentFramework.Scheduler do
       beats: listed(beats),
       links: listed(links),
       holds: holds,
+      lifts: lifts,
       histories: Map.new(histories, fn {key, rows} -> {key, listed(rows)} end),
       rooms: rooms,
       times: times,
@@ -1914,7 +1997,16 @@ defmodule CodingAgentFramework.Scheduler do
     if Enum.all?(whys, fn {_, why} -> why != nil end), do: {:members, whys}
   end
 
-  defp why(s, e, _read, _t, {landing, _turn}), do: veto(s, e, landing)
+  defp why(s, e, {_, _, holds, _, _}, _t, {landing, _turn}),
+    do: veto(s, e, landing) || named_held(s, e.req, holds)
+
+  # F-1003, `HostQuiet.tla`'s `Open`: a request that names another host is not granted there while
+  # the operator holds it. Only a pool member has a quiet window, and no request names one so. This
+  # host's own leases are never held.
+  defp named_held(%{host: host}, %{host: host}, _holds), do: nil
+
+  defp named_held(_s, %{host: host}, %{} = holds),
+    do: with(%{^host => why} <- holds, do: {:held, why}, else: (_ -> nil))
 
   # Each member's reason for entry `e`, a free one's `{:slower, faster, until}` while `e` waits for
   # a faster host, and that wait or nil (F-904, `Pool.tla`'s HeldBack).
@@ -2061,8 +2153,9 @@ defmodule CodingAgentFramework.Scheduler do
     late ++ ages ++ turns ++ outside ++ quiet_edges(w, t)
   end
 
+  # A lift ends with its window, or before it when the config made the window longer.
   defp quiet_edges(%{pool: %{quiet: quiet, time_zone_database: db}} = w, t) do
-    ends = Map.values(quiet_now(w, t))
+    ends = Map.values(windows_now(w, t)) ++ Map.values(w.read.lifts)
     ends ++ for({_host, windows} <- quiet, do: Quiet.starts(windows, t, db))
   end
 
@@ -2204,27 +2297,39 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   # F-635, `Pool.tla`'s NoMember: at each pass a waiting pool request that no member can take
-  # before its deadline is refused, its row written before its requester is told. One being
-  # received has no requester yet: its ask was read just before (`receive_request/3`).
+  # before its deadline is refused, its row written before its requester is told, and so is one
+  # that names a held host (F-1003). One being received has no requester yet: its ask was read
+  # just before (`receive_request/3`).
   defp no_members(s, r) do
-    case for(e <- s.entries, e.req.host == :pool and e.pid != nil, do: e) do
+    case for(e <- s.entries, e.req.host != s.host and e.pid != nil, do: e) do
       [] ->
         {:ok, s}
 
       waiting ->
         steps(s, waiting, fn e, s ->
-          case no_member(seat(s, r), e.req, e.deadline) do
+          case never(seat(s, r), e.req, e.deadline) do
             nil ->
               s
 
             _by_the_gates ->
-              reasons = no_member(shown(s, r), e.req, e.deadline)
-              refused(s, e.req, {:no_member, reasons}, nil)
-              tell(e, {:refused, {:no_member, reasons}})
+              why = never(shown(s, r), e.req, e.deadline)
+              refused(s, e.req, why, nil)
+              tell(e, {:refused, why})
               drop(s, e)
           end
         end)
     end
+  end
+
+  # Why a request cannot be granted before `deadline`, as it is refused, or nil when it may be.
+  defp never(w, %{host: :pool} = req, deadline) do
+    whys = no_member(w, req, deadline)
+    whys && {:no_member, whys}
+  end
+
+  defp never(w, req, deadline) do
+    why = named_held(w, req, w.read.holds)
+    if why != nil and Place.final?(why, deadline), do: why
   end
 
   # Each member's reason, or nil when one takes the request or may before `deadline`; for a
@@ -2235,13 +2340,13 @@ defmodule CodingAgentFramework.Scheduler do
     if Enum.all?(whys, fn {_, why} -> out?.(why) end), do: whys
   end
 
-  # The same for a pool request being received, which is no entry yet.
-  defp unplaced(s, %{host: :pool} = req) do
-    deadline = now(s) + elem(wait(s, req), 0)
-    no_member(shown(s, reading(s, %{}, [req])), req, deadline)
-  end
+  # The same for a request being received, which is no entry yet.
+  defp unplaced(%{host: host}, %{host: host}), do: nil
 
-  defp unplaced(_s, _req), do: nil
+  defp unplaced(s, req) do
+    deadline = now(s) + elem(wait(s, req), 0)
+    never(shown(s, reading(s, %{}, [req])), req, deadline)
+  end
 
   # Each member's name and `Pool.Place.why_not/2`'s reason, nil for one that takes it.
   defp whys(w, req) do
@@ -2281,16 +2386,28 @@ defmodule CodingAgentFramework.Scheduler do
   # Each held pool host's name to the why its hold row gives.
   defp holds(s), do: Map.new(Table.held_hosts(s.db), &{&1.host, &1.why})
 
-  # The members whose quiet window holds `t` (F-621), each to when it takes work again (F-635),
-  # read on each grant, never kept.
-  defp quiet_now(%{pool: %{quiet: quiet, time_zone_database: db}}, t) do
+  # Each host whose quiet window is lifted now, to when the lift ends (F-1003).
+  defp lifts(s), do: Map.new(Table.lifts(s.db, now(s)), &{&1.host, &1.until})
+
+  # The members kept out by their quiet window at `t` (F-621), each to when it takes work again
+  # (F-635): in a window that is not lifted (F-1003). Read on each grant, never kept.
+  defp quiet_now(w, t), do: Map.drop(windows_now(w, t), Map.keys(w.read.lifts))
+
+  # The members in a quiet window at `t`, lifted or not, each to when it ends.
+  defp windows_now(%{pool: %{quiet: quiet, time_zone_database: db}}, t) do
     for {name, windows} <- quiet,
         Quiet.quiet?(windows, t, db),
         into: %{},
         do: {name, Quiet.until(windows, t, db)}
   end
 
-  defp quiet_now(_s, _t), do: %{}
+  defp windows_now(_s, _t), do: %{}
+
+  defp pool_hosts(s), do: if(s.pool, do: s.pool.hosts, else: [])
+  defp leases_for?(s, host), do: host in [s.host | s.hosts ++ pool_hosts(s)]
+
+  # F-1003: a hold, a release, a lift or a resume names no lease, so its cue names the host.
+  defp paused(s, host), do: s.notify.(%{topic: "scheduler:#{s.host}", host: host, ids: []})
 
   # What cannot be read counts as nothing: no beat is no fresh host, no history no estimate. A
   # pass by it keeps no mark (F-941), so the next check reads again.
@@ -2467,7 +2584,7 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp refused(s, req, reason, retry_at, place \\ nil)
        when reason in @reasons or
-              (is_tuple(reason) and elem(reason, 0) in [:pressure, :memory, :no_member]) do
+              (is_tuple(reason) and elem(reason, 0) in [:pressure, :memory, :no_member, :held]) do
     row = Table.refuse(s.db, req, reason, retry_at, now(s), place)
     meta = %{class: req.class, module: req.module, account: req[:account], reason: kind(reason)}
     :telemetry.execute([:coding_agent_framework, :scheduler, :refusal], %{count: 1}, meta)
@@ -3100,7 +3217,7 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   # This host and each host a resource names: their declared units and what the leases take.
-  defp local_lines(s, held, holds, quiet, landing) do
+  defp local_lines(s, held, out, landing) do
     vetoes =
       for class <- Queue.classes(),
           veto = Pressure.veto(s.pressure, class, aged: false, landing: landing),
@@ -3115,8 +3232,8 @@ defmodule CodingAgentFramework.Scheduler do
             into: %{},
             do: {key, %{declared: n, taken: Map.get(held, key, 0)}}
 
-      line = %{host: host, state: state(host, holds, quiet), held: holds[host], units: units}
-      line = Map.put(line, :quiet, quiet[host])
+      line =
+        Map.merge(paused_line(host, out), %{host: host, state: state(host, out), units: units})
 
       if host == s.host,
         do: Map.merge(line, %{pressure: pressure_line(s), vetoes: vetoes}),
@@ -3130,7 +3247,7 @@ defmodule CodingAgentFramework.Scheduler do
   # Each pool host as the grant reads its beat (`Scheduler.Pool.members/6`).
   defp pool_lines(%{pool: nil}, _beats, _rows, _out, _t), do: []
 
-  defp pool_lines(s, beats, rows, {holds, quiet}, t) do
+  defp pool_lines(s, beats, rows, out, t) do
     by_host = Map.new(beats, &{&1.host, &1})
 
     for m <- Pool.members(beats, rows, s.pool.hosts, t, s.away) do
@@ -3138,29 +3255,31 @@ defmodule CodingAgentFramework.Scheduler do
 
       state =
         cond do
-          m[:out] == nil -> state(m.name, holds, quiet)
-          beat == nil or t >= beat.expires_at -> held_or(m.name, holds, quiet, :lost)
-          true -> held_or(m.name, holds, quiet, :away)
+          m[:out] == nil -> state(m.name, out)
+          beat == nil or t >= beat.expires_at -> held_or(m.name, out, :lost)
+          true -> held_or(m.name, out, :away)
         end
 
-      %{
+      Map.merge(paused_line(m.name, out), %{
         host: m.name,
         state: state,
-        held: holds[m.name],
-        quiet: quiet[m.name],
         has: Map.get(s.pool.has, m.name, []),
         veto: m[:veto],
         room: Map.take(m, [:cores, :mem, :free_cores, :free_mem, :granted])
-      }
+      })
     end
   end
 
-  defp state(host, holds, quiet), do: held_or(host, holds, quiet, :ready)
+  defp paused_line(host, out),
+    do: %{held: out.held[host], quiet: out.quiet[host], lifted: out.lifted[host]}
 
-  defp held_or(host, holds, quiet, state) do
+  defp state(host, out),
+    do: held_or(host, out, if(is_map_key(out.lifted, host), do: :lifted, else: :ready))
+
+  defp held_or(host, out, state) do
     cond do
-      Map.has_key?(holds, host) -> :held
-      Map.has_key?(quiet, host) -> :quiet
+      Map.has_key?(out.held, host) -> :held
+      Map.has_key?(out.quiet, host) -> :quiet
       true -> state
     end
   end
@@ -3361,6 +3480,7 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp kind({:pressure, _level, _reading}), do: :pressure
   defp kind({:no_member, _reasons}), do: :no_member
+  defp kind({:held, _why}), do: :held
   defp kind({:memory, _reading}), do: :memory
   defp kind(reason), do: reason
 
@@ -3395,8 +3515,8 @@ defmodule CodingAgentFramework.Scheduler do
       do: s.notify.(%{topic: "scheduler:#{s.host}", drained: host, ids: []})
   end
 
-  # Only a remote pool host is said drained: any other host takes the requests that name it
-  # while held, so it may get work again.
+  # Only a remote pool host is said drained: this host takes its own work while held, and the
+  # leases of a host a resource names are not counted by host.
   defp drain_of(%{pool: %{hosts: hosts}} = s, host) do
     if host in hosts do
       case Table.open_on(s.db, host) do

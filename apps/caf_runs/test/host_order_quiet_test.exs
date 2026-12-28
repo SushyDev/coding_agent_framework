@@ -92,6 +92,15 @@ defmodule CodingAgentFramework.Runs.HostOrderQuietTest do
     {status, File.read!(out), File.read!(err)}
   end
 
+  # F-1003: a lifted host is in the list of held hosts, and is not held.
+  test "a host order uses a quiet workstation once its window is lifted", c do
+    assert {:ok, :held} = Scheduler.hold_host(c.scheduler, "host_a", "the operator's")
+    assert {:ok, {:lifted, _until}} = Scheduler.release_host(c.scheduler, "ws")
+
+    assert {0, "ran\n", "caf-run: host_a held; running on ws\n"} =
+             wrapped(c, "toolu_q3", ": suite; echo ran")
+  end
+
   test "a quiet workstation is passed over by a host order, and used once its window ends", c do
     assert {:ok, :held} = Scheduler.hold_host(c.scheduler, "host_a", "the operator's")
 

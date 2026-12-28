@@ -523,7 +523,8 @@ defmodule CodingAgentFramework.Runs.Plug do
     end
   end
 
-  defp hosts(rows), do: Enum.map(rows, & &1.host)
+  # F-1003: a host whose quiet window is lifted is in the list, and takes new work.
+  defp hosts(rows), do: for(%{why: why, host: host} <- rows, why != :lifted, do: host)
 
   defp go(conn, opts, own, ask, units, own, _rest),
     do: request(conn, opts, %{ask | host: nil}, units)
