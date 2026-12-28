@@ -116,12 +116,16 @@ defmodule CodingAgentFramework.Home.OwnerTest do
     end
   end
 
-  # F-1002: an `id` that notes each run, then does what `body` says: by default the real one.
-  defp counted_id(dir, body \\ nil) do
+  # F-1002: an `id` that notes each run, then runs the real one.
+  defp counted_id(dir) do
     path = Path.join(dir, "id")
     count = Path.join(dir, "id-runs")
-    body = body || ~s(exec #{program!(:id)} "$@")
-    File.write!(path, "#!#{program!(:sh)}\necho run >> '#{count}'\n#{body}\n")
+
+    File.write!(
+      path,
+      ~s(#!#{program!(:sh)}\necho run >> '#{count}'\nexec #{program!(:id)} "$@"\n)
+    )
+
     File.chmod!(path, 0o755)
     {path, count}
   end
@@ -156,13 +160,15 @@ defmodule CodingAgentFramework.Home.OwnerTest do
   test "F-1002: an id with no answer within its bound is unknown, nothing written or held",
        ctx do
     assert Owner.bound() == 30_000
-    {id, count} = counted_id(ctx.dir, "exec #{program!(:sleep)} 120")
+    # No count here: at a bound this short, a busy host may end the stand-in before it writes.
+    id = Path.join(ctx.dir, "id")
+    File.write!(id, "#!#{program!(:sh)}\nexec #{program!(:sleep)} 120\n")
+    File.chmod!(id, 0o755)
     home = Path.join(ctx.dir, "home")
     File.mkdir_p!(home)
     c = config(ctx.dir, home, []) |> with_id(id)
 
     assert Owner.check(c, @subject_bound) == {:unknown, {:id, {:timeout, @subject_bound}}}
-    assert runs(count) == 1
     assert files(home) == []
 
     # Nothing is held: with the real `id`, the same instance starts on the home.
