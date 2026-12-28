@@ -110,9 +110,13 @@ defmodule CodingAgentFramework.Runs.Remote do
   (69). Past the
   caller's wait it ends `refused pool_deadline -` (75) when nothing of the run may run, and
   `ended unknown lost` (69) once a job of it was lost, as does any refusal after that. When the
-  run's last grant failed at the `start_timeout:`, the line goes on: `last <host> not found within
-  <ms> ms`, or `not started` (F-1015). When the `Scheduler` ends the wait, its line stays as it is,
-  and `note <job> last <host> …` goes before it. Its log
+  run's last grants failed, the line goes on with the newest failure of each host, the newest
+  first: `last a no_facts, b not found within <ms> ms`. A host that took longer than the
+  `start_timeout:` is `not found` or `not started` within it (F-1015). Any other reason is its name
+  in `Jobs.refused_by/1`, or `unknown`, and never what the host printed (F-891). It names four
+  hosts at most, then `and <n> more`. When the `Scheduler` ends the wait, its line stays as it is,
+  and `note <job> last <host> …` goes before it. A placement that every host would refuse ends the
+  run at once, `refused <reason> -`. Its log
   reads that fail never end it at `away:` (F-387's new-1): it waits for `Jobs.run/6`'s answer,
   which comes once its host answers or its lease is lost.
 
@@ -324,7 +328,7 @@ defmodule CodingAgentFramework.Runs.Remote do
     case ask[:pool] do
       %{} = pool ->
         send_job(
-          %{st | pool: Map.merge(pool, %{run: st.run, n: n, lost: nil, back: nil, last: nil})},
+          %{st | pool: Map.merge(pool, %{run: st.run, n: n, lost: nil, back: nil, last: []})},
           opts
         )
 
@@ -733,14 +737,21 @@ defmodule CodingAgentFramework.Runs.Remote do
 
       # A pool run (F-388, `RemotePlace.tla`'s `Refuse` and `Regrant`): a placement refused after
       # the grant sent nothing, and a lost lease leaves its job to its row; either asks again.
-      {:refused, {:placement, why}} when pool != nil ->
-        last = if why == :host_away, do: late(st, "not found", opts)
-        again(st, opts, "placement #{Runs.Plug.word(why)}", last)
+      # One that every host would refuse ends the run (F-891, `Pool.tla`'s `RefusedIsLast`).
+      {:refused, {:placement, why} = refused} when pool != nil ->
+        asks = "placement #{Runs.Plug.word(why)}"
+
+        case Jobs.refused_by(refused) do
+          {:run, _name} when pool.lost != nil -> done(st, "ended unknown lost")
+          {:run, name} -> done(st, "refused #{name} -")
+          {:host, _name} -> again(st, opts, asks, late("not found", opts))
+          {:pair, name} -> again(st, opts, asks, Atom.to_string(name))
+        end
 
       # F-1015, its `PoolFence`: the job's fence is taken, so it never runs. A start that is not
       # known answers `{:unknown, _}`, which ends the run below.
       {:refused, {:start, :not_held}} when pool != nil ->
-        again(st, opts, "start not_held", late(st, "not started", opts))
+        again(st, opts, "start not_held", late("not started", opts))
 
       {:unknown, {:lost, _}} when pool != nil ->
         again(st, opts, :lost)
@@ -1021,7 +1032,7 @@ defmodule CodingAgentFramework.Runs.Remote do
   # F-913: what the run needs to go back to a job it lost is kept with it (`back`): the job, its
   # host, and how far its log was read.
   #
-  # `last` is what the end says of this grant, if no other follows (`late/3`).
+  # `last` is what the end says of this grant, if no other on its host follows (`last_line/1`).
   defp again(st, opts, why, last \\ nil) do
     {pool, why} =
       case why do
@@ -1034,7 +1045,9 @@ defmodule CodingAgentFramework.Runs.Remote do
           {st.pool, why}
       end
 
-    pool = %{pool | last: last}
+    host = host(st)
+    others = List.keydelete(pool.last, host, 0)
+    pool = %{pool | last: if(last, do: [{host, last} | others], else: others)}
     st = %{st | pool: pool}
 
     cond do
@@ -1042,7 +1055,7 @@ defmodule CodingAgentFramework.Runs.Remote do
         run_ended(st, opts)
 
       now() >= st.deadline ->
-        line = Enum.join(["refused pool_deadline -" | List.wrap(last)], " ")
+        line = Enum.join(["refused pool_deadline -" | last_line(pool.last)], " ")
         done(st, if(pool.lost, do: "ended unknown lost", else: line))
 
       true ->
@@ -1056,13 +1069,24 @@ defmodule CodingAgentFramework.Runs.Remote do
   end
 
   # F-1015: a grant that failed because the host took longer than the start's bound.
-  defp late(st, what, opts), do: "last #{host(st)} #{what} within #{opts.start_timeout} ms"
+  defp late(what, opts), do: "#{what} within #{opts.start_timeout} ms"
+
+  @last_hosts 4
+
+  # The newest failed grant of each host, the newest first, as a list of one text or none.
+  defp last_line([]), do: []
+
+  defp last_line(last) do
+    {named, more} = Enum.split(last, @last_hosts)
+    text = Enum.map_join(named, ", ", fn {host, why} -> "#{host} #{why}" end)
+    ["last " <> text <> if(more == [], do: "", else: " and #{length(more)} more")]
+  end
 
   # The wrapper compares the `Scheduler`'s word for a wait that ended, so what the last grant came
   # to is a line of its own before it.
-  defp say_last(%{pool: %{last: last}} = st, reason)
-       when is_binary(last) and reason in [:caller_gone, :deadline] do
-    {_ok_or_gone, st} = send_text(st, "note #{st.id} #{last}\n")
+  defp say_last(%{pool: %{last: [_ | _] = last}} = st, reason)
+       when reason in [:caller_gone, :deadline] do
+    {_ok_or_gone, st} = send_text(st, "note #{st.id} #{last_line(last)}\n")
     st
   end
 
@@ -1126,7 +1150,7 @@ defmodule CodingAgentFramework.Runs.Remote do
   # for as the call that sent it did. The follow's row names it first, so a stop from here on
   # follows the right job.
   defp go_back(%{pool: %{back: back}} = st, opts) do
-    st = %{Map.delete(st, :turn_wait) | pool: %{st.pool | lost: nil, back: nil, last: nil}}
+    st = %{Map.delete(st, :turn_wait) | pool: %{st.pool | lost: nil, back: nil, last: []}}
     st = Map.merge(st, Map.take(back, [:id, :host, :started, :offset, :rest]))
     st = Map.merge(st, %{sending: true, queued: nil, row: nil, failing: nil})
 

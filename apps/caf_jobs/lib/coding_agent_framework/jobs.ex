@@ -52,10 +52,11 @@ defmodule CodingAgentFramework.Jobs do
   the host found, its copy synced, the job started there. A placement refused there (the host
   away, or with `alone: true` its copy busy on that host, checked in that same step) sent
   nothing: the row is `refused` with that reason, so its lease is released, and the caller,
-  which may ask again, hears `{:refused, {:placement, reason}}`. Before it answers
-  `:host_away` it marks the host away to the grant (`Scheduler.away/3`, F-394), so the ask
-  again is not granted that host before its next beat. It does so too before it answers
-  `{:refused, {:start, :not_held}}`, a start with no reply whose fence it took (F-1015).
+  which may ask again, hears `{:refused, {:placement, reason}}`. Before it answers it tells the
+  grant what `refused_by/1` says of the reason (F-891). A host that did not answer is marked away
+  to every run (`Scheduler.away/3`, F-394), also after `{:refused, {:start, :not_held}}`, a start
+  with no reply whose fence it took (F-1015). Any other reason of the host's bars this run alone
+  from it (`Scheduler.bar/3`). Both hold until the host's next beat.
   The request names the job's `run:`, its
   copy (`copy:`, its project and name, on every pool request, F-402) and whether it is
   `alone:`, so the `Scheduler` grants no host where an older job of the same run still holds
@@ -543,7 +544,7 @@ defmodule CodingAgentFramework.Jobs do
          {:ok, where, ctx} <- placed(jobs, config, {id, where, start}, ctx, lease),
          {:ok, where, ctx} <-
            if(numbered,
-             do: picked(jobs, config, {id, run || id, worktree, start}, where),
+             do: picked(jobs, config, {id, run || id, worktree, start}, where, lease),
              else: {:ok, where, ctx}
            ) do
       # F-629: the row keeps why, with the end of what the stage printed.
@@ -606,7 +607,7 @@ defmodule CodingAgentFramework.Jobs do
               to_end(ctx, job, {bound, interval, check}, put, opts)
             end
 
-          if answer == {:refused, {:start, :not_held}}, do: never_ran(config.scheduler, lease)
+          told(config.scheduler, lease, answer)
 
           # The call's hold of the forward ends before it answers (F-330): a job whose end it read
           # has its forward ended now; one that may still run keeps it, ended on the host with it.
@@ -800,8 +801,8 @@ defmodule CodingAgentFramework.Jobs do
     * an answer that never came or a lost connection (ssh's status 255): `{:sync, {:git, step,
       255, out}}`, `{:sync, {:status, 255, out}}`, `{:setup, tree, {:status, 255, out}}`, a sync
       or setup `{:timeout, _}`, `{:host, {:unknown, why}}`;
-    * the pool: `{:placement, :host_away | :copy_busy | :held | {:unknown, why}}`, `{:lease,
-      why}`, `{:fence, other}`, `{:start, :not_held}`;
+    * the pool: `{:placement, why}` unless `refused_by/1` says that the run is refused
+      everywhere, `{:lease, why}`, `{:fence, other}`, `{:start, :not_held}`;
     * a sibling's sync refused for one of these, `{:beside, name, why}`;
     * `Jobs`' start, whose sweep has not ended yet: `:sweeping`.
 
@@ -831,8 +832,10 @@ defmodule CodingAgentFramework.Jobs do
   def refusal_class({:setup, _tree, why}), do: step_class(why)
   def refusal_class({:beside, _name, {:sync, why}}), do: step_class(why)
   def refusal_class({:beside, _name, why}), do: refusal_class(why)
-  def refusal_class({:placement, why}) when why in [:host_away, :copy_busy, :held], do: :wait
-  def refusal_class({:placement, {:unknown, _}}), do: :wait
+
+  def refusal_class({:placement, _why} = refused),
+    do: if(match?({:run, _name}, refused_by(refused)), do: :final, else: :wait)
+
   def refusal_class({:host, {:unknown, _}}), do: :wait
   def refusal_class(why) when elem(why, 0) in [:lease, :fence], do: :wait
   def refusal_class({:start, :not_held}), do: :wait
@@ -844,6 +847,45 @@ defmodule CodingAgentFramework.Jobs do
   defp step_class({:status, 255, _out}), do: :wait
   defp step_class(why) when is_tuple(why), do: refusal_class(why)
   defp step_class(_why), do: :final
+
+  # What every host would refuse the run for: the project's checkout and the copy's names.
+  @run_refused ~w(no_checkout bad_checkout bad_name bad_tree)a
+  # What one host refused the run for, as far as is known.
+  @pair_refused ~w(no_facts no_program no_locale other_locale old_rsync old_git other_netcat
+                   no_host copy_busy held)a
+
+  @doc """
+  What a pool job's refused placement closes, and the reason's known name (F-891, `Pool.tla`'s
+  `Refuse`). `why` is the reason in `run/6`'s `{:refused, why}`: `{:placement, reason}`, or
+  `{:start, :not_held}`.
+
+    * `{:run, name}`: every host would refuse this run, so it ends.
+    * `{:host, name}`: the host did not answer, so it takes no run until its next beat.
+    * `{:pair, name}`: the host refused this run, and takes others. This run is not granted it
+      until its next beat. A reason that is not listed here counts as this one, named `:unknown`:
+      its cause may be the host's or the run's.
+
+      iex> alias CodingAgentFramework.Jobs
+      iex> Jobs.refused_by({:placement, {:no_checkout, "p"}})
+      {:run, :no_checkout}
+      iex> Jobs.refused_by({:placement, :host_away})
+      {:host, :host_away}
+      iex> Jobs.refused_by({:placement, {:no_facts, "a", ["/etc/x"]}})
+      {:pair, :no_facts}
+      iex> Jobs.refused_by({:placement, {:new_reason, "/some/path"}})
+      {:pair, :unknown}
+  """
+  @spec refused_by({:placement, term} | {:start, :not_held}) :: {:run | :host | :pair, atom}
+  def refused_by({:start, :not_held}), do: {:host, :not_held}
+  def refused_by({:placement, :host_away}), do: {:host, :host_away}
+
+  def refused_by({:placement, why}) do
+    case if(is_tuple(why) and why != {}, do: elem(why, 0), else: why) do
+      name when name in @run_refused -> {:run, name}
+      name when name in @pair_refused -> {:pair, name}
+      _not_listed -> {:pair, :unknown}
+    end
+  end
 
   @doc """
   The reason of a row's end (F-576), derived from its state: nil while it has none.
@@ -1281,7 +1323,8 @@ defmodule CodingAgentFramework.Jobs do
     case Scheduler.request(scheduler, ask, timeout: ask.wait) do
       {:queued, %{id: request} = queued} ->
         Keyword.get(opts, :tell, fn _what -> :ok end).({:queued, queued})
-        await_lease(scheduler, request, until) |> leased(jobs, id, place)
+        answer = await_lease(scheduler, request, until)
+        granted_to(scheduler, answer, leased(answer, jobs, id, place))
 
       # The whole wait passed with the request unread: the wait's end, as the `Scheduler` words
       # its own. A grant written as it passed is held by this row, now refused, so it is released.
@@ -1289,9 +1332,13 @@ defmodule CodingAgentFramework.Jobs do
         leased({:refused, {:caller_gone, now()}}, jobs, id, place)
 
       answer ->
-        leased(answer, jobs, id, place)
+        granted_to(scheduler, answer, leased(answer, jobs, id, place))
     end
   end
+
+  # A copy found busy as the grant is written is a refusal of the granted host too.
+  defp granted_to(scheduler, {:ok, lease}, answer), do: told(scheduler, lease, answer)
+  defp granted_to(_scheduler, _not_granted, answer), do: answer
 
   # F-619, `Pool.tla`'s `GrantWs`, and F-891, its `OwnIsHome`: a grant on the caller's host is held by its own
   # holder (`:local`), not this row, and its caller runs it there itself. Nothing is placed or
@@ -1336,11 +1383,10 @@ defmodule CodingAgentFramework.Jobs do
   # `PoolSpec`'s Place and Refuse: the pool job's placement runs on the host its grant named,
   # written on its row with the lease. One refused there (the host away, or anything else that
   # keeps work off it) sent nothing: the row is refused, so its lease is released, and the
-  # caller asks again. A host found away is first marked so to the grant (F-394), so the ask
-  # again is not granted it before its next beat.
+  # caller asks again.
   defp placed(_jobs, _config, {_id, where, _start}, %{} = ctx, _lease), do: {:ok, where, ctx}
 
-  defp placed(jobs, config, {id, where, start}, nil, %{id: lease, host: host}) do
+  defp placed(jobs, config, {id, where, start}, nil, %{host: host} = lease) do
     where = Map.put(where, :host, host)
 
     case context_of(config, id, where, start, :place) do
@@ -1348,9 +1394,7 @@ defmodule CodingAgentFramework.Jobs do
         {:ok, where, ctx}
 
       other ->
-        {:refused, {:placement, why}} = answer = unplaced(jobs, id, other)
-        if why == :host_away, do: mark_away(config.scheduler, lease)
-        answer
+        told(config.scheduler, lease, unplaced(jobs, id, other))
     end
   end
 
@@ -1370,7 +1414,9 @@ defmodule CodingAgentFramework.Jobs do
   # CopyPick.tla's `Pick`: the run's host is known, so its numbered copy there is picked and held,
   # and written on the job's row before anything is sent (F-923). Every later read of the job
   # finds its copy there.
-  defp picked(jobs, config, {id, run, worktree, start}, %{host: host, project: project} = where) do
+  defp picked(jobs, config, {id, run, worktree, start}, where, lease) do
+    %{host: host, project: project} = where
+
     with {:ok, %{order: order, busy: busy}} <-
            Copies.nearest(config.copies, host, project, worktree, timeout: @call),
          place = %{host: host, project: project, busy: busy},
@@ -1386,26 +1432,27 @@ defmodule CodingAgentFramework.Jobs do
         {:refused, why}
 
       other ->
-        unplaced(jobs, id, other)
+        told(config.scheduler, lease, unplaced(jobs, id, other))
     end
   end
 
-  # F-1015, `RemotePlace.tla`'s `OncePerBeat`: the host of a pool job whose start had no reply is
-  # marked as one found away, so the run's next ask is not granted it before its next beat.
-  defp never_ran(scheduler, %{id: id, host: host}) when is_binary(host),
-    do: mark_away(scheduler, id)
+  # `Pool.tla`'s `Refuse` and `RemotePlace.tla`'s `OncePerBeat`: the grant is told what a refused
+  # placement closes, or a start that had no reply (F-1015), before the job answers. So the run's
+  # next ask is not granted that host before its next beat. A mark the `Scheduler` did not take
+  # changes nothing the job answers: at worst the host is granted once more before that beat.
+  defp told(scheduler, %{id: id, host: host}, {:refused, {kind, what} = why} = answer)
+       when is_binary(host) and (kind == :placement or (kind == :start and what == :not_held)) do
+    _taken_or_not =
+      case refused_by(why) do
+        {:host, _name} -> Scheduler.away(scheduler, id)
+        {:pair, _name} -> Scheduler.bar(scheduler, id)
+        {:run, _name} -> :ends
+      end
 
-  defp never_ran(_scheduler, _lease), do: :unmarked
-
-  # A mark the Scheduler did not take changes nothing the job answers: the placement was
-  # refused either way, and at worst the host is granted once more before its next beat.
-  defp mark_away(scheduler, lease) do
-    case Scheduler.away(scheduler, lease) do
-      {:ok, _host} -> :marked
-      {:refused, _} -> :unmarked
-      {:unknown, _} -> :unmarked
-    end
+    answer
   end
+
+  defp told(_scheduler, _lease, answer), do: answer
 
   # A pool job's lease, read in one call for both its marks. While its host does not answer
   # (F-373's new-4): once the `Scheduler` marked it lost, the call ends, and its caller may

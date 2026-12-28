@@ -44,6 +44,33 @@ defmodule CodingAgentFramework.Runs.RemotePoolStartTest do
     assert out =~ "caf-run: not run: the lease was refused (caller_gone)"
   end
 
+  # No host takes a copy with such a name, and only the placement reads it.
+  @tag copy_name: "fix/1"
+  test "RefusedIsLast: a run that every host would refuse ends after one grant, not run", c do
+    assert {:ok, %{status: 75, output: out}} = wrapped(c, "toolu_x2", ": suite; echo no")
+    assert out =~ "failed (placement:bad_name); final\n"
+    assert out =~ ~r/^caf-run: not run.*bad_name/m
+    refute out =~ "asking the pool again"
+    assert [_] = Scheduler.leases(c.scheduler)
+  end
+
+  # Another host may take what one refuses, so the run waits. Neither host has a newer beat.
+  @tag :no_facts
+  test "a run that every host refuses asks each once per beat, and its end names each reason",
+       c do
+    beat(c, "b", free_cores: 8)
+    wait = "CAF_RUN_WAIT=#{div(scaled(10_000), 1000)}"
+
+    assert {:ok, %{status: 75, output: out}} = wrapped(c, "toolu_x1", ": suite; echo no", wait)
+    assert out =~ "caf-run: run-toolu_x1-1 on b: placement failed (placement:no_facts); wait\n"
+    assert out =~ "caf-run: run-toolu_x1-2 on a: placement failed (placement:no_facts); wait\n"
+    assert out =~ "caf-run: run-toolu_x1-3 last a no_facts, b no_facts\n"
+    assert out =~ "caf-run: not run: the lease was refused (caller_gone)"
+    # The third ask was granted no host: its row is the wait's end.
+    hosts = for %{host: host} <- Scheduler.leases(c.scheduler), host != nil, do: host
+    assert Enum.sort(hosts) == ["a", "b"]
+  end
+
   # F-629, `RemotePlace.tla`'s `StatedEnd`: a job granted host b that ends before its command
   # ran there says at which stage, on which host, and how what that stage printed ends, before
   # the wrapper's own end line. Its row keeps the reason with that tail.

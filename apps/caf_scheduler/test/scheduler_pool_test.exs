@@ -206,6 +206,35 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
     assert {:refused, {:not_pool, ^slot_id}} = Scheduler.away(s, slot_id)
   end
 
+  test "a run that a host refused is not granted it before its next beat, and another run is",
+       ctx do
+    {:ok, ended} = Agent.start_link(fn -> [] end)
+    state = fn key -> if key in Agent.get(ended, & &1), do: :ended, else: :live end
+    beat(ctx, "a")
+    s = start(ctx, holders: %{"work" => each_key(state)})
+    ask = fn id, run -> Scheduler.request(s, Map.put(pool(id, %{cores: 1}), :run, run)) end
+
+    assert {:ok, %{id: id, host: "a"}} = ask.("r1", "one")
+    assert {:ok, %{host: "a"}} = ask.("r2", "two")
+    assert {:ok, "a"} = Scheduler.bar(s, id)
+    Agent.update(ended, &["r1" | &1])
+    Scheduler.cue(s, %{topic: "jobs:ws"})
+
+    # a's beat is still fresh, and it has room for both.
+    assert {:queued, %{members: members}} = ask.("r3", "one")
+    assert {"a", :refused} in members
+    assert {:ok, %{host: "a"}} = ask.("r4", "three")
+
+    at(ctx, now(ctx) + 1)
+    beat(ctx, "a")
+    Scheduler.cue(s, %{topic: "jobs:ws"})
+    assert_receive {:lease, "r3", {:ok, %{host: "a"}}}
+
+    assert {:refused, {:no_lease, 999}} = Scheduler.bar(s, 999)
+    assert {:ok, %{id: unnamed}} = Scheduler.request(s, pool("r5", %{cores: 0}))
+    assert {:refused, {:no_run, ^unnamed}} = Scheduler.bar(s, unnamed)
+  end
+
   test "a run is granted no host where its own lease is unreleased (Pool.tla's NoGrantBesideOwn)",
        ctx do
     beat(ctx, "a", free_cores: 4)

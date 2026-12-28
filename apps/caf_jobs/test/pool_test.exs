@@ -11,6 +11,8 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
   alias CodingAgentFramework.{Copies, Host, Hosts, Jobs, Scheduler, TestPostgres, TestSshd}
 
   @gb 1_000_000_000
+  # How long a run waits that no host may take.
+  @subject_no_beat 500
 
   setup do
     dir = test_dir()
@@ -277,7 +279,8 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
   # F-402's one copy refusal left: the old job's lease is released `host_lost` past the pool's
   # bound while its row is still open (owed, its end not yet read), so the grant sees no lease
   # of the copy on a and gives it; the placement's own check refuses it there. F-403: that
-  # refusal settles the owed rows at once, so the ask again runs, with no cue of `Jobs`'.
+  # refusal settles the owed rows at once, so the ask again runs, with no cue of `Jobs`'. The
+  # refusal bars the run from a until a's next beat (F-891).
   test "Refuse: a job alone whose copy's lease was released past the bound is refused there",
        c do
     me = self()
@@ -298,14 +301,19 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     await(fn -> if ran?(c, "wait-o1"), do: {:ok, :ended} end, scaled(5_000))
     assert %{state: "running", late: "owed"} = row(c, "wait-o1")
 
-    # The run alone asks until it runs, at most 5 more times. Its first ask is refused there,
-    # and that refusal reads the owed row: at most two refused (one more if the wrapper's exit
-    # was not yet written at that read), then it runs on a.
-    assert {{:ok, %{exit: 0}}, n} = ask(c, "o2", 1, 5, agent("o2"))
-    assert n in 2..3
-    refused = for i <- 1..(n - 1), do: row(c, "o2-#{i}")
-    assert Enum.all?(refused, &match?(%{state: "refused", reason: "copy_busy", host: "a"}, &1))
-    assert %{host: "a", state: "exited"} = row(c, "o2-#{n}")
+    # The run's first ask is refused there, and that refusal reads the owed row.
+    assert {:refused, {:placement, :copy_busy}} = run(c, "o2-1", agent("o2"))
+    assert %{state: "refused", reason: "copy_busy", host: "a"} = row(c, "o2-1")
+    {:ok, _} = await(fn -> if row(c, "wait-o1").state == "exited", do: {:ok, :read} end)
+
+    # a's beat is fresh, and the run is not granted a before the next one.
+    short = Keyword.put(agent("o2"), :lease_wait, @subject_no_beat)
+    assert {:refused, {:lease, {:caller_gone, _}}} = run(c, "o2-2", short)
+
+    Agent.update(c.world, &%{&1 | now: &1.now + 1})
+    beat(c, "a")
+    assert {:ok, %{exit: 0}} = run(c, "o2-3", agent("o2"))
+    assert %{host: "a", state: "exited"} = row(c, "o2-3")
     assert %{state: "exited"} = row(c, "wait-o1")
   end
 

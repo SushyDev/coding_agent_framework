@@ -24,6 +24,8 @@ defmodule CodingAgentFramework.Scheduler.Pool do
   without a fresh beat, before its `late_at` (F-368's new-3), or when a placement found it away
   since (`away`, each host's name to the ms of its mark; F-394, `Pool.tla`'s `away`): a host
   marked at `t` counts again only with a beat whose `beat_at` is after `t`, as a late beat does.
+  A host is `:refused` when it refused this run since that beat (`own`'s `refused`, each host's
+  name to the ms of its refusal; F-891, `Pool.tla`'s `tried`).
   Given the request's `run`, `copy` and `alone` (`own`; F-399, F-400, F-402, `Pool.tla`'s
   `NoGrantBesideOwn`), a host is `:busy` where an unreleased lease of that run is, and, for a
   request alone, where an unreleased lease of that copy is, alone or not: its job there, the
@@ -45,6 +47,8 @@ defmodule CodingAgentFramework.Scheduler.Pool do
       [:no_beat]
       iex> Pool.members([beat], [], ["a"], 150, %{"a" => 90}) |> out.()
       [nil]
+      iex> Pool.members([beat], [], ["a"], 150, %{}, %{refused: %{"a" => 120}}) |> out.()
+      [:refused]
       iex> Pool.members([beat], [Map.put(lease, :run, "r")], ["a"], 150, %{}, %{run: "r"})
       ...> |> out.()
       [:busy]
@@ -59,30 +63,38 @@ defmodule CodingAgentFramework.Scheduler.Pool do
 
   @none %{cores: 0, mem: 0, runs: 0, whole: false}
 
-  @typedoc "The request's run and copy, each nil or a string, and whether it is alone."
+  @typedoc """
+  The request's run and copy, each nil or a string, whether it is alone, and the hosts that
+  refused its run, each to the ms of that refusal.
+  """
   @type own :: %{
           optional(:run) => String.t() | nil,
           optional(:copy) => String.t() | nil,
-          optional(:alone) => boolean
+          optional(:alone) => boolean,
+          optional(:refused) => %{String.t() => integer}
         }
 
   @doc """
   Each pool host named in `pool`, in its order, as `host/2` reads its beat, or `%{name: name,
   out: why}`: `:no_beat` without a fresh beat at `now` (ms) or with an `away` mark that beat is
-  not after, `:busy` with an unreleased lease of `own`'s run, or, when `own` is alone, of its
+  not after, `:refused` with such a refusal of `own`'s run,
+  `:busy` with an unreleased lease of `own`'s run, or, when `own` is alone, of its
   copy (each nil: not read).
   """
   @spec members([map], [map], [String.t()], integer, %{String.t() => integer}, own) :: [map]
   def members(beats, leases, pool, now, away \\ %{}, own \\ %{}) do
     busy = for %{host: host} = l <- leases, mine?(l, own), do: host
     beats = Map.new(beats, &{&1.host, &1})
+    refused = Map.get(own, :refused, %{})
 
     for name <- pool do
       beat = beats[name]
+      since? = &(beat.beat_at <= Map.get(&1, name, beat.beat_at - 1))
 
       cond do
         beat == nil or now >= beat.late_at -> %{name: name, out: :no_beat}
-        beat.beat_at <= Map.get(away, name, beat.beat_at - 1) -> %{name: name, out: :no_beat}
+        since?.(away) -> %{name: name, out: :no_beat}
+        since?.(refused) -> %{name: name, out: :refused}
         name in busy -> %{name: name, out: :busy}
         true -> host(beat, Enum.filter(leases, &(&1[:host] == name)))
       end
@@ -136,6 +148,8 @@ defmodule CodingAgentFramework.Scheduler.Pool do
       "host_a full: takes no new run until this one starts"
       iex> CodingAgentFramework.Scheduler.Pool.line([{"host_a", {:kept, "run:t1"}}])
       "host_a kept for run:t1, which needs the whole host"
+      iex> CodingAgentFramework.Scheduler.Pool.line([{"host_a", :refused}, {"ws", :no_reply}])
+      "host_a refused this run; ws no reply"
       iex> CodingAgentFramework.Scheduler.Pool.line([{"host_a", {:full, :kept_landing}}])
       "host_a full: takes no new run until this one starts, but a landing runs there"
   """
@@ -176,6 +190,7 @@ defmodule CodingAgentFramework.Scheduler.Pool do
     if Enum.any?(List.wrap(veto), unknown?), do: said({:vetoed, veto}), else: "under pressure"
   end
 
+  defp said(:refused), do: "refused this run"
   defp said(why) when is_atom(why), do: why |> Atom.to_string() |> String.replace("_", " ")
 
   defp clock(ms), do: ms |> DateTime.from_unix!(:millisecond) |> Calendar.strftime("%H:%MZ")
