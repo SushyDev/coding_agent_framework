@@ -227,7 +227,7 @@ defmodule CodingAgentFramework.Runs.Remote do
 
   import Plug.Conn
 
-  alias CodingAgentFramework.{Jobs, Runs, Scheduler}
+  alias CodingAgentFramework.{Copies, Jobs, Runs, Scheduler}
   alias CodingAgentFramework.Runs.{Changed, Drain, Follow}
 
   @away 30_000
@@ -270,6 +270,7 @@ defmodule CodingAgentFramework.Runs.Remote do
     with {:jobs, jobs} when jobs != nil <- {:jobs, opts.jobs.()},
          {:ok, place} <- ask.place,
          {:ok, dir} <- inside(place.worktree, ask.cwd),
+         :ok <- fetch_inside(place.worktree, ask),
          {:ok, drain, ref} <- follow(Map.get(opts, :drain)) do
       run = "run-" <> ask.id
       where = %{host: ask.host, project: place.project, name: place.name}
@@ -467,6 +468,15 @@ defmodule CodingAgentFramework.Runs.Remote do
       String.starts_with?(cwd, wt <> "/") -> {:ok, Path.relative_to(cwd, wt)}
       true -> {:refused, :outside}
     end
+  end
+
+  # Before anything runs only: a wrapper that asks again may have a job, whose fetch looks itself.
+  defp fetch_inside(_worktree, %{again: true}), do: :ok
+
+  defp fetch_inside(worktree, ask) do
+    if Copies.outside(worktree, Map.get(ask, :fetch) || []) == [],
+      do: :ok,
+      else: {:refused, :bad_fetch}
   end
 
   # The stop's drain follows the run while it streams (F-354): an app with no drain follows

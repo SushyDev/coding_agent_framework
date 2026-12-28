@@ -746,7 +746,9 @@ defmodule CodingAgentFramework.RemoteHostTest do
     end
 
     test "a path to fetch that leaves the worktree is refused before anything runs", c do
-      for {id, path} <- [{"f2", "../x"}, {"f3", "/etc/passwd"}] do
+      File.ln_s!(c.dir, Path.join(c.repo, "way"))
+
+      for {id, path} <- [{"f2", "../x"}, {"f3", "/etc/passwd"}, {"f4", "way/x"}] do
         assert {75, "", err} = own(c, id, "make; echo ran", c.repo, "--fetch '#{path}'")
         assert err =~ "(bad_fetch)"
       end

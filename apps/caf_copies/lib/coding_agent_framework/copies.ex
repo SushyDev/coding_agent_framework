@@ -135,7 +135,7 @@ defmodule CodingAgentFramework.Copies do
   use GenServer
 
   alias CodingAgentFramework.Store.Skip
-  alias CodingAgentFramework.{Host, Programs, Shell}
+  alias CodingAgentFramework.{Host, PhysicalPath, Programs, Shell}
   alias CodingAgentFramework.Copies.{GitConfig, Keep, Pick, Setup, Steps, Table}
 
   require Logger
@@ -1106,9 +1106,14 @@ defmodule CodingAgentFramework.Copies do
   record, and the path is renamed into place only if it still matches. Otherwise the path is a
   conflict: the worktree keeps its edit, and the copy keeps its version. A path the copy does
   not have is left as it is. The temporary directory is removed whether the rsync completed or
-  was cut. Options: `:timeout` (ms) of the rsync, `:lock_wait` (ms), `:reaper`.
+  was cut.
 
-  Answers `:done`, `{:conflict, paths}`, or `{:unknown, reason}`: the rsync was cut, and
+  Only files and links come back (F-891). When one of the paths is a folder in the copy, nothing
+  comes in. A path that a linked folder leads out of the worktree (`outside/2`) is not written;
+  that is asked again right before its rename, and the paths before it have come in. Options: `:timeout` (ms) of the rsync, `:lock_wait` (ms), `:reaper`.
+
+  Answers `:done`, `{:conflict, paths}`, or `{:unknown, {:fetch, why}}`: `{:folder, path}`,
+  `{:outside, path}`, `{:rename, to, reason}`, or the answer of an rsync that was cut, and then
   nothing came in.
   """
   @spec fetch(GenServer.server(), copy, String.t(), map, keyword) ::
@@ -1172,12 +1177,44 @@ defmodule CodingAgentFramework.Copies do
   # A path in a fetch's temporary folder. `fetch/5` makes it only directly under the worktree.
   defp fetch_path?(path), do: path |> String.split("/", parts: 2) |> hd() |> fetch_name?()
 
+  @doc """
+  The ones of `paths`, relative to `worktree`, whose folder is not in it once each link on the
+  way is followed. The last part may be a link itself: a fetch replaces it, and never follows it.
+
+      [] = Copies.outside("/w", ["out/report.json"])
+  """
+  @spec outside(String.t(), [String.t()]) :: [String.t()]
+  def outside(worktree, paths) do
+    root = PhysicalPath.resolve(worktree)
+
+    Enum.reject(
+      paths,
+      &under_root?(root, PhysicalPath.resolve(Path.dirname(Path.join(worktree, &1))))
+    )
+  end
+
+  defp under_root?({:ok, root}, {:ok, folder}),
+    do: folder == root or String.starts_with?(folder, root <> "/")
+
+  defp under_root?(_, _), do: false
+
+  # rsync brings a named folder with nothing in it, which would read as a fetch that is done.
   defp into_place(record, temp, worktree) do
+    folder? = &match?({:ok, %{type: :directory}}, File.lstat(Path.join(temp, &1)))
+
+    case record |> Map.keys() |> Enum.sort() |> Enum.find(folder?) do
+      nil -> each_into_place(record, temp, worktree)
+      path -> {:unknown, {:fetch, {:folder, path}}}
+    end
+  end
+
+  defp each_into_place(record, temp, worktree) do
     record
     |> Enum.sort()
     |> Enum.reduce_while([], fn {p, recorded}, conflicts ->
       cond do
         not exists?(Path.join(temp, p)) -> {:cont, conflicts}
+        outside(worktree, [p]) != [] -> {:halt, {:unknown, {:fetch, {:outside, p}}}}
         record(worktree, [p]) != %{p => recorded} -> {:cont, [p | conflicts]}
         true -> rename(Path.join(temp, p), Path.join(worktree, p), conflicts)
       end
