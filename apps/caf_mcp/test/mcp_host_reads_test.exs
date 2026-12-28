@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.MCPHostReadsTest do
 
   import CodingAgentFramework.TestHost, only: [test_dir: 0]
 
-  alias CodingAgentFramework.{Grants, MCP}
+  alias CodingAgentFramework.{Acts, Grants, MCP}
 
   @off {:refused, {:host_off, "box", 5_000}}
   @all %{"agent" => "app-far", "events" => true, "raw" => true}
@@ -51,7 +51,7 @@ defmodule CodingAgentFramework.MCPHostReadsTest do
     opts = [
       dir: Path.join(test_dir(), "mcp"),
       port: 4791,
-      grants: Grants.new(tree),
+      grants: Grants.new(tree, operator: "op"),
       acts: :unused,
       mailbox: known,
       delegates: known,
@@ -75,6 +75,59 @@ defmodule CodingAgentFramework.MCPHostReadsTest do
 
   defp entry(text), do: %{kind: "reply", text: text, at: 1, uuid: "u", offset: 0}
   defp call(mcp, tool, args), do: MCP.call(mcp, "app-main", tool, args)
+
+  test "an agent there: its end is of its own, and `agents` and `look` show it as finished" do
+    test = self()
+
+    {:ok, acts} =
+      Acts.start_link(
+        db: Path.join(test_dir(), "acts.db"),
+        host: "ws",
+        start_id: "s1",
+        instance: "i"
+      )
+
+    at = System.os_time(:millisecond) - 120_000
+    state = %{start: 1, ending: nil}
+
+    ends = %{
+      by: fn agent ->
+        %{
+          state: fn -> {:ok, state} end,
+          check: fn fix, ^state ->
+            send(test, {:check, agent, fix})
+            :ok
+          end,
+          fix: fn _fix, _state -> {:ok, %{end: :ordered, host: "box"}} end
+        }
+      end,
+      finished: fn ->
+        [%{agent: "app-far", since: at, ending: nil}, %{agent: "app-main", since: 1, ending: nil}]
+      end,
+      told: fn "box", "app-far" -> %{brief: "Fix it.", word: nil} end
+    }
+
+    mcp = start(%{host: "box", kind: "delegate"}, acts: acts, host_ends: ends)
+    assert {:ok, %{agents: [far, main]}} = call(mcp, "agents", %{})
+    assert far == "app-far delegate idle account=work host=box finished=2m"
+    refute main =~ "finished="
+
+    Process.put(:page, {:ok, %{entries: []}})
+    assert {:ok, look} = call(mcp, "look", %{"agent" => "app-far"})
+    assert %{brief: "Fix it.", word: nil, finished: %{since: ^at, ending: nil}} = look
+
+    assert {:ok, %{done: %{end: :ordered}}} = MCP.operate(mcp, "end", %{"agent" => "app-far"})
+    assert_received {:check, "app-far", {:end, :unreported}}
+    # Who may end it is as for an agent here, and no other fix goes there.
+    assert MCP.call(mcp, "app-other", "end", %{"agent" => "app-far"}) ==
+             {:refused, :only_parent_fixes}
+
+    assert MCP.operate(mcp, "interrupt", %{"agent" => "app-far"}) == {:refused, {:on_host, "box"}}
+    refute_received {:check, _, _}
+
+    none = start()
+    assert MCP.operate(none, "end", %{"agent" => "app-far"}) == {:refused, {:on_host, "box"}}
+  end
 
   test "look asks for all it shows at once, and has what this host knows beside it" do
     mcp = start()

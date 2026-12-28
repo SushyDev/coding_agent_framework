@@ -11,8 +11,8 @@ defmodule CodingAgentFramework.HostLinks do
   `CodingAgentFramework.MCP.HostCalls`'. `run`, `run_over` and the outcome of an order `run` are
   `CodingAgentFramework.Runs.HostRuns`'. What a person is asked or told, `asked`, `over`
   and `allow_unknown`, and the outcome of the order `decide`, are
-  `CodingAgentFramework.Prompts.Hosts`'. Every other is `CodingAgentFramework.Sessions.Hosts`', which
-  refuses a kind that it does not know.
+  `CodingAgentFramework.Prompts.Hosts`'. Every other is `CodingAgentFramework.HostSeats`', which moves
+  the agent's start on and gives it to `CodingAgentFramework.Sessions.Hosts`. That one refuses a kind that it does not know.
 
   **The cues.** `links`, its `ids` the hosts' names, says that what `read/2` answers changed: a
   host's processes run or ended, a hello came or a connection ended, or the host is heard or
@@ -24,6 +24,7 @@ defmodule CodingAgentFramework.HostLinks do
     Host,
     HostReads,
     Hosts,
+    HostSeats,
     Link,
     Logins,
     MCP,
@@ -121,7 +122,7 @@ defmodule CodingAgentFramework.HostLinks do
       when own != host and word in @outcomes,
       do: Runs.HostRuns.settle(db, host, order)
 
-  def apply_fact(db, own, host, fact), do: Sessions.Hosts.apply_fact(db, own, host, fact)
+  def apply_fact(db, own, host, fact), do: HostSeats.apply_fact(db, own, host, fact)
 
   # A fact of an agent whose fence is known here.
   defp fenced(db, host, now, %{kind: "call"} = fact),
@@ -153,7 +154,7 @@ defmodule CodingAgentFramework.HostLinks do
           do: cue
 
     with {:ok, first, cues} <- Logins.Hosts.lost(db, host),
-         {:ok, then, more} <- Sessions.Hosts.lost(db, host, orders),
+         {:ok, then, more} <- HostSeats.lost(db, host, orders),
          {:ok, runs, []} <- Runs.HostRuns.lost(db, host) do
       prompts = Prompts.Hosts.gone(db, host)
       {:ok, first ++ then ++ runs, cues ++ more ++ Enum.uniq(owed) ++ prompts}
@@ -185,7 +186,7 @@ defmodule CodingAgentFramework.HostLinks do
   def passed(db, host, %{kind: kind} = fact) when kind in @runs,
     do: Runs.HostRuns.passed(db, host, fact)
 
-  def passed(db, host, fact), do: Sessions.Hosts.passed(db, host, fact)
+  def passed(db, host, fact), do: HostSeats.passed(db, host, fact)
 
   @doc """
   What a removal of `host` changes beside its seats, the `calls:` of

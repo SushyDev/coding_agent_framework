@@ -19,12 +19,13 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
     Stream
   }
 
-  alias CodingAgentFramework.Delegates.{HostIdle, HostReports, OnHost}
+  alias CodingAgentFramework.Delegates.{HostEnds, HostIdle, HostReports, OnHost}
   alias CodingAgentFramework.Delegates.HostReports.Rules
   alias CodingAgentFramework.HostGit.Starts
   alias CodingAgentFramework.HostSeats.Removals
   alias CodingAgentFramework.Mailbox.Table
 
+  doctest HostEnds
   doctest Rules
 
   @brief "Fix the login page.\nThen report."
@@ -1110,6 +1111,97 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
       finished(ctx)
       message(ctx)
       assert HostIdle.finished(ctx.db) == []
+    end
+
+    # What an end of `a` by its parent, or the operator, meets.
+    defp judged(ctx, fix) do
+      by = HostEnds.by(ctx.db, ctx.given.link, "a", &send(self(), {:cue, &1}))
+      {:ok, state} = by.state.()
+      with :ok <- by.check.(fix, state), do: by.fix.(fix, state)
+    end
+
+    defp early({:refused, {:report, report, %{why: why, next: <<_, _::binary>>}}}),
+      do: {report, why}
+
+    test "an end by the parent: not in a turn, nor with a message or a held report", ctx do
+      {ctx, _} = linked(ctx)
+      runs(ctx)
+      id = HostSeats.newest(ctx.db, "mac", "a").id
+      assert early(judged(ctx, {:end, :unreported})) == {"none", "turn"}
+      turn(ctx, 1, ["brief"])
+      pass(ctx)
+      message(ctx)
+      assert early(judged(ctx, :end)) == {"taken", "message"}
+      assert %{ending: nil} = HostSeats.get(ctx.db, id)
+      assert {:ok, %{end: :ordered, host: "mac"}} = judged(ctx, {:end, :force})
+      assert_received {:cue, %{topic: "host_agents:mac", ids: ["a"]}}
+      assert judged(ctx, {:end, :force}) == {:ok, {:on_its_way, "mac"}}
+    end
+
+    test "an end by the parent waits for a report that is held, unless it is forced", ctx do
+      {ctx, _} = linked(ctx)
+      runs(ctx)
+      turn(ctx, 1, ["brief"])
+      pass(ctx, runs: open(["run-7"]))
+      assert early(judged(ctx, {:end, :unreported})) == {"none", "held"}
+      assert {:ok, %{end: :ordered}} = judged(ctx, {:end, :force})
+    end
+
+    test "a finished one ends at its parent's word, and again after an end that came to nothing",
+         ctx do
+      {ctx, _} = linked(ctx)
+      id = finished(ctx)
+      assert {:ok, %{end: :ordered, earlier: nil}} = judged(ctx, :end)
+      assert [%{"how" => "now"}] = ends(ctx)
+      assert judged(ctx, :end) == {:ok, {:on_its_way, "mac"}}
+
+      doubt = JSON.encode!(["refused", "busy"])
+      Store.update(ctx.db, "host_seats", id, doubt: doubt, doubted: 7)
+      assert {:ok, %{end: :ordered, earlier: ["refused", "busy"]}} = judged(ctx, :end)
+      Store.update(ctx.db, "host_seats", id, lost: 1)
+      assert judged(ctx, {:end, :force}) == {:refused, {:store_lost, "mac"}}
+      Store.update(ctx.db, "host_seats", id, lost: 0, state: "over")
+      assert judged(ctx, :end) == {:ok, :already_stopped}
+    end
+
+    test "an end by the parent beside an own one: one order `now`, and the parent hears nothing twice",
+         ctx do
+      {ctx, _} = linked(ctx)
+      id = finished(ctx)
+      later(ctx)
+      pass(ctx)
+      assert %{ending: "own"} = HostSeats.get(ctx.db, id)
+      before = told(ctx)
+      assert {:ok, %{end: :ordered}} = judged(ctx, :end)
+      assert judged(ctx, :end) == {:ok, {:on_its_way, "mac"}}
+      assert ["now"] = for(%{"how" => "now"} <- ends(ctx), do: "now")
+
+      gone(ctx)
+      assert %{state: "over"} = HostSeats.get(ctx.db, id)
+      fact(ctx, "done", %{}, %{agent: "a", kind: "end", fence: 1, body: %{"how" => "now"}})
+      pass(ctx)
+      assert told(ctx) == before
+      assert judged(ctx, :end) == {:ok, :already_stopped}
+    end
+
+    test "an end with no report needs the parent's word, and one with no link is refused", ctx do
+      runs(ctx)
+      # A turn that stopped at a limit is no report.
+      turn(ctx, 1, ["brief"], %{"stopped" => "limit"})
+      assert early(judged(ctx, :end)) == {"none", "none"}
+      assert judged(ctx, {:end, :unreported}) == {:refused, {:no_link, "mac"}}
+    end
+
+    test "what it was told first: its brief, and the word of its resume", ctx do
+      id = runs(ctx)
+      assert HostEnds.told(ctx.db, "mac", "a") == %{brief: @brief, word: nil}
+      assert HostEnds.told(ctx.db, "mac", "b") == nil
+      gone(ctx)
+      {:ok, %{use: use}} = Starts.again(ctx.db, id)
+      {:ok, _} = Starts.marked(ctx.db, id, {use, :marked})
+      order(ctx, id)
+      word = Rules.word(id)["text"]
+      assert HostEnds.told(ctx.db, "mac", "a") == %{brief: @brief, word: word}
     end
 
     test "the refusal at a parent's cap names the finished ones on a host", ctx do

@@ -6653,6 +6653,14 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   also when it answers that agent's own message too (`host_turn` in `messages`). `host_reports` has what
   was told of each start.
 
+- **A parent ends an agent on another host with `end`** (F-891, `Delegates.HostEnds`), under a claim in `Acts` and by
+  the rules of one here. It is refused in a turn, with a message on its way or with a held report, but by the
+  operator's `force`. The order goes out as `now`: an end that waits for the agent's commands never ends one whose
+  command hangs. So a message stored after the check may not be taken, and its sender is told. While the host is off,
+  the order waits in its link and the agent keeps its seat. `agents` shows such an agent with `host=` and, once its
+  report was told and nothing is on its way, `finished=` with the time since. `look` shows its brief, and the word
+  that its resume began with, from the start's record.
+
 - **A finished agent on another host ends by itself** (F-891, `HostIdle.tla`, `Delegates.HostIdle`), as one here
   does. `end_bound:`, that of `Delegates`, runs once the report was told, no message is open and
   no run, wait or call of the agent is open. It begins again when a message is stored. A held report keeps

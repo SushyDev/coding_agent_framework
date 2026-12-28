@@ -9,7 +9,8 @@ defmodule CodingAgentFramework.MCP.Interrupted do
 
   @lives_on "A command that runs in its background was not stopped, and its end begins a turn."
   @again "Ask again."
-  @no_way "The framework has no way to stop only that, so wait until it ends. Then ask again."
+  @no_way "The framework has no way to stop only that. Wait until it ends and ask again, or " <>
+            "end the agent with the tool `end`."
   @how_known "The tool `look` with this agent shows under `interrupt` what came of it."
 
   @refused %{

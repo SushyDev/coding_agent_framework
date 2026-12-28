@@ -409,7 +409,8 @@ defmodule CodingAgentFramework do
       {:ok, nil}
     else
       {:refused, _} = refused -> refused
-      _hosts_or_table -> HostSeats.open(db)
+      # With the table of what was told of each start, which the tools read too.
+      _hosts_or_table -> Delegates.HostReports.open(db)
     end
   end
 
@@ -3890,6 +3891,7 @@ defmodule CodingAgentFramework do
               widget_rules: c.widget_rules,
               host_reads: &host_reads(c, &1, &2, &3),
               host_interrupts: host_interrupts(c, pid.(:acts)),
+              host_ends: host_ends(w, pid, notify),
               merge: merge,
               merged: &wake_follows(c, pid, &1),
               deps_bump: deps_bumper(c, p, pid),
@@ -4029,10 +4031,6 @@ defmodule CodingAgentFramework do
         Map.take(c.parts[:delegates] || %{}, [:end_bound])
       )
 
-    link = fn host ->
-      with {:ok, link} <- Link.Hosts.part(pid.(:links), host, :link), do: link, else: (_ -> nil)
-    end
-
     {
       Delegates.HostReports,
       path: w.db,
@@ -4045,7 +4043,25 @@ defmodule CodingAgentFramework do
       calls: &MCP.HostCalls.open/4,
       end_bound: bounds.end_bound,
       open_bound: bounds.open_bound,
-      link: link
+      link: link_of(pid)
+    }
+  end
+
+  # A host's link now, or nil.
+  defp link_of(pid) do
+    fn host ->
+      with {:ok, link} <- Link.Hosts.part(pid.(:links), host, :link), do: link, else: (_ -> nil)
+    end
+  end
+
+  # What `end`, `agents` and `look` need of an agent on another host (`MCP`'s `host_ends:`).
+  defp host_ends(%{host_seats: nil}, _pid, _notify), do: nil
+
+  defp host_ends(%{host_seats: db}, pid, notify) do
+    %{
+      by: &Delegates.HostEnds.by(db, link_of(pid), &1, notify),
+      finished: fn -> Delegates.HostEnds.finished(db) end,
+      told: &Delegates.HostEnds.told(db, &1, &2)
     }
   end
 
