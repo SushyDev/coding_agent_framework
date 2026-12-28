@@ -33,8 +33,8 @@ defmodule CodingAgentFramework.Runs.HostAsker do
   function that answers the `Scheduler`'s pid or nil; `entry:`, a function of a row that answers `{:ok,
   %{needs, key, units}}` or a refusal; `write:`, as `CodingAgentFramework.MCP.HostCaller`
   takes it; `max_wait:`, `CodingAgentFramework.Runs.max_wait/0` by default; `again_after:`, 5,000;
-  `keep:`, 7 days; `sweep:`, an hour; and `folders:`, `%{at: at, over?: fun}`, with `RunFolder`'s `at` and a
-  function that says of an agent whether it is over.
+  `keep:`, 7 days; `sweep:`, an hour; and `folders:`, `%{at: at, over: fun}`, with `RunFolder`'s `at`. `fun` is
+  called once for each look. It answers `{:ok, over?}`, which says of an agent whether it is over, or a refusal.
   """
 
   use GenServer
@@ -145,8 +145,9 @@ defmodule CodingAgentFramework.Runs.HostAsker do
   end
 
   # On a connection of its own: a removal may take long.
-  defp remove_folders(%{path: path, folders: %{at: at, over?: over?}}) do
+  defp remove_folders(%{path: path, folders: %{at: at, over: over}}) do
     with {:ok, db} <- HostRuns.open(path),
+         {:ok, over?} <- over.(),
          free? = &(over?.(&1) == true and not HostRuns.folder_held?(db, &1, &2)),
          {:ok, %{left: []}} <- RunFolder.sweep(at, free?, timeout: @removal) do
       :ok

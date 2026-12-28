@@ -52,15 +52,17 @@ defmodule CodingAgentFramework.Runs.HostRuns do
     run TEXT NOT NULL, agent TEXT NOT NULL, fence INTEGER NOT NULL, pid TEXT NOT NULL,
     start TEXT NOT NULL, class TEXT NOT NULL, command TEXT NOT NULL, place TEXT,
     wait INTEGER NOT NULL, age INTEGER NOT NULL, at INTEGER NOT NULL, state TEXT NOT NULL,
-    line TEXT, over_at INTEGER, folder INTEGER, UNIQUE (host, run));
+    line TEXT, over_at INTEGER, UNIQUE (host, run));
   CREATE INDEX IF NOT EXISTS host_runs_open ON host_runs (id) WHERE state = 'open';
   """
+  # A store of a build before the folders has the table without it.
+  @added [host_runs: ["folder INTEGER"]]
 
   @type row :: map
 
   @doc "Opens the instance's store with the table, before a `Link` writes it."
   @spec open(String.t()) :: {:ok, Store.db()} | {:refused, term}
-  def open(path), do: Store.open(path, @schema)
+  def open(path), do: Store.open(path, @schema, added: @added)
 
   @doc """
   Applies a fact `run` or `run_over`. `now` is the fence that the instance knows of the agent.
