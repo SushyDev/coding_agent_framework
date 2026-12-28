@@ -42,7 +42,7 @@ defmodule CodingAgentFramework.NodeRules do
       iex> c
       "'/srv/caf/bin/caf-run' heavy 'toolu_1' 'app-fix' -- 'make it'"
       iex> {:ok, any} = CodingAgentFramework.Runs.new("/srv/caf",
-      ...>   CodingAgentFramework.TestHost.programs(), [%{match: "make", class: :heavy}])
+      ...>   CodingAgentFramework.TestHost.programs(), [%{match: "^.*make", class: :heavy}])
       iex> again = Map.put(call, :tool_input, %{"command" => c})
       iex> CodingAgentFramework.NodeRules.pre_tool_use(nil, fn _ -> nil end, any, ask).(again)
       :pass

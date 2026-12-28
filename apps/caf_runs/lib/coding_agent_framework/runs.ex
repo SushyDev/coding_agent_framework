@@ -915,7 +915,7 @@ defmodule CodingAgentFramework.Runs do
   Whether `command` already begins with the wrapper, as when an agent repeats one that it was shown.
 
       iex> {:ok, runs} = CodingAgentFramework.Runs.new("/srv/caf",
-      ...>   CodingAgentFramework.TestHost.programs(), [%{match: "make", class: :heavy}])
+      ...>   CodingAgentFramework.TestHost.programs(), [%{match: "^.*make", class: :heavy}])
       iex> CodingAgentFramework.Runs.under_wrapper?(runs, "'/srv/caf/bin/caf-run' heavy 'a' 'b' -- 'make'")
       true
       iex> CodingAgentFramework.Runs.under_wrapper?(runs, "make")
