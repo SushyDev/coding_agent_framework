@@ -50,7 +50,9 @@ defmodule CodingAgentFramework.RemotePoolSetup do
     }
 
     sshd =
-      Map.new(sshd, fn {name, d} -> {name, update_in(d.host.reach, &gated(&1, dir, name))} end)
+      Map.new(sshd, fn {name, d} ->
+        {name, update_in(d.host.reach, &gated(&1, dir, name, tags[:no_facts]))}
+      end)
 
     if tags[:no_reply], do: File.write!(Path.join(dir, "no-reply-b"), "")
 
@@ -225,18 +227,21 @@ defmodule CodingAgentFramework.RemotePoolSetup do
   # `no_reply` for b): the start of a job alone, so none reaches the host and none is answered. It
   # is cut at ssh, not at dtach: where the tests run as `caf`, `Hosts` takes the programs a pool
   # host publishes, and no program of the test's own `bin`.
-  defp gated({:ssh, ssh, to}, dir, name) do
+  # Only a host reached as `caf` is asked for its facts. So with `no_facts` the entry names `caf`,
+  # and the call logs in as this user all the same: ssh takes the first user it is given.
+  defp gated({:ssh, ssh, to}, dir, name, no_facts) do
     path = Path.join(dir, "ssh-#{name}")
+    [user, address] = String.split(to, "@", parts: 2)
 
     File.write!(path, """
     #!#{program!(:sh)}
     if [ -e '#{dir}/refuses-#{name}' ]; then exit 255; fi
     if [ -e '#{dir}/no-reply-#{name}' ]; then case "$*" in *caf-job*) exit 255 ;; esac; fi
-    exec "#{ssh}" "$@"
+    exec "#{ssh}" -l "#{user}" "$@"
     """)
 
     File.chmod!(path, 0o755)
-    {:ssh, path, to}
+    {:ssh, path, if(no_facts, do: "caf@" <> address, else: to)}
   end
 
   @doc """
