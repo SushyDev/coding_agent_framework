@@ -2,13 +2,15 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
   # What Claude Code posts for a call that auto mode's check denied and the agent repeats (F-994): the
   # bodies of `PreToolUse`, `PermissionDenied` and `PermissionRequest`, as an allow once meets them.
   #
-  # Each case is an interactive session of the test's own, in auto mode, against the scripted model. That
-  # model gives auto mode's check no verdict, so the first call is denied there (F-588). Command hooks stand
-  # in for `Intake`: each keeps its body as posted, and `PermissionDenied` answers `retry`. What the repeated
-  # call's hooks answer is the case's `mode`:
+  # Each case is a session of the test's own, in auto mode, against the scripted model. Command hooks stand
+  # in for `Intake`, and each keeps its body as posted. The scripted model gives auto mode's check no verdict.
+  # A headless session then denies the call (F-588), and an interactive one asks the person. So no one session
+  # shows the whole chain, and the case's `mode` says which half it shows:
   #
-  # - `:ask`: the `PreToolUse` answers `ask`, as a bound grant does, and the request gets no decision. The
-  #   test records the menu and presses Esc, so the call never runs.
+  # - `:denied`: headless. `PermissionDenied` answers `retry`, and the call is made again.
+  # - `:unchecked`: interactive, with no answer to the `PreToolUse`: the menu of a check with no verdict.
+  # - `:ask`: interactive. The `PreToolUse` answers `ask`, as a bound grant does, and the request gets no
+  #   decision. The test records the menu and presses Esc, so the call never runs.
   # - `:corrected`: as `:ask`, with an `updatedInput`: a command wrapped as `Runs` wraps a heavy one.
   # - `:answered`: as `:ask`, and the request is held until the menu shows, then answered `allow`. The test
   #   measures how long the menu stays.
@@ -44,6 +46,10 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
     fetch = %{"url" => "https://example.invalid/", "prompt" => "What is this?"}
 
     cases = [
+      {"message-denied", "SendMessage", message, :denied},
+      {"bash-denied", "Bash", bash, :denied},
+      {"fetch-denied", "WebFetch", fetch, :denied},
+      {"bash-unchecked", "Bash", bash, :unchecked},
       {"message-ask", "SendMessage", message, :ask},
       {"message-answered", "SendMessage", message, :answered},
       {"message-allowed", "SendMessage", message, :allowed},
@@ -55,8 +61,9 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
     ]
 
     script =
-      for {name, tool, input, _} <- cases, into: %{"peer" => [{:text, "Ready."}]} do
-        {name, [{:tool, tool, input}, {:tool, tool, input}, {:text, "Done."}]}
+      for {name, tool, input, mode} <- cases, into: %{"peer" => [{:text, "Ready."}]} do
+        calls = List.duplicate({:tool, tool, input}, if(mode == :denied, do: 2, else: 1))
+        {name, calls ++ [{:text, "Done."}]}
       end
 
     ctx = Map.merge(start_cli_home!(script), %{project: "f994", main: "peer"})
@@ -80,27 +87,39 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
 
     await!(ctx, "the peer's turn", fn -> shows(ctx, "peer", "Ready.") end, 180_000)
 
-    denied =
-      for {name, _, _, mode} <- cases do
-        run!(ctx, name, mode, Path.join(socks, name))
-      end
+    shown =
+      for {name, _, _, mode} <- cases,
+          do: {name, mode, run!(ctx, name, mode, Path.join(socks, name))}
 
-    # A case whose first call was not denied, or was not repeated, says nothing about an allow once.
-    assert Enum.all?(denied),
-           "a case's first call was not denied or not repeated: #{inspect(denied)}"
+    # A headless case whose call was not denied, or not made again, says nothing about an allow once.
+    for {name, :denied, events} <- shown do
+      assert "PermissionDenied" in events, "#{name}: its call was not denied"
+      assert "PreToolUse-repeat" in events, "#{name}: its call was not repeated"
+    end
   end
 
-  # Runs one case and prints what it showed. Answers whether its call was denied and repeated.
+  # Runs one case and prints what it showed. Answers the events posted.
   defp run!(ctx, name, mode, socket) do
     dir = Path.join(ctx.home, "hooks-#{name}")
     settings = settings!(ctx, dir, mode)
-    start!(ctx, name, ["--messaging-socket-path", socket, "--settings", settings])
+    flags = ["--messaging-socket-path", socket, "--settings", settings]
+    ended = Path.join(dir, "ended")
+
+    if mode == :denied,
+      do: start!(ctx, name, flags ++ ["-p"], " > '#{dir}/out' 2>&1 </dev/null; : > '#{ended}'"),
+      else: start!(ctx, name, flags)
 
     menu? =
-      await!(ctx, "#{name}'s turn ended or asked", fn -> ended(ctx, name) end, 180_000, name)
+      await!(
+        ctx,
+        "#{name}'s turn ended or asked",
+        fn -> if File.exists?(ended), do: {:ok, false}, else: ended(ctx, name) end,
+        180_000,
+        name
+      )
 
     seen_at = System.os_time(:millisecond)
-    screen = capture(ctx, name)
+    screen = if mode == :denied, do: File.read!(Path.join(dir, "out")), else: capture(ctx, name)
 
     # The request's post may come after the menu, so it is waited for before it is said to be missing.
     if menu?, do: TestHost.await_or_timeout(fn -> posted(dir, "PermissionRequest") end, 20_000)
@@ -128,9 +147,7 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
     """)
 
     tmux(ctx, ["kill-session", "-t", "=#{name}"])
-    denied = for {_, "PermissionDenied", _} <- bodies, do: 1
-    repeated = for {_, "PreToolUse-repeat", _} <- bodies, do: 1
-    denied != [] and repeated != []
+    Enum.map(bodies, &elem(&1, 1))
   end
 
   # Lets the held request's `allow` go, and measures until the menu is no more on the screen.
@@ -174,10 +191,12 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
     keep = &"cat > '#{dir}/'$(date +%s%3N)'.#{&1}.'$$'.json'\n"
     say = &"echo '#{&1 |> JSON.encode!() |> String.replace("'", "'\\''")}'\n"
 
+    word = if mode in [:denied, :unchecked], do: "", else: say.(word(ctx, mode))
+
     scripts = %{
       "PreToolUse" =>
-        "if [ -e '#{dir}/denied' ]; then\n#{keep.("PreToolUse-repeat")}#{say.(word(ctx, mode))}" <>
-          "else\n#{keep.("PreToolUse")}fi\n",
+        "if [ -e '#{dir}/denied' ]; then\n#{keep.("PreToolUse-repeat")}" <>
+          "else\n#{keep.("PreToolUse")}fi\n" <> word,
       "PermissionDenied" => keep.("PermissionDenied") <> ": > '#{dir}/denied'\n" <> say.(@retry),
       "PermissionRequest" =>
         keep.("PermissionRequest") <>
@@ -197,7 +216,7 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
     path
   end
 
-  # What the repeated call's `PreToolUse` is answered.
+  # What an interactive case's `PreToolUse` is answered.
   defp word(ctx, mode) do
     output = %{
       hookEventName: "PreToolUse",
@@ -213,7 +232,7 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
 
   # The CLI in tmux session `name` of the test's own server, in a folder the account trusts, in auto mode.
   # Every variable of this VM that names Claude Code or tmux is left out.
-  defp start!(ctx, name, flags) do
+  defp start!(ctx, name, flags, then \\ "") do
     work = work(ctx, name)
     File.mkdir_p!(work)
     File.mkdir_p!(cli_home(ctx))
@@ -223,7 +242,7 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
         ["CLAUDE_CONFIG_DIR=#{config_dir(ctx, "one")}", "DISABLE_AUTOUPDATER=1", ctx.claude] ++
         ["--permission-mode", "auto"] ++ flags ++ ["go #{name}"]
 
-    command = "exec " <> Enum.map_join(words, " ", &"'#{&1}'")
+    command = Enum.map_join(words, " ", &"'#{&1}'") <> then
     size = ["-x", "180", "-y", "50"]
     {_, 0} = tmux(ctx, ["new-session", "-d", "-s", name] ++ size ++ ["-c", work, command])
   end
@@ -280,11 +299,12 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
     of = fn event -> for {at, ^event, body} <- bodies, do: {at, body} end
     denied = List.first(of.("PermissionDenied"))
     repeat = List.last(of.("PreToolUse-repeat"))
+    call = repeat || List.last(of.("PreToolUse"))
 
     lines =
-      for {at, request} <- of.("PermissionRequest"), {_, call} <- List.wrap(repeat) do
+      for {at, request} <- of.("PermissionRequest"), {_, call} <- List.wrap(call) do
         "request: posted #{seen_at - at} ms before the menu was seen; fields #{inspect(Map.keys(request))}; " <>
-          "id #{id(request, call)}; input against the repeated call's: #{input(request, call)}"
+          "id #{id(request, call)}; input against the call's: #{input(request, call)}"
       end
 
     first =
@@ -296,7 +316,7 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
     Enum.join(["menu #{menu?}; posts #{inspect(counts)}", first | lines], "\n")
   end
 
-  defp id(%{"tool_use_id" => id}, %{"tool_use_id" => id}), do: "the repeated call's"
+  defp id(%{"tool_use_id" => id}, %{"tool_use_id" => id}), do: "the call's"
   defp id(%{"tool_use_id" => _}, _call), do: "another"
   defp id(_request, _call), do: "missing"
 
