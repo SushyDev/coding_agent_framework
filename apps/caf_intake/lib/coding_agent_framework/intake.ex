@@ -1031,7 +1031,11 @@ defmodule CodingAgentFramework.Intake do
   `grant_deadline:` from the arm. The call made again is answered as
   without it unless the app's callback passes, allows or asks: then its `PreToolUse` is
   answered `ask` (actor `once`), and its `PermissionRequest` `allow` (actor `once`), which
-  spends the grant. A second identical call finds none. Refused `:pre_tool_use_not_held`
+  spends the grant. A request that names its call spends only that call's grant. Claude Code
+  posts it with no `tool_use_id` (F-994), and then it spends the grant of an asked call of the
+  same session, subagent, tool and whole input. A second identical call finds none; of two up at
+  once, one runs and the other asks the person. A call the callback corrects takes no grant, so
+  it may still ask the person again. Refused `:pre_tool_use_not_held`
   without the `pre_tool_use:` callback, since no `PreToolUse` would come. A `Stop` waiting on a person at Claude
   Code's cap (`prompt` `stop_cap`): `:go_on`, the last block Claude Code honors, with the
   callback's reason, or `:end`, which lets the turn end. Returns `{:ok, :sent}` once the
@@ -1420,6 +1424,10 @@ defmodule CodingAgentFramework.Intake do
       # turn post the same body, so the key holds the time it was received and is never deduped.
       %{event: "ConfigChange", problem: nil} = row ->
         store(%{row | key: "#{row.key}:#{now()}:#{unique()}"}, account, from, state)
+
+      # AllowOnce.tla's Request with no id (F-994).
+      %{problem: {:bad, "tool_use_id"}} = row ->
+        store(once_request(state, account, row), account, from, state)
 
       # F-891: only a person answers these, and nobody on a node can ask one.
       %{event: event, problem: nil} = row
@@ -2947,18 +2955,46 @@ defmodule CodingAgentFramework.Intake do
 
   defp grant_for(_state, _hold, _answer), do: :none
 
+  # A request with no `tool_use_id` (F-994): held, and allowed in `spend_grant/3`, when it is the
+  # call that a grant was asked for, by its session, subagent, tool and whole input. Any other
+  # stays a problem row that nobody holds: Bandit does not tell a held request that its menu was
+  # answered in the terminal (F-121), so its card would stay open until the hold's deadline.
+  defp once_request(state, account, row) do
+    with {:ok, event, request} <- Event.unnamed(row.data),
+         key = grant_key(account, request.session_id, event),
+         {:ok, grant_id} <- asked_grant(state, key, fn _call -> true end) do
+      Map.merge(request, %{key: "#{request.key}:#{now()}:#{unique()}", grant: grant_id})
+    else
+      _ -> row
+    end
+  end
+
+  # The oldest grant of `key` that was asked for a call `call?` takes, not spent, in its window.
+  defp asked_grant(state, key, call?) do
+    state.grants
+    |> Enum.filter(fn {_, g} ->
+      g.key == key and g.call != nil and call?.(g.call) and not g.spent and now() < g.deadline
+    end)
+    |> Enum.sort()
+    |> case do
+      [{id, _} | _] -> {:ok, id}
+      [] -> :none
+    end
+  end
+
+  # `once_request/3` found the grant of a request with no id; one with an id names its call.
+  defp request_grant(_state, _hold, %{grant: grant_id}), do: {:ok, grant_id}
+
+  defp request_grant(state, hold, row) do
+    with {:ok, %{"tool_use_id" => call} = event} <- JSON.decode(row.data || ""),
+         do: asked_grant(state, grant_key(hold.account, hold.session, event), &(&1 == call))
+  end
+
   # BlockedCall.tla's GrantSpend: the asked call's PermissionRequest is allowed and its grant
   # marked spent in the same step, so no second call is allowed by it. The grant stays, spent,
   # until `Refusals` ends it as `ran` (AllowOnce.tla's Close) or its timer drops it.
   defp spend_grant(state, id, row) do
-    hold = state.holds[id]
-
-    with {:ok, %{"tool_use_id" => call} = event} <- JSON.decode(row.data || ""),
-         key = grant_key(hold.account, hold.session, event),
-         {grant_id, grant} <-
-           Enum.find(state.grants, fn {_, g} -> g.key == key and g.call == call end),
-         false <- grant.spent,
-         true <- now() < grant.deadline,
+    with {:ok, grant_id} <- request_grant(state, state.holds[id], row),
          {:ok, body} <- permission_response(:allow),
          {:ok, state} <- spend(state, id, body) do
       put_in(state.grants[grant_id].spent, true)

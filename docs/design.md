@@ -2212,6 +2212,12 @@ the claim). A `denied` prompt offers `~w(allow allow_once deny)` and carries `on
 `{:unknown, reason}` when `Intake` did not answer; every other kind carries `nil`. Its
 `"allow_once"` answers as `decide_held/6` does. The parent's notice still offers only deny.
 
+F-994: the person who allowed a call once is not asked again (`AllowOnce.tla`'s `Request`,
+invariants `NoSecondQuestion`, `OnlyAsked`, `OwnId`). The menu that our `ask` draws posts a
+`PermissionRequest` with no `tool_use_id`, and with exactly the input of the repeated call. It
+spends the grant by that input. When two identical calls are up at once, one runs and the other
+asks the person. A call that the app's callback corrects takes no grant, so it still asks again.
+
 F-691: allow once tells the agent to repeat the call (`AllowOnce.tla`). The denial's hold is
 Claude Code's `PermissionDenied` hook, which it waits on inside the tool call, so the call is
 still pending while the operator decides. But that hook's only answer is `retry`, one line
@@ -8195,7 +8201,10 @@ section.
   callback passes, allows or asks a call whose session, agent, tool and whole input match an
   unasked grant, the hook answers `ask`, actor `once`, and binds the grant to the call's
   `tool_use_id`. That call's `PermissionRequest` is answered `allow`, actor `once`, and the
-  grant is spent. A deny or a correction from the app wins, and the grant stays until its
+  grant is spent. The request has no `tool_use_id` on 2.1.322 and 2.1.354 (F-994), so one
+  without it spends the grant asked for a call of the same session, agent, tool and whole input;
+  one with an id spends only that call's. A request with no id that finds no such grant is a
+  problem row, not held. A deny or a correction from the app wins, and the grant stays until its
   deadline (F-691: counted from the message's delivery).
 - **A held `PostToolUse`** (F-197). With the app's `post_tool_use` callback, the post is a hold
   of its own kind, asked as a `PreToolUse` is, under the same `tool_deadline` and 10 s timeout.

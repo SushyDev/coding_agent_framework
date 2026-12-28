@@ -20,7 +20,8 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
   # a private folder of the test's home, so nothing is written to the user's shared folder (F-506).
   #
   # It prints the bodies, each id a numbered placeholder, the menus and a summary. Tagged `cli: :record`, so
-  # no gate runs it. For another release than the pinned one, set `CAF_CLAUDE`:
+  # no gate runs it. `CAF_CLI_RECORDS=<folder>` keeps the unchecked menu's screen as it was drawn. For
+  # another release than the pinned one, set `CAF_CLAUDE`:
   #
   #     mix test --only cli:record apps/caf_real/test/cli_allow_once_payloads_test.exs
   use CodingAgentFramework.CliCase, async: false
@@ -121,6 +122,9 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
 
     seen_at = System.os_time(:millisecond)
     screen = if mode == :denied, do: File.read!(Path.join(dir, "out")), else: capture(ctx, name)
+
+    # A menu that posts nothing is known by its screen alone, so it is kept as it was drawn.
+    if mode == :unchecked, do: record_screen!(ctx, name, name, "claude: #{ctx.claude}")
 
     # The request's post may come after the menu, so it is waited for before it is said to be missing.
     if menu?, do: TestHost.await_or_timeout(fn -> posted(dir, "PermissionRequest") end, 20_000)

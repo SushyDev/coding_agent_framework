@@ -15,6 +15,10 @@ defmodule CodingAgentFramework.Intake.Event do
         data: body, problem: nil, hold: false}
       iex> CodingAgentFramework.Intake.Event.parse("{").problem
       :not_json
+
+  Claude Code 2.1.322 and 2.1.354 post a `PermissionRequest` with no `tool_use_id` (F-994). Its
+  row names that as its problem, and `unnamed/1` reads it for `Intake`, which holds it only when
+  an allow once's grant answers it.
   """
 
   # `ConfigChange` (F-384) is the read-back of a rule written into a watched settings file: a
@@ -60,6 +64,30 @@ defmodule CodingAgentFramework.Intake.Event do
       {:ok, %{} = map} -> event(map, body)
       {:ok, _} -> problem(body, :not_an_object, body)
       {:error, _} -> problem(body, :not_json, nil)
+    end
+  end
+
+  @doc """
+  A `PermissionRequest` that has no `tool_use_id` field, as `{:ok, event, row}`: its body decoded
+  and a held row, whose key `Intake` makes unique, since two such posts may carry one body.
+  `:error` for any other body, such as one whose `tool_use_id` is there but `null`.
+
+      iex> body = ~s({"hook_event_name": "PermissionRequest", "session_id": "s", "tool_name": "Bash"})
+      iex> {:ok, %{"tool_name" => "Bash"}, row} = CodingAgentFramework.Intake.Event.unnamed(body)
+      iex> {row.event, row.session_id, row.problem, row.hold}
+      {"PermissionRequest", "s", nil, true}
+      iex> CodingAgentFramework.Intake.Event.unnamed(~s({"hook_event_name": "Stop", "session_id": "s"}))
+      :error
+  """
+  @spec unnamed(binary) :: {:ok, map, map} | :error
+  def unnamed(body) when is_binary(body) do
+    case JSON.decode(body) do
+      {:ok, %{"hook_event_name" => "PermissionRequest" = name, "session_id" => session} = map}
+      when is_binary(session) and session != "" and not is_map_key(map, "tool_use_id") ->
+        {:ok, map, row(name, session, "#{name}:#{session}:#{hash(body)}", body, nil)}
+
+      _ ->
+        :error
     end
   end
 
