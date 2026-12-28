@@ -92,8 +92,7 @@ defmodule CodingAgentFramework.ScreenMenuHintsTest do
     end
   end
 
-  # F-996: 2.1.354's menu for a call auto mode can't check, No first and no numbers. Only the
-  # marker on No was captured; the others here are made from that capture.
+  # F-996: the menu for a call auto mode can't check, No first and no numbers.
   describe "the menu with no numbers" do
     test "it reads as a menu with the marker on each option" do
       no = fixture("2.1.354", "unnumbered-marker-1")
@@ -135,15 +134,29 @@ defmodule CodingAgentFramework.ScreenMenuHintsTest do
       end
     end
 
-    # A plain dialog's footer says nothing of a permission menu, and 2.1.322's was not captured.
-    test "it is read under a permission menu's hints alone, on the release captured" do
+    # The notice above it has the words of the dialog a session draws before its first one.
+    test "the main agent's own menu reads on each release, under its footer there" do
+      yes = fixture("2.1.354", "unnumbered-main-marker-2")
+
+      assert {:ok, %{kind: :menu, title: "Bash command", selected: "Yes"} = menu} =
+               Screen.read(yes, "2.1.354")
+
+      assert menu.options == ["No", "Yes"]
+
+      old = fixture("2.1.322", "unnumbered-marker-1")
+
+      assert {:ok, %{kind: :menu, title: "Bash command", selected: "No"} = menu} =
+               Screen.read(old, "2.1.322")
+
+      assert menu.options == ["No", "Yes"]
+      assert Enum.any?(menu.detail, &(&1 =~ "exec </dev/null; A=b ./serve"))
+    end
+
+    test "it is read under a permission menu's hints alone" do
       no = fixture("2.1.354", "unnumbered-marker-1")
       lines = no |> String.trim_trailing() |> String.split("\n")
       plain = lines |> List.replace_at(-1, " enter to confirm · esc to cancel") |> Enum.join("\n")
-      old = lines |> List.replace_at(-1, " Esc to cancel · Tab to amend") |> Enum.join("\n")
-
       assert {:unknown, {:unrecognized, _}} = Screen.read(plain, "2.1.354")
-      assert {:unknown, {:unrecognized, _}} = Screen.read(old, "2.1.322")
     end
 
     defp options(screen, drawn),

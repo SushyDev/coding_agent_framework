@@ -146,6 +146,9 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
           "Enter to select · ↑/↓ to navigate · Esc to cancel"
         ],
         hints: @permission_hints,
+        # The menu for a call auto mode can't check (F-996's capture), the main agent's alone:
+        # a subagent's call is denied with no menu.
+        unnumbered: ["No", "Yes"],
         ask: %{header: ~r/\A *☐ [^☐☒✔←→]+\z/u, free_text: "Type something."}
       },
       # Not captured (F-664): the CLI's own text, which its auto mode confirm draws once its
