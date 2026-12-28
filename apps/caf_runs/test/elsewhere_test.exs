@@ -17,7 +17,7 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
   # How long the rest of a log may fail to come after its job's end.
   @subject_late 300
 
-  setup do
+  setup tags do
     dir = test_dir()
     on_exit(fn -> end_recorded(dir) end)
     [repo, tree, bin] = for name <- ~w(repo agent bin), do: Path.join(dir, name)
@@ -117,7 +117,9 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
         poll: 50,
         beat: 200,
         pool_timeout: scaled(60_000),
-        lease_read: 300
+        lease_read: 300,
+        # A find of the host past it reads as a host that is away.
+        start_timeout: Map.get(tags, :start_timeout, scaled(5_000))
       )
 
     trees = %{dir: Path.join(dir, "run-trees"), programs: programs()}
@@ -375,6 +377,29 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
     Agent.get(c.link, &HostRuns.removed(&1, "mac"))
     HostAsker.cue(asker)
     assert {:ok, %{state: "ended"}} = Follow.wait(c.follow, "run-r1", scaled(60_000))
+  end
+
+  # No find ends within 1 ms. Each beat here is newer than the mark the find leaves, so the host is granted again.
+  @tag start_timeout: 1
+  test "a host whose find is too slow each time is asked for again until the run's wait is over",
+       c do
+    ask(c, "r1", "", %{"command" => ": named; echo one", "wait" => scaled(10_000)})
+    asker!(c)
+
+    slow = "note run-r1-1 on a: ssh failed (placement:host_away); wait"
+    again = "note run-r1-1 placement host_away; asking the pool again"
+    assert_receive {:order, %{"run" => "r1", "line" => ^slow}}, scaled(60_000)
+    assert_receive {:order, %{"run" => "r1", "line" => ^again}}, scaled(60_000)
+
+    assert_receive {:order, %{"run" => "r1", "line" => "note run-r1-2 on a: ssh" <> _}},
+                   scaled(60_000)
+
+    assert_receive {:order, %{"run" => "r1", "line" => "refused " <> why}}, scaled(60_000)
+
+    # The end names the wait alone. Why no host was found is in the notes before it.
+    assert why =~ ~r/^(pool_deadline|caller_gone) /
+    refute_received {:order, %{"run" => "r1", "host" => "a"}}
+    assert {:ok, _} = await(fn -> open(c) == [] && {:ok, 1} end, scaled(30_000))
   end
 
   test "the wrapper's own host is granted by the same ask, and nothing is sent", c do

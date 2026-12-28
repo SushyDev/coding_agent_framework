@@ -7,8 +7,10 @@ defmodule CodingAgentFramework.TestSshd do
   names this user, as an entry that names its own user does, so a `pool: true` entry is not
   reached as `caf` (F-380).
 
-  The sshd runs under coreutils' `timeout` (`:bound`, 600 s by default), so a test VM that dies
-  leaves it for at most that long; `stop/1`, which `start/1` registers with `on_exit`, ends it
+  The sshd runs under coreutils' `timeout` (`:bound`, in seconds), so a test VM that dies leaves it
+  for at most that long. By default that is 600 s, or `TestHost.stand_in_idle/0` when it is longer:
+  on a loaded host a test may wait past 600 s, and its host must still be there.
+  `stop/1`, which `start/1` registers with `on_exit`, ends it
   at once by the pid it started.
 
       sshd = TestSshd.start(dir)
@@ -47,7 +49,7 @@ defmodule CodingAgentFramework.TestSshd do
     """)
 
     timeout = Path.join(Path.dirname(TestHost.physical!(TestHost.program!(:sleep))), "timeout")
-    bound = Integer.to_string(Keyword.get(opts, :bound, 600))
+    bound = Integer.to_string(Keyword.get(opts, :bound, max(600, TestHost.stand_in_idle())))
     args = [bound, Path.join(bin, "sshd"), "-D", "-e", "-f", Path.join(dir, "sshd_config")]
     log = Path.join(dir, "sshd.log")
 

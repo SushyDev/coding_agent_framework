@@ -293,6 +293,7 @@ defmodule CodingAgentFramework.Runs do
   # slack beside the lock wait (30 s) and 30 s for the start and the log's last lines.
   @sync_timeout 60_000
   @first_sync_timeout 240_000
+  @start_timeout 5_000
 
   # The longest copy name `folder/2` answers: a host folder name is at most 255 bytes, and the
   # copy's lock adds `.lock` to it.
@@ -1236,6 +1237,13 @@ defmodule CodingAgentFramework.Runs do
   """
   @spec sync_timeout() :: pos_integer
   def sync_timeout, do: @sync_timeout
+
+  @doc """
+  The bound, in ms, of each step of a run's start on another host, by default: 5 000. The find of
+  the host after a grant is one. `Runs.Plug`'s `start_timeout:` sets it per instance.
+  """
+  @spec start_timeout() :: pos_integer
+  def start_timeout, do: @start_timeout
 
   @doc """
   The bound, in ms, of a run's sync to a copy with no sync completed on its host (F-711), by
