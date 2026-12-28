@@ -758,4 +758,19 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
       assert [%{reply_to: "brief", text: "Report 2."}] = told(ctx)
     end)
   end
+
+  test "an end that a run died with holds nothing either when the resume's word had no text",
+       ctx do
+    id = runs(ctx)
+    turn(ctx, 1, ["brief"])
+    uuid = ended(ctx, "run:run-7:ended")
+    went_in(ctx, uuid)
+    fact(ctx, "gone", %{"exited" => [uuid]})
+
+    gone_again(ctx, id, fn ->
+      turn(ctx, 2, [Rules.word(id)["uuid"]], %{"report" => " "})
+      pass(ctx)
+      assert [%{reply_to: "brief", text: "Report 1."}] = told(ctx)
+    end)
+  end
 end
