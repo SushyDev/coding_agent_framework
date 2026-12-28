@@ -188,6 +188,23 @@ defmodule CodingAgentFramework.LanderTest do
     end
   end
 
+  # F-1003: a lander's row has no deadline, so it waits out a hold of the host it names.
+  test "a lander that names a held host waits, and is granted at the release", ctx do
+    resources = %{"slot" => 1, {"slot", "mac"} => 1}
+    s = start_supervised!({Scheduler, Keyword.put(ctx.opts, :resources, resources)})
+    assert {:ok, :held} = Scheduler.hold_host(s, "mac", "hot")
+
+    assert {:ok, {:queued, _}} = Scheduler.request(s, lander("b1", where: %{host: "mac"}))
+    assert {:ok, %{waiting: [%{why: {:held, "hot"}}]}} = Scheduler.view(s)
+
+    # The same pass grants this host's own lease, though this host is held as well.
+    assert {:ok, :held} = Scheduler.hold_host(s, "ws", "hot")
+    assert {:ok, %{units: %{"slot" => 1}}} = Scheduler.request(s, plain("p1"))
+
+    assert {:ok, :released} = Scheduler.release_host(s, "mac")
+    assert_receive {:lander, "b1", {:granted, %{host: "mac"}}}, scaled(5_000)
+  end
+
   test "rows survive a restart; a live holder keeps its lease and its grace never runs", ctx do
     opts = Keyword.put(ctx.opts, :hold_grace, 1)
     s = start_supervised!({Scheduler, opts})

@@ -293,6 +293,24 @@ defmodule CodingAgentFramework.PassSkipTest do
       assert_receive {:lease, "r1", {:ok, %{host: "b"}}}
     end
 
+    # F-1003: a lift keeps its own end when the config makes its window longer.
+    test "a lift ends in a window that goes on", ctx do
+      quiet = fn to ->
+        windows = %{"b" => [%{from: "00:00", to: to, tz: "Etc/UTC"}]}
+        [pool: Keyword.put(ctx.opts[:pool], :quiet, windows), interval: 100 * @hour]
+      end
+
+      s = start_supervised!({Scheduler, Keyword.merge(ctx.opts, quiet.("01:00"))})
+      assert {:ok, {:lifted, until}} = Scheduler.release_host(s, "b")
+      assert until == @t0 + @hour
+      :ok = stop_supervised(Scheduler)
+
+      {{s, _} = traced, _} = waiting(ctx, quiet.("03:00"))
+      # The pass's timer goes off at the lift's end, not at the window's.
+      assert :sys.get_state(s, scaled(5_000)).mark.edge == @t0 + @hour
+      edge(ctx, traced, @t0 + @hour)
+    end
+
     test "a request's age puts it first in its class", ctx do
       {s, _} = traced = start(ctx, age: @hour)
       assert {:ok, _} = Scheduler.request(s, seat("s1"))

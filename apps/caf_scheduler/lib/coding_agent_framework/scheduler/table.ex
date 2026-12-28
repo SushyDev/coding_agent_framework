@@ -36,6 +36,10 @@ defmodule CodingAgentFramework.Scheduler.Table do
   `why`, `since` (ms) and `end_work` (1 when the hold asked its work to end). A row, so a
   restart keeps the hold; the grant reads it in its own transaction (`held_hosts/1`).
 
+  `quiet_lifts` (F-1003, `HostQuiet.tla`'s `lift`): one row per host whose quiet window the operator
+  lifted, with `until`, the ms at which that window ends, and `at`, when it was lifted. A row past
+  its `until` counts for nothing, and the next hold or release of any host removes it.
+
   The `id` is the lease's fencing token: `AUTOINCREMENT` never hands an id out twice, so a
   later lease always has a greater id.
 
@@ -73,6 +77,8 @@ defmodule CodingAgentFramework.Scheduler.Table do
   CREATE INDEX IF NOT EXISTS leases_held ON leases (outcome, released_at);
   CREATE TABLE IF NOT EXISTS host_holds (
     host TEXT PRIMARY KEY, why TEXT NOT NULL, since INTEGER NOT NULL, end_work INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS quiet_lifts (
+    host TEXT PRIMARY KEY, until INTEGER NOT NULL, at INTEGER NOT NULL);
   """
   # F-668: the lander rows, in the same file (`Scheduler.Landers`).
   @schema @schema <> CodingAgentFramework.Scheduler.Landers.schema()
@@ -532,7 +538,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
   Holds `host` (F-465, `Pool.tla`'s `Hold`; F-624): one immediate transaction writes its row
   and, when `end_work`, marks each unreleased lease on it `end_asked = "held"`. Answers
   `{:held, ids}`, the ids marked, or `:already_held` when a row is there, which it leaves as it
-  is.
+  is. The same transaction takes the host's lift away (F-1003).
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "holds.db")
       iex> alias CodingAgentFramework.Scheduler.Table
@@ -543,9 +549,9 @@ defmodule CodingAgentFramework.Scheduler.Table do
       :already_held
       iex> Table.held_hosts(db)
       [%{host: "a", why: "too hot", since: 5, end_work: false}]
-      iex> Table.release_hold(db, "a")
+      iex> Table.release_hold(db, "a", nil, 7)
       :released
-      iex> Table.release_hold(db, "a")
+      iex> Table.release_hold(db, "a", nil, 8)
       :not_held
   """
   @spec hold(db, String.t(), String.t(), integer, boolean) :: {:held, [integer]} | :already_held
@@ -556,8 +562,12 @@ defmodule CodingAgentFramework.Scheduler.Table do
           "ON CONFLICT (host) DO NOTHING RETURNING host"
 
       case Store.query(db, sql, [host, why, now, if(end_work, do: 1, else: 0)]) do
-        [] -> :already_held
-        [[^host]] -> {:held, if(end_work, do: end_asked(db, host), else: [])}
+        [] ->
+          :already_held
+
+        [[^host]] ->
+          unlift(db, host, now)
+          {:held, if(end_work, do: end_asked(db, host), else: [])}
       end
     end)
   end
@@ -589,14 +599,50 @@ defmodule CodingAgentFramework.Scheduler.Table do
     n
   end
 
-  @doc "Takes `host`'s hold row away: `:released`, or `:not_held` when there was none."
-  @spec release_hold(db, String.t()) :: :released | :not_held
-  def release_hold(db, host) do
-    case Store.query(db, "DELETE FROM host_holds WHERE host = ?1 RETURNING host", [host]) do
-      [[^host]] -> :released
-      [] -> :not_held
-    end
+  @doc """
+  Takes `host`'s hold row away: `:released`, or `:not_held` when there was none. With `until`, the
+  ms at which the quiet window it is in ends, the same transaction lifts that window (F-1003,
+  `HostQuiet.tla`'s `Release`); nil lifts nothing.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "lifts.db")
+      iex> alias CodingAgentFramework.Scheduler.Table
+      iex> {:ok, db} = Table.open(path)
+      iex> Table.release_hold(db, "a", 100, 5)
+      :not_held
+      iex> Table.lifts(db, 99)
+      [%{host: "a", until: 100, at: 5}]
+      iex> Table.lifts(db, 100)
+      []
+      iex> Table.release_hold(db, "b", 200, 100)
+      iex> Table.lifts(db, 0)
+      [%{host: "b", until: 200, at: 100}]
+  """
+  @spec release_hold(db, String.t(), integer | nil, integer) :: :released | :not_held
+  def release_hold(db, host, until, now) do
+    Store.transaction(db, fn ->
+      unlift(db, host, now)
+
+      if until,
+        do: Store.query(db, "INSERT INTO quiet_lifts VALUES (?1, ?2, ?3)", [host, until, now])
+
+      case Store.query(db, "DELETE FROM host_holds WHERE host = ?1 RETURNING host", [host]) do
+        [[^host]] -> :released
+        [] -> :not_held
+      end
+    end)
   end
+
+  @doc "Takes the lift of `host`'s quiet window away (F-1003), and every lift that has ended."
+  @spec unlift(db, String.t(), integer) :: :ok
+  def unlift(db, host, now) do
+    Store.query(db, "DELETE FROM quiet_lifts WHERE host = ?1 OR until <= ?2", [host, now])
+    :ok
+  end
+
+  @doc "Every lift of a quiet window that counts at `now` (F-1003), by host: `%{host, until, at}`."
+  @spec lifts(db, integer) :: [%{host: String.t(), until: integer, at: integer}]
+  def lifts(db, now),
+    do: Store.select(db, "quiet_lifts", ~w(host until at)a, "until > ?1 ORDER BY host", [now])
 
   @doc "Every hold row, by host: `%{host, why, since, end_work}`."
   @spec held_hosts(db) :: [

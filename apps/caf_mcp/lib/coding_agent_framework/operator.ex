@@ -338,14 +338,26 @@ defmodule CodingAgentFramework.Operator do
   end
 
   @doc """
-  Releases `host`'s hold (F-465): runs go there again. Answers `{:ok, :released}`
-  or `{:ok, :not_held}`.
+  Lets new runs go to `host` again (F-465, F-1003, `Scheduler.release_host/3`): takes its hold away
+  and lifts its running quiet window until that window's end. Answers `{:ok, :released}`, `{:ok,
+  {:lifted, until}}`, `{:ok, :not_held}`, or what a window that never ends gives.
 
       Operator.release_host(mcp, "laptop")
       #=> {:ok, :released}
   """
   @spec release_host(GenServer.server(), String.t()) :: answer
   def release_host(mcp, host), do: MCP.operate(mcp, "release_host", %{"host" => host})
+
+  @doc """
+  Sets back the quiet window of `host` that `release_host/2` lifted (F-1003,
+  `Scheduler.resume_quiet/3`). Answers `{:ok, {:quiet, until}}`, or refuses `:not_lifted` or
+  `{:unknown_host, host}`.
+
+      Operator.resume_quiet(mcp, "laptop")
+      #=> {:ok, {:quiet, 1_796_020_200_000}}
+  """
+  @spec resume_quiet(GenServer.server(), String.t()) :: answer
+  def resume_quiet(mcp, host), do: MCP.operate(mcp, "resume_quiet", %{"host" => host})
 
   @doc """
   One tidy pass over the worktrees (F-689, `Sessions.tidy/2`): `scope:` `:ended` (default) or

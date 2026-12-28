@@ -470,7 +470,7 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
 
       assert {:ok, [%{host: "mac"}, %{host: "ws"}]} = Scheduler.held_hosts(s)
 
-      # The hold keeps a host order off the host: a request that names it is still granted.
+      # F-1003: a request that names the held host is refused, and this host's own is granted.
       slot = %{
         id: "m1",
         class: :heavy,
@@ -479,8 +479,10 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
         holder: {"work", "m1"}
       }
 
-      assert {:ok, %{units: %{"slot@mac" => 1}}} =
+      assert {:refused, {:held, "the operator's"}} =
                Scheduler.request(s, Map.put(slot, :where, %{host: "mac"}))
+
+      assert {:ok, %{units: %{"slot" => 1}}} = Scheduler.request(s, %{slot | id: "m2"})
 
       other = [pool: nil, db: Path.join(test_dir(), "other.db")]
       s2 = start_supervised!({Scheduler, Keyword.merge(ctx.opts, other)}, id: :no_pool)

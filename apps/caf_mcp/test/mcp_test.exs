@@ -313,6 +313,11 @@ defmodule CodingAgentFramework.MCPTest do
       {:ok, :released}
     end
 
+    def resume_quiet(test, host, _opts) do
+      send(test, {:resume_quiet, host})
+      {:ok, {:quiet, 9}}
+    end
+
     # A `Mover` that begins every move at once.
     def move(test, actor, agent, opts) do
       send(test, {:move, actor, agent, opts})
@@ -1302,13 +1307,16 @@ defmodule CodingAgentFramework.MCPTest do
 
     for {name, args} <- [
           {"hold_host", %{"host" => "a", "why" => "mine"}},
-          {"release_host", %{"host" => "a"}}
+          {"release_host", %{"host" => "a"}},
+          {"resume_quiet", %{"host" => "a"}}
         ] do
       assert tool(operator, main, name, args) == %{"refused" => "operator_only"}
     end
 
     refute_received {:hold_host, _, _, _}
     refute_received {:release_host, _}
+    refute_received {:resume_quiet, _}
+    refute "resume_quiet" in Enum.map(MCP.tools(operator, "app-main"), & &1.name)
     refute "hold_host" in Enum.map(MCP.tools(operator, "app-main"), & &1.name)
     assert "hold_host" in Enum.map(MCP.tools(operator, "op"), & &1.name)
 
@@ -1328,6 +1336,8 @@ defmodule CodingAgentFramework.MCPTest do
 
     assert {:ok, :released} = Operator.release_host(operator, "a")
     assert_received {:release_host, "a"}
+    assert {:ok, {:quiet, 9}} = Operator.resume_quiet(operator, "a")
+    assert_received {:resume_quiet, "a"}
 
     # Without `scheduler:` the tools are refused by name.
     assert {:refused, :no_scheduler} =

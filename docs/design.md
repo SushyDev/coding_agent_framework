@@ -549,8 +549,8 @@ framework's hooks deciding:
     "ws"]`, the workstation by its `workstation` name, and the rewrite names the first. The run
     goes to the first host from the wrapper's on that the operator does not hold
     (`Scheduler.held_hosts/2`, F-624, the workstation's hold too, and a member in its quiet
-    window, F-621) and `Hosts` does not hold away or lacking (`Hosts.held/2`, from what it keeps, no ssh; a host whose `retry` is due
-    is not held). When every host not held is away or lacking, it goes to the first of them,
+    window, F-621, unless the operator lifted it, F-1003) and `Hosts` does not hold away or
+    lacking (`Hosts.held/2`, from what it keeps, no ssh; a host whose `retry` is due is not held). When every host not held is away or lacking, it goes to the first of them,
     as before. A held host is never placed (`RemotePlace.tla`'s `NoPlaceOnHeld`): with every
     host held the run is refused `held`, and the wrapper prints `caf-run: not run (held)`. A
     passed-over host prints `caf-run: mac held; running on ws`. A host order may not name a
@@ -3511,8 +3511,10 @@ any reply does (new-4).
     forced stop is). A held host gets no new grant of any class until it is released. Any host
     the `Scheduler` leases for may be held (F-624): a pool host, the workstation, and a host a
     `{name, host}` resource names; the host order reads the holds too ("hosts in order" under
-    "Runs"), and a request that names its host is still granted, since the hold keeps a host
-    order off it, not this host's own local runs. `end: true` is a remote pool host's alone,
+    "Runs"). A request that names another host which is held, of any class, is refused `{:held,
+    why}` at its ask or at the next pass, since a hold has no end; a lander's, which has no
+    deadline, waits (F-1003). This host's own leases are still granted. `end: true` is a remote
+    pool host's alone,
     `{:no_end, host}` elsewhere: only a pool grant writes its lease's host. The hold
     is a `host_holds` row with its `why` and `since`, which the grant reads in its own
     transaction, so a restart keeps it; `Scheduler.held_hosts/2` is the hosts' view's read.
@@ -3530,8 +3532,8 @@ any reply does (new-4).
     each held pool host its `state`, `:draining` with `open`, the count of its unreleased
     leases, or `:drained` with none; `notify` is told `drained: host` once, at the release of
     its last lease, or at the hold when it had none. No grant goes to a held pool host, so a
-    drained host stays drained until its release. Any other held host takes the requests that
-    name it, so its `state` is nil. The MCP `hold_host` answers the host's drain with the hold,
+    drained host stays drained until its release. Any other held host's leases are not counted
+    by host, so its `state` is nil. The MCP `hold_host` answers the host's drain with the hold,
     so the operator asks it again to read it. A held host that no longer answers, as one
     powered off, holds nothing for ever: every read of it is bounded, its waiters are told
     `{:unknown, {:lost, fence}}` once its beat expires, and its leases are released
@@ -3550,8 +3552,21 @@ any reply does (new-4).
     resolved by the `time_zone_database:` module its caller passes the pool, per instance and
     never as `Calendar`'s global one, and with none only `Etc/UTC` resolves (`{:bad, :quiet,
     {name, :no_tz_database}}`). The tree passes `Tz.TimeZoneDatabase`, from the `tz` package
-    in `caf_surface` alone, and `Config` checks each window's zone against it at the start. A
-    host order does not read the window yet; F-624 adds it, with the operator's hold.
+    in `caf_surface` alone, and `Config` checks each window's zone against it at the start.
+    **The operator can lift a running window and set it back** (F-1003, `HostQuiet.tla`'s
+    `LiftEnds`, `LiftKept`, `HoldOutlasts`, `WakeAfterLift`). `release_host/3` takes a hold away
+    and, in a window, lifts that window until its end, in one transaction. It answers `{:lifted,
+    until}` and serves the queue at once, so no tick is needed. The next window holds again.
+    `resume_quiet/3` takes the lift away. `hold_host/4` takes it away too, and a hold outlasts any
+    window. The lift is a `quiet_lifts` row, `host`, `until` and `at`, so a restart keeps it. Past
+    its `until` it counts for nothing, whatever the config's windows are by then. A window that
+    never ends (windows end to end, or a zone that does not resolve) is not lifted: `{:refused,
+    {:endless, host}}`, or `{:ok, {:quiet, nil}}` when the release took a hold away. `held_hosts/2`
+    lists a lifted host with `why: :lifted` and `until`, and new work goes there: a reader that
+    asks what is held leaves it out. Each of these changes cues `scheduler:<host>` with `host:`. A
+    window counts local time, so one that ends in the hour that comes twice in autumn holds in
+    both, with a gap between: each is lifted by itself. `Deploy.Builder` reads the windows alone, so
+    it still refuses a build in a lifted window.
     **A request no member can take before its deadline is refused at once** (F-635,
     `Pool.tla`'s shape "member", `AskedInTime`, `NoSilentWait`, `NoMemberOnlyNoneInTime`): at
     its ask and at each pass of the queue while it waits, `{:refused, {:no_member, reasons}}`,
@@ -3876,7 +3891,8 @@ host comes back or is released past `lost`, and work ends by its own run timeout
   `notify` is told `drained: host` once, at the write that leaves none.
 - **A quiet window** (F-621). It acts as a hold that the clock sets and clears, with no row:
   the grant passes the member inside its window, and work already there goes on. The next pass
-  after the window, which the `interval:` tick brings, grants there. `HostQuiet.tla` keeps the
+  after the window, which the `interval:` tick brings, grants there. The operator's lift of a
+  window is a `quiet_lifts` row (F-1003), which moves as it is. `HostQuiet.tla` keeps the
   window's timing.
 - **A lost host** (F-394, F-716; Pool's `lost`). When a host's beat expires, its `granted` jobs
   go back to `queued` at once, since nothing was sent. Its `running` jobs are marked `lost_at`
@@ -3931,7 +3947,8 @@ and the specs it changes.
    new fence), and `Runs.Remote`'s `retry`. Deletes `RemoteRun.tla`'s `Reask` and
    `SchedulerEnds`; `ResultIsNewest` is the finish's fence.
 6. **Pool runs, holds and lost hosts.** A pool run asks `where: :pool`. `hold_host/4`,
-   `release_host/3` and `held_hosts/2` move to `JobQueue`, over the same `host_holds` rows.
+   `release_host/3`, `resume_quiet/3` and `held_hosts/2` move to `JobQueue`, over the same
+   `host_holds` and `quiet_lifts` rows.
    A hold now stops the jobs that name the held host too, which replaces F-624's grant of them.
    Deletes the pool lease path in the `Scheduler`, the in-memory away mark, the lease's
    `lost_at` and `host_lost` release, and `Pool.tla`'s grant and hold steps, which
@@ -9865,18 +9882,25 @@ time); liveness `NoSilentWait` (a run is never left waiting with no member in ti
 `SilentWait` (such a run waits for its deadline, as the field case's did) and `EarlyRefuse`
 (a run is refused as soon as no member takes it now).
 
-`HostQuiet.tla` (F-621) models a pool member's quiet window: a remote member a, which the
-operator may hold, and the workstation as a member, each with room for one run and one window
-that comes, holds and passes as time does; one run that asks, and one that may already run on a
-when a window starts there. The `Scheduler` serves its queue only at a cue that an event sets
-(an ask, a lease's end, the `interval:` tick), and a window's end sets none. Action properties
-`NoGrantClosed` (no new grant goes to a member held or inside its window) and
-`WindowKeepsWork` (a window's start ends no work); liveness `WakeAfterWindow` (a request with a
-member whose window passed, neither held nor full, is granted at the next serve, which the tick
-brings, unless its deadline comes first). Breaks: `QuietIgnored` (the grant does not read the
-window), `NoTick` (a pool with a window and no `interval:`: the wake after the window is lost)
-and `EndAtStart` (a window's start ends the work on its host). Whether a window holds a given
-time, in its zone and across midnight, is `Pool.Quiet`'s pure function and its tests'.
+`HostQuiet.tla` (F-621, F-1003) models a pool member's quiet windows and the operator's hold and
+lift of a host: a remote member a and the workstation as a member, each with room for one run and
+two windows in a row; one run that asks for any host or names one, and one that may already run on
+a when a window starts there. The operator holds, releases and resumes at any step, and a restart
+keeps the rows. A pass is two steps, a read of the clock and the rows and then the grant, and no
+other call comes between. The `Scheduler` serves its queue only at a cue that an event sets (an ask,
+a lease's end, a release, the `interval:` tick), and a window's end sets none. Invariants:
+`LiftEnds` (a lift counts only in the window it was made in, so the next one holds), `LiftKept`
+(until that window ends, through a restart), `HoldOutlasts` (a hold stays until its release) and
+`HoldTakesLift`. Action properties: `NoGrantClosed` (no new grant goes to a host held or in a window
+that is not lifted) and `WindowKeepsWork` (a window's start ends no work). Liveness: `WakeAfterLift`
+(a request is granted after a lift with no tick) and `WakeAfterWindow` (after a window's end, by the
+tick), each unless its deadline comes first. Breaks: `QuietIgnored`, `LiftIgnored` and
+`NameIgnoresHold` (the grant does not read the window, the lift, or the hold of a named host),
+`HoldMidPass` (a hold between a pass's read and its grant), `LiftNoCue`, `LiftStays`,
+`LiftCoversNext`, `HoldEndsWithWindow`, `HoldKeepsLift`, `RestartForgets`, `TwoWrites` (a release in
+two writes), `NoTick` (a pool with a window and no `interval:`) and `EndAtStart` (a window's start
+ends the work on its host). Whether a window holds a given time, in its zone and across midnight, is
+`Pool.Quiet`'s pure function and its tests'.
 
 `Clone.tla` (F-372, F-386, F-408, F-411) models one `Jobs` instance's databases on a pool host
 (`Jobs.run/6`'s `db:`, `Jobs.Database`): three runs over two migrations digests or an empty
