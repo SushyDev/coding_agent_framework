@@ -40,15 +40,20 @@
 (* Each process has its own FIFO, in.<n> with n the row's resume count:   *)
 (* the wrapper opens the one it is given, a follow again makes the next   *)
 (* one, and a claim command names the FIFO of the process it was started  *)
-(* for (cfifo). A message line is spooled to a file and written by a      *)
-(* claim command, `exec 3<spool && rm spool && cat <&3 >fifo`, which      *)
-(* outlives the framework: once the spool is gone the line goes in, by    *)
-(* that command. A message line is longer than the pipe's atomic size, so *)
-(* the command writes it in two parts (CatBegins, CatEnds), and a line    *)
-(* another writer puts between them mixes with it. The command opens its  *)
-(* FIFO for writing only once a process reads it: one started while none  *)
-(* does waits until its deadline (ClaimTimesOut), and never reaches a     *)
-(* later process, which reads another FIFO. So "undelivered" at an exit   *)
+(* for (cfifo). A message line is spooled to a file and written by a       *)
+(* claim command, which outlives the framework: once it removed the        *)
+(* spool, the line goes in by that command. A message line is longer than  *)
+(* the pipe's atomic size, so the command writes it in two parts           *)
+(* (CatBegins, CatEnds), and a line another writer puts between them mixes *)
+(* with it. The wrapper leaves a mark once it has opened its FIFO          *)
+(* (PipeOpens), and the follow removes an older mark of that name. A claim *)
+(* waits for the mark before it removes the spool, so a line of a process  *)
+(* that never opened its FIFO surely did not go in. Then it opens the FIFO *)
+(* read-write, which waits for no reader: the line of a process that has   *)
+(* died since is lost with its pipe, and the claim says "written" all the  *)
+(* same. So "written" says nothing of the outcome (WrittenIsTaken): the    *)
+(* replay, or the transcript at the exit, does. No line reaches a later    *)
+(* process, which reads another FIFO. So "undelivered" at an exit          *)
 (* is final, and a resend is a new line, and a new spool, under its       *)
 (* message's same uuid. An answer or an end line is at most the atomic    *)
 (* size, so its write is one step here.                                   *)
@@ -137,7 +142,10 @@ Breaks == {
     "NoCutEnd",            \* a follow again leaves a cut last line of the log as it is
     "NoHeldSeen",          \* Sessions does not tell Stream it held the process
     "NoWriteSeen",         \* a write's live check does not set seen
-    "MsgAfterEnd"          \* a message is marked after an end is
+    "MsgAfterEnd",         \* a message is marked after an end is
+    "NoOpenWait",          \* a claim does not wait for the mark that its FIFO is open
+    "StaleMark",           \* a follow leaves the mark an earlier FIFO of that name had
+    "WrittenIsTaken"       \* at the exit, a line its claim wrote counts as delivered
 }
 
 ASSUME Break \in Breaks
@@ -158,6 +166,7 @@ VARIABLES
     \* Claude Code, held by its wrapper
     alive,      \* the delegate's process runs
     lives,      \* processes started: the first, then one per resume; process n reads in.<n-1>
+    fifos,      \* the FIFOs their process has opened, each with its mark in.<n>.open
     turn,       \* "idle" or "running"
     pipe,       \* lines in its stdin FIFO, not yet read: [k, id, u, l, whole]
     tail,       \* the event it is writing to the log, or None
@@ -192,7 +201,7 @@ VARIABLES
     hand,       \* memory: rows Mailbox marked this run, not yet claimed (Delivery's)
     \* ghosts
     handled,    \* i -> times event i was handled
-    written,    \* l -> times line l began to enter the pipe
+    written,    \* l -> times line l began to enter a pipe that a process reads
     awritten,   \* r -> answer lines for r that entered the pipe
     partialRead, malformed, dwrong, wrong,
     endCut,     \* an end was taken while a turn ran
@@ -200,7 +209,7 @@ VARIABLES
     endLost,    \* an end was taken while a message was writing or found undelivered
     joined      \* an event joined the cut line a death left
 
-cc == <<alive, lives, turn, pipe, tail, cutEnd, log, heard, turns, req, ansTaken>>
+cc == <<alive, lives, fifos, turn, pipe, tail, cutEnd, log, heard, turns, req, ansTaken>>
 disk == <<spool, cat, cfifo, aspool>>
 fw == <<up, restarts, resumes, offset, idle, seen, gone, row, gen, hold, report, ending,
         reading, mine, wmem, begun, telling, hand>>
@@ -250,7 +259,7 @@ OtherLine(k, id) == [k |-> k, id |-> id, u |-> NoU, l |-> <<0, 0>>, whole |-> TR
 
 -----------------------------------------------------------------------------
 Init ==
-    /\ alive = TRUE /\ lives = 1 /\ turn = "idle" /\ pipe = <<>> /\ tail = None
+    /\ alive = TRUE /\ lives = 1 /\ fifos = {} /\ turn = "idle" /\ pipe = <<>> /\ tail = None
     /\ cutEnd = FALSE /\ log = <<>> /\ heard = {}
     /\ turns = [m \in Msgs |-> 0]
     /\ req = [r \in Reqs |-> "none"] /\ ansTaken = [r \in Reqs |-> 0]
@@ -279,13 +288,13 @@ Die ==
 \* Killed, or ended: from outside, at any time.
 Exit ==
     /\ alive /\ Die
-    /\ UNCHANGED <<lives, turn, log, heard, turns, ansTaken, disk, fw, ghosts>>
+    /\ UNCHANGED <<lives, fifos, turn, log, heard, turns, ansTaken, disk, fw, ghosts>>
 
 \* A line that does not parse ends the session (invalid_stream_input).
 Malformed ==
     /\ alive /\ Len(pipe) >= 2 /\ ~Head(pipe).whole
     /\ Die /\ malformed' = TRUE
-    /\ UNCHANGED <<lives, turn, log, heard, turns, ansTaken, disk, fw, handled, written,
+    /\ UNCHANGED <<lives, fifos, turn, log, heard, turns, ansTaken, disk, fw, handled, written,
                    awritten, partialRead, dwrong, wrong, endCut, endEarly, endLost, joined>>
 
 \* A message taken starts a turn, or joins the one running; it is replayed.
@@ -300,7 +309,7 @@ TakeMsg ==
          /\ tail' = [k |-> "replay", id |-> m, u |-> Head(pipe).u]
     /\ heard' = heard \cup {Head(pipe).u}
     /\ turn' = "running" /\ pipe' = Tail(pipe)
-    /\ UNCHANGED <<alive, lives, cutEnd, log, req, ansTaken, disk, fw, ghosts>>
+    /\ UNCHANGED <<alive, lives, fifos, cutEnd, log, req, ansTaken, disk, fw, ghosts>>
 
 \* A user line whose uuid the transcript holds is not run again: Claude
 \* Code acknowledges it with its replay, and starts no turn.
@@ -309,7 +318,7 @@ DropMsg ==
     /\ Head(pipe).u \in heard
     /\ tail' = [k |-> "replay", id |-> Head(pipe).id, u |-> Head(pipe).u]
     /\ pipe' = Tail(pipe)
-    /\ UNCHANGED <<alive, lives, turn, cutEnd, log, heard, turns, req, ansTaken, disk, fw,
+    /\ UNCHANGED <<alive, lives, fifos, turn, cutEnd, log, heard, turns, req, ansTaken, disk, fw,
                    ghosts>>
 
 \* An answer settles its pending request, and is replayed.
@@ -321,14 +330,14 @@ TakeAnswer ==
          /\ ansTaken' = [ansTaken EXCEPT ![r] = @ + 1]
          /\ tail' = Ev("areplay", r)
     /\ pipe' = Tail(pipe)
-    /\ UNCHANGED <<alive, lives, turn, cutEnd, log, heard, turns, disk, fw, ghosts>>
+    /\ UNCHANGED <<alive, lives, fifos, turn, cutEnd, log, heard, turns, disk, fw, ghosts>>
 
 \* An answer to a request no longer pending is dropped, with no event.
 DropAnswer ==
     /\ alive /\ tail = None /\ pipe # <<>> /\ Head(pipe).k = "ans"
     /\ req[Head(pipe).id] # "pending"
     /\ pipe' = Tail(pipe)
-    /\ UNCHANGED <<alive, lives, turn, tail, cutEnd, log, heard, turns, req, ansTaken, disk, fw,
+    /\ UNCHANGED <<alive, lives, fifos, turn, tail, cutEnd, log, heard, turns, req, ansTaken, disk, fw,
                    ghosts>>
 
 \* end_session ends the session, and cuts a turn that runs.
@@ -338,7 +347,7 @@ TakeEnd ==
     /\ endCut' = (endCut \/ turn = "running")
     /\ endEarly' = (endEarly \/ report # "delivered")
     /\ endLost' = (endLost \/ \E m \in Msgs : Sending(m) \/ Undelivered(m))
-    /\ UNCHANGED <<lives, turn, log, heard, turns, ansTaken, disk, fw, handled, written,
+    /\ UNCHANGED <<lives, fifos, turn, log, heard, turns, ansTaken, disk, fw, handled, written,
                    awritten, partialRead, malformed, dwrong, wrong, joined>>
 
 RequestOpens(r) ==
@@ -346,7 +355,7 @@ RequestOpens(r) ==
     /\ \A q \in Reqs : q < r => req[q] \in {"answered", "canceled", "gone"}
     /\ req' = [req EXCEPT ![r] = "pending"]
     /\ tail' = Ev("request", r)
-    /\ UNCHANGED <<alive, lives, turn, pipe, cutEnd, log, heard, turns, ansTaken, disk, fw,
+    /\ UNCHANGED <<alive, lives, fifos, turn, pipe, cutEnd, log, heard, turns, ansTaken, disk, fw,
                    ghosts>>
 
 \* Claude Code withdraws a request (an interrupt): from outside.
@@ -354,13 +363,13 @@ RequestCancelled(r) ==
     /\ alive /\ tail = None /\ req[r] = "pending"
     /\ req' = [req EXCEPT ![r] = "canceled"]
     /\ tail' = Ev("cancel", r)
-    /\ UNCHANGED <<alive, lives, turn, pipe, cutEnd, log, heard, turns, ansTaken, disk, fw,
+    /\ UNCHANGED <<alive, lives, fifos, turn, pipe, cutEnd, log, heard, turns, ansTaken, disk, fw,
                    ghosts>>
 
 TurnEnds ==
     /\ alive /\ turn = "running" /\ tail = None /\ \A r \in Reqs : req[r] # "pending"
     /\ turn' = "idle" /\ tail' = Ev("result", 0)
-    /\ UNCHANGED <<alive, lives, pipe, cutEnd, log, heard, turns, req, ansTaken, disk, fw,
+    /\ UNCHANGED <<alive, lives, fifos, pipe, cutEnd, log, heard, turns, req, ansTaken, disk, fw,
                    ghosts>>
 
 \* The event's line is finished: one write of a whole line to the log. A
@@ -371,7 +380,7 @@ EventWritten ==
     /\ log' = Append(log, IF cutEnd THEN Ev("cut", 0) ELSE tail)
     /\ joined' = (joined \/ cutEnd) /\ cutEnd' = FALSE
     /\ handled' = Append(handled, 0) /\ tail' = None
-    /\ UNCHANGED <<alive, lives, turn, pipe, heard, turns, req, ansTaken, disk, fw, written,
+    /\ UNCHANGED <<alive, lives, fifos, turn, pipe, heard, turns, req, ansTaken, disk, fw, written,
                    awritten, partialRead, malformed, dwrong, wrong, endCut, endEarly,
                    endLost>>
 
@@ -382,24 +391,37 @@ ProcStarts ==
     /\ up /\ ~alive /\ ~gone /\ lives <= resumes
     /\ alive' = TRUE /\ lives' = lives + 1 /\ turn' = "idle" /\ pipe' = <<>>
     /\ telling' = TRUE
-    /\ UNCHANGED <<tail, cutEnd, log, heard, turns, req, ansTaken, disk, up, restarts, resumes,
+    /\ UNCHANGED <<fifos, tail, cutEnd, log, heard, turns, req, ansTaken, disk, up, restarts, resumes,
                    offset, idle, seen, gone, row, hand, gen, hold, report, ending, reading, mine,
                    wmem, begun, ghosts>>
 
 -----------------------------------------------------------------------------
 (* A claim command: started by the framework, it does not end with it *)
 
+\* The wrapper opens its FIFO read-write, some time after the hold answered,
+\* and then leaves the FIFO's mark. The follow removed any older one.
+PipeOpens ==
+    /\ alive /\ lives - 1 \notin fifos
+    /\ fifos' = fifos \cup {lives - 1}
+    /\ UNCHANGED <<alive, lives, turn, pipe, tail, cutEnd, log, heard, turns, req, ansTaken,
+                   disk, fw, ghosts>>
+
+Open == alive /\ lives - 1 \in fifos
+Marked(n) == n \in fifos \/ Break \in {"NoOpenWait", "StaleMark"}
+
 \* A process reads the FIFO the command names; under OneFifo, every
 \* process reads the one FIFO.
-Reads(l) == alive /\ (cfifo[l] = lives - 1 \/ Break = "OneFifo")
+Reads(l) == Open /\ (cfifo[l] = lives - 1 \/ Break = "OneFifo")
 
-\* Its FIFO is open, so a process reads it: the line's first part goes in.
+\* It opens the FIFO read-write, which waits for no one. While a process reads
+\* it, the line's first part goes in. With none, the line is lost with the pipe,
+\* which nobody else has open. The command can't tell the two apart.
 CatBegins(l) ==
-    /\ cat[l] = "running" /\ Reads(l)
+    /\ cat[l] = "running"
     /\ cat' = [cat EXCEPT ![l] = "writing"]
-    /\ pipe' = Append(pipe, MsgLine(l, FALSE))
-    /\ written' = [written EXCEPT ![l] = @ + 1]
-    /\ UNCHANGED <<alive, lives, turn, tail, cutEnd, log, heard, turns, req, ansTaken, spool,
+    /\ pipe' = IF Reads(l) THEN Append(pipe, MsgLine(l, FALSE)) ELSE pipe
+    /\ written' = IF Reads(l) THEN [written EXCEPT ![l] = @ + 1] ELSE written
+    /\ UNCHANGED <<alive, lives, fifos, turn, tail, cutEnd, log, heard, turns, req, ansTaken, spool,
                    cfifo, aspool, fw, handled, awritten, partialRead, malformed, dwrong,
                    wrong, endCut, endEarly, endLost, joined>>
 
@@ -411,15 +433,8 @@ CatEnds(l) ==
     /\ cat' = [cat EXCEPT ![l] = "done"]
     /\ pipe' = IF pipe # <<>> /\ pipe[Len(pipe)] = MsgLine(l, FALSE)
                  THEN [pipe EXCEPT ![Len(pipe)] = MsgLine(l, TRUE)] ELSE pipe
-    /\ UNCHANGED <<alive, lives, turn, tail, cutEnd, log, heard, turns, req, ansTaken, spool,
+    /\ UNCHANGED <<alive, lives, fifos, turn, tail, cutEnd, log, heard, turns, req, ansTaken, spool,
                    cfifo, aspool, fw, ghosts>>
-
-\* A claim waiting on a FIFO no process reads is ended at its deadline,
-\* by Shell or, after a restart, by Recoveries.
-ClaimTimesOut(l) ==
-    /\ cat[l] = "running" /\ ~Reads(l)
-    /\ cat' = [cat EXCEPT ![l] = "done"]
-    /\ UNCHANGED <<cc, spool, cfifo, aspool, fw, ghosts>>
 
 -----------------------------------------------------------------------------
 (* The framework: its tables survive a restart; its memory does not *)
@@ -527,9 +542,11 @@ Mark(m) ==
 
 \* Spool the line and start its claim command, which names the FIFO of
 \* the row's resume count now. A spool already claimed is never claimed
-\* again: its line went in, or goes in, by its command.
+\* again: its line went in, or goes in, by its command. The command first waits
+\* for the FIFO's mark. A wait that ends at its deadline changed nothing here, and
+\* the line is claimed later.
 Claim(m) ==
-    /\ up /\ Writing(m) /\ Break # "WriteInFramework"
+    /\ up /\ Writing(m) /\ Break # "WriteInFramework" /\ Marked(resumes)
     /\ LET l == Line(m) IN
          /\ cat[l] \notin {"running", "writing"}
          /\ \/ spool[l] = "none" /\ (Break # "NoReclaim" \/ l \in mine)
@@ -544,12 +561,12 @@ Claim(m) ==
 \* Under WriteInFramework: the framework writes the line itself, and a
 \* restart can cut it.
 WriteBegins(m) ==
-    /\ Break = "WriteInFramework" /\ up /\ alive /\ Writing(m) /\ wmem = <<0, 0>>
+    /\ Break = "WriteInFramework" /\ up /\ Open /\ Writing(m) /\ wmem = <<0, 0>>
     /\ Line(m) \notin begun
     /\ pipe' = Append(pipe, MsgLine(Line(m), FALSE))
     /\ written' = [written EXCEPT ![Line(m)] = @ + 1]
     /\ wmem' = Line(m) /\ begun' = begun \cup {Line(m)}
-    /\ UNCHANGED <<alive, lives, turn, tail, cutEnd, log, heard, turns, req, ansTaken, disk, up,
+    /\ UNCHANGED <<alive, lives, fifos, turn, tail, cutEnd, log, heard, turns, req, ansTaken, disk, up,
                    restarts, resumes, offset, idle, seen, gone, row, hand, gen, hold, report,
                    ending, reading, mine, telling, handled, awritten, partialRead, malformed,
                    dwrong, wrong, endCut, endEarly, endLost, joined>>
@@ -559,7 +576,7 @@ WriteEnds ==
     /\ pipe' = [i \in DOMAIN pipe |-> IF pipe[i] = MsgLine(wmem, FALSE)
                                         THEN MsgLine(wmem, TRUE) ELSE pipe[i]]
     /\ wmem' = <<0, 0>>
-    /\ UNCHANGED <<alive, lives, turn, tail, cutEnd, log, heard, turns, req, ansTaken, disk, up,
+    /\ UNCHANGED <<alive, lives, fifos, turn, tail, cutEnd, log, heard, turns, req, ansTaken, disk, up,
                    restarts, resumes, offset, idle, seen, gone, row, hand, gen, hold, report,
                    ending, reading, mine, begun, telling, ghosts>>
 
@@ -577,13 +594,13 @@ AnswerAsked(a, h) ==
 \* The answer's line is spooled and claimed; it fits the pipe's atomic
 \* size, so it goes in whole in one write, to its own process or to none.
 AnswerClaimed(r) ==
-    /\ up /\ hold[r] = "answering" /\ aspool[r] = "none"
+    /\ up /\ hold[r] = "answering" /\ aspool[r] = "none" /\ (Open \/ ~alive)
     /\ aspool' = [aspool EXCEPT ![r] = "claimed"]
     /\ IF alive
          THEN /\ pipe' = Append(pipe, OtherLine("ans", r))
               /\ awritten' = [awritten EXCEPT ![r] = @ + 1]
          ELSE UNCHANGED <<pipe, awritten>>
-    /\ UNCHANGED <<alive, lives, turn, tail, cutEnd, log, heard, turns, req, ansTaken, spool,
+    /\ UNCHANGED <<alive, lives, fifos, turn, tail, cutEnd, log, heard, turns, req, ansTaken, spool,
                    cat, cfifo, fw, handled, written, partialRead, malformed, dwrong, wrong,
                    endCut, endEarly, endLost, joined>>
 
@@ -608,10 +625,10 @@ EndMarked ==
 
 \* The end's line is spooled and claimed, like an answer's.
 EndClaimed ==
-    /\ up /\ ending = "marked"
+    /\ up /\ ending = "marked" /\ (Open \/ ~alive)
     /\ ending' = "claimed"
     /\ pipe' = IF alive THEN Append(pipe, OtherLine("end", 0)) ELSE pipe
-    /\ UNCHANGED <<alive, lives, turn, tail, cutEnd, log, heard, turns, req, ansTaken, disk, up,
+    /\ UNCHANGED <<alive, lives, fifos, turn, tail, cutEnd, log, heard, turns, req, ansTaken, disk, up,
                    restarts, resumes, offset, idle, seen, gone, row, hand, gen, hold, report,
                    reading, mine, wmem, begun, telling, ghosts>>
 
@@ -625,7 +642,8 @@ ExitSeenOnce(read) ==
     /\ gone' = TRUE
     /\ row' = [m \in Msgs |->
                  IF ~Writing(m) THEN row[m]
-                 ELSE IF UuidOf(m, gen[m]) \in heard /\ Break # "LogOnlyAtExit"
+                 ELSE IF \/ UuidOf(m, gen[m]) \in heard /\ Break # "LogOnlyAtExit"
+                         \/ Break = "WrittenIsTaken" /\ cat[Line(m)] = "done"
                    THEN D!Delivered(m) ELSE D!DueAgain(m)]
     /\ hold' = [r \in Reqs |-> IF hold[r] \in {"held", "answering"} THEN "lost" ELSE hold[r]]
     /\ UNCHANGED <<cc, disk, up, restarts, resumes, offset, idle, seen, gen, report, ending, hand,
@@ -663,7 +681,7 @@ FollowFrom(at, had, last) ==
               /\ cutEnd' = FALSE
          ELSE handled' = had /\ UNCHANGED <<log, cutEnd>>
     /\ offset' = at
-    /\ UNCHANGED <<alive, lives, turn, pipe, tail, heard, turns, req, ansTaken, disk, up,
+    /\ UNCHANGED <<alive, lives, fifos, turn, pipe, tail, heard, turns, req, ansTaken, disk, up,
                    restarts, row, hand, gen, hold, report, reading, mine, wmem, begun,
                    written, awritten, partialRead, malformed, dwrong, wrong, endCut,
                    endEarly, endLost, joined>>
@@ -673,10 +691,10 @@ FollowAgain == FollowFrom(offset, handled, 0)
 -----------------------------------------------------------------------------
 Next ==
     \/ Exit \/ Malformed \/ TakeMsg \/ DropMsg \/ TakeAnswer \/ DropAnswer \/ TakeEnd
-    \/ TurnEnds \/ EventWritten \/ ProcStarts
+    \/ TurnEnds \/ EventWritten \/ ProcStarts \/ PipeOpens
     \/ \E r \in Reqs : RequestOpens(r) \/ RequestCancelled(r) \/ AnswerClaimed(r)
                        \/ \E h \in Reqs : AnswerAsked(r, h)
-    \/ \E l \in Lines : CatBegins(l) \/ CatEnds(l) \/ ClaimTimesOut(l)
+    \/ \E l \in Lines : CatBegins(l) \/ CatEnds(l)
     \/ \E m \in Msgs : Mark(m) \/ Claim(m) \/ WriteBegins(m) \/ RideSettled(m)
     \/ FrameworkDies \/ FrameworkStarts \/ Read \/ ReadFinished \/ ReadUnfinished
     \/ WriteEnds \/ LiveSeen \/ HeldTold \/ ReportDelivered \/ EndMarked \/ EndClaimed
@@ -686,12 +704,12 @@ Next ==
 OtherFairness ==
     /\ WF_vars(Malformed) /\ WF_vars(TakeMsg) /\ WF_vars(DropMsg) /\ WF_vars(TakeAnswer)
     /\ WF_vars(DropAnswer) /\ WF_vars(TakeEnd) /\ WF_vars(TurnEnds) /\ WF_vars(EventWritten)
-    /\ WF_vars(ProcStarts)
+    /\ WF_vars(ProcStarts) /\ WF_vars(PipeOpens)
     /\ WF_vars(FrameworkStarts) /\ WF_vars(ReadFinished)
     /\ WF_vars(WriteEnds) /\ WF_vars(LiveSeen) /\ WF_vars(HeldTold) /\ WF_vars(EndClaimed)
     /\ WF_vars(ExitSeen)
     /\ \A r \in Reqs : WF_vars(AnswerClaimed(r))
-    /\ \A l \in Lines : WF_vars(CatBegins(l)) /\ WF_vars(CatEnds(l)) /\ WF_vars(ClaimTimesOut(l))
+    /\ \A l \in Lines : WF_vars(CatBegins(l)) /\ WF_vars(CatEnds(l))
     /\ \A m \in Msgs : WF_vars(Mark(m)) /\ WF_vars(Claim(m)) /\ WF_vars(WriteBegins(m))
                        /\ WF_vars(RideSettled(m))
 
@@ -704,6 +722,7 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 
 TypeOK ==
     /\ alive \in BOOLEAN /\ turn \in {"idle", "running"} /\ up \in BOOLEAN
+    /\ fifos \subseteq 0..MaxResumes
     /\ restarts \in 0..MaxRestarts /\ resumes \in 0..MaxResumes /\ lives \in 1..(resumes + 1)
     /\ offset \in 0..Len(log) /\ Len(handled) = Len(log)
     /\ D!TypeOK
@@ -729,6 +748,12 @@ NeverMalformed == ~malformed
 
 \* Each line enters the pipe at most once.
 WrittenOnce == \A l \in Lines : written[l] <= 1
+
+\* No line goes into the FIFO of a live process that has not opened it: it
+\* would be lost, and its row would wait on a process that never got it.
+NoneMissed ==
+    [][\A l \in Lines : cat[l] = "running" /\ cat'[l] = "writing" /\ alive /\ cfifo[l] = lives - 1
+                          => lives - 1 \in fifos]_vars
 
 \* Claude Code runs no message twice, across resumes: a message found
 \* undelivered never went in, and a resend of one its transcript holds
