@@ -105,6 +105,35 @@ defmodule CodingAgentFramework.Sessions.Agents do
     end
   end
 
+  # On a node a run's end leaves its row `stopped`: the end itself is written on the workstation alone.
+  # Such a row is live again only by a new start.
+  @over %{ended: Table.done(), stopped: ["stopped" | Table.done()]}
+
+  @doc """
+  Whether agent `name`'s last run is over, and the row's `started_at`, which names that run:
+  `{:over | :not_over, started_at}`, or nil with no row (F-988). `by` is `:ended` on a workstation, where a
+  stopped agent may still be resumed, and `:stopped` on a node. `MCP` asks it to know which token is dead.
+
+      Sessions.Agents.last_run(agents, "app-fix", :ended)
+      #=> {:over, 1798329600000}
+  """
+  @spec last_run(t, String.t(), :ended | :stopped) :: {:over | :not_over, integer} | nil
+  def last_run(%__MODULE__{db: db, host: host}, name, by) do
+    with {status, at} <- Table.last_run(db, host, name),
+         do: {if(status in @over[by], do: :over, else: :not_over), at}
+  end
+
+  @doc "The names among the rows with these ids (or all, `:all`) whose last run is over on a node."
+  @spec stopped_names(t, :all | [integer]) :: [String.t()]
+  def stopped_names(%__MODULE__{} = agents, :all),
+    do: for(row <- with_status(agents, @over.stopped), do: row.name)
+
+  def stopped_names(%__MODULE__{db: db, host: host}, ids) do
+    for %{host: ^host} = row <- Table.rows_by_id(db, ids),
+        row.status in @over.stopped,
+        do: row.name
+  end
+
   @doc "The host's rows, oldest first."
   @spec rows(t) :: [row]
   def rows(%__MODULE__{db: db, host: host}), do: Table.rows(db, host)

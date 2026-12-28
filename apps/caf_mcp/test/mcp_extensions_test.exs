@@ -132,6 +132,7 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
       transcripts: nil,
       place: fn _ -> {:refused, :no_worktree} end,
       live: fn _ -> :ok end,
+      last_run: fn _ -> nil end,
       tool_timeout: 600_000,
       margin: 60_000,
       efforts: ~w(low medium high xhigh max)

@@ -7231,7 +7231,12 @@ write of an end, or of a stop, is the refusal, with no second step that a cut co
 at each request, on the workstation and on a node, through the app's `live:` (`Sessions.Agents.live/2`). The
 call is refused `agent_ended` or `agent_stopped`, with a text. A row that a busy store does not give makes the
 call `unknown`, never refused. Every start makes its token before `Sessions` writes the row, and `Sessions`
-writes the row before it runs the process, so a new process is never refused. The
+writes the row before it runs the process, so a new process is never refused. **The token goes with its run**:
+`Ends` has `MCP.tidy/2` remove the token, the config and the header file of each agent whose run is over. A
+tree's start hands it every agent that ever ended, so it takes those that have something left, 20 in one commit. On the
+workstation that is an agent that ended, on a node one whose row reads `stopped`, since no end is written there. A
+token keeps the start that the agent's row named when it was given. It goes only when the row is over and names
+another start, so a late removal never takes the token of a start under way, and no clock is compared. The
 endpoint keeps no MCP session: each request stands alone, so a restart of the framework leaves
 an agent nothing to reconnect. This is simpler than a stdio bridge with the token in its
 arguments: there is no program to start per agent, nor one whose stdin could break on a byte,

@@ -3,7 +3,9 @@ defmodule CodingAgentFramework.MCP.Table do
   `MCP`'s two tables, which `CodingAgentFramework.MCP` alone writes.
 
   - `mcp_tokens`: one row per agent, the SHA-256 of its token. Only the hash is kept, so the
-    file never holds a token a reader could use; a new token for an agent replaces the old.
+    file never holds a token a reader could use; a new token for an agent replaces the old. Its
+    `past` is the start that the agent's row named when the token was given, 0 for no row (F-988).
+    It is nil in a row written before F-988.
   - `mcp_calls`: one row per tool call, written `called` with its caller, tool and arguments
     before it acts, then `answered` with its outcome. A row still `called` when `MCP` starts is
     marked `cut` (`cut/2`): a restart ended its call, and what it did is unknown. A call that
@@ -25,15 +27,15 @@ defmodule CodingAgentFramework.MCP.Table do
 
   @schema """
   CREATE TABLE IF NOT EXISTS mcp_tokens (agent TEXT PRIMARY KEY, hash BLOB NOT NULL UNIQUE,
-    start TEXT);
+    start TEXT, past INTEGER);
   CREATE TABLE IF NOT EXISTS mcp_calls (
     id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL, tool TEXT NOT NULL,
     args TEXT NOT NULL, state TEXT NOT NULL, outcome TEXT, called_at INTEGER NOT NULL,
     answered_at INTEGER, client TEXT, key TEXT);
   """
 
-  # F-853 and F-891: a file made before them gains the columns `client` and `key`.
-  @added [mcp_calls: ["client TEXT", "key TEXT"], mcp_tokens: ["start TEXT"]]
+  # F-853, F-891 and F-988: a file made before them gains their columns.
+  @added [mcp_calls: ["client TEXT", "key TEXT"], mcp_tokens: ["start TEXT", "past INTEGER"]]
   @indexes """
   CREATE UNIQUE INDEX IF NOT EXISTS mcp_calls_key ON mcp_calls (agent, key) WHERE key IS NOT NULL;
   CREATE INDEX IF NOT EXISTS mcp_calls_later ON mcp_calls (agent, id) WHERE state = 'later';
@@ -65,14 +67,49 @@ defmodule CodingAgentFramework.MCP.Table do
     :ok
   end
 
-  @doc "Keeps `token`'s hash as `agent`'s, in place of any earlier one, and the start it is for."
-  @spec put_token(db, String.t(), String.t(), String.t() | nil) :: :ok
-  def put_token(db, agent, token, start \\ nil) do
-    sql = "INSERT OR REPLACE INTO mcp_tokens (agent, hash, start) VALUES (?1, ?2, ?3)"
-    Store.query(db, sql, [agent, {:blob, hash(token)}, start])
+  @doc """
+  Keeps `token`'s hash as `agent`'s, in place of any earlier one, the start it is for, and `past`, the
+  start that the agent's row names now.
+  """
+  @spec put_token(db, String.t(), String.t(), String.t() | nil, integer) :: :ok
+  def put_token(db, agent, token, start, past) do
+    sql = "INSERT OR REPLACE INTO mcp_tokens (agent, hash, start, past) VALUES (?1, ?2, ?3, ?4)"
+    Store.query(db, sql, [agent, {:blob, hash(token)}, start, past])
 
     :ok
   end
+
+  @doc "Marks that `agent`'s token was given again, while its row names the start `past`."
+  @spec given_again(db, String.t(), integer) :: :ok
+  def given_again(db, agent, past) do
+    Store.query(db, "UPDATE mcp_tokens SET past = ?2 WHERE agent = ?1", [agent, past])
+    :ok
+  end
+
+  @doc """
+  Removes, in one commit, the token of each `{agent, began}`, unless it was given while the agent's row named
+  the start `began`, as it does now: then it is that of a later start. One with no `past` goes. Answers the
+  agents that have no token now, also those that had none.
+  """
+  @spec drop_tokens(db, [{String.t(), integer}]) :: [String.t()]
+  def drop_tokens(_db, []), do: []
+
+  def drop_tokens(db, over) do
+    drop = "DELETE FROM mcp_tokens WHERE agent = ?1 AND past IS NOT ?2"
+    kept = "SELECT 1 FROM mcp_tokens WHERE agent = ?1"
+
+    Store.transaction(db, fn ->
+      for {agent, began} <- over,
+          _ = Store.query(db, drop, [agent, began]),
+          Store.query(db, kept, [agent]) == [],
+          do: agent
+    end)
+  end
+
+  @doc "The agents that have a token."
+  @spec token_agents(db) :: [String.t()]
+  def token_agents(db),
+    do: for([agent] <- Store.query(db, "SELECT agent FROM mcp_tokens", []), do: agent)
 
   @doc "The start that `agent`'s token is for, or nil."
   @spec started(db, String.t()) :: String.t() | nil

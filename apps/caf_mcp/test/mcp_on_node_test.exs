@@ -31,7 +31,8 @@ defmodule CodingAgentFramework.MCPOnNodeTest do
       grants: grants,
       workstation: "mac",
       place: place,
-      live: fn _ -> :ok end
+      live: fn _ -> :ok end,
+      last_run: fn _ -> nil end
     ]
 
     mcp = start_supervised!({MCP, none ++ opts ++ timing ++ [extensions: bundles]})

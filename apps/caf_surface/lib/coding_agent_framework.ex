@@ -2677,6 +2677,15 @@ defmodule CodingAgentFramework do
           sessions: pid.(:sessions),
           write: &Link.Node.write(pid.(:link), &1)}
        end},
+      # A node owns no services and keeps its trees, so a run that is over leaves its token alone.
+      {:ends,
+       fn pid ->
+         {Ends,
+          ended: &Sessions.Agents.stopped_names(w.agents, &1),
+          tokens: &tidy_tokens(pid.(:mcp), &1),
+          act: fn _name -> :ok end,
+          sweep: fn _names -> :ok end}
+       end},
       {:login_facts,
        fn pid ->
          {
@@ -2727,6 +2736,7 @@ defmodule CodingAgentFramework do
            workstation: c.workstation,
            place: &Sessions.Agents.place(w.agents, &1),
            live: &Sessions.Agents.live(w.agents, &1),
+           last_run: &Sessions.Agents.last_run(w.agents, &1, :stopped),
            tool_timeout: c.tool_timeout,
            margin: c.margin,
            efforts: ClaudeCLI.efforts(),
@@ -3640,6 +3650,7 @@ defmodule CodingAgentFramework do
               transcripts: {Transcripts, pid.(:transcripts)},
               place: &Sessions.Agents.place(w.agents, &1),
               live: &Sessions.Agents.live(w.agents, &1),
+              last_run: &Sessions.Agents.last_run(w.agents, &1, :ended),
               tool_timeout: c.tool_timeout,
               margin: c.margin,
               efforts: ClaudeCLI.efforts(),
@@ -3675,7 +3686,9 @@ defmodule CodingAgentFramework do
          fn pid ->
            ended = &Sessions.Agents.ended_names(w.agents, &1)
            sweep = &Sessions.sweep(pid.(:sessions), &1)
-           {Ends, ended: ended, act: &owner_ended(pid.(:services), &1), sweep: sweep}
+           tokens = &tidy_tokens(pid.(:mcp), &1)
+           act = &owner_ended(pid.(:services), &1)
+           {Ends, ended: ended, tokens: tokens, act: act, sweep: sweep}
          end},
         # An agent's pane as an app's open chat watches it (F-750). Its restart restarts only the
         # handover queue, which reads its own table again, the feed, and `Reconnects`, whose new
@@ -4514,6 +4527,16 @@ defmodule CodingAgentFramework do
   defp issue(mcp, agent, opts \\ [])
   defp issue(nil, _agent, _opts), do: {:refused, :no_mcp}
   defp issue(mcp, agent, opts), do: MCP.issue(mcp, agent, opts)
+
+  # A token that stays is refused all the same, and the tree's next start tidies it again.
+  defp tidy_tokens(mcp, agents) do
+    failed = Enum.reject(MCP.tidy(mcp, agents), &(elem(&1, 1) in [:removed, :kept]))
+
+    if failed != [] do
+      some = inspect(Enum.take(failed, 5))
+      Logger.warning("caf: #{length(failed)} tokens of runs that are over stay, such as #{some}")
+    end
+  end
 
   defp owner_ended(services, owner) do
     case Services.owner_ended(services, owner) do

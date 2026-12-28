@@ -19,14 +19,20 @@ defmodule CodingAgentFramework.EndsTest do
 
     ends =
       start_supervised!(
-        {Ends, ended: ended, act: &send(me, {:act, &1}), sweep: &send(me, {:sweep, &1})}
+        {Ends,
+         ended: ended,
+         tokens: &send(me, {:tokens, &1}),
+         act: &send(me, {:act, &1}),
+         sweep: &send(me, {:sweep, &1})}
       )
 
+    assert_receive {:tokens, ["app-a", "app-b"]}
     assert_receive {:act, "app-a"}
     assert_receive {:act, "app-b"}
     assert_receive {:sweep, ["app-a", "app-b"]}
 
     Ends.cue(ends, %{topic: "sessions:ws", ids: [4]})
+    assert_receive {:tokens, ["app-c"]}
     assert_receive {:act, "app-c"}
     assert_receive {:sweep, ["app-c"]}
 
