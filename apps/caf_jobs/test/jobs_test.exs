@@ -144,7 +144,10 @@ defmodule CodingAgentFramework.JobsTest do
   defp run(c, id, host, args, opts \\ []) do
     {copy, opts} = Keyword.pop(opts, :copy)
     where = %{host: host, project: "p", name: "w", copy: copy}
-    opts = Keyword.merge([timeout: 10_000, start_timeout: scaled(2_000), interval: 50], opts)
+
+    opts =
+      Keyword.merge([timeout: scaled(10_000), start_timeout: scaled(2_000), interval: 50], opts)
+
     Jobs.run(c.jobs, id, where, c.wt, [c.bash, Path.join(c.dir, "job") | args], opts)
   end
 
@@ -811,7 +814,10 @@ defmodule CodingAgentFramework.JobsTest do
   defp start(c, key, args, opts \\ []) do
     # Each key has a copy of its own: two syncs of one copy take turns, and a held turn refuses.
     where = %{host: Keyword.get(opts, :host, "box"), project: "p", name: "w" <> key}
-    opts = Keyword.merge([timeout: 10_000, start_timeout: scaled(2_000), interval: 50], opts)
+
+    opts =
+      Keyword.merge([timeout: scaled(10_000), start_timeout: scaled(2_000), interval: 50], opts)
+
     Jobs.start(c.jobs, key, where, c.wt, [c.bash, Path.join(c.dir, "job") | args], opts)
   end
 
