@@ -37,14 +37,19 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
       call("PermissionDenied", Map.merge(%{"tool_use_id" => "t1", "reason" => "No."}, more))
 
     task = Task.async(fn -> post(intake, denied) end)
-    assert_receive %{topic: "intake:h:work", ids: [hold]}, scaled(5_000)
+    hold = held(intake, :denied)
     assert {:ok, :sent} = Intake.answer(intake, hold, {:retry_once, 600_000}, by: "op")
     Task.await(task, scaled(5_000))
     hold
   end
 
-  defp ask(intake, id, more \\ %{}),
-    do: out(intake, "PreToolUse", Map.put(more, "tool_use_id", id))["permissionDecision"]
+  # The decision for the call's `PreToolUse`, or nil for an empty body.
+  defp ask(intake, id, more \\ %{}) do
+    case out(intake, "PreToolUse", Map.put(more, "tool_use_id", id)) do
+      "" -> nil
+      output -> output["permissionDecision"]
+    end
+  end
 
   defp allowed?(output), do: match?(%{"decision" => %{"behavior" => "allow"}}, output)
 
@@ -136,8 +141,7 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
     assert ask(intake, "t2") == "ask"
     other = call("PermissionRequest", %{"tool_use_id" => "t3"})
     task = Task.async(fn -> post(intake, other) end)
-    # The cues of the posts before it come first; this one's row is the one that is held.
-    id = held(intake)
+    id = held(intake, :permission)
     refute spent?(intake, hold)
     assert {:ok, :sent} = Intake.answer(intake, id, {:deny, "No."})
     Task.await(task, scaled(5_000))
@@ -155,14 +159,15 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
     assert [_, _, _] = unheld(db)
   end
 
-  defp held(intake) do
+  # The row of the one hold of `kind`. The cues of the posts before it may come first.
+  defp held(intake, kind) do
     receive do
       %{topic: "intake:h:work", ids: [id]} ->
-        if match?(%{kind: :permission}, state_of(intake).holds[id]),
+        if match?(%{kind: ^kind}, state_of(intake).holds[id]),
           do: id,
-          else: held(intake)
+          else: held(intake, kind)
     after
-      scaled(5_000) -> flunk("no held PermissionRequest")
+      scaled(5_000) -> flunk("no hold of kind #{kind}")
     end
   end
 end
