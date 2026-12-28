@@ -84,6 +84,23 @@ defmodule CodingAgentFramework.StreamInterruptTest do
       assert Interrupt.outcome(fold, "i1") == {:refused, :turn_ended}
     end
 
+    test "a user line of another shape is no such line, with an interrupt answered and with none" do
+      said = "[Request interrupted by user]"
+      blocks = [[], [said], [nil, 1, [said]], [%{"text" => 1}, %{"text" => [said]}, %{}]]
+      contents = for c <- [nil, 1, %{"text" => said}] ++ blocks, do: %{"content" => c}
+      answered = events(asked(runs("u1")), [@answer])
+
+      for message <- [nil, said, 1, [said], %{}] ++ contents, fold <- [runs("u1"), answered] do
+        event = %{"type" => "user", "parent_tool_use_id" => nil, "message" => message}
+        assert events(fold, [event]).interrupt == fold.interrupt
+      end
+
+      assert events(answered, [%{"type" => "user"}]).interrupt == answered.interrupt
+      # One such block among others still tells.
+      event = put_in(interrupted(""), ["message", "content"], ["x", nil, %{"text" => said}])
+      assert events(answered, [event]).interrupt.line
+    end
+
     test "HitRefused: a turn of the agent's own after the named one is told as that" do
       fold = events(asked(runs("u1")), [result(["u1"]), @init, @answer, interrupted("")])
       assert Interrupt.outcome(events(fold, [result([])]), "i1") == done(:own_turn)

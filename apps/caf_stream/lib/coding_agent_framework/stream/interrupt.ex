@@ -142,14 +142,15 @@ defmodule CodingAgentFramework.Stream.Interrupt do
 
   @doc "A user line of the turn's own: it may be the one that says that the turn was interrupted."
   @spec line(map, map) :: map
-  def line(fold, event) do
-    if interrupted?(event["message"]["content"]),
-      do: change(fold, :answered, &%{&1 | line: true}),
-      else: fold
-  end
+  def line(fold, event),
+    do: change(fold, :answered, &if(interrupted?(event), do: %{&1 | line: true}, else: &1))
 
-  defp interrupted?(@line <> _), do: true
-  defp interrupted?(blocks) when is_list(blocks), do: Enum.any?(blocks, &interrupted?(&1["text"]))
+  # Every user line of a session comes here, so one of another shape is no such line and never raises.
+  defp interrupted?(%{"message" => %{"content" => @line <> _}}), do: true
+
+  defp interrupted?(%{"message" => %{"content" => blocks}}) when is_list(blocks),
+    do: Enum.any?(blocks, &match?(%{"text" => @line <> _}, &1))
+
   defp interrupted?(_), do: false
 
   @doc "The turn's result: the turn was stopped, or it ended by itself."

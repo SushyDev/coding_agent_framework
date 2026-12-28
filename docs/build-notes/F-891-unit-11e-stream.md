@@ -51,6 +51,9 @@ The breaks ran four at a time, but for one that ran alone.
 - **A test that could not fail.** The test of the log's read passed without the read. The stand-in writes `init` once
   for a process, so its second turn never looked open. The test writes that `init` itself now, and then it failed.
 
+- **Every user line was looked at, and an odd one could raise.** The review found it. A line is looked at now only while
+  an answered interrupt waits for its turn's result. One of another shape is no such line. A test has the shapes.
+
 ## Findings
 
 ### new-1. An interrupt can stay open while a live process's log is cut
