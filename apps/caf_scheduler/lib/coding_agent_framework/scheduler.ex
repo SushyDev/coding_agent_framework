@@ -2243,16 +2243,19 @@ defmodule CodingAgentFramework.Scheduler do
     turns = for %{asked_at: at} = e <- w.entries, whole?(e), do: at + w.pool.whole_after
     outside = for {_host, %{ended: at}} <- w.read.last, at != nil, do: at + Turn.outside()
 
-    late ++ ages ++ turns ++ outside ++ ws_marks(w) ++ quiet_edges(w, t)
+    late ++ ages ++ turns ++ outside ++ marks(w) ++ quiet_edges(w, t)
   end
 
-  # When a mark or a bar on this host ends (F-891, `Pool.tla`'s `WsMarkEnds`): it has no beat.
-  defp ws_marks(%{host: host, pool: %{interval: interval}} = w) do
-    bars = for {{^host, _run}, at} <- w.refusals, do: at
-    for at <- List.wrap(w.away[host]) ++ bars, do: at + interval
+  # When a mark or a bar ends by time alone (F-891, `Pool.tla`'s `WsMarkEnds`): on this host, which
+  # has no beat, and a bar on a host that does not beat again.
+  defp marks(%{host: ws, pool: %{interval: interval, lost: lost}} = w) do
+    bars =
+      for {{host, _run}, at} <- w.refusals, do: at + if(host == ws, do: interval, else: lost)
+
+    for(at <- List.wrap(w.away[ws]), do: at + interval) ++ bars
   end
 
-  defp ws_marks(_w), do: []
+  defp marks(_w), do: []
 
   # The bars that still hold. One on a host that does not beat again goes once that host's leases
   # would be released.
