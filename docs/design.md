@@ -2019,7 +2019,9 @@ press compares. For calls one after another, the card keeps its `place`: the ids
 row before the read of the pane and after it. `Sessions.Calls` then looks for a `PreToolUse` past
 the first id that is equal to an earlier one the menu may be of. Those are the calls posted by the
 second id that had not run by the first. A call is posted before its menu is drawn, so such a post
-says that the menu may be another one. `Inlet.choose/5` asks this as `another:`, before its first
+says that the menu may be another one. When such a call is posted between the two ids, it may be the
+menu's own, so the look reads the ids and the pane once more, at once, and only that read counts.
+`Inlet.choose/5` asks this as `another:`, before its first
 key and right before Enter or Escape. Before the first key, `answer_menu/5` then refuses with
 `:another_menu`, takes the card off the row and reads the pane at once, so a fresh card comes.
 Right before Enter the marker has moved, so the press is unknown (`:not_selected`), and the next

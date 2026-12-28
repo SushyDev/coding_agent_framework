@@ -3679,17 +3679,15 @@ defmodule CodingAgentFramework.Sessions do
 
         task =
           Task.async(fn ->
-            # The calls are read before the pane, and again after it (Menu.tla's Look).
-            from = Calls.last(elem(calls, 0))
-
-            answer =
+            pane_read = fn ->
               try do
                 Inlet.look(inlet, name, release, timeout: @read)
               catch
                 how, _ -> {:unknown, {how, :look}}
               end
+            end
 
-            answer = with_calls(answer, from, calls)
+            answer = look(pane_read, calls)
 
             {:menu_looked, name, started, answer, mark_lost(lost, answer),
              pane_login(pane, answer)}
@@ -3702,19 +3700,34 @@ defmodule CodingAgentFramework.Sessions do
   # Whose calls a row's are, as `Calls` names them.
   defp calls_of(state, row), do: {state.host.name, row.account, row.session_id}
 
-  # F-1011: a menu's screen carries its place among the calls posted, and whether one posted
-  # since the row's menu was read says that it is another (`Menu.seen/4`).
-  defp with_calls({:ok, %{state: :dialog, kind: :menu} = screen}, from, {path, session, place}) do
-    calls =
+  # F-1011 (Menu.tla's Look, Pane and Read): the pane, with the calls posted read before it and
+  # again after it. A call posted between the two that would count against the card may be the
+  # menu's own, so nothing of that read is kept: the calls and the pane are read once more, at
+  # once (Twice). What that read finds counts, also when it meets such a call too.
+  defp look(pane, calls) do
+    {answer, met?} = look_once(pane, calls)
+    if met?, do: pane |> look_once(calls) |> elem(0), else: answer
+  end
+
+  # The pane's answer, and whether such a call was posted during the read. A menu's screen carries
+  # its place among the calls, and whether one posted since the row's menu was read says that it is
+  # another (`Menu.seen/4`).
+  defp look_once(pane, {path, session, place}) do
+    from = Calls.last(path)
+
+    with {:ok, %{state: :dialog, kind: :menu} = screen} <- pane.() do
       with {:ok, from} <- from,
            {:ok, read} <- Calls.last(path),
            {:ok, another?} <- Calls.another(path, session, place, from),
-           do: %{place: {from, read}, another: another?}
-
-    {:ok, Map.put(screen, :calls, calls)}
+           {:ok, met?} <- Calls.another(path, session, {from, read}, read) do
+        {{:ok, Map.put(screen, :calls, %{place: {from, read}, another: another?})}, met?}
+      else
+        unread -> {{:ok, Map.put(screen, :calls, unread)}, false}
+      end
+    else
+      answer -> {answer, false}
+    end
   end
-
-  defp with_calls(answer, _from, _calls), do: answer
 
   # F-563 (`Login.tla`'s Read): the account marked from the look's task, so a slow mark never
   # holds this process, and only for a line the row has not recorded. With no `logged_out:`

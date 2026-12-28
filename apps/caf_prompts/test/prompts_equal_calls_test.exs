@@ -39,7 +39,14 @@ defmodule CodingAgentFramework.PromptsEqualCallsTest do
     assert {:ok, _} = Sessions.start(sessions, "alpha", ctx.account, launch)
     {:ok, agents} = Agents.open(db, "test")
     session = Agents.get(agents, "alpha").session_id
-    {:ok, intake: intake, sessions: sessions, prompts: prompts, agents: agents, session: session}
+
+    {:ok,
+     inlet: inlet,
+     intake: intake,
+     sessions: sessions,
+     prompts: prompts,
+     agents: agents,
+     session: session}
   end
 
   test "a subagent that posts other calls all the time gets no press refused", ctx do
@@ -78,6 +85,100 @@ defmodule CodingAgentFramework.PromptsEqualCallsTest do
     assert {:refused, :settled} = Prompts.answer(ctx.prompts, card, yes, "sam")
     assert {:ok, :sent} = Prompts.answer(ctx.prompts, fresh, two, "sam")
     assert ScreenStandIn.menu_answer(ctx.dir) == two
+  end
+
+  @mcp %{"tool_name" => "mcp__notes__add", "tool_input" => %{"text" => "one"}}
+  @mcp_next %{"tool_name" => "mcp__notes__add", "tool_input" => %{"text" => "two"}}
+
+  # A call that was denied or interrupted posts nothing more, so it may be the menu's for as long as
+  # its session runs. The next call's card takes the first press all the same, also when that call is
+  # posted while the pane is read. The number is how often the pane is then read.
+  for {name, first, stop?, next, reads} <- [
+        {"an MCP call denied, one more in the same turn", @mcp, false, @mcp_next, 2},
+        {"an MCP call denied, one more in a later turn", @mcp, true, @mcp_next, 2},
+        {"a Bash call interrupted, another command", %{}, true,
+         %{"tool_input" => %{"command" => "pwd"}}, 1},
+        {"a subagent's MCP call denied, then the main agent's",
+         Map.put(@mcp, "agent_id", "sub-1"), false, @mcp_next, 2}
+      ],
+      during? <- [false, true] do
+    @tag never_ran: {first, stop?, next, if(during?, do: reads, else: 1), during?}
+    test "#{name}: the first press goes (posted during the read: #{during?})", ctx do
+      {first, stop?, next, reads, during?} = ctx.never_ran
+      quiet(ctx)
+      call(ctx, "ls", first)
+      stop = %{"hook_event_name" => "Stop", "session_id" => ctx.session}
+      if stop?, do: Intake.post(ctx.intake, "work", JSON.encode!(stop))
+
+      post = fn -> call(ctx, "ls", next) end
+      unless during?, do: post.()
+      at_each_read(ctx, if(during?, do: [post], else: []))
+      looked(ctx)
+      assert reads() == reads
+
+      [card] = cards(ctx)
+      [_, two, _] = ScreenStandIn.menu()
+      assert {:ok, :sent} = Prompts.answer(ctx.prompts, card, two, "sam")
+      assert ScreenStandIn.menu_answer(ctx.dir) == two
+    end
+  end
+
+  test "a subagent's other calls posted while the pane is read cost no second read", ctx do
+    quiet(ctx)
+    call(ctx, "ls")
+    at_each_read(ctx, [fn -> for n <- 1..20, do: call(ctx, "echo #{n}") end])
+    looked(ctx)
+    assert reads() == 1
+    assert [_] = cards(ctx)
+  end
+
+  test "when both reads meet an equal call one card opens, and the next look mends it", ctx do
+    [yes, two, _] = ScreenStandIn.menu()
+    quiet(ctx)
+    post = fn -> call(ctx, "ls", @mcp) end
+    post.()
+    at_each_read(ctx, [post, post])
+    looked(ctx)
+    assert reads() == 2
+    [card] = cards(ctx)
+
+    Agent.update(ctx.clock, &(&1 + 1_000))
+    assert {:refused, :another_menu} = Prompts.answer(ctx.prompts, card, yes, "sam")
+    assert ScreenStandIn.menu_answer(ctx.dir) == nil
+
+    looked(ctx)
+    [fresh] = cards(ctx)
+    assert fresh != card
+    assert {:ok, :sent} = Prompts.answer(ctx.prompts, fresh, two, "sam")
+    assert ScreenStandIn.menu_answer(ctx.dir) == two
+  end
+
+  # Tells the test of each read of the pane, and runs the next of `funs` as it reaches the Inlet: the
+  # look has read the calls by then, and waits for the pane.
+  defp at_each_read(ctx, funs) do
+    me = self()
+
+    note = fn
+      funs, {:in, {:"$gen_call", _from, {{:look, _, _}, _, _}}}, _ ->
+        send(me, :pane_read)
+        {now, later} = Enum.split(funs, 1)
+        Enum.each(now, & &1.())
+        later
+
+      funs, _event, _ ->
+        funs
+    end
+
+    :ok = :sys.install(ctx.inlet, {note, funs})
+  end
+
+  # How often the pane was read since the last count.
+  defp reads do
+    receive do
+      :pane_read -> 1 + reads()
+    after
+      0 -> 0
+    end
   end
 
   # Posts a call as a session's hook does, and returns its row's id once `Intake` passed it.
@@ -131,7 +232,12 @@ defmodule CodingAgentFramework.PromptsEqualCallsTest do
   # Asks for a look at the pane, and waits until it has ended.
   defp looked(ctx) do
     send(ctx.sessions, :look)
-    {:ok, _} = await(fn -> if state_of(ctx.sessions).menus == %{}, do: {:ok, :looked} end)
+    quiet(ctx)
+  end
+
+  # Waits until no look at the pane is under way.
+  defp quiet(ctx) do
+    {:ok, _} = await(fn -> if state_of(ctx.sessions).menus == %{}, do: {:ok, :quiet} end)
   end
 
   defp cards(ctx) do
