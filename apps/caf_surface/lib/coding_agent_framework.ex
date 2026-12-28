@@ -109,6 +109,7 @@ defmodule CodingAgentFramework do
     Home,
     Host,
     HostGit,
+    HostSeats,
     Hosts,
     Inlet,
     Interventions,
@@ -3767,7 +3768,8 @@ defmodule CodingAgentFramework do
         hosts: HostLinks.hosts(c.hosts),
         scheduler: fn -> pid.(:scheduler) end,
         entry: &own_entry(c, w, &1),
-        write: write.(pid.(:links))
+        write: write.(pid.(:links)),
+        folders: %{at: run_folders(c, w), over?: &over?(w.db, &1)}
       }
     end
 
@@ -3797,6 +3799,15 @@ defmodule CodingAgentFramework do
 
   # What a command needs that an agent on another host runs there: the app's list says it, never the
   # node. Only a heavy one is run there so far.
+  # Where the trees of runs that go to another host are here.
+  defp run_folders(c, w),
+    do: %{dir: Config.path(c, Places.run_folders()), programs: w.programs}
+
+  # An agent on another host is over once none of its starts is open. A busy store raises, and says neither.
+  defp over?(path, agent) do
+    with {:ok, db} <- HostSeats.open(path), do: not HostSeats.open?(db, agent)
+  end
+
   defp own_entry(c, w, %{class: "heavy", command: command}) do
     with {:ok, %{class: :heavy, needs: needs, key: key}} <- Runs.entry(w.runs, command),
          {:ok, units} <- pool_units(c, :heavy, nil) do

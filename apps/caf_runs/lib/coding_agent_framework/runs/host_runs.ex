@@ -21,6 +21,9 @@ defmodule CodingAgentFramework.Runs.HostRuns do
 
   A row is `open`, then `over`. `sweep/2` drops one some days after its end, never an open one.
 
+  **The folder** (`model/tla/RunFolder.tla`). A run that goes to another host has the number of the folder that
+  holds its tree here (`CodingAgentFramework.Runs.RunFolder`), until it is over.
+
       iex> alias CodingAgentFramework.Runs.HostRuns
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "host_runs.db")
       iex> {:ok, db} = HostRuns.open(path)
@@ -41,7 +44,7 @@ defmodule CodingAgentFramework.Runs.HostRuns do
   alias CodingAgentFramework.Runs
   alias CodingAgentFramework.Store
 
-  @columns ~w(host run agent fence pid start class command place wait age at state line over_at)a
+  @columns ~w(host run agent fence pid start class command place wait age at state line over_at folder)a
   @key "host = ?1 AND run = ?2"
 
   @schema """
@@ -49,7 +52,7 @@ defmodule CodingAgentFramework.Runs.HostRuns do
     run TEXT NOT NULL, agent TEXT NOT NULL, fence INTEGER NOT NULL, pid TEXT NOT NULL,
     start TEXT NOT NULL, class TEXT NOT NULL, command TEXT NOT NULL, place TEXT,
     wait INTEGER NOT NULL, age INTEGER NOT NULL, at INTEGER NOT NULL, state TEXT NOT NULL,
-    line TEXT, over_at INTEGER, UNIQUE (host, run));
+    line TEXT, over_at INTEGER, folder INTEGER, UNIQUE (host, run));
   CREATE INDEX IF NOT EXISTS host_runs_open ON host_runs (id) WHERE state = 'open';
   """
 
@@ -137,6 +140,30 @@ defmodule CodingAgentFramework.Runs.HostRuns do
   @doc "The order that says where the run of `row` stands in the queue. It is no answer, so it is not kept."
   @spec queued(row, String.t()) :: [map]
   def queued(row, line), do: [order(row, line)]
+
+  @doc """
+  Gives the open run of `row` the lowest number that no open run of its agent has, on any host. It keeps the one
+  that it has. Answers no order: read the number with `get/3`. A run that is over by now gets none.
+  """
+  @spec take_folder(Store.db(), row) :: []
+  def take_folder(db, row) do
+    held =
+      "SELECT folder FROM host_runs WHERE agent = ?3 AND state = 'open' AND folder IS NOT NULL"
+
+    next = "SELECT 1 AS n UNION SELECT folder + 1 FROM (#{held})"
+
+    sql =
+      "UPDATE host_runs SET folder = (SELECT min(n) FROM (#{next}) WHERE n NOT IN (#{held})) " <>
+        "WHERE #{@key} AND state = 'open' AND folder IS NULL"
+
+    Store.query(db, sql, [row.host, row.run, row.agent])
+    []
+  end
+
+  @doc "Whether an open run of `agent` has the folder `number`."
+  @spec folder_held?(Store.db(), String.t(), pos_integer) :: boolean
+  def folder_held?(db, agent, number),
+    do: rows(db, "agent = ?1 AND state = 'open' AND folder = ?2", [agent, number]) != []
 
   @doc "The outcome of an order `run`. It changes nothing: the node's own facts say what became of the run."
   @spec settle() :: {:ok, [], []}

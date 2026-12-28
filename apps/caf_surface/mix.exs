@@ -27,6 +27,7 @@ defmodule CafSurface.MixProject do
       {:caf_copies, in_umbrella: true},
       {:caf_hosts, in_umbrella: true},
       {:caf_host_git, in_umbrella: true},
+      {:caf_host_seats, in_umbrella: true},
       {:caf_cues, in_umbrella: true},
       {:caf_delegates, in_umbrella: true},
       {:caf_deploy, in_umbrella: true},

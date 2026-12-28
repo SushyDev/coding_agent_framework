@@ -32,6 +32,13 @@ defmodule CodingAgentFramework.Store.Places do
   def claims_db, do: "claims.db"
 
   @doc """
+  Where the trees of runs that go to another host are (F-891). Not under `parts/`: a tree may hold a
+  project's own databases.
+  """
+  @spec run_folders() :: String.t()
+  def run_folders, do: "run-folders"
+
+  @doc """
   Whether `path`, relative to the home, is a database file of the framework's own: `caf.db`,
   `node.db`, `claims.db`, or a file under `parts/`. A home move refuses a value it cannot read in such a
   file, and only lists one in another, such as a project's own database in a checkout (F-815).

@@ -259,6 +259,20 @@ defmodule CodingAgentFramework.HostGit do
   def path(at, row), do: Path.join([at.dir, "worktrees", at.project.name, row.agent])
 
   @doc """
+  How a git here fetches from the repository at `path` on `host`: git's address of it, git's other half
+  there, and the variables of the git here.
+  """
+  @spec source(Programs.t(), String.t()) ::
+          {:ok, %{url: String.t(), upload_pack: String.t(), env: [{String.t(), String.t()}]}}
+          | refused
+  def source(host, path) do
+    with {:ok, _} <- needs(host) do
+      at = %{host: host}
+      {:ok, %{url: url(at, path), upload_pack: side(at, "upload-pack"), env: ssh(at)}}
+    end
+  end
+
+  @doc """
   The ref here that `row`'s commits are fetched into. The start comes before the branch, so
   start 1 of a branch `a` and start 2 of a branch `a/1` do not clash.
 
@@ -612,13 +626,14 @@ defmodule CodingAgentFramework.HostGit do
   # The objects alone, by the commit's id: a branch of that name may by now be another start's.
   # No ref and no FETCH_HEAD is written, so a fetch that is cut leaves nothing to read.
   defp receive_commit(at, commit, clock) do
-    args =
-      ["fetch", "--quiet", "--no-tags", "--no-prune", "--no-write-fetch-head"] ++
-        ["--no-recurse-submodules", "--no-auto-maintenance"] ++
-        ["--upload-pack=" <> side(at, "upload-pack"), url(at), commit]
-
-    case local(at, args, clock, ssh(at)) do
-      {:ok, 0, _} -> :ok
+    with {:ok, from} <- source(at.host, repo(at)),
+         args =
+           ["fetch", "--quiet", "--no-tags", "--no-prune", "--no-write-fetch-head"] ++
+             ["--no-recurse-submodules", "--no-auto-maintenance"] ++
+             ["--upload-pack=" <> from.upload_pack, from.url, commit],
+         {:ok, 0, _} <- local(at, args, clock, from.env) do
+      :ok
+    else
       {:ok, status, out} -> {:unknown, {:git, :fetch, status, out}}
       other -> other
     end
@@ -670,7 +685,7 @@ defmodule CodingAgentFramework.HostGit do
          args =
            ["-c", "push.gpgSign=false", "push", "--porcelain", "--no-verify", "--no-follow-tags"] ++
              ["--recurse-submodules=no", "--receive-pack=" <> side(at, "receive-pack")] ++
-             [url(at), commit <> ":" <> ref],
+             [url(at, repo(at)), commit <> ":" <> ref],
          {:ok, status, out} <- local(at, args, clock, ssh(at)) do
       case Regex.run(~r/^([ *=!])\t\S+:#{Regex.escape(ref)}\t(.*)$/m, out) do
         [_, "!", words] -> {:refused, {:rejected, words}}
@@ -701,8 +716,8 @@ defmodule CodingAgentFramework.HostGit do
 
   defp ssh(_at), do: []
 
-  defp url(%{host: %{host: %Host{reach: {:ssh, _, dest}}}} = at), do: dest <> ":" <> repo(at)
-  defp url(at), do: repo(at)
+  defp url(%{host: %{host: %Host{reach: {:ssh, _, dest}}}}, path), do: dest <> ":" <> path
+  defp url(_at, path), do: path
 
   # git's other half on the host, by its path there; git adds the checkout's folder to the line.
   defp side(at, command) do
