@@ -142,6 +142,7 @@ defmodule CodingAgentFramework.Intake.Plug do
         # request closes; then the row is marked. A deny given in time goes before the `ask` that
         # the deadline makes of an allow once, should the two cross (F-1001).
         conn = decision(conn, kept || body)
+        if kept, do: Intake.unsent(intake, id, ref)
         Intake.written(intake, id, ref)
         conn
 
@@ -168,14 +169,12 @@ defmodule CodingAgentFramework.Intake.Plug do
       max(until - System.monotonic_time(:millisecond), 0) ->
         # `HoldBusy.tla`'s PlugBound: a step holds the `Intake` past the hold's deadline, so
         # this bound ends the request, with the kept deny when there is one. Its row is marked
-        # as after any decision, once the `Intake` reads the mark.
-        if kept do
-          conn = decision(conn, kept)
-          Intake.written(intake, id, ref)
-          conn
-        else
-          send_resp(conn, none, "")
-        end
+        # as after any decision, once the `Intake` reads the mark. An `ask` that the `Intake` still
+        # sends goes to nobody, so it is told (`AllowOnce.tla`'s ClosedFirst).
+        conn = if kept, do: decision(conn, kept), else: send_resp(conn, none, "")
+        Intake.unsent(intake, id, ref)
+        if kept, do: Intake.written(intake, id, ref)
+        conn
     end
   end
 

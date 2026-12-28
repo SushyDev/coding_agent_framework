@@ -60,6 +60,24 @@
 (* the relay is one more call after the delivery. Once the grant is spent *)
 (* it is not asked: the classifier checks it, as it did the first.        *)
 (*                                                                         *)
+(* An answer may not arrive (F-1006). The `ask` of a call waits until the  *)
+(* plug writes it, and its grant is bound meanwhile. It ends in one of:    *)
+(*   - `DeadlineDrops`: the store was busy, and the hold's deadline dropped *)
+(*     the owed `ask` (`owed_end/3`);                                      *)
+(*   - `ClosedFirst`: the request ended before the plug wrote the `ask`    *)
+(*     (`settle/4` of an owed one, `decided_now/4` for a request that has  *)
+(*     ended, or the plug's own word, `Intake.unsent/3`);                  *)
+(*   - `AskOut`: the plug wrote it. It may then end `AskUnsure`: the plug   *)
+(*     ended before it said so (`settle/4` of one that is deciding).       *)
+(* The first two are known: nobody read the `ask`. The grant is free again, *)
+(* by the input the person allowed and within the time it had. An `ask`    *)
+(* that may have been read keeps the grant: its menu may be up. A client  *)
+(* that closed its connection unseen is such a one: the plug's write goes  *)
+(* well, and the row says answered.                                        *)
+(* The `allow` of a request ends too: read, or unsure (`AllowEnds`). The    *)
+(* call may then have run, so the grant stays spent, whichever it was. The *)
+(* card says `ran` in both, so it can say `ran` of a call that did not.    *)
+(*                                                                         *)
 (* Rules: a grant runs at most one call, only one of the allowed input,   *)
 (* only after a call was asked, and nothing past its window; a call made  *)
 (* once the grant was spent runs nothing on it, relayed or not; no input  *)
@@ -97,7 +115,7 @@ CONSTANTS
     Allowed,        \* the input of the call the operator allowed once
     Window,         \* steps a delivered grant may be spent in
     DeliveryBound,  \* steps the message may take to be delivered
-    MaxRepeats,     \* how many calls the agent makes with each input, at most
+    MaxRepeats,     \* how many calls the agent makes with the allowed input, at most
     MaxPosts,       \* how many times one call's request is posted, at most
     Break           \* "none", or the guard removed (see Breaks)
 
@@ -115,7 +133,14 @@ Breaks == {
     "NoteDrops",   \* an answer with a note binds no grant, as before F-1001
     "SilenceDrops", \* a call with no answer of the rules binds no grant, as before F-1001
     "CorrectSpends", \* a call whose input the app corrected is asked under the grant
-    "KeepInput"    \* a wrapped call's grant is still looked for by the input it was denied with
+    "KeepInput",   \* a wrapped call's grant is still looked for by the input it was denied with
+    "DeadlineKeeps", \* an ask dropped at its deadline keeps its grant, as before F-1006
+    "ClosedKeeps", \* an ask whose request closed before it was written keeps it, as before F-1006
+    "UnsureAskFrees", \* an ask that may have been read frees its grant
+    "UnsureAllowFrees", \* an allow that may have been read frees its grant
+    "FreeSpent",   \* a dropped ask frees a grant that another call's request spent meanwhile
+    "FreeKeepsWrap", \* a freed grant is still looked for by the wrapped input
+    "FreeRearms"   \* a freed grant's time begins again
 }
 
 ASSUME Break \in Breaks
@@ -148,7 +173,9 @@ VARIABLES
     made,        \* input -> how many calls the agent made with it
     carries,     \* call -> the input its request carries: "own", "wrap" or "correct"
     posts,       \* call -> how many times its request was posted
-    runs,        \* input -> how many requests the grant allowed
+    ask,         \* the bound call's ask: "none", "waits", "out"; "dropped" in two breaks
+    allow,       \* the call whose allow is on its way, or NoCall
+    runs,        \* input -> how many calls ran on the grant
     spends,      \* each spend: its call, whether the post had an id, and the grant before
     ranAt,       \* when the grant last allowed a request, or None
     ranBy,       \* the deadline in force then, or None
@@ -157,7 +184,8 @@ VARIABLES
     late,        \* the calls made once the grant was spent: a relay's second repeat
     card         \* the closed card's grant: "open", "ran", "expired_unused"
 
-callVars == <<bound, made, carries, posts, runs, spends, ranAt, ranBy, missed, again, late>>
+callVars == <<bound, made, carries, posts, ask, allow, runs, spends, ranAt, ranBy, missed,
+              again, late>>
 
 vars == <<now, msg, deliveredAt, grant, armed, deadline, card, callVars>>
 
@@ -175,6 +203,8 @@ Init ==
     /\ made \in {[x \in Inputs |-> IF x = Allowed THEN n ELSE 0] : n \in {0, 1}}
     /\ carries = [c \in Calls |-> "own"]
     /\ posts = [c \in Calls |-> 0]
+    /\ ask = "none"
+    /\ allow = NoCall
     /\ runs = [x \in Inputs |-> 0]
     /\ spends = {}
     /\ ranAt = None
@@ -217,29 +247,89 @@ Takes(answer) ==
     \/ answer = "none" /\ Break # "SilenceDrops"
     \/ answer = "correct" /\ Break = "CorrectSpends"
 
+\* A call's `PreToolUse` carries the input the agent wrote. A grant freed from
+\* a wrapped call is looked for by that input again.
+Found == ~ /\ Break = "FreeKeepsWrap"
+           /\ bound # NoCall
+           /\ carries[bound] = "wrap"
+
+\* The grant is free, or should be: the ask it was bound to never went out.
+Owed == grant = "free" \/ (grant = "asked" /\ ask = "dropped")
+
+\* A call of another input takes no grant, so one of each stands for all.
+Most(x) == IF x = Allowed THEN MaxRepeats ELSE 1
+
 \* The agent makes a call with input `x`, and the rules answer it. Its
 \* `PreToolUse` is answered `ask` and the grant bound to it when the input
 \* matches, the answer leaves the grant a call to run, the grant is free and
 \* its deadline has not come; else the classifier checks the call.
 Make(x, answer) ==
-    /\ made[x] < MaxRepeats
+    /\ made[x] < Most(x)
     /\ made' = [made EXCEPT ![x] = @ + 1]
     /\ carries' = [carries EXCEPT ![<<x, made[x] + 1>>] = Carried(answer)]
     /\ late' = IF grant = "spent" THEN late \cup {<<x, made[x] + 1>>} ELSE late
     /\ IF /\ grant = "free" \/ (Break = "AskSpent" /\ grant = "spent")
           /\ Matches(x)
           /\ Takes(answer)
+          /\ Found
           /\ InTime
          THEN /\ grant' = "asked"
               /\ bound' = <<x, made[x] + 1>>
+              /\ ask' = "waits"
               /\ UNCHANGED missed
-         ELSE /\ missed' = (missed \/ (x = Allowed /\ grant = "free"
+         ELSE /\ missed' = (missed \/ (x = Allowed /\ Owed
                                        /\ answer # "correct"
                                        /\ deliveredAt # None
                                        /\ now < deliveredAt + Window))
-              /\ UNCHANGED <<grant, bound>>
-    /\ UNCHANGED <<now, msg, deliveredAt, armed, deadline, card, posts, runs, spends,
+              /\ UNCHANGED <<grant, bound, ask>>
+    /\ UNCHANGED <<now, msg, deliveredAt, armed, deadline, card, posts, allow, runs, spends,
                    ranAt, ranBy, again>>
+
+askOnly == <<now, msg, deliveredAt, armed, card, made, carries, posts, allow, runs, spends,
+             ranAt, ranBy, missed, again, late>>
+
+\* The bound call's grant is free again, unless another call's request spent it
+\* meanwhile or `Refusals` ended it. Two breaks leave `bound` as it was.
+Free ==
+    IF grant = "asked" \/ (Break = "FreeSpent" /\ grant = "spent")
+      THEN /\ grant' = "free"
+           /\ bound' = IF Break \in {"FreeKeepsWrap", "UnsureAskFrees"} THEN bound ELSE NoCall
+           /\ deadline' = IF Break = "FreeRearms" THEN now + Window ELSE deadline
+      ELSE UNCHANGED <<grant, bound, deadline>>
+
+Keep == UNCHANGED <<grant, bound, deadline>>
+
+\* Nobody read the ask. With its grant free it is as if it was never made.
+Unsent(keeps) ==
+    IF keeps THEN ask' = "dropped" /\ Keep ELSE ask' = "none" /\ Free
+
+\* The bound call's ask was owed to a busy store, and its hold's deadline
+\* dropped it. The classifier judges the call.
+DeadlineDrops ==
+    /\ ask = "waits"
+    /\ Unsent(Break = "DeadlineKeeps")
+    /\ UNCHANGED askOnly
+
+\* Its request ended before the plug wrote the ask.
+ClosedFirst ==
+    /\ ask = "waits"
+    /\ Unsent(Break = "ClosedKeeps")
+    /\ UNCHANGED askOnly
+
+\* The plug writes the ask.
+AskOut ==
+    /\ ask = "waits"
+    /\ ask' = "out"
+    /\ Keep
+    /\ UNCHANGED askOnly
+
+\* The plug ended before it said that the ask is written. It may be read, so
+\* nothing changes: in the design this step is no step.
+AskUnsure ==
+    /\ ask = "out"
+    /\ IF Break = "UnsureAskFrees" THEN Free ELSE Keep
+    /\ UNCHANGED ask
+    /\ UNCHANGED askOnly
 
 \* Whether the request of call `c` carries the input the grant is looked for
 \* by: the asked call's. A wrapped line names its call, so only that call has it.
@@ -258,22 +348,37 @@ Allows(c, named) ==
 
 \* A menu of a call made posts its request, once or twice. The grant's allow
 \* and its spend are one step of Intake. A request it does not allow changes
-\* nothing here.
+\* nothing here. A call whose ask waits has no menu yet.
 Request(c, named) ==
     /\ c[2] <= made[c[1]]
+    /\ ~(c = bound /\ ask = "waits")
     /\ posts[c] < MaxPosts
     /\ posts' = [posts EXCEPT ![c] = @ + 1]
     /\ IF Allows(c, named)
          THEN /\ grant' = IF Break = "SpendTwice" THEN grant ELSE "spent"
-              /\ runs' = [runs EXCEPT ![c[1]] = @ + 1]
+              /\ allow' = c
               /\ spends' = spends \cup {[call |-> c, named |-> named, grant |-> grant]}
               /\ ranAt' = now
               /\ ranBy' = deadline
               /\ UNCHANGED again
-         ELSE /\ again' = (again \/ (c = bound /\ grant = "asked" /\ now < deadline))
-              /\ UNCHANGED <<grant, runs, spends, ranAt, ranBy>>
+         ELSE /\ again' = (again \/ (/\ c = bound
+                                    /\ \/ grant = "asked"
+                                       \/ grant = "free" /\ ask = "out"
+                                    /\ now < deadline))
+              /\ UNCHANGED <<grant, allow, spends, ranAt, ranBy>>
     /\ UNCHANGED <<now, msg, deliveredAt, armed, deadline, card, bound, made, carries,
-                   missed, late>>
+                   ask, runs, missed, late>>
+
+\* The allow on its way ends: read, and its call ran; or unsure, and it ran or
+\* not. The grant stays spent.
+AllowEnds(unsure, ran) ==
+    /\ allow # NoCall
+    /\ unsure \/ ran
+    /\ allow' = NoCall
+    /\ runs' = IF ran THEN [runs EXCEPT ![allow[1]] = @ + 1] ELSE runs
+    /\ grant' = IF Break = "UnsureAllowFrees" /\ unsure THEN "free" ELSE grant
+    /\ UNCHANGED <<now, msg, deliveredAt, armed, deadline, card, bound, made, carries, posts,
+                   ask, spends, ranAt, ranBy, missed, again, late>>
 
 \* Refusals ends the grant and writes the card's end: on Intake's cue once
 \* it was spent, or at its timer once the deadline passed, the message was
@@ -309,7 +414,9 @@ Next ==
          \* Another input takes no grant whatever the rules say, so one answer stands for all.
          /\ x = Allowed \/ answer = "plain"
          /\ Make(x, answer)
+    \/ DeadlineDrops \/ ClosedFirst \/ AskOut \/ AskUnsure
     \/ \E c \in Calls, named \in BOOLEAN : Request(c, named)
+    \/ \E unsure, ran \in BOOLEAN : AllowEnds(unsure, ran)
 
 \* Refusals' steps and the clock are fair; the agent, its menus and Mailbox
 \* are not.
@@ -326,6 +433,8 @@ TypeOK ==
     /\ made \in [Inputs -> 0..MaxRepeats]
     /\ carries \in [Calls -> {"own", "wrap", "correct"}]
     /\ posts \in [Calls -> 0..MaxPosts]
+    /\ ask \in {"none", "waits", "out", "dropped"}
+    /\ allow \in Calls \cup {NoCall}
     /\ runs \in [Inputs -> Nat]
     /\ spends \subseteq [call: Calls, named: BOOLEAN, grant: {"free", "asked"}]
     /\ ranAt \in {None} \cup (0..MaxTime)
@@ -363,18 +472,27 @@ SpentIsOver == \A s \in spends : s.call \notin late
 InWindow == ranAt # None => ranAt < ranBy
 NotPast == grant \in {"free", "asked"} => now <= deadline
 
+\* Its time begins once: a grant that a dropped ask freed has what was left.
+OwnTime == deadline = IF armed THEN deliveredAt + Window ELSE DeliveryBound + Window
+
 \* The window starts at delivery: a matching call made within `Window` of
-\* the delivery, the grant still free, is asked.
+\* the delivery, the grant still free, is asked. One is free, too, whose ask
+\* never went out: the repeat after it is asked (F-1006).
 WindowFromDelivery == ~missed
 
 \* The asked call's request, in the window and the grant not yet spent, is
 \* allowed: the person who allowed the call once is not asked again.
 NoSecondQuestion == ~again
 
-\* The card tells the truth.
+\* The card tells the truth, as far as `Intake` knows it: `ran` when a request
+\* was allowed, whose allow may be unsure; `expired_unused` when none was.
 CardTrue ==
-    /\ card = "ran" => runs[Allowed] = 1
-    /\ card = "expired_unused" => Total = 0 /\ grant = "dropped"
+    /\ card = "ran" => spends # {}
+    /\ card = "expired_unused" => Total = 0 /\ spends = {} /\ grant = "dropped"
+
+\* Not a rule that holds: `ran` is said only of a call that ran. An allow that
+\* nobody read breaks it (F-1006's new-1), so no configuration names it.
+CardSure == card = "ran" => runs[Allowed] = 1 \/ allow # NoCall
 
 \* Liveness: an allowed call either runs or is marked expired_unused.
 Ends == <>(card \in {"ran", "expired_unused"})

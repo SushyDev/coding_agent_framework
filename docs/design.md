@@ -2281,6 +2281,17 @@ The log says how a grant ended and how long after the delivery (`Refusals`). Whi
 free, it also names what differs in a call of the same session, subagent and tool (`Intake`, at
 most 5 lines for each grant), and never shows any text of the input.
 
+F-1006: an `ask` that never went out frees its grant again (`AllowOnce.tla`'s `DeadlineDrops` and
+`ClosedFirst`), by the input the person allowed and within the time the grant had left. `Intake`
+knows it in three cases. The `ask` waited for a busy store until the hold's deadline or the
+request's end. The request had ended before `Intake` sent it. Or the plug says that it ended the
+request without it (`Intake.unsent/3`): at its own bound, or with a deny it kept. Any other `ask`
+may have been read, so it keeps its grant, as an `allow` does: two calls never run on one grant.
+
+A client that closes its connection is not seen here (F-1006, measured on Bandit 1.14.1). A plug
+that waits is not told, and its first write after a plain close succeeds. So the row says `answered`
+though nobody read the answer, and the grant stays used. Only a reset makes that write fail.
+
 F-691: allow once tells the agent to repeat the call (`AllowOnce.tla`). The denial's hold is
 Claude Code's `PermissionDenied` hook, which it waits on inside the tool call, so the call is
 still pending while the operator decides. But that hook's only answer is `retry`, one line
