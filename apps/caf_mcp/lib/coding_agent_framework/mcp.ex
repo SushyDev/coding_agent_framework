@@ -336,6 +336,8 @@ defmodule CodingAgentFramework.MCP do
   require Logger
 
   @step 5_000
+  # The agents whose tokens one step of `tidy/2` removes (F-988).
+  @tidy_step 20
   # How soon the cut of an earlier start's `called` and `later` rows goes on after a busy store
   # (F-810).
   @cut 5_000
@@ -1477,24 +1479,52 @@ defmodule CodingAgentFramework.MCP do
   def who(mcp, token), do: ask(mcp, {:who, token})
 
   @doc """
-  Removes `agent`'s token, its MCP config and its header file, once the run that they were made for is over
+  Removes the token, the MCP config and the header file of each of `agents` once the run they were made for is over
   (F-988, `ToolToken.tla`). The app's `last_run:` says so. It answers `{:over | :not_over, start}` of the agent's
   row, `start` being the time that names the row's last start, or nil for no row.
 
-  Answers `{:ok, :removed}` when none is left, or `{:ok, :kept}` when the row is not over or the token was given for a
-  start that has not written its row yet. `{:unknown, reason}` when the store is busy or a file could not be
-  removed. Such a token is refused by `who/2` all the same.
+  Answers `{agent, outcome}` for each. `:removed`: none of it is left. `:kept`: the row is not over, or the token was
+  given for a start that has not written its row yet. `{:unknown, reason}`: the store was busy, or a file could not
+  be removed. Such a token is refused by `who/2` all the same.
 
-      MCP.tidy(mcp, "app-fix")
-      #=> {:ok, :removed}
+  A tree's start hands it every agent that ever ended. So it first reads which have a token or a file, and an agent
+  with neither is `:removed` with no more work. It takes the others 20 in one step, with one commit, and the calls
+  of agents go in between two steps.
+
+      MCP.tidy(mcp, ["app-fix", "app-main"])
+      #=> [{"app-fix", :removed}, {"app-main", :kept}]
   """
-  @spec tidy(GenServer.server(), String.t()) ::
-          {:ok, :removed | :kept} | {:refused, term} | {:unknown, term}
-  def tidy(mcp, agent) do
-    if is_binary(agent) and agent =~ @agent,
-      do: ask(mcp, {:tidy, agent}),
-      else: {:refused, {:bad, :agent}}
+  @spec tidy(GenServer.server(), [String.t()]) ::
+          [{String.t(), :removed | :kept | {:refused, term} | {:unknown, term}}]
+  def tidy(mcp, agents) do
+    {named, bad} = Enum.split_with(agents, &(is_binary(&1) and &1 =~ @agent))
+
+    done =
+      with {:ok, dir, tokens} <- ask(mcp, :tokens),
+           {:ok, files} <- File.ls(Path.join(dir, "agents")) do
+        there = MapSet.new(files)
+        file? = fn agent -> Enum.any?(files(agent), &(&1 in there)) end
+        {some, none} = Enum.split_with(named, &(&1 in tokens or file?.(&1)))
+        steps = Enum.chunk_every(some, @tidy_step)
+        Enum.map(none, &{&1, :removed}) ++ Enum.flat_map(steps, &tidy_step(mcp, &1))
+      else
+        {:error, why} -> Enum.map(named, &{&1, {:unknown, {:files, why}}})
+        no -> Enum.map(named, &{&1, no})
+      end
+
+    done ++ Enum.map(bad, &{&1, {:refused, {:bad, :agent}}})
   end
+
+  defp tidy_step(mcp, agents) do
+    case ask(mcp, {:tidy, agents}) do
+      {:ok, each} -> each
+      no -> Enum.map(agents, &{&1, no})
+    end
+  end
+
+  # What `issue/3` writes for an agent, and what a cut write left.
+  defp files(agent),
+    do: for(end_ <- ~w(.json .header), tmp <- ["", ".tmp"], do: agent <> end_ <> tmp)
 
   @doc """
   Calls `tool` with `args` (a JSON object) as `agent`, for a caller that takes the outcome in
@@ -4074,15 +4104,20 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
+  defp handle_request(:tokens, _from, s),
+    do: {:reply, {:ok, s.dir, MapSet.new(Table.token_agents(s.db))}, s}
+
   # The row is read here, in the process that gives each token, so none is given between the read and
   # the removal (`ToolToken.tla`, Break `ReadsBefore`).
-  defp handle_request({:tidy, agent}, _from, s) do
-    with {:over, began} <- s.ctx.last_run.(agent),
-         :gone <- Table.drop_token(s.db, agent, began) do
-      {:reply, remove_files(s.dir, agent), s}
-    else
-      _not_over_or_kept -> {:reply, {:ok, :kept}, s}
-    end
+  defp handle_request({:tidy, agents}, _from, s) do
+    over = for agent <- agents, {:over, began} <- [s.ctx.last_run.(agent)], do: {agent, began}
+    gone = MapSet.new(Table.drop_tokens(s.db, over))
+
+    each =
+      for agent <- agents,
+          do: {agent, if(agent in gone, do: remove_files(s.dir, agent), else: :kept)}
+
+    {:reply, {:ok, each}, s}
   end
 
   defp handle_request({:who, token}, _from, s) when is_binary(token) do
@@ -4158,15 +4193,13 @@ defmodule CodingAgentFramework.MCP do
 
   defp kind(_message), do: "term"
 
-  # Also a file that a cut write left.
   defp remove_files(dir, agent) do
-    path = Path.join([dir, "agents", agent <> ".json"])
-    files = for file <- [path, header(dir, agent)], name <- [file, file <> ".tmp"], do: name
-
     failed =
-      for file <- files, {:error, why} when why != :enoent <- [File.rm(file)], do: {file, why}
+      for file <- files(agent),
+          {:error, why} when why != :enoent <- [File.rm(Path.join([dir, "agents", file]))],
+          do: {file, why}
 
-    if failed == [], do: {:ok, :removed}, else: {:unknown, hd(failed)}
+    if failed == [], do: :removed, else: {:unknown, hd(failed)}
   end
 
   defp issue_new(agent, {start, past}, path, s) do

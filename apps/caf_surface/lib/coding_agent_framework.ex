@@ -2682,7 +2682,8 @@ defmodule CodingAgentFramework do
        fn pid ->
          {Ends,
           ended: &Sessions.Agents.stopped_names(w.agents, &1),
-          act: &tidy_token(pid.(:mcp), &1),
+          tokens: &tidy_tokens(pid.(:mcp), &1),
+          act: fn _name -> :ok end,
           sweep: fn _names -> :ok end}
        end},
       {:login_facts,
@@ -3685,13 +3686,9 @@ defmodule CodingAgentFramework do
          fn pid ->
            ended = &Sessions.Agents.ended_names(w.agents, &1)
            sweep = &Sessions.sweep(pid.(:sessions), &1)
-
-           act = fn name ->
-             tidy_token(pid.(:mcp), name)
-             owner_ended(pid.(:services), name)
-           end
-
-           {Ends, ended: ended, act: act, sweep: sweep}
+           tokens = &tidy_tokens(pid.(:mcp), &1)
+           act = &owner_ended(pid.(:services), &1)
+           {Ends, ended: ended, tokens: tokens, act: act, sweep: sweep}
          end},
         # An agent's pane as an app's open chat watches it (F-750). Its restart restarts only the
         # handover queue, which reads its own table again, the feed, and `Reconnects`, whose new
@@ -4532,9 +4529,13 @@ defmodule CodingAgentFramework do
   defp issue(mcp, agent, opts), do: MCP.issue(mcp, agent, opts)
 
   # A token that stays is refused all the same, and the tree's next start tidies it again.
-  defp tidy_token(mcp, agent) do
-    with no when elem(no, 0) != :ok <- MCP.tidy(mcp, agent),
-         do: Logger.warning("caf: the token of #{agent}, whose run is over: #{inspect(no)}")
+  defp tidy_tokens(mcp, agents) do
+    failed = Enum.reject(MCP.tidy(mcp, agents), &(elem(&1, 1) in [:removed, :kept]))
+
+    if failed != [] do
+      some = inspect(Enum.take(failed, 5))
+      Logger.warning("caf: #{length(failed)} tokens of runs that are over stay, such as #{some}")
+    end
   end
 
   defp owner_ended(services, owner) do

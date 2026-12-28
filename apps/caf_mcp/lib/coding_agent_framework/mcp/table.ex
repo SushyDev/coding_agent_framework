@@ -87,17 +87,29 @@ defmodule CodingAgentFramework.MCP.Table do
   end
 
   @doc """
-  Removes `agent`'s token unless it was given while the agent's row named the start `began`, as it does
-  now: then it is that of a later start. One with no `past` goes. Answers `:kept` or `:gone`, `:gone` also
-  when there was none.
+  Removes, in one commit, the token of each `{agent, began}`, unless it was given while the agent's row named
+  the start `began`, as it does now: then it is that of a later start. One with no `past` goes. Answers the
+  agents that have no token now, also those that had none.
   """
-  @spec drop_token(db, String.t(), integer) :: :gone | :kept
-  def drop_token(db, agent, began) do
-    sql = "DELETE FROM mcp_tokens WHERE agent = ?1 AND past IS NOT ?2"
-    Store.query(db, sql, [agent, began])
-    kept = Store.query(db, "SELECT 1 FROM mcp_tokens WHERE agent = ?1", [agent])
-    if kept == [], do: :gone, else: :kept
+  @spec drop_tokens(db, [{String.t(), integer}]) :: [String.t()]
+  def drop_tokens(_db, []), do: []
+
+  def drop_tokens(db, over) do
+    drop = "DELETE FROM mcp_tokens WHERE agent = ?1 AND past IS NOT ?2"
+    kept = "SELECT 1 FROM mcp_tokens WHERE agent = ?1"
+
+    Store.transaction(db, fn ->
+      for {agent, began} <- over,
+          _ = Store.query(db, drop, [agent, began]),
+          Store.query(db, kept, [agent]) == [],
+          do: agent
+    end)
   end
+
+  @doc "The agents that have a token."
+  @spec token_agents(db) :: [String.t()]
+  def token_agents(db),
+    do: for([agent] <- Store.query(db, "SELECT agent FROM mcp_tokens", []), do: agent)
 
   @doc "The start that `agent`'s token is for, or nil."
   @spec started(db, String.t()) :: String.t() | nil

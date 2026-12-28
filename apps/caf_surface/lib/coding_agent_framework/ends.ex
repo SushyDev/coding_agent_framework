@@ -1,7 +1,8 @@
 defmodule CodingAgentFramework.Ends do
   @moduledoc """
-  The owner's end of each agent that ended, in a process of its own: `act` removes its tool token
-  (`MCP.tidy/2`, F-988) and ends the services it owns (`Services.owner_ended/3`), which waits on hosts, and a cue runs in
+  The owner's end of each agent that ended, in a process of its own: `tokens` is handed the
+  names and removes their tool tokens (`MCP.tidy/2`, F-988). Then `act` (the app's call of
+  `Services.owner_ended/3`) ends the services each owns, which waits on hosts, and a cue runs in
   the part that sends it, so the cue only hands the ids on. Then `sweep` (the app's call of
   `Sessions.sweep/3`) is handed the names, so each one's worktree is removed once no one needs
   it and its main released it (F-311, F-640): after its services ended, so a service it owned no
@@ -15,16 +16,16 @@ defmodule CodingAgentFramework.Ends do
   at the tree's start is this one.
 
   A node runs it too, for the tokens alone: `ended` answers the agents whose run is over there
-  (`Sessions.Agents.stopped_names/2`), and nothing is swept.
+  (`Sessions.Agents.stopped_names/2`), and `act` and `sweep` do nothing.
 
-      {:ok, ends} = Ends.start_link(ended: &ended/1, act: &Services.owner_ended(services, &1),
+      {:ok, ends} = Ends.start_link(ended: &ended/1, tokens: &tidy_tokens/1, act: &Services.owner_ended(services, &1),
         sweep: &Sessions.sweep(sessions, &1))
       Ends.cue(ends, %{topic: "sessions:ws", ids: [4]})
   """
 
   use GenServer
 
-  @doc "Starts it. Options: `ended:`, `act:` and `sweep:`, as the module's doc says."
+  @doc "Starts it. Options: `ended:`, `tokens:`, `act:` and `sweep:`, as the module's doc says."
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, Map.new(opts))
 
@@ -38,7 +39,8 @@ defmodule CodingAgentFramework.Ends do
   def reads, do: %{topics: ~w(sessions), cue: &cue/2}
 
   @impl true
-  def init(%{ended: _, act: _, sweep: _} = s), do: {:ok, s, {:continue, {:ended, :all}}}
+  def init(%{ended: _, tokens: _, act: _, sweep: _} = s),
+    do: {:ok, s, {:continue, {:ended, :all}}}
 
   @impl true
   def handle_continue(ids, s), do: handle_cast(ids, s)
@@ -46,6 +48,7 @@ defmodule CodingAgentFramework.Ends do
   @impl true
   def handle_cast({:ended, ids}, s) do
     names = s.ended.(ids)
+    if names != [], do: s.tokens.(names)
     for name <- names, do: s.act.(name)
     if names != [], do: s.sweep.(names)
     {:noreply, s}
