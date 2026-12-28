@@ -7,7 +7,8 @@ defmodule CodingAgentFramework.ScreenWithheldTest do
     * `bash-5000`, `write-5000`, `edit-5000`: a sentence stands in place of the text;
     * `write-3000`, `edit-3000`: the line is cut at 2,000 characters, and says how many it lacks.
       2.1.354 adds a hint to the menu's last line, 2.1.322 does not;
-    * `web-1900`, `web-2100`: a WebFetch prompt of one line, whole, and cut with only a `…`.
+    * `web-1900`, `web-2100`: a WebFetch prompt of one line, whole, and cut with only a `…`;
+    * `web-url-5100`, on 2.1.322: a WebFetch address with a sentence in its place.
   """
   use ExUnit.Case, async: true
 
@@ -57,6 +58,13 @@ defmodule CodingAgentFramework.ScreenWithheldTest do
       assert {:ok, read} = Screen.read(note, release)
       refute Map.has_key?(read, :withheld)
     end
+  end
+
+  test "2.1.322: a WebFetch address too long to draw is withheld, in the menu with no last line" do
+    assert {:ok, %{title: "Fetch", withheld: :all, options: options}} =
+             Screen.read(fixture("2.1.322", "web-url-5100"), "2.1.322")
+
+    assert options == ["Yes", "No, and tell Claude what to do differently (esc)"]
   end
 
   test "2.1.354: the hint alone says it, whole or cut by the pane" do
