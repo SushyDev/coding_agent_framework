@@ -638,7 +638,7 @@ defmodule CodingAgentFramework.MCP do
           "units declared and taken. Each unreleased lease: fence, request, run, class, " <>
           "owner, pid, host, units and age. Each waiting request: class, owner, place, age, " <>
           "the hosts it may go to, and why, the grant's own reason (full, turn, pressure, " <>
-          "memory, or per pool host held, quiet, no_beat, busy, lacks a label, vetoed, " <>
+          "memory, or per pool host held, quiet, no_beat, no_link, busy, lacks a label, vetoed, " <>
           "full). A delegate sees only its own runs. Answers unknown with the timeout past " <>
           "the step (5 s by default); `left` counts what `limit` (25 by default) left out.",
       inputSchema: %{

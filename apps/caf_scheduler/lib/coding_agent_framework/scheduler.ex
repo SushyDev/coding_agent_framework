@@ -152,7 +152,7 @@ defmodule CodingAgentFramework.Scheduler do
   queue while it waits, when its requester is told `{:lease, id, {:refused, {:no_member,
   reasons}}}`. Its row's `reason` holds the same as JSON. `reasons` names each member with
   `Pool.Place.why_not/2`'s reason, from the same members the grant ranks (`{:held, why}`,
-  `{:quiet, until_ms}`, `:no_beat`, `:busy`, `{:lacks, what}`, `{:vetoed, veto}`, `{:pressure,
+  `{:quiet, until_ms}`, `:no_beat`, `:no_link`, `:busy`, `{:lacks, what}`, `{:vetoed, veto}`, `{:pressure,
   veto}`, `:full`), and `Pool.Place.final?/2` says which of them hold past the deadline. With no
   member at all it is `{:no_member, []}`. A request that some member may still take in time,
   one only full, busy, under pressure or quiet until before its deadline, waits, and its
@@ -213,6 +213,15 @@ defmodule CodingAgentFramework.Scheduler do
   granted it: the lease is written with that holder, so the run is held as a local run is,
   and the wrapper runs it in its own worktree. An operator's hold on this host (`hold_host/4`,
   F-624) keeps every pool grant off it, as a hold keeps one off a remote member.
+
+  **A wrapper on a pool host** (F-891, `Pool.tla`'s shape "elsewhere"). It names its own host too:
+  `local: %{host: name, holder: {"host_run", key}}`. The one request may then be granted that host,
+  ranked as any member, and the lease is written with that holder: the wrapper runs the command
+  itself. On any other host the lease is the request's `holder:`'s, a job's. The workstation is
+  never granted to it. A wrapper hears of its grant over the link to its host, so while the pool's
+  `links:` does not name the host, it is passed over as `:no_link`, whatever its beat. That is no
+  reason to refuse the request for good, as a link comes back. A `local:` of another shape, or one
+  that names no other host, is refused `{:bad, :local}`.
 
   **A whole run there** (F-959, `Pool.tla`'s shape "wswhole") takes every unit of each resource
   `units` names, the ones kept for landings and short runs too. So it starts only while no lease
@@ -420,7 +429,9 @@ defmodule CodingAgentFramework.Scheduler do
   at cues), `again_after:` (ms after a check a busy store skipped until it checks again,
   default 5 000), `notify:`, `clock:` (wall-clock ms, which the beats' times are on too), and
   `pool:` (F-370): `hosts:` (the pool hosts' names), `beats:` (a function answering their
-  `host_beats` rows, as `Hosts.Beats.all/1` reads them; any other answer is no beat),
+  `host_beats` rows, as `Hosts.Beats.all/1` reads them; any other answer is no beat), `links:`
+  (F-891, a function answering the names of the hosts whose link is up, read only while a request
+  names its wrapper's host; any other answer, and the default, is none),
   `history:` (a function of a key answering its `run_history` rows), `has:` (F-613, each pool
   host's name to its labels, `Pool.Place.labels?/1`'s shape; a host left out has none, and
   none by default), `runs:` (F-820, each pool host's name to the most runs it holds at once, a
@@ -734,7 +745,7 @@ defmodule CodingAgentFramework.Scheduler do
       (its key), `age`, `to` (the hosts it may go to: its own, or each pool member) and `why`,
       `Queue.why_not/6` with the grant's own gates: `{:turn, id}`, `{:full, keys}`, this host's
       `{:pressure, level, reading}` or `{:memory, reading}`, or `{:members, [{host, why}]}`,
-      each member's `Pool.Place.why_not/2` (`{:held, why}`, `{:quiet, until}`, `:no_beat`,
+      each member's `Pool.Place.why_not/2` (`{:held, why}`, `{:quiet, until}`, `:no_beat`, `:no_link`,
       `:busy`, `{:lacks, what}`, `{:vetoed, veto}`, `{:pressure, veto}`, `:full`, `{:full, :kept}`,
       `{:full, :kept_landing}`, `{:kept, id}`). A lander row
       whose holder is gone says `:no_holder`, and one in a stop's drain `:stopping`;
@@ -1794,6 +1805,7 @@ defmodule CodingAgentFramework.Scheduler do
     pool? = Enum.any?(reqs, &(&1.host == :pool))
     leases = known[:leases] || Table.unreleased(s.db)
     beats = if pool?, do: known[:beats] || beats(s), else: []
+    links = if Enum.any?(reqs, &match?(%{local: %{}}, &1)), do: links(s), else: []
     holds = if pool?, do: known[:holds] || holds(s), else: %{}
     histories = if pool?, do: histories(s, reqs, leases), else: %{}
     accounts = for %{account: account} when account != nil <- reqs, uniq: true, do: account
@@ -1802,7 +1814,10 @@ defmodule CodingAgentFramework.Scheduler do
     whole? = Enum.any?(s.entries, &whole?/1)
     last = if whole?, do: Map.new(s.pool.hosts, &{&1, Table.last_on(s.db, &1)}), else: %{}
 
-    silent = beats == :unread or :unread in Map.values(histories) or :unread in Map.values(rooms)
+    silent =
+      :unread in [beats, links] or :unread in Map.values(histories) or
+        :unread in Map.values(rooms)
+
     grows = Enum.any?(times, fn {_key, rows} -> Enum.any?(rows, &outlasts?(&1, t)) end)
 
     %{
@@ -1810,6 +1825,7 @@ defmodule CodingAgentFramework.Scheduler do
       whole: not silent and not grows,
       leases: leases,
       beats: listed(beats),
+      links: listed(links),
       holds: holds,
       histories: Map.new(histories, fn {key, rows} -> {key, listed(rows)} end),
       rooms: rooms,
@@ -1829,7 +1845,7 @@ defmodule CodingAgentFramework.Scheduler do
   # does not hold (`PassSkip.tla`'s OwnUnnamed). One fact stays outside: whether a caller or a
   # lander's holder lives (`gone?/1`), whose end has its own message, `:DOWN`.
   defp seat(s, r) do
-    pool = s.pool && Map.drop(s.pool, [:beats, :history])
+    pool = s.pool && Map.drop(s.pool, [:beats, :links, :history])
 
     s
     |> Map.take(@declared)
@@ -2102,6 +2118,11 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   defp on(%{host: host} = s, req, host), do: on_member(s, req)
+
+  # `Pool.tla`'s OwnIsHome (F-891): on its own host the wrapper holds the lease, not the job.
+  defp on(_s, %{local: %{host: host, holder: holder}} = req, host),
+    do: %{host: host, units: req.units, holder: holder}
+
   defp on(_s, req, name), do: %{host: name, units: req.units, holder: req.holder}
 
   # Every member, the pool hosts and this host when it is one (F-619), each marked `out` where
@@ -2124,11 +2145,16 @@ defmodule CodingAgentFramework.Scheduler do
       cond do
         Map.has_key?(holds, m.name) -> Map.put(m, :out, {:held, holds[m.name]})
         Map.has_key?(quiet, m.name) -> Map.put(m, :out, {:quiet, quiet[m.name]})
+        unlinked?(s, req, m) -> Map.put_new(m, :out, :no_link)
         kept?(s.whole_turn, req, m) -> Map.put_new(m, :out, {:kept, s.whole_turn.id})
         true -> m
       end
     end
   end
+
+  # `Pool.tla`'s OwnNeedsLink (F-891): the wrapper on its own host would not hear of the grant.
+  defp unlinked?(s, %{local: %{host: host}}, %{name: host}), do: host not in s.read.links
+  defp unlinked?(_s, _req, _m), do: false
 
   # `Pool.tla`'s KeptFrom (F-969): the host is kept for another request. A landing goes there.
   defp kept?(nil, _req, _m), do: false
@@ -2161,7 +2187,7 @@ defmodule CodingAgentFramework.Scheduler do
       Map.has_key?(quiet, s.host) ->
         [%{name: s.host, has: ws.has, out: {:quiet, quiet[s.host]}}]
 
-      req.local == nil ->
+      not is_tuple(req.local) ->
         [%{name: s.host, has: ws.has, out: {:lacks, [:local]}}]
 
       true ->
@@ -2269,6 +2295,10 @@ defmodule CodingAgentFramework.Scheduler do
   # pass by it keeps no mark (F-941), so the next check reads again.
   defp beats(%{pool: nil}), do: []
   defp beats(s), do: answered(s.pool.beats.())
+
+  # The hosts whose link is up (F-891).
+  defp links(%{pool: nil}), do: []
+  defp links(s), do: answered(s.pool.links.())
 
   defp answered(rows) when is_list(rows), do: rows
   defp answered(_no_answer), do: :unread
@@ -2735,7 +2765,7 @@ defmodule CodingAgentFramework.Scheduler do
       true ->
         with {:ok, host} <- host_of(req, s),
              {:ok, units} <- resolve(units, host, s),
-             {:ok, req} <- pool_fields(req, host) do
+             {:ok, req} <- pool_fields(req, host, s) do
           req = req |> Map.put_new(:account, nil) |> Map.put_new(:wait, nil) |> lander_fields()
           {:ok, estimated(%{req | units: units} |> Map.put(:host, host), s)}
         end
@@ -2892,7 +2922,7 @@ defmodule CodingAgentFramework.Scheduler do
 
   # A pool request's needs (`Pool.Place.needs/1`, F-369's shape), its run's history key, and
   # its run's name (F-399), its copy's key (F-400) and whether it is alone (F-402).
-  defp pool_fields(req, :pool) do
+  defp pool_fields(req, :pool, s) do
     {run, copy, alone} = {req[:run], req[:copy], Map.get(req, :alone, false)}
     local = req[:local]
 
@@ -2914,7 +2944,7 @@ defmodule CodingAgentFramework.Scheduler do
           not is_boolean(alone) ->
             {:refused, {:bad, :alone}}
 
-          not (local == nil or match?({k, v} when is_binary(k) and is_binary(v), local)) ->
+          not local?(local, s) ->
             {:refused, {:bad, :local}}
 
           not is_boolean(Map.get(req, :now, false)) ->
@@ -2927,8 +2957,20 @@ defmodule CodingAgentFramework.Scheduler do
     end
   end
 
-  defp pool_fields(%{now: true}, _host), do: {:refused, {:bad, :now}}
-  defp pool_fields(req, _host), do: {:ok, Map.put(req, :now, false)}
+  defp pool_fields(%{now: true}, _host, _s), do: {:refused, {:bad, :now}}
+  defp pool_fields(req, _host, _s), do: {:ok, Map.put(req, :now, false)}
+
+  # The holder on this host (F-619), or a pool host with the holder there (F-891), whose lease its
+  # host's silence never releases (`Pool.own?/1`).
+  defp local?(nil, _s), do: true
+  defp local?({kind, key}, _s), do: is_binary(kind) and is_binary(key)
+
+  defp local?(%{host: host, holder: {_, key}} = local, s),
+    do:
+      map_size(local) == 2 and name?(host) and host not in [nil, s.host] and is_binary(key) and
+        Pool.own?(local)
+
+  defp local?(_local, _s), do: false
 
   defp name?(name), do: is_nil(name) or (is_binary(name) and name != "")
 
@@ -3182,6 +3224,7 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp pool(opts) when is_list(opts) or is_map(opts) do
     defaults = %{
+      links: fn -> [] end,
       history: fn _ -> [] end,
       lost: @lost,
       has: %{},
@@ -3197,6 +3240,7 @@ defmodule CodingAgentFramework.Scheduler do
     keys = [
       :hosts,
       :beats,
+      :links,
       :history,
       :lost,
       :has,
@@ -3208,6 +3252,7 @@ defmodule CodingAgentFramework.Scheduler do
     ]
 
     if is_list(p[:hosts]) and Enum.all?(p.hosts, &key?/1) and is_function(p[:beats], 0) and
+         is_function(p.links, 0) and
          is_function(p.history, 1) and is_integer(p.lost) and p.lost > 0 and has?(p.has) and
          runs?(p.runs) and member?(p.workstation) and is_map(p.quiet) and
          is_atom(p.time_zone_database) and is_integer(p.whole_after) and p.whole_after > 0,
