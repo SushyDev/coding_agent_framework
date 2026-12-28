@@ -3402,12 +3402,12 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
-  # `Team.tla`'s AnswerClaimed: the id an answer names is one the state holds, else no claim is
-  # taken. A state that names no `held` holds none.
   # An unreadable screen's prompt is no request the state holds: `Sessions` checks its id, and a
   # refusal there frees the claim (F-996: a parent's redraw was refused here, `not_held`).
   defp held({:answer, "unreadable:" <> _, _label}, _state), do: :ok
 
+  # `Team.tla`'s AnswerClaimed: the id an answer names is one the state holds, else no claim is
+  # taken. A state that names no `held` holds none.
   defp held({:answer, request, _label}, state) do
     if request in Map.get(state, :held, []), do: :ok, else: {:refused, {:not_held, request}}
   end
