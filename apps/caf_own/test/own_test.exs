@@ -121,6 +121,31 @@ defmodule CodingAgentFramework.OwnTest do
     assert alive?(stray)
   end
 
+  test "a run in a scope of its own is its agent's alone, as RunWeight.tla has it", ctx do
+    claude = start(ctx.dir, "claude")
+    mine = start(ctx.dir, "mine")
+    theirs = start(ctx.dir, "theirs")
+    record(ctx, "app-fix", claude)
+    own = own(ctx, [claude], [])
+    run = "/app.slice/#{Holder.run_unit(ctx.holder, "app-fix", "7")}.scope"
+    write_scope(own.cgroups, run, [mine])
+
+    # The name of the other agent starts with the caller's.
+    other = "/app.slice/#{Holder.run_unit(ctx.holder, "app-fix-2", "8")}.scope"
+    write_scope(own.cgroups, other, [theirs])
+
+    assert Own.prove(own, "app-fix", {:pid, theirs}) == {:refused, :not_own}
+    assert {:ok, %{cgroup: ^run} = proof} = Own.prove(own, "app-fix", {:pid, mine})
+
+    # A process that went back to its agent's scope since the proof is not signaled.
+    write_scope(own.cgroups, run, [])
+    assert Own.signal(own, proof, :term) == {:refused, :not_own}
+
+    write_scope(own.cgroups, run, [mine])
+    assert {:ok, %{sent: true, gone: true}} = Own.signal(own, proof, :term)
+    assert alive?(claude) and alive?(theirs)
+  end
+
   test "no scope, no record, no process, and a bad signal are each refused by name", ctx do
     claude = start(ctx.dir, "claude")
     stray = start(ctx.dir, "stray")
@@ -224,6 +249,10 @@ defmodule CodingAgentFramework.OwnTest do
     scope.("/user.slice/app.slice/#{unit}.scope")
     assert Own.owner(own, key) == {:ok, "app-fix"}
     scope.("/user.slice/app.slice/#{unit}.scope/inner")
+    assert Own.owner(own, key) == {:ok, "app-fix"}
+
+    # A run in a scope of its own (F-1004).
+    scope.("/user.slice/app.slice/#{Holder.run_unit(ctx.holder, "app-fix", "7")}.scope")
     assert Own.owner(own, key) == {:ok, "app-fix"}
 
     # A pid used again: the scope is another process's than the one that asked.
