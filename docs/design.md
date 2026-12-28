@@ -1727,6 +1727,12 @@ and a crash is healed by its supervisor, deterministically, from the rows.
       process in uninterruptible sleep outlives any kill, so its row stays in sight.
     - A move and a refresh wait on such a row, past the deadline of the stop, and go on once it is
       `stopped`. An order waits in the same way.
+    - A stop that is `left` for 2 minutes is told, once, also over a restart. `Recoveries` records a
+      symptom of kind `end_owed` and asks a person with `says`. The prompt has one answer, `leave`,
+      since no remedy is a person's to allow, and it passes when the scope is empty. For `Heal.tla`
+      it is a symptom with no allowed remedy. A delegate's parent gets the same words as a notice.
+      `Sessions` cues it at each try, so it comes up to a minute later than that. A move names the
+      scope among its `blockers`, kind `scope`.
     - An agent that exits by itself, and an orphan that `Recoveries` ends, settle no scope: the next
       start of the name does.
     - A host whose `scope` is not `:systemd_user`, as every macOS host, has no unit. A stop there

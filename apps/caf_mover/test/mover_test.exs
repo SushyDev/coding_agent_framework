@@ -1558,7 +1558,12 @@ defmodule CodingAgentFramework.MoverTest do
     Agent.update(ctx.clock, &(&1 + 120_000))
     Mover.cue(mover(), %{topic: "sessions"})
     state_of(mover())
-    assert %{status: "stopping", move: "stopping", move_to: "spare"} = row(ctx, "main")
+    # The move's own view names what holds it.
+    scope? = &match?([%{"kind" => "scope"}], Agents.move(&1).waits["blockers"])
+    assert {:ok, %{status: "stopping"} = row} = row_when(ctx, "main", scope?)
+    assert %{move: "stopping", move_to: "spare"} = row
+    assert [%{"started_at" => since}] = Agents.move(row).waits["blockers"]
+    assert since == row.deadline
     assert {:ok, %{status: status}} = Acts.get(ctx.acts, act)
     assert status != "settled"
 

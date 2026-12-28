@@ -62,7 +62,15 @@ defmodule CodingAgentFramework.SessionsScopeTest do
     {:ok, _} = Sessions.start(sessions, "two", ctx.account, launch(ctx, :at_start))
     {_read, stop} = stop_left(ctx, &Sessions.end_main(sessions, "two", &1))
     advance(ctx)
-    assert {:unknown, {:left, _}} = Task.await(stop, scaled(10_000))
+    assert {:unknown, {:left, %{says: says}}} = Task.await(stop, scaled(10_000))
+
+    # Told from 2 minutes on, by one time that a restart keeps.
+    advance(ctx)
+    assert {:ok, []} = Sessions.stops_left(sessions)
+    advance(ctx)
+
+    assert {:ok, [%{name: "two", parent: nil, says: ^says} = left]} =
+             Sessions.stops_left(sessions)
 
     stop_supervised!(:scoped)
     again = scoped(ctx)
@@ -70,9 +78,13 @@ defmodule CodingAgentFramework.SessionsScopeTest do
     assert {:ok, _} = await(fn -> more_reads(ctx, reads + 2) end, scaled(10_000))
     state_of(again)
     assert %{status: "stopping", reason: "left"} = Table.get(ctx.table, "test", "two")
+    assert {:ok, [^left]} = Sessions.stops_left(again)
+    flush_owed()
+    assert_receive {:owed, _}, scaled(5_000)
 
     File.rm!(ScopeStandIn.left(ctx.dir))
     assert {:ok, %{reason: nil, end_asked: nil}} = row_when(ctx, "two", &(&1.status == "ended"))
+    assert {:ok, []} = Sessions.stops_left(again)
   end
 
   test "a stop cut by a restart while its scope is emptied is settled by the next life", ctx do
@@ -171,7 +183,9 @@ defmodule CodingAgentFramework.SessionsScopeTest do
   defp scoped(ctx, programs \\ nil) do
     if Process.alive?(ctx.sessions), do: Process.exit(ctx.sessions, :kill)
     programs = programs || ScopeStandIn.programs(ctx.dir)
-    opts = Keyword.merge(ctx.opts, programs: programs, wake: {50, 200})
+    me = self()
+    told = fn cue -> if cue.topic == "owed:test", do: send(me, {:owed, cue.ids}) end
+    opts = Keyword.merge(ctx.opts, programs: programs, wake: {50, 200}, notify: told)
     start_supervised!(Supervisor.child_spec({Sessions, opts}, id: :scoped, restart: :temporary))
   end
 
@@ -222,6 +236,14 @@ defmodule CodingAgentFramework.SessionsScopeTest do
 
     File.chmod!(path, 0o755)
     path
+  end
+
+  defp flush_owed do
+    receive do
+      {:owed, _} -> flush_owed()
+    after
+      0 -> :ok
+    end
   end
 
   defp advance(ctx), do: Agent.update(ctx.clock, &(&1 + 60_000))

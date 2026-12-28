@@ -259,6 +259,9 @@ defmodule CodingAgentFramework.Sessions do
   @tidy_retry 60_000
   # F-953: the gap before the first repeat of the cue of an end owed, and the longest one.
   @end_cue {30_000, 600_000}
+  # How long a stop's scope is not empty before it is told (`stops_left/2`): past the 90 s that
+  # systemd gives a scope started with no stop bound.
+  @left_told 120_000
   # F-964: the gap before a row past its deadline is read again, and the longest one.
   @wake {5_000, 60_000}
   # F-1016: the stop bound of an agent's scope. systemd kills what ignores its TERM that long. It
@@ -1305,6 +1308,8 @@ defmodule CodingAgentFramework.Sessions do
         repaying: nil,
         peeking: %{},
         emptying: %{},
+        # name -> what the last try found in the scope of a stop (`stops_left/2`).
+        lefts: %{},
         # name -> the ref of the read again of a release a row with no call has nil (F-424).
         rereading: %{},
         # name -> the ref of the read of a running row's pane for a menu under way (F-198).
@@ -1663,6 +1668,20 @@ defmodule CodingAgentFramework.Sessions do
       end
 
     {:reply, {:ok, owed}, put_in(state.end_cue.held, Enum.map(held, & &1.name))}
+  end
+
+  defp handle_request(:stops_left, _from, state) do
+    told = state.clock.() - @left_told
+
+    left =
+      for %{reason: "left", deadline: since} = row when since <= told <-
+            Table.with_status(state.db, state.host.name, "stopping") do
+        unread = %{unit: Holder.unit(state.holder, row.socket), count: nil, pids: []}
+        says = state.lefts[row.name] || Holder.Process.left_text(unread)
+        %{name: row.name, socket: row.socket, parent: row.parent, since: since, says: says}
+      end
+
+    {:reply, {:ok, left}, state}
   end
 
   defp handle_request({:declare, name, project}, _from, state) do
@@ -2481,6 +2500,21 @@ defmodule CodingAgentFramework.Sessions do
   def ends_owed(sessions, opts \\ []),
     do: call(sessions, :ends_owed, Keyword.get(opts, :timeout, @read))
 
+  @doc """
+  The stops of this host whose scope is not empty for 2 minutes or more (`stopping` with reason
+  `left`, F-1016). `since` is when the stop was first found so (wall-clock ms), one value for one
+  stop, also after a restart. `parent` is a delegate's, else nil. `says` is what the last try found.
+  `Sessions` goes on trying; `Recoveries` tells of it. Each try of such a row is cued on
+  `owed:<host>`. A read; nothing is sent. Option: `:timeout` (ms, default 5 000).
+
+      Sessions.stops_left(sessions)
+      #=> {:ok, [%{name: "app-main", socket: "app-main", parent: nil, since: 1797078600000,
+      #=>          says: "The session's program ended, but …"}]}
+  """
+  @spec stops_left(GenServer.server(), keyword) :: outcome([map])
+  def stops_left(sessions, opts \\ []),
+    do: call(sessions, :stops_left, Keyword.get(opts, :timeout, @read))
+
   @impl true
   # F-248: a caller's own deadline cut an exit press that was still under way. The press may
   # have gone; the row stays `stopping`, and a later stop or the settle finds the truth.
@@ -2931,6 +2965,18 @@ defmodule CodingAgentFramework.Sessions do
       Logger.info("sessions: #{row.name} left processes in its scope, now ended: #{pids}")
     end
 
+    # Read again by who tells of it, once this message is done. A start's own row has no reason.
+    if row[:reason] == "left",
+      do: state.notify.(%{topic: "owed:#{state.host.name}", ids: [row.id]})
+
+    lefts =
+      case answer do
+        {:ok, _} -> Map.delete(state.lefts, row.name)
+        {:unknown, {:left, left}} -> Map.put(state.lefts, row.name, left.says)
+      end
+
+    state = %{state | lefts: lefts}
+
     case state.pending[row.name] do
       %{task: ^ref} = pending ->
         pending = Map.delete(pending, :task)
@@ -2970,7 +3016,8 @@ defmodule CodingAgentFramework.Sessions do
           stop_over(state, now)
 
         _left when now.reason != "left" ->
-          write(state, now, reason: "left")
+          # From now on, also when a restart found it long after its deadline.
+          write(state, now, reason: "left", deadline: max(now.deadline || 0, state.clock.()))
           send(self(), :deadline)
 
         _left ->

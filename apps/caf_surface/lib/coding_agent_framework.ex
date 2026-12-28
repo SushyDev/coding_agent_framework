@@ -3348,15 +3348,19 @@ defmodule CodingAgentFramework do
        end},
       {:recoveries,
        fn pid ->
-         {Recoveries,
-          watch: pid.(:watch),
-          server: w.tmux,
-          holder: w.holder,
-          programs: w.programs,
-          sampler: pid.(:sampler),
-          sessions: pid.(:sessions),
-          acts: pid.(:acts),
-          size: c.viewer}
+         {
+           Recoveries,
+           # Asked for at each notice, since `Mailbox` starts after it.
+           watch: pid.(:watch),
+           server: w.tmux,
+           holder: w.holder,
+           programs: w.programs,
+           sampler: pid.(:sampler),
+           sessions: pid.(:sessions),
+           acts: pid.(:acts),
+           word: &Mailbox.notify(pid.(:mailbox), &1, &2, key: &3, kind: :notice),
+           size: c.viewer
+         }
        end},
       # The app finds it in the instance's `Registry`, for `agent_rows/2`'s turn state.
       {:tracker,

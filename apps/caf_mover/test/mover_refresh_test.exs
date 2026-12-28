@@ -255,6 +255,8 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     Mover.cue(Process.get(:mover), %{topic: "sessions"})
     state_of(Process.get(:mover))
     assert %{status: "stopping", move: "stopping"} = row(ctx)
+    scope? = &match?([%{"kind" => "scope"}], (Agents.move(&1).waits || %{})["blockers"])
+    assert {:ok, _} = row_when(ctx, scope?)
 
     File.rm!(ScopeStandIn.left(ctx.dir))
     assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
