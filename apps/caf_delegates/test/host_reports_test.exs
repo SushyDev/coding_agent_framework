@@ -105,10 +105,12 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
   defp gone(ctx), do: fact(ctx, "gone", %{"exited" => []})
 
   # The one resume of a start whose run is gone, and the end of that run too.
-  defp gone_again(ctx, id) do
+  # `meanwhile` runs while the resumed run lives.
+  defp gone_again(ctx, id, meanwhile \\ fn -> :ok end) do
     {:ok, %{use: use}} = Starts.again(ctx.db, id)
     {:ok, _} = Starts.marked(ctx.db, id, {use, :marked})
     fact(ctx, "done", %{}, order(ctx, id))
+    meanwhile.()
     gone(ctx)
   end
 
@@ -672,5 +674,88 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
     assert %{status: "queued", text: text} = Table.answer(ctx.table, "brief")
     assert text =~ "Still open when this was told: mix test."
     assert HostReports.kept(ctx.db, id).report == at
+  end
+
+  # The link's order for a message, and the node's word that it went in.
+  defp went_in(ctx, uuid) do
+    body = %{"uuid" => uuid, "text" => "It ended."}
+    order = %{agent: "a", kind: "message", fence: 1, body: body}
+    [order] = write(ctx, &CodingAgentFramework.Sessions.Hosts.orders(&1, "mac", [order]))
+    fact(ctx, "done", %{}, order)
+  end
+
+  test "an end that a run took and died with holds nothing once the resume's word has its turn",
+       ctx do
+    id = runs(ctx)
+    turn(ctx, 1, ["brief"])
+    uuid = ended(ctx, "run:run-7:ended")
+    went_in(ctx, uuid)
+    fact(ctx, "gone", %{"exited" => [uuid]})
+    pass(ctx)
+    assert told(ctx) == []
+
+    gone_again(ctx, id, fn ->
+      # Until the word has its turn, the resumed run may say what became of it.
+      pass(ctx)
+      assert told(ctx) == []
+      turn(ctx, 2, [Rules.word(id)["uuid"]])
+      pass(ctx)
+      assert [%{reply_to: "brief", text: "Report 2."}] = told(ctx)
+    end)
+  end
+
+  test "an end stored before the resume, that the resumed run took, still holds", ctx do
+    id = runs(ctx)
+    turn(ctx, 1, ["brief"])
+    uuid = ended(ctx, "run:run-7:ended", "queued")
+    gone(ctx)
+
+    gone_again(ctx, id, fn ->
+      Table.update(ctx.table, Table.by_uuid(ctx.table, uuid).id, status: "delivered")
+      went_in(ctx, uuid)
+      turn(ctx, 2, [Rules.word(id)["uuid"]])
+      pass(ctx)
+      assert told(ctx) == []
+      turn(ctx, 3, [uuid])
+      pass(ctx)
+      assert [%{reply_to: "brief", text: "Report 3."}] = told(ctx)
+    end)
+  end
+
+  test "a turn of the run before carries nothing on past the turn of the resume's word", ctx do
+    id = runs(ctx)
+    turn(ctx, 1, ["brief"])
+    uuid = ended(ctx, "run:run-7:ended")
+    went_in(ctx, uuid)
+    turn(ctx, 2, [uuid])
+    pass(ctx, runs: open(["wait:12"]))
+    gone(ctx)
+
+    gone_again(ctx, id, fn ->
+      turn(ctx, 3, [Rules.word(id)["uuid"]])
+      pass(ctx, runs: open(["wait:12"]))
+      assert told(ctx) == []
+      pass(ctx)
+      assert [%{reply_to: "brief", text: "Report 3."}] = told(ctx)
+    end)
+  end
+
+  test "with no text in the turn of the resume's word, a turn of the run before still carries it on",
+       ctx do
+    id = runs(ctx)
+    turn(ctx, 1, ["brief"])
+    uuid = ended(ctx, "run:run-7:ended")
+    went_in(ctx, uuid)
+    turn(ctx, 2, [uuid])
+    pass(ctx, runs: open(["wait:12"]))
+    gone(ctx)
+
+    gone_again(ctx, id, fn ->
+      turn(ctx, 3, [Rules.word(id)["uuid"]], %{"report" => " "})
+      pass(ctx, runs: open(["wait:12"]))
+      assert told(ctx) == []
+      pass(ctx)
+      assert [%{reply_to: "brief", text: "Report 2."}] = told(ctx)
+    end)
   end
 end

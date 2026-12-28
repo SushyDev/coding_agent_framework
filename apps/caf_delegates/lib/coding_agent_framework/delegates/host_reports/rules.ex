@@ -114,10 +114,14 @@ defmodule CodingAgentFramework.Delegates.HostReports.Rules do
 
     * `work`: the names of its open calls, runs, jobs and waits, and `running`, whether a run or a job is among them;
     * `ended`: when its last run ended, or nil;
-    * `ends`: `Mailbox.notices/4`'s rows of the ends told to it.
+    * `ends`: `Mailbox.notices/4`'s rows of the ends told to it;
+    * `earlier`: the messages that went in before its resume was ordered.
 
   `at` has the time `now`, the `bound` in ms, and `all`: every stored turn was read. Answers `{step, kept}`, or
   `{:wait, kept}`. The reply is that of the last turn that took an end. What is still open is named in it.
+
+  An end that went into the run before the resume is over once the turn of the resume's word is there: if that run
+  died in the turn of that end, no other turn comes for it. An end that the resumed run took still holds.
 
   An end that was delivered while a turn of the start was passed over may have been in that turn, so it holds
   nothing up, and it is named.
@@ -127,7 +131,7 @@ defmodule CodingAgentFramework.Delegates.HostReports.Rules do
       ...>   mine: true, subtype: "success", is_error: false, error: nil, cut: false, size: nil}
       iex> row = %{state: "ordered", skipped: false}
       iex> kept = %{Rules.none() | cursor: 3, held: 3}
-      iex> seen = %{work: ["run 7"], running: false, ended: nil, ends: []}
+      iex> seen = %{work: ["run 7"], running: false, ended: nil, ends: [], earlier: []}
       iex> at = %{now: 50, bound: 100, all: true}
       iex> {:wait, %{since: 50} = kept} = Rules.held(kept, row, ["b", "r"], [turn], seen, at)
       iex> {{:reply, "b", %{open: ["run 7"]}}, %{report: 3, held: nil}} =
@@ -142,7 +146,12 @@ defmodule CodingAgentFramework.Delegates.HostReports.Rules do
     held = Enum.find(turns, &(&1.id == kept.held))
     # What an earlier turn of the chain took when it stopped was told with that stop.
     before = for t <- turns, t.stopped != nil, t.id < held.id, uuid <- t.messages, do: uuid
-    ends = Enum.reject(seen.ends, fn m -> Enum.any?(m.marks, &(&1 in before)) end)
+
+    ends =
+      Enum.reject(seen.ends, fn m ->
+        Enum.any?(m.marks, &(&1 in before)) or earlier?(m, held, turns, word, seen)
+      end)
+
     # No mark comes after the last turn: the turns say which of the ends one took.
     ends = if last?, do: Enum.map(ends, &%{&1 | status: "delivered"}), else: ends
 
@@ -164,6 +173,16 @@ defmodule CodingAgentFramework.Delegates.HostReports.Rules do
     else
       {:wait, %{kept | since: since}}
     end
+  end
+
+  # A turn of the run before is older than that of the resume's word, and carries nothing on past it. While the
+  # brief's turn is the one held, it still does.
+  defp earlier?(m, held, turns, word, seen) do
+    resumed = Enum.find(turns, &(word in &1.messages))
+    took? = Enum.any?(turns, fn t -> Enum.any?(m.marks, &(&1 in t.messages)) end)
+
+    resumed != nil and Enum.any?(m.marks, &(&1 in seen.earlier)) and
+      (held.id >= resumed.id or not took?)
   end
 
   defp chain({:finished, reply}), do: {reply, []}

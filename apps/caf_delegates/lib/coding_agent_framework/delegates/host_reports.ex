@@ -246,10 +246,12 @@ defmodule CodingAgentFramework.Delegates.HostReports do
     with {:ok, %{open: open, ended: ended}} <- s.runs.(row.agent, s.timeout),
          {:ok, told} <- s.run_ends.(row.agent, s.timeout),
          {:ok, ends} <- ends(s, row) do
+      word = Rules.word(row.id)["uuid"]
+      earlier = Hosts.went_in_before(s.db, row.host, row.agent, word)
       {waits, runs} = Enum.split_with(open ++ told, &String.starts_with?(&1, ["wait:", "call:"]))
       runs = Turn.work_names(runs)
       work = runs ++ Turn.work_names(waits ++ Enum.map(calls, &"call:#{&1}"))
-      {:ok, %{work: work, running: runs != [], ended: ended, ends: ends}}
+      {:ok, %{work: work, running: runs != [], ended: ended, ends: ends, earlier: earlier}}
     else
       {_, why} -> later("the open work of #{row.agent} on #{row.host}", why)
     end

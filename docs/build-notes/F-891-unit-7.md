@@ -955,6 +955,11 @@ a tool call, or the end of one that is in no turn yet. Nothing starts the proces
   stopped changes nothing while a report is held.
 - A turn of the resume's word that comes while a report is held takes its place, if it says something. The parent then
   gets one report and not two. Once the report was told, such a turn is a reply of its own, as before.
+- An end that a run took and died with has no turn, and its row stays delivered. So once the resume's word has its
+  turn, an end that went in before the resume was ordered holds nothing (`Hosts.went_in_before/4`, by the numbers of
+  the orders and words, not by a clock). One that was stored before the resume and that the resumed run took still
+  holds. A turn of the run before carries nothing on past that of the word. `HostChain.tla` and `HostReport.tla`
+  don't check this case, and the header of the first says so.
 - A turn that a person passed over names no messages here. So an end that was delivered to such a start holds nothing up,
   and the report names it, since it is not known whether that turn took it.
 - A report that names open work is told beside an answer of the same turn that the parent has: it says more, and
@@ -964,6 +969,9 @@ Each guard was taken out, and its test failed:
 
 | Guard | What fails without it |
 |---|---|
+| an end of the run before holds nothing after the resume's turn | the test of a run that died with it |
+| an end that the resumed run took holds | the test of an end stored before the resume |
+| a turn of the run before is older than the resume's | its test, and that of a turn with no text |
 | a call counts as open work | OwedUncounted, GoneWaits |
 | the calls are read before the runs, and the ends last | EndsFirst |
 | an end that a stopped turn took is not waited for again | rule 9's test of an end |
