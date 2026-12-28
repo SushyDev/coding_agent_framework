@@ -21,9 +21,31 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
   # wrapper around a heavy command, and `wraps:` knows that line alone.
   setup %{start: start} = context do
     answer = context[:answer] || :pass
-    pre = fn event -> if answer == :wrap, do: wrap(event), else: answer end
+    test = self()
+
+    pre = fn event ->
+      case answer do
+        :wrap -> wrap(event)
+        :raise -> raise "boom"
+        :by_hand -> by_hand(test)
+        answer -> answer
+      end
+    end
+
     wraps = fn event, input -> {:allow, updated_input: input} == wrap(event) end
-    {:ok, intake: start.(pre_tool_use: pre, wraps: wraps)}
+    deadline = List.wrap(context[:tool_deadline] && {:tool_deadline, context.tool_deadline})
+    {:ok, intake: start.([pre_tool_use: pre, wraps: wraps] ++ deadline)}
+  end
+
+  # Rules that answer when the test says so, or never.
+  defp by_hand(test) do
+    mon = Process.monitor(test)
+    send(test, {:asked, self()})
+
+    receive do
+      {:answer, answer} -> answer
+      {:DOWN, ^mon, :process, _, _} -> :pass
+    end
   end
 
   defp wrap(%{tool_use_id: id, tool_input: input}),
@@ -33,11 +55,11 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
 
   # The hook's output that Claude Code reads for one post, or "" for an empty body.
   defp out(intake, event, more \\ %{}) do
-    case post(intake, call(event, more)).resp_body do
-      "" -> ""
-      body -> JSON.decode!(body)["hookSpecificOutput"]
-    end
+    output(post(intake, call(event, more)))
   end
+
+  defp output(%{resp_body: ""}), do: ""
+  defp output(%{resp_body: body}), do: JSON.decode!(body)["hookSpecificOutput"]
 
   defp call(event, more),
     do: body(event, Map.merge(%{"tool_name" => "Bash", "tool_input" => @input}, more))
@@ -138,6 +160,75 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
       assert ask(intake, "t2") == unquote(decision)
       assert %{call: nil, spent: false} = state_of(intake).grants[hold]
     end
+  end
+
+  # F-1001: no word of the rules is a pass, so the call the person allowed runs.
+  @tag answer: :by_hand, tool_deadline: 200
+  test "rules that give no answer by the deadline leave the allowed call its ask",
+       %{db: db, intake: intake} do
+    # The log is the whole VM's, so the call is of a tool that no other test names.
+    silent = %{"tool_name" => "Silent"}
+    hold = allow_once(intake, silent)
+
+    log =
+      capture_log(fn ->
+        assert ask(intake, "t2", silent) == "ask"
+        # The next one finds no free grant, so it goes to the classifier.
+        assert ask(intake, "t3", silent) == nil
+      end)
+
+    assert [_, _] = Regex.scan(~r/no answer on hold \d+, a "Silent" call, in \d+ ms\n/, log)
+    assert %{call: "t2"} = state_of(intake).grants[hold]
+    assert allowed?(out(intake, "PermissionRequest", silent))
+    assert spent?(intake, hold)
+
+    assert ["answered", "expired"] =
+             for(%{event: "PreToolUse", hold: hold} <- rows(intake, db), do: hold) |> Enum.sort()
+  end
+
+  @tag answer: :raise, capture_log: true
+  test "rules that crash leave the allowed call its ask", %{intake: intake} do
+    hold = allow_once(intake)
+    assert ask(intake, "t2") == "ask"
+    assert allowed?(out(intake, "PermissionRequest"))
+    assert spent?(intake, hold)
+  end
+
+  # The callback tells the plug first, so the deadline's message can reach `Intake` before its deny.
+  @tag answer: :by_hand
+  test "a deny given in time goes out though the deadline comes first", %{intake: intake} do
+    allow_once(intake)
+    {task, callback, id} = by_hand!(intake, "t2")
+    :ok = :sys.suspend(intake)
+    send(intake, {:expire, id})
+    answer!(callback, {:deny, "Not here."})
+    :ok = :sys.resume(intake)
+    assert %{"permissionDecision" => "deny"} = output(Task.await(task, scaled(10_000)))
+  end
+
+  @tag answer: :by_hand, tool_deadline: 200
+  test "an Intake that is behind binds no grant to a request that ended without it",
+       %{intake: intake} do
+    hold = allow_once(intake)
+    {task, _callback, _id} = by_hand!(intake, "t2")
+    :ok = :sys.suspend(intake)
+    # The plug ends the request at its own bound.
+    assert output(Task.await(task, scaled(10_000))) == ""
+    :ok = :sys.resume(intake)
+    assert %{call: nil, spent: false} = state_of(intake).grants[hold]
+  end
+
+  # Posts the call, whose rules wait for the test: its request, their process and its hold.
+  defp by_hand!(intake, id) do
+    task = Task.async(fn -> post(intake, call("PreToolUse", %{"tool_use_id" => id})) end)
+    assert_receive {:asked, callback}, scaled(5_000)
+    {task, callback, held(intake, :tool)}
+  end
+
+  defp answer!(callback, answer) do
+    mon = Process.monitor(callback)
+    send(callback, {:answer, answer})
+    assert_receive {:DOWN, ^mon, :process, _, :normal}, scaled(5_000)
   end
 
   # F-1001: the log tells a repeat that was changed from one that never came.

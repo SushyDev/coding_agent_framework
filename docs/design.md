@@ -2227,6 +2227,9 @@ heavy command that the framework puts in its own wrapper: the person allowed tha
 the wrapper only makes it wait for its lease. The `ask` carries the wrapped input, and the grant
 is then looked for by it. `Intake` knows that wrap by `Runs.wraps?/3`, which makes the rewrite
 of the call again and compares the two. A deny and an input of the app's own take no grant.
+No answer by the callback's deadline, or a crash of it, is a pass with a grant as without one,
+so the repeat is asked. A deny given in time still wins over that `ask` (`Intake.Plug`). An
+`Intake` that comes to a call after its request ended binds no grant to it.
 The log says how a grant ended and how long after the delivery (`Refusals`). While a grant is
 free, it also names what differs in a call of the same session, subagent and tool (`Intake`, at
 most 5 lines for each grant), and never shows any text of the input.

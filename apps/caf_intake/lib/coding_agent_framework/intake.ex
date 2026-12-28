@@ -1036,7 +1036,8 @@ defmodule CodingAgentFramework.Intake do
   once, one runs and the other asks the person. The `ask` carries the callback's
   `additional_context:`. It carries an `updated_input:` only when `wraps:` says that it is the
   framework's own wrap of the call (F-1001); the request is then found by that input. A call that
-  the app corrects takes no grant, so the classifier judges it. Refused `:pre_tool_use_not_held`
+  the app corrects takes no grant, so the classifier judges it. No answer of the callback by its
+  deadline, or a crash of it, is a pass and takes the grant. Refused `:pre_tool_use_not_held`
   without the `pre_tool_use:` callback, since no `PreToolUse` would come. A `Stop` waiting on a person at Claude
   Code's cap (`prompt` `stop_cap`): `:go_on`, the last block Claude Code honors, with the
   callback's reason, or `:end`, which lets the turn end. Returns `{:ok, :sent}` once the
@@ -2633,6 +2634,8 @@ defmodule CodingAgentFramework.Intake do
   end
 
   def handle_info({:expire, id}, state) do
+    say_late(state, id)
+
     case state.holds[id] do
       # Spec actions HoldExpires, ToolDeadline and WaiterExpires: no decision. A deciding hold
       # is past it.
@@ -2640,7 +2643,7 @@ defmodule CodingAgentFramework.Intake do
       %{deciding: :owed, closed: true} = hold -> {:noreply, no_word(state, id, hold)}
       %{closed: true} = hold -> {:noreply, refuse(state, id, hold, nil)}
       %{deciding: :owed} = hold -> {:noreply, owed_end(state, id, hold)}
-      %{} = hold -> {:noreply, release(state, id, hold, "expired")}
+      %{} = hold -> {:noreply, unanswered(state, id, hold, "expired")}
       nil -> {:noreply, state}
     end
   end
@@ -2652,28 +2655,18 @@ defmodule CodingAgentFramework.Intake do
     hold = state.holds[id]
     state = near_miss(state, hold)
 
-    # BlockedCall.tla's GrantAsk, AllowOnce.tla's Takes: an answer that leaves the call's input, or
-    # puts it in the framework's own wrapper, becomes `ask` for a call a free grant names. That
-    # sends the call to the permission prompt in place of the classifier. A deny or the app's own
-    # correction is the callback's, and the grant stays free.
-    with {:ok, body, input} <- once_ask(answer, word == :wrapped_answer),
-         {:ok, grant_id, call} <- grant_for(state, hold) do
+    case ask_once(state, id, hold, answer, word == :wrapped_answer) do
+      {:ok, state} ->
+        {:noreply, state}
+
       # On a busy store the `ask` is owed, and the grant is bound to the call at once, so no
-      # other call takes it meanwhile. Should the deadline drop the `ask`, the call meets the
-      # permission prompt anyway, and its PermissionRequest spends the grant.
-      case decide(state, id, body, "once") do
-        {:ok, state} ->
-          {:noreply, bind_grant(state, grant_id, call, input)}
+      # other call takes it meanwhile.
+      {:busy, state, {grant_id, call, input}, body} ->
+        state = bind_grant(state, grant_id, call, input)
+        {:noreply, owe_decision(state, id, step(body, "once", nil))}
 
-        :not_held ->
-          {:noreply, state}
-
-        {:busy, state} ->
-          state = bind_grant(state, grant_id, call, input)
-          {:noreply, owe_decision(state, id, step(body, "once", nil))}
-      end
-    else
-      :none -> tool_answered(state, id, hold, answer)
+      :none ->
+        tool_answered(state, id, hold, answer)
     end
   end
 
@@ -2742,7 +2735,7 @@ defmodule CodingAgentFramework.Intake do
 
       # The callback crashed or exited before it answered: no decision.
       {id, %{wmon: ^mon} = hold} ->
-        {:noreply, release(state, id, hold, "passed")}
+        {:noreply, unanswered(state, id, hold, "passed")}
 
       # Spec actions HoldSettled and ToolSettled (Hold's Cut, then Settles): the request
       # closed before its response was written.
@@ -3001,6 +2994,48 @@ defmodule CodingAgentFramework.Intake do
 
   defp sizes(_key, _allowed, _came), do: ""
 
+  # BlockedCall.tla's GrantAsk, AllowOnce.tla's Takes: an answer that leaves the call's input, or
+  # puts it in the framework's own wrapper, becomes `ask` for a call a free grant names. That
+  # sends the call to the permission prompt in place of the classifier. A deny or the app's own
+  # correction is the callback's, and the grant stays free: `:none`.
+  defp ask_once(state, id, hold, answer, wrapped?) do
+    with {:ok, body, input} <- once_ask(answer, wrapped?),
+         {:ok, grant_id, call} <- grant_for(state, hold) do
+      case decide(state, id, body, "once") do
+        {:ok, state} -> {:ok, bind_grant(state, grant_id, call, input)}
+        :not_held -> {:ok, state}
+        {:busy, state} -> {:busy, state, {grant_id, call, input}, body}
+      end
+    end
+  end
+
+  # AllowOnce.tla's answer "none" (F-1001): the callback gave no word, by its deadline or since it
+  # crashed. That is a pass, so a free grant for the call still answers `ask`. On a busy store
+  # nothing goes out, and the grant stays free for the next repeat: no deadline is left to owe it to.
+  defp unanswered(state, id, hold, row_end) do
+    state = near_miss(state, hold)
+
+    case ask_once(state, id, hold, :pass, false) do
+      {:ok, state} -> state
+      {:busy, state, _grant, _body} -> release(state, id, hold, row_end)
+      :none -> release(state, id, hold, row_end)
+    end
+  end
+
+  # A PreToolUse whose callback is still at work at the deadline: the app's rules had no word on the
+  # call, which nothing else tells (F-1001).
+  defp say_late(state, id) do
+    with %{kind: :tool, wmon: _, data: data} = hold when not is_map_key(hold, :deciding) <-
+           state.holds[id] do
+      ms = now() - hold.ends + state.deadlines.tool
+      tool = with {:ok, %{"tool_name" => tool}} <- JSON.decode(data || ""), do: tool
+
+      Logger.info(
+        "Intake: the rules gave no answer on hold #{id}, a #{inspect(tool)} call, in #{ms} ms"
+      )
+    end
+  end
+
   # The `ask` that a callback's answer becomes under a grant (F-1001), with the wrapped input when it
   # has one: it carries the answer's note and the framework's wrap. `:none` for a deny, for an
   # input of the app's own, and for an answer out of shape, which passes and whose row says why.
@@ -3030,11 +3065,13 @@ defmodule CodingAgentFramework.Intake do
 
   # The free grant that a tool hold's call takes, with the call it binds to: the oldest free one of
   # the same call, before its deadline. The deadline is read too, since the timer's message may
-  # still wait behind this one.
+  # still wait behind this one. A hold that this process reaches past the plug's own bound takes
+  # none: its request is answered, so the `ask` would go to nobody and the grant would be lost.
   defp grant_for(state, %{kind: :tool, data: data} = hold) when not is_map_key(hold, :deciding) do
     with {:ok, %{"tool_use_id" => call} = event} <- JSON.decode(data || ""),
          key = grant_key(hold.account, hold.session, event),
          at = now(),
+         true <- at < hold.ends + @margins.tool,
          [{id, _} | _] <-
            state.grants
            |> Enum.filter(fn {_, g} -> g.key == key and free?(g) and at < g.deadline end)

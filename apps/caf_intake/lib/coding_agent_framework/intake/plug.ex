@@ -139,8 +139,9 @@ defmodule CodingAgentFramework.Intake.Plug do
     receive do
       {^ref, {:decision, body}} ->
         # Spec actions AnswerWritten and DecisionHanded: the decision is the response, and the
-        # request closes; then the row is marked.
-        conn = decision(conn, body)
+        # request closes; then the row is marked. A deny given in time goes before the `ask` that
+        # the deadline makes of an allow once, should the two cross (F-1001).
+        conn = decision(conn, kept || body)
         Intake.written(intake, id, ref)
         conn
 

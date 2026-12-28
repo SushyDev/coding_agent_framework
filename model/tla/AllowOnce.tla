@@ -45,6 +45,8 @@
 (*     same command once it has its lease: the grant is bound, and from    *)
 (*     then on it is looked for by the wrapped input, which the request    *)
 (*     carries. That line names its call, so no two calls share one;       *)
+(*   - "none", no answer by the hold's deadline or a crash of the rules, is  *)
+(*     a pass, as it is with no grant: the grant is bound;                 *)
 (*   - "correct", an input of the app's own, is not what the person        *)
 (*     allowed: the grant stays free.                                      *)
 (* A deny makes no request and leaves the grant, so it is left out.        *)
@@ -111,6 +113,7 @@ Breaks == {
     "AskSpent",    \* a call made once the grant was spent is asked again
     "OtherId",     \* a request with an id spends another call's grant
     "NoteDrops",   \* an answer with a note binds no grant, as before F-1001
+    "SilenceDrops", \* a call with no answer of the rules binds no grant, as before F-1001
     "CorrectSpends", \* a call whose input the app corrected is asked under the grant
     "KeepInput"    \* a wrapped call's grant is still looked for by the input it was denied with
 }
@@ -128,11 +131,11 @@ Calls == Inputs \X (1..MaxRepeats)
 NoCall == <<"none", 0>>
 
 \* What the app's rules, and the framework after them, answer a `PreToolUse`.
-Answers == {"plain", "note", "wrap", "correct"}
+Answers == {"plain", "note", "none", "wrap", "correct"}
 
 \* The input a call's request carries: the call's own, the framework's line
 \* around it, or the app's.
-Carried(answer) == IF answer \in {"plain", "note"} THEN "own" ELSE answer
+Carried(answer) == IF answer \in {"plain", "note", "none"} THEN "own" ELSE answer
 
 VARIABLES
     now,         \* the clock
@@ -211,6 +214,7 @@ InTime == now < deadline \/ Break = "NoExpiry"
 Takes(answer) ==
     \/ answer \in {"plain", "wrap"}
     \/ answer = "note" /\ Break # "NoteDrops"
+    \/ answer = "none" /\ Break # "SilenceDrops"
     \/ answer = "correct" /\ Break = "CorrectSpends"
 
 \* The agent makes a call with input `x`, and the rules answer it. Its
