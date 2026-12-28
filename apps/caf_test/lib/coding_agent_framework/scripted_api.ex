@@ -41,6 +41,10 @@ defmodule CodingAgentFramework.ScriptedApi do
     tokens, so the CLI reads its context as that full (F-884). `{:cached, tokens}` reports them
     as written to a one-hour prompt cache: the CLI compacts an idle session only while it takes
     its cache to be warm, which no answer without cached tokens makes it do (F-895);
+  - `{:judged, outcome, step}`: a `:tool` step whose answer also carries the server's verdict on
+    the call, `:flagged` or `:not_flagged`, as auto mode reads it from `safeguard_results`. An
+    answer without one leaves auto mode with no verdict, and then 2.1.354 asks a person where
+    a flagged call is denied (F-995);
   - `{:hold, ms, step}`: the answer's status and first events, then nothing until `release/1`,
     `ms` at most, then the rest: a test acts while the answer is under way (F-884). A step that
     streams no events is answered whole once released.
@@ -397,6 +401,9 @@ defmodule CodingAgentFramework.ScriptedApi do
         blocks = [{:text, "Calling #{tool}."}, {:tool, tool, input}]
         reply(blocks, "tool_use", script, now, tokens)
 
+      {:judged, outcome, {:tool, _, _} = step} ->
+        judged(step(step, titles, script, now), outcome)
+
       {:hold, ms, step} ->
         {:hold, ms, step(step, titles, script, now)}
 
@@ -480,6 +487,26 @@ defmodule CodingAgentFramework.ScriptedApi do
       end)
 
     {200, [{"content-type", "text/event-stream"} | allowed(script, now)], body}
+  end
+
+  # The answer with the server's verdict on its one call, in the event that ends the message.
+  defp judged({200, headers, body}, outcome) do
+    [_, id] = Regex.run(~r/"id":"(toolu_\d+)"/, body)
+    verdict = %{type: "evaluated", outcome: outcome, explanation: "Scripted verdict"}
+    status = %{type: "available", tool_uses: %{id => verdict}}
+    results = [%{type: "dangerous_tool_use", status: status}]
+
+    lines =
+      for line <- String.split(body, "\n") do
+        with "data: " <> json <- line,
+             %{"type" => "message_delta"} = event <- JSON.decode!(json) do
+          "data: " <> JSON.encode!(put_in(event, ["delta", "safeguard_results"], results))
+        else
+          _other -> line
+        end
+      end
+
+    {200, headers, Enum.join(lines, "\n")}
   end
 
   defp input({:cached, tokens}) do
