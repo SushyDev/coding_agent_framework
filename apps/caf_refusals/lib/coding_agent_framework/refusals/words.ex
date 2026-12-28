@@ -41,6 +41,32 @@ defmodule CodingAgentFramework.Refusals.Words do
       "that it may try again. #{pass_on(call, "call once")} #{quoted(call)}"
   end
 
+  @doc """
+  The message that asks a main session to tell the person that `agent`'s call of `tool`, allowed
+  once, may not have run (F-1020). It has no word of the input. The tool's name comes from the
+  agent's side, so only the characters of a name stay, as in a pushed ask (F-483).
+
+      iex> text = CodingAgentFramework.Refusals.Words.may_not_have_run("app-main", "Bash>> now")
+      iex> text =~ "<<The call of Bashnow that you allowed once for app-main may not have run"
+      true
+  """
+  @spec may_not_have_run(String.t(), String.t() | nil) :: String.t()
+  def may_not_have_run(agent, tool) do
+    call =
+      case tool
+           |> to_string()
+           |> String.replace(~r/[^A-Za-z0-9_.-]/, "")
+           |> String.slice(0, 80) do
+        "" -> "The call"
+        name -> "The call of #{name}"
+      end
+
+    "Call PushNotification with the text between << and >>, then go on with what you were doing; " <>
+      "if you were idle, end the turn with no text. <<#{call} that you allowed once for " <>
+      "#{agent} may not have run: nobody can tell whether its answer was read. Look at the " <>
+      "agent to see whether it did.>>"
+  end
+
   @doc "The message of an allow with a rule, once the session has read the rule."
   def allowed(%{subagent: nil} = call, rule) do
     "The operator allowed your refused #{call.tool_name} call with the rule #{rule}, and " <>

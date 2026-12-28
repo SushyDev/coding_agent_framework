@@ -93,7 +93,9 @@
 (* restart (`RefusalsRestarts`) forgets the grants it watches. Its start   *)
 (* reads from `Acts` which have no end yet, and watches each to the        *)
 (* deadline that `Intake` gives. It no longer knows the message, so it arms *)
-(* none: such a grant lives to its backstop.                               *)
+(* none: such a grant lives to its backstop. `Intake` keeps the word of a  *)
+(* grant it ended (`kept`), so a restart before the end is written reads   *)
+(* the same word again.                                                    *)
 (* A cut that nobody saw is marked as written (`heard` is "cut"). The card *)
 (* says `ran` then, though the call did not run: this is the limit.        *)
 (*                                                                         *)
@@ -106,7 +108,7 @@
 (* window is allowed, so the person gets no second question; the card     *)
 (* says `ran` only of a marked `allow`, `expired_unused` only when no call *)
 (* ran and no `ask` is in doubt, and `unknown` never of an `allow` that    *)
-(* was marked in time, unless a restart lost it; `unknown` gives one       *)
+(* was marked in time, unless `Intake` restarted; `unknown` gives one      *)
 (* notice and no other end gives any; and the card always ends.            *)
 (*                                                                         *)
 (* Models the grant of CodingAgentFramework.Intake (`answer/4`'s           *)
@@ -167,6 +169,7 @@ Breaks == {
     "AskExpires",  \* an ask that ended unsure ends as `expired_unused`, as before F-1020
     "EndsAtSpend", \* Refusals does not wait for the allow's end
     "WaitsOn",     \* Refusals waits for the allow's end past the deadline
+    "EndForgets",  \* Intake keeps no word of a grant it ended
     "LostRan",     \* a spent grant that Intake lost ends as `ran`
     "RestartForgets", \* Refusals watches no grant after its restart, as before F-1020
     "NoticeUnkeyed", \* the notice is stored again after a restart
@@ -218,13 +221,14 @@ VARIABLES
     late,        \* the calls made once the grant was spent: a relay's second repeat
     restarted,   \* who restarted while the card was open
     found,       \* the end Refusals read and has not written, or "none"; "tell" in a break
+    kept,        \* the word Intake keeps of the grant it ended, or "none"
     told,        \* how many notices are stored
     card         \* the closed card's grant: "open", "ran", "expired_unused", "unknown"
 
 callVars == <<bound, made, carries, posts, ask, allow, heard, runs, spends, ranAt, ranBy,
               missed, again, late>>
 
-endVars == <<restarted, found, told, card>>
+endVars == <<restarted, found, kept, told, card>>
 
 vars == <<now, msg, deliveredAt, grant, armed, deadline, endVars, callVars>>
 
@@ -254,6 +258,7 @@ Init ==
     /\ late = {}
     /\ restarted = {}
     /\ found = "none"
+    /\ kept = "none"
     /\ told = 0
     /\ card = "open"
 
@@ -456,7 +461,8 @@ Due ==
 
 \* What Intake answers as Refusals ends the grant.
 End ==
-    CASE grant = "dropped" ->
+    CASE grant = "dropped" /\ kept # "none" -> kept
+      [] grant = "dropped" /\ kept = "none" ->
            IF Break = "LostRan" /\ spends # {} THEN "ran" ELSE "unknown"
       [] grant = "spent" ->
            IF heard \in {"read", "cut"} \/ Break = "SpentRan" THEN "ran" ELSE "unknown"
@@ -484,6 +490,7 @@ Close ==
     /\ Due \/ grant = "dropped"
     /\ found' = End
     /\ grant' = "dropped"
+    /\ kept' = IF Break = "EndForgets" \/ grant = "dropped" THEN kept ELSE End
     /\ told' = IF End \in Tells THEN Stored ELSE told
     /\ UNCHANGED <<now, msg, deliveredAt, armed, deadline, restarted, card, callVars>>
 
@@ -493,20 +500,21 @@ Write ==
     /\ found # "none"
     /\ card' = found
     /\ found' = IF Break = "NoticeLast" /\ found = "unknown" THEN "tell" ELSE "none"
-    /\ UNCHANGED <<now, msg, deliveredAt, grant, armed, deadline, restarted, told, callVars>>
+    /\ UNCHANGED <<now, msg, deliveredAt, grant, armed, deadline, restarted, kept, told, callVars>>
 
 \* Only in the break: the notice after the end.
 TellLast ==
     /\ found = "tell"
     /\ told' = Stored
     /\ found' = "none"
-    /\ UNCHANGED <<now, msg, deliveredAt, grant, armed, deadline, restarted, card, callVars>>
+    /\ UNCHANGED <<now, msg, deliveredAt, grant, armed, deadline, restarted, kept, card, callVars>>
 
 \* Intake restarts and has no grant any more. What its plugs were told goes on.
 IntakeRestarts ==
     /\ "intake" \in Restarts \ restarted
     /\ card = "open"
-    /\ grant # "dropped"
+    /\ grant # "dropped" \/ kept # "none"
+    /\ kept' = "none"
     /\ restarted' = restarted \cup {"intake"}
     /\ grant' = "dropped"
     /\ UNCHANGED <<now, msg, deliveredAt, armed, deadline, found, told, card, callVars>>
@@ -517,7 +525,7 @@ RefusalsRestarts ==
     /\ card = "open" \/ found # "none"
     /\ restarted' = restarted \cup {"refusals"}
     /\ found' = "none"
-    /\ UNCHANGED <<now, msg, deliveredAt, grant, armed, deadline, told, card, callVars>>
+    /\ UNCHANGED <<now, msg, deliveredAt, grant, armed, deadline, kept, told, card, callVars>>
 
 \* Time moves on once Refusals has nothing to do now.
 Tick ==
@@ -568,6 +576,7 @@ TypeOK ==
     /\ late \subseteq Calls
     /\ restarted \subseteq Restarts
     /\ found \in {"none", "ran", "expired_unused", "unknown", "tell"}
+    /\ kept \in {"none", "ran", "expired_unused", "unknown"}
     /\ told \in Nat
     /\ card \in {"open", "ran", "expired_unused", "unknown"}
 
@@ -623,9 +632,10 @@ CardTrue ==
 \* to see it: the plug marked that `allow` too.
 CardSure == card = "ran" => runs[Allowed] = 1 \/ heard = "cut"
 
-\* An `allow` that was marked says `ran`. Only a restart, or a mark that came at
-\* or past the deadline, makes it `unknown`.
-KnownRan == card = "unknown" /\ heard \in {"read", "cut"} => restarted # {} \/ now >= deadline
+\* An `allow` that was marked says `ran`. Only a restart of Intake, or a mark
+\* that came at or past the deadline, makes it `unknown`.
+KnownRan ==
+    card = "unknown" /\ heard \in {"read", "cut"} => "intake" \in restarted \/ now >= deadline
 
 \* The person gets one notice of an unknown end, and none of another.
 OneNotice == told <= 1

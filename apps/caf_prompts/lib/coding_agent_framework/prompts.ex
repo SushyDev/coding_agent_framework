@@ -435,7 +435,8 @@ defmodule CodingAgentFramework.Prompts do
   A `denied` prompt answered `allow_once` also carries `grant`, how its one run ended (F-691,
   `model/tla/AllowOnce.tla`): `"open"` while the grant may still run, `"ran"` once the call ran
   on it, `"expired_unused"` once it ended unspent (no repeat in its window, or its message never
-  delivered), or `"unknown"` when `Intake` lost it. Every other closed prompt's `grant` is nil.
+  delivered), or `"unknown"` when nobody can tell whether it ran: an answer under it may not have
+  been read, or `Intake` lost it (F-1020). Every other closed prompt's `grant` is nil.
 
   It pages by when each prompt opened, since that is a fact for every prompt. Answers `{:ok,
   %{prompts: closed, next: cursor}}`, `next` nil for a page shorter than its limit (the last);

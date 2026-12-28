@@ -13,7 +13,7 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
   import CodingAgentFramework.TestHost
   import ExUnit.CaptureLog
 
-  alias CodingAgentFramework.{Acts, Intake, Refusals}
+  alias CodingAgentFramework.{Acts, Grants, Intake, Mailbox, Refusals, Store}
   alias CodingAgentFramework.Refusals.{Rule, Settings}
   alias CodingAgentFramework.Sessions
 
@@ -35,7 +35,8 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
 
   # Tags: `pre_tool_use: false` starts `Intake` with no `PreToolUse` callback; `grant_deadline:`
   # (ms) bounds each armed grant; `grant_wait:` (ms) bounds the message's delivery; `bound:`
-  # cuts a held call's input at that many bytes.
+  # cuts a held call's input at that many bytes; `tree:` (agent names) gives `Refusals` a real
+  # `Mailbox`, whose tree holds those agents, in place of `Box`.
   setup ctx do
     dir = test_dir()
     on_exit(fn -> end_recorded(dir) end)
@@ -57,16 +58,15 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
     # The app's callback passes every call, as a callback with nothing to say does.
     pre = if ctx[:pre_tool_use] == false, do: [], else: [pre_tool_use: fn _ -> :pass end]
     grant = List.wrap(ctx[:grant_deadline] && [grant_deadline: ctx.grant_deadline])
-    intake = start_supervised!({Intake, [db: db, host: "h", notify: notify] ++ pre ++ grant})
+    iopts = [db: db, host: "h", notify: notify] ++ pre ++ grant
+    intake = start_supervised!({Intake, iopts})
     bound = List.wrap(ctx[:bound] && [tool_input_bound: ctx.bound])
     bound = bound ++ List.wrap(ctx[:grant_wait] && [grant_wait: ctx.grant_wait])
     on = [host: "h", db: db, transcripts_db: db, intake_db: db, sessions_db: db]
 
-    refusals =
-      start_supervised!(
-        {Refusals, on ++ bound ++ [acts: acts, intake: intake, mailbox: {Box, {me, status}}]}
-      )
-
+    mailbox = if ctx[:tree], do: {Mailbox, real_mailbox(ctx.tree, db)}, else: {Box, {me, status}}
+    ropts = on ++ bound ++ [acts: acts, mailbox: mailbox]
+    refusals = start_supervised!({Refusals, [intake: intake] ++ ropts})
     Agent.update(relay, fn _ -> refusals end)
     work = Path.join(dir, "work")
     {_, 0} = System.cmd("git", ["init", "-q", work])
@@ -88,8 +88,19 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
       intake: intake,
       refusals: refusals,
       status: status,
-      work: work
+      work: work,
+      iopts: iopts,
+      ropts: ropts,
+      relay: relay
     }
+  end
+
+  # It delivers nothing: a stored message stays as it is.
+  defp real_mailbox(tree, db) do
+    entries = for name <- tree, do: %{name: name, project: "app", parent: nil}
+    grants = Grants.new(fn -> entries end)
+    opts = [db: db, grants: grants, stream: nil, sessions_db: db, host: "h"]
+    start_supervised!({Mailbox, opts})
   end
 
   # Mailbox settles the allow once's message delivered and cues it, as the agent read it.
@@ -148,10 +159,16 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
     {task, held(c, tool_use_id)}
   end
 
+  # `Refusals` has the same cue, and may have answered the hold before the test reads its row.
   defp held(c, tool_use_id) do
     receive do
       %{topic: "intake:h:work"} ->
-        case Enum.find(Intake.Table.waiting(c.idb, "h"), &(&1.data =~ tool_use_id)) do
+        {:ok, %{rows: rows}} = Intake.Table.rows(c.idb, "h", "work")
+
+        holds =
+          for %{event: "Permission" <> _, data: data} = row <- rows, is_binary(data), do: row
+
+        case Enum.find(holds, &(&1.data =~ tool_use_id)) do
           %{id: id} -> id
           nil -> held(c, tool_use_id)
         end
@@ -382,5 +399,241 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
     assert_receive {:notice, "app-unit", text, "deny:refusal:work:s1:toolu_2"}, scaled(10_000)
     assert text =~ "no exact rule names it (star)"
     assert {:refused, :not_held} = allow_once(c, star)
+  end
+
+  # F-1020, `AllowOnce.tla`'s Close, TellLast and Write. What the person is told of a call that may
+  # not have run: one message to a main session, stored under the grant's own key.
+  describe "a call that may not have run" do
+    @told "The call of Bash that you allowed once for app-unit may not have run: nobody can " <>
+            "tell whether its answer was read. Look at the agent to see whether it did."
+
+    @tag tree: ~w(app-unit app-main)
+    test "ends unknown, and the agent, a main session, is asked to push it", c do
+      hold = unread_allow(c)
+      assert grant_end(c) == "unknown"
+      assert [%{to_agent: "app-unit", from_agent: "framework", text: text} = row] = told(c)
+      assert row.reply_to == "key:once_unknown:refusal:work:s1:toolu_1"
+      assert text =~ "<<#{@told}>>"
+      refute text =~ "build"
+      assert {:ok, [%{outcome: "unknown", detail: detail}]} = Acts.rows(c.acts, act: "grant_end")
+      assert %{"prompt" => "denied:" <> id, "end" => "unknown"} = JSON.decode!(detail)
+      assert id == "#{hold}"
+    end
+
+    @tag tree: ~w(app-unit app-main)
+    test "of a delegate goes to the main session above it", c do
+      Sessions.Table.update(c.sdb, c.row, kind: "delegate", parent: "app-main")
+      Sessions.Table.declare(c.sdb, "h", "app-main", "app")
+      unread_allow(c)
+      assert grant_end(c) == "unknown"
+      assert [%{to_agent: "app-main", text: text}] = told(c)
+      assert text =~ "<<#{@told}>>"
+    end
+
+    # Its main session is not in the tree that `Mailbox` checks.
+    @tag tree: ~w(app-unit)
+    test "that no main session takes is told by the closed prompt alone, and one log line", c do
+      Sessions.Table.update(c.sdb, c.row, kind: "delegate", parent: "app-main")
+
+      log =
+        capture_log(fn ->
+          unread_allow(c)
+          assert grant_end(c) == "unknown"
+          assert state_of(c.refusals).grants == %{}
+        end)
+
+      line =
+        "no main session was told that the allow once of refusal:work:s1:toolu_1 ended unknown"
+
+      assert [_] = Regex.scan(~r/#{line}/, log)
+      assert told(c) == []
+    end
+
+    @tag tree: ~w(app-unit)
+    test "is not one whose allow is on its way: the grant waits, and ends ran", c do
+      {hold, task} = allow_on_its_way(c)
+      watched(c, hold)
+      assert {:ok, []} = Acts.rows(c.acts, act: "grant_end")
+      true = :erlang.resume_process(task.pid)
+      assert %{"decision" => %{"behavior" => "allow"}} = output(task)
+      assert grant_end(c) == "ran"
+      assert told(c) == []
+    end
+
+    @tag tree: ~w(app-unit)
+    test "is one whose allow is still on its way at the deadline", c do
+      {hold, _task} = allow_on_its_way(c)
+      watched(c, hold)
+      :sys.replace_state(c.intake, &put_in(&1.grants[hold].deadline, 0), scaled(5_000))
+      due(c, hold)
+      assert grant_end(c) == "unknown"
+      assert [_] = told(c)
+    end
+
+    @tag tree: ~w(app-unit)
+    test "is one whose ask may not have been read, at its deadline", c do
+      {task, hold} = deny(c, "toolu_1", @star)
+      assert {:ok, :allowed_once} = allow_once(c, hold)
+      assert output(task)["retry"] == true
+      kill!(unread!(c, "PreToolUse", "toolu_2"))
+      due(c, hold)
+      assert grant_end(c) == "unknown"
+      assert [_] = told(c)
+    end
+  end
+
+  # `AllowOnce.tla`'s RefusalsRestarts and IntakeRestarts (F-1020).
+  describe "after a restart of Refusals" do
+    @tag tree: ~w(app-unit)
+    test "a grant not used yet is watched to the deadline Intake has", c do
+      {task, hold} = deny(c, "toolu_1", @star)
+      assert {:ok, :allowed_once} = allow_once(c, hold)
+      assert output(task)["retry"] == true
+      {:ok, before} = Intake.grant(c.intake, hold, :read)
+      c = restart(c)
+      watched(c, hold)
+      assert {:ok, ^before} = Intake.grant(c.intake, hold, :read)
+      due(c, hold)
+      assert grant_end(c) == "expired_unused"
+      assert told(c) == []
+    end
+
+    @tag tree: ~w(app-unit)
+    test "a grant that Intake ended before the restart ends with the word Intake kept", c do
+      {task, hold} = deny(c, "toolu_1", @star)
+      assert {:ok, :allowed_once} = allow_once(c, hold)
+      assert output(task)["retry"] == true
+      :ok = stop_supervised(Refusals)
+      assert %{"permissionDecision" => "ask"} = output(post(c, "PreToolUse", "toolu_2", @star))
+      assert %{"decision" => _} = output(post(c, "PermissionRequest", "toolu_2", @star))
+      ran = fn -> if Intake.grant(c.intake, hold, :end) == {:ok, :ran}, do: {:ok, :ran} end
+      assert {:ok, :ran} = await(ran, scaled(10_000))
+      c = start_again(c)
+      assert grant_end(c) == "ran"
+      assert told(c) == []
+    end
+
+    @tag tree: ~w(app-unit)
+    test "between the notice and the end, there is one notice and one end", c do
+      {_hold, task} = allow_on_its_way(c)
+      %{refusals: refusals, acts: acts} = c
+      :ok = :sys.suspend(acts)
+      kill!(task)
+
+      ends = fn ->
+        {:messages, messages} = Process.info(acts, :messages)
+        if Enum.any?(messages, &match?({:"$gen_call", {^refusals, _}, _}, &1)), do: {:ok, :ends}
+      end
+
+      # The end is not written yet, and the notice is stored.
+      assert {:ok, :ends} = await(ends, scaled(10_000))
+      assert [_] = told(c)
+      :ok = :sys.resume(acts)
+      assert grant_end(c) == "unknown"
+      :ok = stop_supervised(Refusals)
+      # As if the restart had come before the end was written.
+      {:ok, db} = Acts.Table.open(c.db)
+      Store.query(db, "DELETE FROM acts WHERE act = 'grant_end'", [])
+      c = start_again(c)
+      assert grant_end(c) == "unknown"
+      assert [_] = told(c)
+      # The next one finds nothing left to end.
+      c = restart(c)
+      assert state_of(c.refusals).grants == %{}
+      assert [_] = told(c)
+      assert {:ok, [_]} = Acts.rows(c.acts, act: "grant_end")
+    end
+
+    @tag tree: ~w(app-unit)
+    test "with Intake, the grant is lost: it ends unknown, and a row that names no hold is passed",
+         c do
+      {:ok, bad} = Acts.claim(c.acts, "op", "app-unit", "allow:bad", "allow_once")
+      {:ok, _} = Acts.answered(c.acts, bad, {:ok, :allowed_once})
+      {task, hold} = deny(c, "toolu_1", @star)
+      assert {:ok, :allowed_once} = allow_once(c, hold)
+      assert output(task)["retry"] == true
+      :ok = stop_supervised(Refusals)
+      :ok = stop_supervised(Intake)
+
+      log =
+        capture_log(fn ->
+          c = start_again(%{c | intake: start_supervised!({Intake, c.iopts})})
+          assert grant_end(c) == "unknown"
+          assert [%{reply_to: "key:once_unknown:refusal:work:s1:toolu_1"}] = told(c)
+        end)
+
+      assert log =~ "allow once act #{bad} names no hold"
+    end
+  end
+
+  # `Refusals` handled the cue or the act, and watches the grant to its deadline.
+  defp watched(c, hold) do
+    watched = fn ->
+      with %{armed: true, tool: "Bash"} <- state_of(c.refusals).grants[hold], do: {:ok, :watched}
+    end
+
+    assert {:ok, :watched} = await(watched, scaled(10_000))
+  end
+
+  # The grant's own timer comes, with no wait for it.
+  defp due(c, hold), do: send(c.refusals, {:grant, hold, state_of(c.refusals).grants[hold].ref})
+
+  # What `Mailbox` stored for a person to be told.
+  defp told(c) do
+    {:ok, db} = Mailbox.Table.open(c.db)
+    for %{kind: "notify"} = row <- Mailbox.Table.rows(db), do: row
+  end
+
+  defp restart(c) do
+    :ok = stop_supervised(Refusals)
+    start_again(c)
+  end
+
+  defp start_again(c) do
+    refusals = start_supervised!({Refusals, [intake: c.intake] ++ c.ropts})
+    Agent.update(c.relay, fn _ -> refusals end)
+    %{c | refusals: refusals}
+  end
+
+  # The allowed call's request, its process ended with the `allow` unread: the denial's hold.
+  defp unread_allow(c) do
+    {hold, task} = allow_on_its_way(c)
+    kill!(task)
+    hold
+  end
+
+  defp allow_on_its_way(c) do
+    {task, hold} = deny(c, "toolu_1", @star)
+    assert {:ok, :allowed_once} = allow_once(c, hold)
+    assert output(task)["retry"] == true
+    assert %{"permissionDecision" => "ask"} = output(post(c, "PreToolUse", "toolu_2", @star))
+    {hold, unread!(c, "PermissionRequest", "toolu_2")}
+  end
+
+  # The post of the allowed call, its process stopped with the answer unread.
+  defp unread!(c, event, id) do
+    :ok = :sys.suspend(c.intake)
+    %{pid: pid} = task = post(c, event, id, @star)
+
+    asked = fn ->
+      {:messages, messages} = Process.info(c.intake, :messages)
+      if Enum.any?(messages, &match?({:"$gen_call", {^pid, _}, _}, &1)), do: {:ok, :asked}
+    end
+
+    assert {:ok, :asked} = await(asked, scaled(10_000))
+    true = :erlang.suspend_process(pid)
+    :ok = :sys.resume(c.intake)
+    held = &match?({_, %{pid: ^pid, deciding: true}}, &1)
+    out = fn -> if Enum.any?(state_of(c.intake).holds, held), do: {:ok, :out} end
+    assert {:ok, :out} = await(out, scaled(10_000))
+    task
+  end
+
+  # Ends the process of a request, as a web server's ends with its connection.
+  defp kill!(task) do
+    Process.unlink(task.pid)
+    mon = Process.monitor(task.pid)
+    Process.exit(task.pid, :kill)
+    assert_receive {:DOWN, ^mon, :process, _, :killed}, scaled(5_000)
   end
 end

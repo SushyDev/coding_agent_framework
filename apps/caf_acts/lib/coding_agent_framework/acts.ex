@@ -388,6 +388,13 @@ defmodule CodingAgentFramework.Acts do
   @spec clear(GenServer.server(), [id], keyword) :: answer([id])
   def clear(acts, ids, opts \\ []), do: call(acts, {:clear, ids, Keyword.get(opts, :at)}, opts)
 
+  @doc """
+  The allow once acts since `since` (ms) whose grant has no end yet (`Table.unended/2`, F-1020):
+  what a `Refusals` that starts again must still end.
+  """
+  @spec unended(GenServer.server(), integer, keyword) :: answer([map])
+  def unended(acts, since, opts \\ []), do: call(acts, {:unended, since}, opts)
+
   @doc "Row `id`, or `{:refused, :unknown_act}`."
   @spec get(GenServer.server(), id, keyword) :: answer(map)
   def get(acts, id, opts \\ []), do: call(acts, {:get, id}, opts)
@@ -671,6 +678,9 @@ defmodule CodingAgentFramework.Acts do
   defp handle_request({:get, id}, _from, s) do
     {:reply, if(row = fetch(s.db, id), do: {:ok, row}, else: {:refused, :unknown_act}), s}
   end
+
+  defp handle_request({:unended, since}, _from, s),
+    do: {:reply, {:ok, Table.unended(s.db, since)}, s}
 
   defp handle_request({:rows, filter, faults}, _from, s) do
     reply =
