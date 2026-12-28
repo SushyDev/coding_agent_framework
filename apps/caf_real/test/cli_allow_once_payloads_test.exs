@@ -127,7 +127,13 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
     if mode == :unchecked, do: record_screen!(ctx, name, name, "claude: #{ctx.claude}")
 
     # The request's post may come after the menu, so it is waited for before it is said to be missing.
-    if menu?, do: TestHost.await_or_timeout(fn -> posted(dir, "PermissionRequest") end, 20_000)
+    if menu?,
+      do:
+        TestHost.await_or_timeout(
+          fn -> posted(dir, "PermissionRequest") end,
+          TestHost.scaled(20_000)
+        )
+
     bodies = bodies(dir)
     requests = for {at, "PermissionRequest", body} <- bodies, do: {at, body}
 
@@ -164,10 +170,10 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
     gone =
       TestHost.await_or_timeout(
         fn -> if menu?(capture(ctx, name)), do: {:not_yet, nil}, else: {:ok, now_since(from)} end,
-        60_000
+        TestHost.scaled(60_000)
       )
 
-    TestHost.await_or_timeout(fn -> shows(ctx, name, "Done.") end, 60_000)
+    TestHost.await_or_timeout(fn -> shows(ctx, name, "Done.") end, TestHost.scaled(60_000))
     "the request was answered allow; the menu was gone after #{inspect(gone)} ms"
   end
 

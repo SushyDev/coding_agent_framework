@@ -8,7 +8,7 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.IntakeSetup
-  import CodingAgentFramework.TestHost, only: [scaled: 1]
+  import CodingAgentFramework.TestHost, only: [scaled: 1, state_of: 1]
 
   alias CodingAgentFramework.Intake
 
@@ -125,7 +125,7 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
     hold = allow_once(intake)
     assert ask(intake, "t2") == "ask"
     # The window passed, and neither the timer nor `Refusals` ended the grant yet.
-    :sys.replace_state(intake, &put_in(&1.grants[hold].deadline, 0))
+    :sys.replace_state(intake, &put_in(&1.grants[hold].deadline, 0), scaled(5_000))
     assert out(intake, "PermissionRequest") == ""
     refute spent?(intake, hold)
   end
@@ -158,7 +158,7 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
   defp held(intake) do
     receive do
       %{topic: "intake:h:work", ids: [id]} ->
-        if match?(%{kind: :permission}, :sys.get_state(intake).holds[id]),
+        if match?(%{kind: :permission}, state_of(intake).holds[id]),
           do: id,
           else: held(intake)
     after
