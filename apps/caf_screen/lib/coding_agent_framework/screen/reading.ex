@@ -46,19 +46,26 @@ defmodule CodingAgentFramework.Screen.Reading do
     * `exited`: the line Claude Code leaves on the screen when it exits;
     * `resume`: what starts the line under `exited`;
     * `menu`: what makes a menu no dialog names (F-198): its `footers`, each what starts its
-      last line, and its `cancel`, a last line read only whole (F-993); `Screen` reads any
-      numbered menu with them, by its shape alone. Its `ask` is Claude
+      last line, and its `hints`, a permission menu's (below); `Screen` reads any numbered
+      menu with them, by its shape alone. Its `ask` is Claude
       Code's own question: its `header` line, its `free_text` option, and whether a rule inside
       the dialog parts its options (`inner_rule`, true when not given);
     * `countdown`: a clock a dialog's detail line counts down on, drawn again every second
       (F-664): its first capture is what comes before the clock, its second the clock.
       `Screen.still/2` leaves the clock out, so a settle does not count its draw as a change;
     * `dialogs`: each dialog `Screen` knows, by its kind: its `title` (a line inside it), its
-      `footer` (what starts its last line), whether its options are `numbered`, their `indent`
-      (the spaces before the selection mark), and, for a dialog that lists paths, the heading
-      above them (`paths`), the character of its rule (`rule`) when it is not `─`, and a `cancel`
-      line, a last line read only whole (F-993). Two
-      kinds that share a footer differ by their title or their rule.
+      `footer` (what starts its last line) or its `hints`, whether its options are `numbered`,
+      their `indent` (the spaces before the selection mark), and, for a dialog that lists
+      paths, the heading above them (`paths`) and the character of its rule (`rule`) when it
+      is not `─`. Two kinds that share a footer differ by their title or their rule.
+    * `hints`, a permission menu's (F-993): its last line is hints between ` · `, and which
+      are drawn changes with the marked option and the caller. `known` names each hint the
+      release draws, and `cancel` the one always drawn. The line is the menu's footer when
+      each part is a known hint, at most once, the cancel among them, whole, and at most one
+      part cut by the pane's width, which ends in `…` and starts a known hint. A hint not in
+      `known` makes the menu unrecognized: nobody gets a card for it, and the agent waits
+      unseen. So a new release's hints are looked at, in its text and its screens, when its
+      reading is made.
     * `first_run`: each screen of a new account's onboarding `Screen` knows (F-499), by its kind,
       drawn with no rule and no box under it: its `title` (a whole line), and either its options
       under the title (`option`, a pattern whose captures are the selection mark and the label),
@@ -77,13 +84,15 @@ defmodule CodingAgentFramework.Screen.Reading do
   @type dialog :: %{
           required(:kind) => atom,
           required(:title) => String.t(),
-          required(:footer) => String.t(),
+          optional(:footer) => String.t(),
+          optional(:hints) => hints,
           required(:numbered) => boolean,
           required(:indent) => pos_integer,
           optional(:paths) => String.t(),
-          optional(:rule) => String.t(),
-          optional(:cancel) => String.t()
+          optional(:rule) => String.t()
         }
+
+  @type hints :: %{known: [String.t()], cancel: String.t()}
 
   @type first_run :: %{
           required(:kind) => atom,
@@ -129,6 +138,7 @@ defmodule CodingAgentFramework.Screen.Reading do
           countdown: Regex.t(),
           menu: %{
             required(:footers) => [String.t()],
+            required(:hints) => hints,
             optional(:ask) => %{
               required(:header) => Regex.t(),
               required(:free_text) => String.t(),

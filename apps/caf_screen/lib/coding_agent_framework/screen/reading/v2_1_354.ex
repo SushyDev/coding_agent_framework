@@ -14,7 +14,8 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
 
     * every dialog's footer is in lower case, and some say other words: the trust dialog's
       "enter to confirm · esc to cancel", the imports dialog's "enter to confirm · esc to
-      disable", a permission dialog's "tab to amend · esc to cancel";
+      disable", a permission dialog's hints "tab to amend", the hint that stops background
+      agents, then "esc to cancel";
     * the trust dialog's title is "Trust this folder?";
     * a directory given by `--add-dir` that no trust mark covers draws a dialog of its own
       before the first turn, "Adding a new directory:" (kind `:add_dir`), footer "enter to
@@ -49,6 +50,17 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
 
   alias CodingAgentFramework.Screen.Reading.V2_1_322
 
+  # As on 2.1.322, in lower case and drawn in another order: the cancel last (F-993's recording).
+  @permission_hints %{
+    known: [
+      "tab to amend",
+      "ctrl+x ctrl+k twice to stop background agents",
+      "ctrl+x ctrl+k again to stop background agents",
+      "esc to cancel"
+    ],
+    cancel: "esc to cancel"
+  }
+
   @impl true
   def reading do
     old = V2_1_322.reading()
@@ -65,11 +77,9 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
       menu: %{
         footers: [
           "enter to confirm · esc to cancel",
-          "tab to amend · esc to cancel",
           "↑/↓ to navigate · enter to select · esc to cancel"
         ],
-        # As on 2.1.322: the footer alone while an option other than Yes or No is marked (F-993).
-        cancel: "esc to cancel",
+        hints: @permission_hints,
         # One question has one header; a form of several is not read, as on 2.1.322.
         ask: %{
           header: ~r/\A *Ask · [^·☐☒✔←→]+\z/u,
@@ -108,8 +118,7 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
         %{
           kind: :permission,
           title: "Do you want to proceed?",
-          footer: "tab to amend · esc to cancel",
-          cancel: "esc to cancel",
+          hints: @permission_hints,
           numbered: true,
           indent: 1
         },

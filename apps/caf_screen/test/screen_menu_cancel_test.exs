@@ -51,13 +51,10 @@ defmodule CodingAgentFramework.ScreenMenuCancelTest do
       assert options == ["Yes", selected, "No"]
     end
 
-    # 2.1.322's `:permission` kind reads its footer "Esc to cancel" by its start, as it always has.
-    if {release, form} != {"2.1.322", :plain} do
-      test "#{release}, #{form}: a last line that only begins with the cancel line is no footer" do
-        {_, bare} = @footers[unquote(release)]
-        screen = made(unquote(release), 2, unquote(form), @options, bare <> " · Tab to undo")
-        refute match?({:ok, %{state: :dialog}}, Screen.read(screen, unquote(release)))
-      end
+    test "#{release}, #{form}: a last line that only begins with the cancel line is no footer" do
+      {_, bare} = @footers[unquote(release)]
+      screen = made(unquote(release), 2, unquote(form), @options, bare <> " · Tab to undo")
+      refute match?({:ok, %{state: :dialog}}, Screen.read(screen, unquote(release)))
     end
   end
 

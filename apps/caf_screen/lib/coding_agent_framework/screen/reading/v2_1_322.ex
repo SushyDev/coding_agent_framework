@@ -54,6 +54,20 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
 
   @behaviour CodingAgentFramework.Screen.Reading
 
+  # A permission menu's footer hints, in the order drawn (F-993's recording): the cancel, "Tab
+  # to amend" while the marked option takes a comment, and the hint that stops background agents
+  # for a background subagent's call, "twice", or "again" once its default key was pressed once.
+  # A dialog that passes hints of its own draws them in a frame, not on this line (F-993's note).
+  @permission_hints %{
+    known: [
+      "Esc to cancel",
+      "Tab to amend",
+      "ctrl+x ctrl+k twice to stop background agents",
+      "ctrl+x ctrl+k again to stop background agents"
+    ],
+    cancel: "Esc to cancel"
+  }
+
   @impl true
   def reading do
     %{
@@ -123,17 +137,15 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
       login_success: "Login successful",
       exited: "Resume this session with:",
       resume: "claude --resume ",
-      # A menu's footer: most dialogs', a permission dialog's that offers to amend (F-228), and
-      # Claude Code's own question's (F-230). That question has one header, `☐ <header>`; a form
-      # of several draws more, a `✔` or arrows on that line, and is not read.
+      # A menu's footer: most dialogs', and Claude Code's own question's (F-230). That question
+      # has one header, `☐ <header>`; a form of several draws more, a `✔` or arrows on that
+      # line, and is not read. A permission menu's footer is its hints (F-993's recording).
       menu: %{
         footers: [
           "Enter to confirm · Esc to cancel",
-          "Esc to cancel · Tab to amend",
           "Enter to select · ↑/↓ to navigate · Esc to cancel"
         ],
-        # A permission menu with an option other than Yes or No marked draws this alone (F-993).
-        cancel: "Esc to cancel",
+        hints: @permission_hints,
         ask: %{header: ~r/\A *☐ [^☐☒✔←→]+\z/u, free_text: "Type something."}
       },
       # Not captured (F-664): the CLI's own text, which its auto mode confirm draws once its
@@ -178,7 +190,7 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
         %{
           kind: :permission,
           title: "Do you want to proceed?",
-          footer: "Esc to cancel",
+          hints: @permission_hints,
           numbered: true,
           indent: 1
         },
