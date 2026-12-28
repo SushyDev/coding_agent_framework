@@ -180,7 +180,8 @@ defmodule CodingAgentFramework.Delegates do
   one whose report was taken only while it is busy again (its report not yet delivered, a turn
   running or a row to it open), so a parent is never refused for work that is done. A start
   past it is refused `{:cap, cap, holders}`, each holder `%{name: name, why: why}` with `why`
-  one of `:starting`, `:waiting`, `:active` or `:busy_after_report`.
+  one of `:starting`, `:waiting`, `:active` or `:busy_after_report`, or `:finished` for one on
+  another host, which holds its place until its end is told.
 
   **A parent's fix** (`fix_state/3`, `fix_check/2`, `fix/5`; `Team.tla`'s `Needed` and
   `FixActs`) is checked against the state and claimed by its caller (`MCP`); here it acts only

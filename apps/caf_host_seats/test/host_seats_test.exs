@@ -1052,6 +1052,38 @@ defmodule CodingAgentFramework.HostSeatsTest do
     assert Hosts.agent(db, "mac", "a") == nil
   end
 
+  test "rule 7: after an end that was left or refused one more goes out, and its doubt goes", %{
+    db: db
+  } do
+    {id, start} = ordered(db)
+    began(db, start, 1)
+    {:ok, [ends]} = stop(db, id, :after_messages)
+    outcome(db, ends, "unknown", "not_dead")
+    # The node goes on ending it.
+    assert stop(db, id, :after_messages) == {:ok, []}
+
+    left(db, id)
+    assert HostSeats.back?(HostSeats.get(db, id))
+    assert {:ok, [%{kind: "end"} = again]} = stop(db, id, :after_messages)
+    assert %{doubt: nil, ending: "after_messages", seat: true} = HostSeats.get(db, id)
+    assert stop(db, id, :after_messages) == {:ok, []}
+
+    outcome(db, again, "refused", "store")
+    assert {:ok, [_]} = stop(db, id, :after_messages)
+    left(db, id)
+    # A stronger one takes the doubt away too.
+    assert {:ok, [now]} = stop(db, id)
+    assert %{doubt: nil, ending: "now"} = HostSeats.get(db, id)
+
+    # A person passed over what became of the end, then of the start.
+    Store.update(db, "host_seats", id, doubt: ~s(["passed","end"]))
+    assert {:ok, [_]} = stop(db, id)
+    Store.update(db, "host_seats", id, doubt: ~s(["passed","start"]))
+    assert stop(db, id) == {:ok, []}
+    outcome(db, now, "done")
+    assert %{state: "over", seat: false} = read(db, id)
+  end
+
   test "a give-up of a resume that waits leaves its end, and its branch can be released", %{
     db: db
   } do

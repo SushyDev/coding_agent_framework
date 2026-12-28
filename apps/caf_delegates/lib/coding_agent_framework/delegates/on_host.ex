@@ -16,6 +16,7 @@ defmodule CodingAgentFramework.Delegates.OnHost do
   name (`tell/2`), always after the commit.
   """
 
+  alias CodingAgentFramework.Delegates.{HostIdle, HostReports}
   alias CodingAgentFramework.HostSeats
   alias CodingAgentFramework.Mailbox.Transport.Waiter
   alias CodingAgentFramework.Sessions.Orders
@@ -43,7 +44,7 @@ defmodule CodingAgentFramework.Delegates.OnHost do
   def open(nil, _path, _notify), do: {:ok, nil}
 
   def open(%{host: _, base: _, asked: _} = given, path, notify) do
-    with {:ok, db} <- HostSeats.open(path),
+    with {:ok, db} <- HostReports.open(path),
          do: {:ok, Map.merge(given, %{db: db, notify: notify})}
   end
 
@@ -132,7 +133,7 @@ defmodule CodingAgentFramework.Delegates.OnHost do
   @spec fits(t, HostSeats.db(), {String.t(), String.t()}, [HostSeats.holder()], integer) ::
           :ok | {:refused, term}
   def fits(on_host, db, {name, parent}, here, cap) do
-    there = if on_host, do: HostSeats.holding(db, parent), else: []
+    there = if on_host, do: finished(HostSeats.holding(db, parent), db), else: []
     host = on_host && HostSeats.taken_by(db, name)
     holders = Enum.uniq_by(here ++ there, &elem(&1, 0))
 
@@ -242,6 +243,20 @@ defmodule CodingAgentFramework.Delegates.OnHost do
       tell(on_host, name)
       own = Map.take(start, [:name, :host, :account, :brief_uuid])
       {:ok, Map.merge(own, %{start_id: row.id, session_id: nil})}
+    else
+      {:refused, {:cap, cap, holders}} -> {:refused, {:cap, cap, named(holders, db)}}
+      refused -> refused
     end
+  end
+
+  # A finished one holds its place until its end is told, so its parent sees which to stop.
+  defp finished(holders, db) do
+    done = MapSet.new(HostIdle.finished(db), & &1.agent)
+    for {name, why} <- holders, do: {name, if(name in done, do: :finished, else: why)}
+  end
+
+  defp named(holders, db) do
+    for {name, why} <- finished(Enum.map(holders, &{&1.name, &1.why}), db),
+        do: %{name: name, why: why}
   end
 end
