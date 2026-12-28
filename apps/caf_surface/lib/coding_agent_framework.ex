@@ -370,6 +370,7 @@ defmodule CodingAgentFramework do
          {:ok, _} <- MCP.HostCalls.open(db),
          {:ok, host_runs} <- Runs.HostRuns.open(db),
          {:ok, _} <- Prompts.Hosts.open(db),
+         {:ok, host_seats} <- host_seats(c, db),
          {:ok, allowance} <- Usage.Allowance.open(db),
          {:ok, mains_allowance} <- Usage.Allowance.open(db),
          {:ok, mains_work} <- Mains.Work.open(db, db, c.workstation),
@@ -390,9 +391,26 @@ defmodule CodingAgentFramework do
       w = Map.merge(w, %{work: work, seats: seats, allowance: allowance, test_dbs: test_dbs})
       w = Map.merge(w, %{mains_allowance: mains_allowance, pane_agents: pane_agents})
       w = Map.merge(w, %{previous: previous(c, secrets, agents), host_agents: host_agents})
+      w = Map.put(w, :host_seats, host_seats)
       {:ok, Map.merge(w, %{mains_work: mains_work, runs: runs, host_runs: host_runs})}
     end
   end
+
+  # Where the starts on other hosts are read, or nil: no host has a node and none ever had an agent, so the
+  # tree is read as before F-891. A host that left the config keeps its agents' edges.
+  defp host_seats(c, db) do
+    with [] <- HostLinks.hosts(c.hosts),
+         {:ok, false} <- Store.snapshot(db, fn _db, tables -> "host_seats" in tables end) do
+      {:ok, nil}
+    else
+      {:refused, _} = refused -> refused
+      _hosts_or_table -> HostSeats.open(db)
+    end
+  end
+
+  # What `Grants` reads at each check. A node's tree is its own agents.
+  defp edges(%{host_seats: db, c: c}) when db != nil, do: HostSeats.edges(db, c.workstation)
+  defp edges(w), do: Sessions.Agents.read_edges(w.agents)
 
   # What `Intake` and the hooks' plug keep while a previous secret is declared (F-878), or nil.
   defp previous(%Config{previous_secret: nil}, _secrets, _agents), do: nil
@@ -2958,7 +2976,7 @@ defmodule CodingAgentFramework do
   # What both lists read.
   defp wiring(w, notify) do
     %{c: c, programs: p, db: db} = w
-    grants = Grants.new(fn -> Sessions.Agents.read_edges(w.agents) end, operator: c.operator)
+    grants = Grants.new(fn -> edges(w) end, operator: c.operator)
     {host, every} = {c.workstation, c.interval}
     # A job or service on the workstation runs with the home's tool state and devenv's PATH.
     held_env = c.env.tools ++ [{"PATH", c.env.path}]

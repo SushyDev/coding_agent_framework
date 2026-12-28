@@ -346,9 +346,10 @@ defmodule CodingAgentFramework.MCP.Plug do
   defp pushed(json), do: {json, []}
 
   # F-557: a renamed tool's or argument's refusal carries, as its own last item, what to call
-  # next, in plain words a session whose list predates the rename reads and follows.
+  # next, in plain words a session whose list predates the rename reads and follows. So does one
+  # that `MCP.text/1` has words for.
   defp hint(outcome) do
-    case MCP.Renamed.hint(outcome) do
+    case MCP.Renamed.hint(outcome) || MCP.text(outcome) do
       nil -> []
       text -> [%{type: "text", text: text}]
     end

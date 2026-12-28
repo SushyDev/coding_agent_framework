@@ -2608,7 +2608,7 @@ on the Elixir and OTP versions it declares and tests; a version it needs is name
 | `Waits` | what agents wait for (F-888): a row per wait, read by its kind at the start, on cues and at an interval; ends it once and wakes its agent once, through `Mailbox` | `waits` |
 | `LoginEvents` | the reader of lost logins in `Intake`'s rows (F-857, `Login.tla`'s Take): a `StopFailure` with `error: "authentication_failed"` marks its row's account (`Logins.failed/4`), and every `Stop` goes to `Logins.stopped/4`; rows read in id order from its stored place (`login_events`, `login_events_stop`), moved only once `Logins` answered, an unknown answer read again after 30 s; a first start begins past the last row | — |
 | `Refusals.OnceEnds` | on a node only: how each call ended that took a one-time allow, read from the call's transcript at each `intake` cue, and every 500 ms while one is held (F-891) | `intake_once`'s settled states; a call takes its grant in `Intake`'s transaction |
-| `Grants` | decides whether a caller may act on a target, by the edges of `Sessions`' tree; a pure module, handed the tree's function, which reads the name, project and parent of each agent. `read/1` reads the tree once for all checks of one request (F-900) | — |
+| `Grants` | decides whether a caller may act on a target, by the edges of `Sessions`' tree and of the hosts' starts (F-891); a pure module, handed the tree's function, which reads the name, project and parent of each agent. `read/1` reads the tree once for all checks of one request (F-900) | — |
 | `MCP` | the agent tools ("Agents working together"); each call is checked by `Grants` once, and each fix takes its act in `Acts` | `mcp_tokens`, `mcp_calls` |
 | `Merge` | a main session's squash merge of a pull request of its own project's repository (F-481, `Merge.tla`): reads it, asks the app's `merge_check`, claims the head read in `Acts`, and asks GitHub through `gh api` with that head as the precondition; a pure module | rows in `acts` |
 | `TestDbs` | an agent's own test databases (F-699): the prefix its token proves, and the drop and remake of those databases that `test_db_reset` runs, on the server the app declares, and `TestDbs.Projects`, each project's server for an app whose projects declare their own (F-705); pure modules | rows in `acts` (by `MCP`) |
@@ -7133,6 +7133,16 @@ framework's tools, which are strict in how they act and narrow in whom they reac
   the agent cannot choose it.
 - Every call is written to a table before it acts and again with its outcome. A view shows the
   log, and an agent's parent sees every action on it.
+
+**An agent on another host** (F-891) has the edges of one here, and no more. The ask for its start wrote its
+project and parent (`host_seats`), so its edge is there before it runs and stays after its end. A name has one
+edge (`Sessions.Agents.with_hosts/2`): an agent here that has not ended always wins, and one that ended gives
+way to a host's start that came later. `HostSeats.edges/2` reads both tables in one statement, and calls no
+process. An instance whose hosts have no node, and that never had an agent on one, reads only its own rows.
+A name that two rows give two parents has no edge: a check that names it is `{:refused, {:two_parents,
+name}}`, and all others go on. Until its orders and its mail are wired, each tool with an `agent` refuses it
+`{:refused, {:on_host, host}}`, and so does a message to it. Nothing is stored then. The deny of its
+permission request works.
 
 **Who may act** (`Grants`):
 - Reading the tree (`agents()`: every agent of every project, its parent and its state) is open

@@ -402,6 +402,8 @@ defmodule CodingAgentFramework.Mailbox do
   `unreported`; nil with no such row, where `status` is the agent row's), `session` is the
   agent row's status, and `next` says what to do: start it again, or send with wake true. A
   message to a finished delegate that wakes it is stored, and takes it up again.
+  `{:on_host, host}`: the tree has the agent on another host, and `hosts:` says that its mail stays
+  here, so nothing would carry it (F-891).
 
   A row stored before its addressee's process ended, which it never took, is written `ended`
   at once, and its sender gets a notice from `"framework"` first: ``not delivered: message
@@ -1442,7 +1444,9 @@ defmodule CodingAgentFramework.Mailbox do
          true <- is_boolean(quiet) or {:refused, {:bad, :quiet}},
          true <- mode in [:now, :next_turn] or {:refused, {:bad, :mode}},
          true <- is_boolean(wake) or {:refused, {:bad, :wake}},
-         :ok <- Grants.may_message?(s.grants, from, to),
+         grants = Grants.read(s.grants),
+         :ok <- Grants.may_message?(grants, from, to),
+         :ok <- carried(s, grants, to),
          :ok <- reachable(s, to, wake) do
       row = %{from: from, to: to, text: text, uuid: Stream.uuid(), kind: "msg"}
       row = Map.merge(row, %{ref: ref, quiet: quiet, mode: Atom.to_string(mode), wake: wake})
@@ -1542,7 +1546,8 @@ defmodule CodingAgentFramework.Mailbox do
          :ok <- if(kind == :prompt, do: Grants.may_use?(grants, from), else: :ok),
          from = if(kind == :prompt, do: from, else: @framework),
          # The operator is no agent: nothing would deliver to it.
-         true <- to != Grants.operator(s.grants) or {:refused, {:not_an_agent, to}} do
+         true <- to != Grants.operator(s.grants) or {:refused, {:not_an_agent, to}},
+         :ok <- carried(s, grants, to) do
       row = %{
         from: from,
         to: to,
@@ -4061,6 +4066,13 @@ defmodule CodingAgentFramework.Mailbox do
       wake == false and unwoken?(s, to, drow) -> {:refused, {:finished, said(to, srow, drow)}}
       true -> :ok
     end
+  end
+
+  # An agent that the tree has on another host, while `hosts:` does not send its mail there (F-891): its row
+  # would wait here for a session that never comes. So nothing is stored.
+  defp carried(s, grants, to) do
+    host = Grants.on_host(grants, to)
+    if host != nil and home(s, to) == :here, do: {:refused, {:on_host, host}}, else: :ok
   end
 
   defp later_start?(s, to, srow) do

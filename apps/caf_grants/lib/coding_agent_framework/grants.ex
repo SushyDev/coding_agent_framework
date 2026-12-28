@@ -12,8 +12,14 @@ defmodule CodingAgentFramework.Grants do
   folds by the same rule. Main sessions are the entries with no parent (`parent: nil`, a
   root): every main session is an agent row of kind `main`. The checks read only `name` and
   `parent`; a name the tree does not hold, a parent with no entry of its own among them, is
-  `{:refused, {:unknown_agent, name}}`, and one named with two parents is
-  `{:refused, {:two_parents, name}}`.
+  `{:refused, {:unknown_agent, name}}`.
+
+  A name with two parents has no edge: a check that names it is
+  `{:refused, {:two_parents, name}}`, and all other checks go on as if it were not there.
+
+  An agent on another host (F-891) has the same edges as one here. Its entry has `on_host:`, the
+  host's name, which `on_host/2` answers. Its rows are read with the others in one statement
+  (`HostSeats.edges/2`).
 
   **The operator** (`docs/design.md`, "Concepts"): a person or the app acting on agents from
   outside the tree, under a name the embedding app gives `new/2` (`operator:`). It is a parent
@@ -105,6 +111,21 @@ defmodule CodingAgentFramework.Grants do
   def read(%__MODULE__{held: nil} = grants), do: %{grants | held: fold(grants)}
   def read(%__MODULE__{} = grants), do: grants
 
+  @doc """
+  The other host that agent `name` is on, or nil for an agent of this host and for a name that the tree does
+  not hold. It checks nothing: ask after the check, with the same reading (`read/1`).
+
+      iex> tree = fn -> [%{name: "app-main", project: "app", parent: nil},
+      ...>   %{name: "app-fix", project: "app", parent: "app-main", on_host: "box"}] end
+      iex> grants = CodingAgentFramework.Grants.new(tree)
+      iex> CodingAgentFramework.Grants.on_host(grants, "app-fix")
+      "box"
+      iex> CodingAgentFramework.Grants.on_host(grants, "app-main")
+      nil
+  """
+  @spec on_host(t, String.t()) :: String.t() | nil
+  def on_host(grants, name), do: read(grants).held.agents[name][:on_host]
+
   @doc "The operator's name, or nil when there is none."
   @spec operator(t) :: String.t() | nil
   def operator(%__MODULE__{operator: operator}), do: operator
@@ -195,7 +216,9 @@ defmodule CodingAgentFramework.Grants do
   @spec main_project(t, String.t()) :: {:ok, String.t()} | {:refused, term}
   def main_project(grants, caller) do
     check(grants, [caller], fn tree ->
-      if main?(tree, caller), do: {:ok, tree.projects[caller]}, else: {:refused, :not_main}
+      if main?(tree, caller),
+        do: {:ok, tree.agents[caller][:project]},
+        else: {:refused, :not_main}
     end)
   end
 
@@ -261,7 +284,7 @@ defmodule CodingAgentFramework.Grants do
 
       cond do
         operator?(tree, caller) -> :ok
-        role in roles and (projects == :all or tree.projects[caller] in projects) -> :ok
+        role in roles and (projects == :all or tree.agents[caller][:project] in projects) -> :ok
         true -> {:refused, :out_of_scope}
       end
     end)
@@ -274,8 +297,8 @@ defmodule CodingAgentFramework.Grants do
   @spec parent(t, String.t()) :: {:ok, String.t()} | {:refused, term}
   def parent(grants, name) do
     check(grants, [name], fn tree ->
-      case Map.fetch(tree.parents, name) do
-        {:ok, parent} when is_binary(parent) -> {:ok, parent}
+      case tree.agents[name] do
+        %{parent: parent} when is_binary(parent) -> {:ok, parent}
         _ -> {:refused, :main_has_no_parent}
       end
     end)
@@ -301,7 +324,7 @@ defmodule CodingAgentFramework.Grants do
     check(grants, [name], fn tree ->
       if operator?(tree, name),
         do: {:refused, {:not_an_agent, name}},
-        else: root(tree, name, name, map_size(tree.parents))
+        else: root(tree, name, name, map_size(tree.agents))
     end)
   end
 
@@ -309,12 +332,18 @@ defmodule CodingAgentFramework.Grants do
   defp root(_tree, name, _at, steps) when steps < 0, do: {:refused, {:cycle, name}}
 
   defp root(tree, name, at, steps) do
-    case Map.get(tree.parents, at) do
-      parent when is_binary(parent) ->
+    parent = tree.agents[at][:parent]
+
+    cond do
+      # Its own edges are dropped, so the climb would end there as at a root.
+      two_parents?(tree, at) ->
+        {:refused, {:two_parents, at}}
+
+      is_binary(parent) ->
         root(tree, name, parent, steps - 1)
 
-      nil ->
-        {:ok, %{main: at, project: tree.projects[at] || tree.projects[name]}}
+      true ->
+        {:ok, %{main: at, project: tree.agents[at][:project] || tree.agents[name][:project]}}
     end
   end
 
@@ -355,40 +384,43 @@ defmodule CodingAgentFramework.Grants do
   @spec project_mains(t, String.t()) :: {:ok, [String.t()]} | {:refused, term}
   def project_mains(grants, project) do
     check(grants, [], fn tree ->
-      {:ok, tree.mains |> Enum.filter(&(tree.projects[&1] == project)) |> Enum.sort()}
+      {:ok, Enum.sort(for {n, %{parent: nil} = a} <- tree.agents, a[:project] == project, do: n)}
     end)
   end
 
   # The tree as each delegate's parent, read now.
   defp fold(grants) do
     entries = grants.tree.()
-    parents = Map.new(entries, &{&1.name, &1.parent})
-    two = Enum.find(entries, &(parents[&1.name] != &1.parent))
-    # A root is a main session, and only a root is.
-    mains = MapSet.new(for %{name: n, parent: nil} <- entries, do: n)
-    projects = Map.new(entries, &{&1.name, &1[:project]})
-    tree = %{parents: parents, mains: mains, operator: grants.operator, projects: projects}
-    Map.put(tree, :two, two && two.name)
+    # One map, since this runs at each call of a tool.
+    agents = Map.new(entries, &{&1.name, &1})
+    # Nobody knows which of its parents is right, so neither may act on it, nor it on them.
+    two = if map_size(agents) == length(entries), do: [], else: two(entries, agents)
+    %{agents: Map.drop(agents, two), two: two, operator: grants.operator}
   end
 
+  defp two(entries, agents),
+    do: Enum.uniq(for %{name: n, parent: p} <- entries, agents[n].parent != p, do: n)
+
   defp check(grants, names, rule) do
-    %{held: %{parents: parents, two: two} = tree} = read(grants)
+    %{held: tree} = read(grants)
     op = grants.operator
 
     cond do
-      two -> {:refused, {:two_parents, two}}
-      op && (Map.has_key?(parents, op) or main?(tree, op)) -> {:refused, {:reserved, op}}
+      op && (Map.has_key?(tree.agents, op) or op in tree.two) -> {:refused, {:reserved, op}}
+      two = Enum.find(names, &two_parents?(tree, &1)) -> {:refused, {:two_parents, two}}
       unknown = Enum.find(names, &(not known?(tree, &1))) -> {:refused, {:unknown_agent, unknown}}
       true -> rule.(tree)
     end
   end
 
-  defp known?(tree, name),
-    do: Map.has_key?(tree.parents, name) or main?(tree, name) or operator?(tree, name)
+  defp two_parents?(tree, name), do: name in tree.two
 
-  defp main?(tree, name), do: MapSet.member?(tree.mains, name)
+  defp known?(tree, name), do: Map.has_key?(tree.agents, name) or operator?(tree, name)
+
+  # A root is a main session, and only a root is.
+  defp main?(tree, name), do: match?(%{parent: nil}, tree.agents[name])
   defp operator?(tree, name), do: tree.operator != nil and name == tree.operator
-  defp child?(tree, child, parent), do: Map.get(tree.parents, child) == parent
+  defp child?(tree, child, parent), do: tree.agents[child][:parent] == parent
 
   # The operator reaches every agent; no agent reaches it.
   defp edge?(tree, a, b) do
