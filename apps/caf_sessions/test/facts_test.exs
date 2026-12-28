@@ -331,4 +331,19 @@ defmodule CodingAgentFramework.Sessions.FactsTest do
     long = Facts.outcome(order, :refused, String.duplicate("x", 9_000)).body["reason"]
     assert byte_size(long) == 4_096
   end
+
+  test "the outcome of an interrupt says what it stopped, and what is open, with short names" do
+    order = %{n: 7, agent: "app-fix", fence: 2, kind: "interrupt"}
+    named = %{names: ["Read all", String.duplicate("é", 150)], count: 25}
+    short = ["Read all", String.duplicate("é", 100)]
+
+    for what <- [:turn, :own_turn, :subagents] do
+      body = Facts.outcome(order, :done, Map.put(named, :interrupted, what)).body
+      told = %{"interrupted" => "#{what}", "subagents" => short, "count" => 25}
+      assert body == Map.put(told, "reason", nil)
+    end
+
+    assert Facts.outcome(order, :refused, {:commands_open, named}).body ==
+             %{"reason" => "commands_open", "open" => short, "count" => 25}
+  end
 end

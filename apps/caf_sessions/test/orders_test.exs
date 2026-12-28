@@ -2,7 +2,7 @@ defmodule CodingAgentFramework.Sessions.OrdersTest do
   use ExUnit.Case, async: true
 
   alias CodingAgentFramework.Sessions.Orders
-  alias CodingAgentFramework.Stream.Fold
+  alias CodingAgentFramework.Stream.{Fold, Interrupt}
 
   doctest Orders
 
@@ -390,6 +390,68 @@ defmodule CodingAgentFramework.Sessions.OrdersTest do
     }
 
     assert Orders.next([own], %{}, view) == {:act, 1, {:end, {:own, "c7"}}}
+  end
+
+  describe "an interrupt (HostInterrupt)" do
+    @body_i %{"turn" => "u0", "connection" => "one"}
+    @id "interrupt-3:1:1"
+
+    defp interrupt, do: %{n: 1, kind: "interrupt", fence: 1, body: @body_i}
+
+    # The turn of u0 runs, and the fold has the interrupt.
+    defp asked do
+      fold =
+        Fold.event(fold("u0"), %{"type" => "system", "subtype" => "init", "session_id" => "s"})
+
+      replay = %{"type" => "user", "isReplay" => true, "uuid" => "u0"}
+      {:ok, fold} = Interrupt.ask(Fold.event(fold, replay), @id, "u0")
+      fold
+    end
+
+    test "passes the messages before it, and lets them go on once it is written" do
+      orders = [%{message(1, "u5") | n: 1}, %{interrupt() | n: 2}]
+      view = view(row("running"), delivered("u0"))
+
+      assert Orders.next(orders, %{}, view) ==
+               {:act, 2, {:interrupt, "interrupt-3:2:1", "u0", "one"}}
+
+      # While it waits, the message waits for the turn's end only.
+      orders = [interrupt(), message(2, "u5")]
+      ended = %{asked() | idle: true}
+      view = view(row("running"), ended)
+      assert Orders.next(orders, acts(@begun), view) == {:act, 2, {:message, "u5", "hi"}}
+    end
+
+    test "is not made after its deadline, nor before an end that is there" do
+      running = view(row("running"), delivered("u0"))
+      assert {:act, {:interrupt, @id, "u0", "one"}} = judged(interrupt(), @begun, running)
+      late = view(row("running"), delivered("u0"), %{now: 100})
+      assert judged(interrupt(), @begun, late) == {:refused, :late}
+
+      assert Orders.next([interrupt(), stop(2, "now")], %{}, running) ==
+               {:settle, 1, :refused, :ended}
+
+      # One that was begun may be under way in `Stream`, so only its word counts.
+      assert {:act, 1, _} = Orders.next([interrupt(), stop(2, "now")], acts(@begun), running)
+    end
+
+    test "of an earlier run is refused when it was not begun, and unknown when it was" do
+      again = view(%{row("running") | start_order: "3:9:2"}, delivered("u0"))
+      assert Orders.next([interrupt()], %{}, again) == {:settle, 1, :refused, :no_process}
+      assert judged(interrupt(), @begun, again) == {:unknown, :exited}
+      # The same session has its fold still, and what that says counts.
+      known = view(again.row, Interrupt.back(asked(), @id))
+      assert judged(interrupt(), @begun, known) == {:refused, :not_written}
+    end
+
+    test "LateLine: late is said only while the fold has none" do
+      late = view(row("running"), asked(), %{now: 100})
+      assert judged(interrupt(), @begun, late) == :wait
+      back = view(row("running"), Interrupt.back(asked(), @id))
+      assert judged(interrupt(), @begun, back) == {:refused, :not_written}
+      unreadable = view(row("running"), nil, %{unreadable: true})
+      assert judged(interrupt(), @begun, unreadable) == {:unknown, :row_unreadable}
+    end
   end
 
   defp acts(nil), do: %{}
