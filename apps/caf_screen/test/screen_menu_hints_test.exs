@@ -173,6 +173,83 @@ defmodule CodingAgentFramework.ScreenMenuHintsTest do
       do: String.replace(screen, " ❯ No\n   Yes\n", Enum.join(drawn, "\n") <> "\n")
   end
 
+  # F-1007: the dialog a session draws before its main agent's first such menu.
+  for release <- @releases do
+    test "#{release}: the dialog that auto mode can't check reads as a menu of its Enter alone" do
+      screen = notice(unquote(release))
+      assert {:ok, %{state: :dialog, kind: :menu} = menu} = Screen.read(screen, unquote(release))
+      assert menu.title == "Auto mode can't check actions in this session"
+      assert {menu.options, menu.selected} == {["Stay in auto mode"], "Stay in auto mode"}
+      assert "Auto mode's safety check runs on the server." <> _ = hd(menu.detail)
+      refute Enum.any?(menu.detail, &(&1 =~ ~r/shift\+tab/i))
+      assert Screen.option_keys(menu, "Stay in auto mode") == {:ok, []}
+    end
+
+    test "#{release}: that dialog with another title or last line is not read" do
+      screen = notice(unquote(release))
+      lines = screen |> String.trim_trailing() |> String.split("\n")
+      last = List.last(lines)
+
+      for made <- [
+            String.replace(screen, "Auto mode can't check actions in this session", "Another"),
+            Enum.join(List.replace_at(lines, -1, last <> " now"), "\n"),
+            Enum.join(
+              List.replace_at(lines, -1, String.replace(last, ~r/ · shift.*stop/i, "")),
+              "\n"
+            )
+          ] do
+        assert made != screen
+        assert {:unknown, {:unrecognized, _}} = Screen.read(made, unquote(release))
+      end
+    end
+  end
+
+  # F-1007: 2.1.322's WebFetch menu draws no last line of keys.
+  describe "2.1.322's menu with no footer" do
+    @last "   3. No, and tell Claude what to do differently (esc)"
+
+    test "it reads as a menu by its last option" do
+      assert {:ok, %{kind: :menu, title: "Fetch", selected: "Yes"} = menu} =
+               Screen.read(fixture("2.1.322", "fetch"), "2.1.322")
+
+      assert menu.options == [
+               "Yes",
+               "Yes, and don't ask again for example.invalid",
+               "No, and tell Claude what to do differently (esc)"
+             ]
+
+      assert "url: https://example.invalid/" in menu.detail
+    end
+
+    test "another last option, or a line under it, is not read" do
+      screen = fixture("2.1.322", "fetch")
+
+      for line <- ["   3. No", @last <> " now", @last <> "\n more"] do
+        made = String.replace(screen, @last, line)
+        assert made != screen
+        refute match?({:ok, %{state: :dialog}}, Screen.read(made, "2.1.322")), line
+      end
+    end
+
+    # A reply may end in the same list, under a rule of its own, with the box under it.
+    test "the same lines in the agent's own output, the box drawn below, are no menu" do
+      [output, _named] =
+        fixture("2.1.322", "fetch") |> String.trim_trailing() |> String.split(@last)
+
+      idle = File.read!(Path.join([__DIR__, "fixtures", "2.1.322", "idle-empty.txt"]))
+      lines = idle |> String.trim_trailing() |> String.split("\n")
+      box = Enum.find_index(lines, &String.starts_with?(&1, "────"))
+
+      for blank <- [[], [""]] do
+        made = Enum.join([output <> @last] ++ blank ++ Enum.drop(lines, box), "\n")
+        assert {:ok, %{state: :idle}} = Screen.read(made, "2.1.322")
+      end
+    end
+  end
+
+  defp notice(release),
+    do: File.read!(Path.join([__DIR__, "fixtures", release, "auto-mode-unchecked-dialog.txt"]))
+
   # Each a last line Claude Code does not draw, in place of a recorded `sub` menu's.
   @not_footers %{
     "2.1.322" => [

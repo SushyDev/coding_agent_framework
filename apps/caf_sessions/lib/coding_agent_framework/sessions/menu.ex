@@ -204,10 +204,36 @@ defmodule CodingAgentFramework.Sessions.Menu do
       iex> field = %{"title" => "Bash command", "count" => "1 of 2", "detail" => ["ls"]}
       iex> CodingAgentFramework.Sessions.Menu.text(field)
       "Bash command (1 of 2) ls"
+
+  Two menus also say what a refusal does to the turn, since their own lines do not (F-1007):
+  the dialog whose one option is "Stay in auto mode", and the menu of "No" and "Yes" for a main
+  agent's own call. A subagent's names its agent in the title ("Bash command · from the x
+  agent"), and its No refuses the call only, so it says nothing more. Nor does a title cut short:
+
+      iex> field = %{"title" => "Auto mode can't check", "options" => ["Stay in auto mode"]}
+      iex> CodingAgentFramework.Sessions.Menu.text(field)
+      "Auto mode can't check Here, esc refuses the waiting call and ends the turn."
+      iex> field = %{"title" => "Bash command", "options" => ["No", "Yes"]}
+      iex> CodingAgentFramework.Sessions.Menu.text(field)
+      "Bash command Here, No and esc refuse the call and end the turn."
+      iex> field = %{field | "title" => "Bash command · from the x agent"}
+      iex> CodingAgentFramework.Sessions.Menu.text(field)
+      "Bash command · from the x agent"
   """
   @spec text(map) :: String.t()
   def text(field) do
     count = if field["count"], do: ["(#{field["count"]})"], else: []
-    Enum.join([field["title"] | count] ++ (field["detail"] || []), " ")
+    Enum.join([field["title"] | count] ++ (field["detail"] || []) ++ refusing(field), " ")
   end
+
+  defp refusing(%{"options" => ["Stay in auto mode"]}),
+    do: ["Here, esc refuses the waiting call and ends the turn."]
+
+  defp refusing(%{"options" => ["No", "Yes"], "title" => title}) do
+    if String.contains?(title, [" · ", "…"]),
+      do: [],
+      else: ["Here, No and esc refuse the call and end the turn."]
+  end
+
+  defp refusing(_field), do: []
 end

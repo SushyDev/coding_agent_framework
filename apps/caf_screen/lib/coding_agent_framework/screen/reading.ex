@@ -51,7 +51,10 @@ defmodule CodingAgentFramework.Screen.Reading do
       Code's own question: its `header` line, its `free_text` option, and whether a rule inside
       the dialog parts its options (`inner_rule`, true when not given). Its `unnumbered`, only
       on a release whose screen was captured, is the labels in order of the permission menu
-      that draws no numbers (F-996);
+      that draws no numbers (F-996). Its `notice` is the dialog with keys and no options drawn
+      (F-1007): its `title` and its last line (`footer`), both whole, and the `option` that
+      stands for its Enter. Its `bare` is the last option of the numbered menu that draws no
+      last line of keys;
     * `countdown`: a clock a dialog's detail line counts down on, drawn again every second
       (F-664): its first capture is what comes before the clock, its second the clock.
       `Screen.still/2` leaves the clock out, so a settle does not count its draw as a change;
@@ -142,6 +145,8 @@ defmodule CodingAgentFramework.Screen.Reading do
             required(:footers) => [String.t()],
             required(:hints) => hints,
             optional(:unnumbered) => [String.t()],
+            optional(:notice) => %{title: String.t(), footer: String.t(), option: String.t()},
+            optional(:bare) => String.t(),
             optional(:ask) => %{
               required(:header) => Regex.t(),
               required(:free_text) => String.t(),
