@@ -49,6 +49,11 @@ defmodule CodingAgentFramework.ScreenStandIn do
     each time (F-664): 2.1.322's auto mode confirm draws the line so, once its classifier
     blocked three actions in a row. Modeled on the CLI's own text, not captured; the stand-in
     does nothing when the count ends;
+  - written with `permission: true`, it draws Claude Code's permission menu for a hook's
+    `ask` (F-994), the release's `permission-menu-hook-marker` captures at the stand-in's width,
+    in the box's place, its marker on "Yes", and with `--name` the box's named rule under it. It
+    takes keys as the menu does, and writes "Yes" or "No" itself to `<dir>/menu`. Its session
+    file says what the menu's does; what Claude Code's own says there was not captured;
   - started with `--screen ask`, it draws the `ask-question` fixture's screen (F-230), Claude
     Code's own question in the box's place, its marker on its first of four options, its
     session file `waiting` as the menu's, and takes keys as the menu does: Enter writes its
@@ -372,6 +377,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
     end
 
     ask!(screens, release)
+    permission!(screens, release)
     dialog!(screens, release, "trust", " ", "No, exit", "Yes, I trust this folder")
 
     if captured?.("add-dir-dialog.txt"),
@@ -398,6 +404,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
     first =
       cond do
         opts[:menu] -> "menu"
+        opts[:permission] -> "permission"
         opts[:garbled] -> "garbled"
         opts[:unknown_dialog] -> "unknown_dialog"
         true -> "idle"
@@ -408,6 +415,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
     suffix = suffix <> if(first in ["garbled", "unknown_dialog"], do: "-#{first}", else: "")
     suffix = suffix <> if(mends != "", do: "-mends", else: "")
     suffix = suffix <> if(opts[:menu], do: "-menu", else: "")
+    suffix = suffix <> if(first == "permission", do: "-permission", else: "")
     suffix = suffix <> if(reloaded == "", do: "-silent", else: "")
     session_file = if Keyword.get(opts, :session_file, true), do: "1", else: ""
     suffix = suffix <> if(session_file == "", do: "-nofile", else: "")
@@ -654,6 +662,23 @@ defmodule CodingAgentFramework.ScreenStandIn do
           )
   end
 
+  # The permission menu of a hook's `ask` (F-994), the marker on Yes and on No, its rules at the stand-in's
+  # width, so the pane wraps none of them.
+  defp permission!(screens, release) do
+    w = width(screens)
+
+    for n <- 1..2 do
+      shown =
+        Path.join(fixtures(release), "permission-menu-hook-marker-#{n}.txt")
+        |> File.read!()
+        |> String.trim_trailing("\n")
+        |> String.replace(~r/^─+$/mu, String.duplicate("─", w))
+        |> String.replace(~r/^╌+$/mu, String.duplicate("╌", w))
+
+      File.write!(Path.join(screens, "permission-#{n}"), shown)
+    end
+  end
+
   # Claude Code's own question (F-230) with the marker on each of its four options: `ask-1` to
   # `ask-4`. Its rules, 200 columns in the fixture, are redrawn at the stand-in's width, so the
   # pane wraps none of them.
@@ -858,6 +883,11 @@ defmodule CodingAgentFramework.ScreenStandIn do
         printf '%s' "${s/"$detail"/"$detail"$'\\n'"  ⚠ Claude Code will automatically block this request in $((left / 60)):$(printf '%02d' $((left % 60))), to avoid holding up an unattended session"}"
       elif [ $screen = menu ] || [ $screen = menu2 ] || [ $screen = ask ]; then
         #{program!(:cat)} "#{screens}/$screen-$sel"
+      elif [ $screen = permission ]; then
+        # A named session draws the rule with its name under the menu, as the screen's last line.
+        #{program!(:cat)} "#{screens}/$screen-$sel"
+        printf '\\n'
+        [ -n "$name" ] && rule
       elif [ $screen = theme ] || [ $screen = security_notes ]; then
         #{program!(:cat)} "#{screens}/$screen"
       else
@@ -924,8 +954,8 @@ defmodule CodingAgentFramework.ScreenStandIn do
     # A menu among the startup dialogs is shown before the session file; a running one after it,
     # which says `waiting` while it is drawn, as Claude Code's own question does.
     [ $screen = menu ] && [ $# -eq 0 ] && announce waiting
-    [ $screen = ask ] && announce waiting
-    last=3; [ $screen = ask ] && last=4
+    { [ $screen = ask ] || [ $screen = permission ]; } && announce waiting
+    last=3; [ $screen = ask ] && last=4; [ $screen = permission ] && last=2
     draw
     # The trust dialog's second draw is pending from its first (F-246).
     if [ $screen = trust ] && [ -n "$redraw$every" ]; then pending=1; first_at=$(ms); fi
@@ -1005,7 +1035,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
       elif [ $screen = idle ] && [ "$key" = $'\\a' ]; then
         # Ctrl-G, idle: a screen no fixture matches, as a terminal left in a bad state draws.
         screen=garbled
-      elif [ $screen = menu ] || [ $screen = menu2 ] || [ $screen = ask ]; then
+      elif [ $screen = menu ] || [ $screen = menu2 ] || [ $screen = ask ] || [ $screen = permission ]; then
         # The marker moves; Enter answers its option, a lone Escape esc: the idle screen after,
         # or for a startup menu the next dialog, then the session as past the others.
         answer=''
@@ -1026,6 +1056,9 @@ defmodule CodingAgentFramework.ScreenStandIn do
           # Ctrl-G, the test's: the garbled pane, as on an idle screen (F-664).
           $'\\a') screen=garbled ;;
         esac
+        if [ $screen = permission ]; then
+          case $answer in 1) answer=Yes ;; 2) answer=No ;; esac
+        fi
         if [ -n "$answer" ]; then
           printf '%s' $answer > "#{dir}/menu"
           printf '%s\\n' $answer >> "#{dir}/menus"
