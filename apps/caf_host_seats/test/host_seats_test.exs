@@ -3,12 +3,13 @@ defmodule CodingAgentFramework.HostSeatsTest do
   use ExUnit.Case, async: true
 
   doctest CodingAgentFramework.HostSeats, only: [same_wait?: 2]
+  doctest CodingAgentFramework.HostSeats.Shown
 
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{HostSeats, Store}
   alias CodingAgentFramework.HostGit.Starts
-  alias CodingAgentFramework.HostSeats.Symptoms
+  alias CodingAgentFramework.HostSeats.{Shown, Symptoms}
   alias CodingAgentFramework.Sessions.{Hosts, Orders, Table}
 
   @base String.duplicate("a", 40)
@@ -288,6 +289,75 @@ defmodule CodingAgentFramework.HostSeatsTest do
     do: {:ok, [], _} = fact(db, kind, Map.put(order, :n, 1), %{"reason" => reason}, more)
 
   defp gone(db), do: {:ok, [], _} = fact(db, "gone", nil, %{"exited" => []})
+
+  defp shown(db, host \\ "mac", ids \\ :all),
+    do: for(r <- Shown.read(db, host, ids), do: {r.name, r.state, r.why})
+
+  test "Shown: a start waits, is ordered, runs, and is over", %{db: db} do
+    id = asked(db, "a")
+    assert shown(db) == [{"a", "starting", "new"}]
+    {:ok, [start]} = order(db, id)
+    assert shown(db) == [{"a", "starting", "ordered"}]
+    outcome(db, start, "done")
+    runs(db, %{"session" => "s1"})
+    # Its first message went in, and no turn names it yet.
+    assert shown(db) == [{"a", "working", nil}]
+
+    turn = %{"turn" => 1, "id" => "t1", "messages" => ["m-a"], "report" => "Done."}
+    {:ok, [], _} = fact(db, "turn", nil, Map.merge(turn, %{"is_error" => false, "offset" => 7}))
+    assert shown(db) == [{"a", "idle", nil}]
+
+    assert [%{id: "a", host: "mac", project: "app", parent: "main", fence: 1, here: false}] =
+             Shown.read(db, "mac", ["a", "b"])
+
+    assert shown(db, "mac", ["b"]) == []
+    assert shown(db, "box") == []
+
+    # Its one resume, and then its end.
+    gone(db)
+    assert shown(db) == [{"a", "gone", "gone"}]
+    marked(db, id)
+    first = %{"uuid" => "m2", "text" => "Go on."}
+    {:ok, [_]} = order(db, id, Map.put(@at, :first, first))
+    assert shown(db) == [{"a", "starting", "ordered"}]
+    gone(db)
+    assert shown(db) == [{"a", "ended", "gone"}]
+  end
+
+  test "Shown: what nobody can say is unread with its reason, never idle", %{db: db} do
+    {id, start} = ordered(db)
+    outcome(db, start, "unknown", "setup_left")
+    assert [{"a", "unread", why}] = shown(db)
+    assert why =~ "setup_left"
+    :ok = Store.update(db, "host_seats", id, lost: 1)
+    assert shown(db) == [{"a", "unread", "store_lost"}]
+    :ok = Store.update(db, "host_seats", id, state: "given_up")
+    assert shown(db) == [{"a", "unread", "given_up"}]
+  end
+
+  test "Shown: what the node said of an older start is not said of the newest", %{db: db} do
+    {id, _start} = ordered(db)
+    runs(db, %{"session" => "s1", "account" => "work"})
+    gone(db)
+    {:ok, []} = stop(db, id)
+    assert [%{state: "ended", session_id: "s1", account: "work"}] = Shown.read(db, "mac", :all)
+    asked(db, "a", branch: "fix/b")
+    assert [%{state: "starting", session_id: nil, account: nil}] = Shown.read(db, "mac", :all)
+  end
+
+  test "Shown: a name's newest start on the host is its row, and one started here since says so",
+       %{db: db} do
+    {:ok, []} = stop(db, asked(db, "a"))
+    assert [{"a", "ended", _}] = shown(db)
+    id = asked(db, "a")
+    assert [%{state: "starting", fence: 2}] = Shown.read(db, "mac", :all)
+    {:ok, []} = stop(db, id)
+    assert HostSeats.last_host(db, "a") == "mac"
+    assert HostSeats.last_host(db, "b") == nil
+    assert HostSeats.hosts(db) == ["mac"]
+    :ok = HostSeats.here(db, "a")
+    assert [%{here: true, state: "ended"}] = Shown.read(db, "mac", :all)
+  end
 
   test "SetupResumed: a setup that hung and is gone frees the seat, and nothing is resumed",
        %{db: db} do

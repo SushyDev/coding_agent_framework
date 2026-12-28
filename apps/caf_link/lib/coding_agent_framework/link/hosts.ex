@@ -13,6 +13,9 @@ defmodule CodingAgentFramework.Link.Hosts do
   gets `{host, :ended}`. It starts again when `start/3` asks for it, never by itself. What was
   written for it is in the store.
 
+  `notify:` also gets `{host, {part, :started}}` for each start of a part, a restart too: the part before it may
+  have ended between a commit and its cue.
+
   **An end is named by its `at`** (`model/tla/HostDown.tla`), the wall clock's ms, or one more than
   the host's last end when the clock says no later. So two ends of a host never have one name while
   this process runs, also when they come in the same millisecond or the clock was set back.
@@ -153,6 +156,7 @@ defmodule CodingAgentFramework.Link.Hosts do
   def handle_info({:part, host, part, pid}, s) do
     mon = Process.monitor(pid)
     s = put_in(s.groups[host].parts[part], pid)
+    s.notify.({host, {part, :started}})
     {:noreply, put_in(s.mons[mon], {host, part, pid})}
   end
 

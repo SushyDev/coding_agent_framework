@@ -2630,7 +2630,7 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 | `stream:<host>` | `Stream` | `Sessions`, `Delegates`, `Mailbox`, `Mover`, `Usage` (a headless session's windows and limit), `Limits` (a headless agent's limit), a node's `Sessions.Node` and `Prompts.Node` (F-891) |
 | `logins:<host>` | `Logins`; for another host, the link's transaction (F-891) | `Prompts` (a `login` prompt opened or closed), `Mailbox` (a mark cleared: rows held at a logged-out screen go in, F-582), a node's `Logins.Facts` (a login that changed is told to the instance, F-891) |
 | `links` | the instance's links to other hosts (`HostLinks`, F-891) | `StuckLinks` (F-925, F-958); an app reads `host_links/1` again |
-| `host_agents:<host>` | the link's transaction, for an agent on another host (F-891) | `Mailbox`, `MCP.HostCaller`, `Prompts` (a give-up closes the agent's request) |
+| `host_agents:<host>` (no `ids` once `Delegates` or the host's `Link` starts) | the link's transaction, for an agent on another host; `HostSeats.Moves`; `Delegates`, for a start there or a name that starts here again (F-891) | the `Tracker` alone reads the `ids`; `Mailbox`, `MCP.HostCaller`, `Prompts` (a give-up closes the agent's request) |
 | `host_prompts:<host>` | the link's transaction, when an agent there asks a person, its request is over, or an answer's outcome came (F-891) | `Prompts` |
 | `host_calls:<host>` | the link's transaction, when a call of an agent there came or its answer is over (F-891) | `MCP.HostCaller` |
 | `host_runs:<host>` | the link's transaction, when a command of an agent there asked for a lease or is over (F-891) | `Runs.HostAsker`, `Scheduler` (a run's work ended) |
@@ -7149,6 +7149,15 @@ A name that two rows give two parents has no edge: a check that names it is `{:r
 name}}`, and all others go on. Until its orders and its mail are wired, each tool with an `agent` refuses it
 `{:refused, {:on_host, host}}`, and so does a message to it. Nothing is stored then. The deny of its
 permission request works.
+
+The `Tracker`'s tree has these agents too, by the same rule, from one source for each host with a node
+(`HostAgentsSource`, topic `host_agents:<host>`). It reads the instance's own store and asks no host. The state
+is what the node told last (`HostSeats.Shown`), and `unread` with the reason when nobody can say it. While the
+host is not heard, a `starting`, `working` or `idle` agent is `unheard`, with that state as `last`. A host is
+`unheard` only 15 s after its cut was noticed, at most about 24 s after its last word, and 15 s after the app's
+start. Until then an old state looks current. `Link.Heard.known/2` answers that from a table, so no read of the
+tree waits for a host's process. `Delegates` and each host's `Link` cue every row of the host once they start
+(`TrackerCue.tla`): only a process that ends between its commit and its cue can lose one.
 
 **Who may act** (`Grants`):
 - Reading the tree (`agents()`: every agent of every project, its parent and its state) is open

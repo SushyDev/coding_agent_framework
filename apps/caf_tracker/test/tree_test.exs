@@ -265,6 +265,79 @@ defmodule CodingAgentFramework.Tracker.TreeTest do
     assert ends_at.(flags) == [nil, 31_000, 121_000, 10_000, nil, nil]
   end
 
+  describe "an agent on another host" do
+    defp there(name, host, fence, state, more \\ %{}) do
+      row = %{id: name, name: name, host: host, project: "a", parent: "m", account: "w"}
+      row = Map.merge(row, %{session_id: nil, fence: fence, here: false, state: state})
+      Map.merge(Map.merge(row, %{why: nil, since: nil}), more)
+    end
+
+    defp here(name, status) do
+      row = %{id: 1, host: "h", name: name, kind: "delegate", role: "delegate", parent: "m"}
+      Map.merge(row, %{project: "a", account: "w", session_id: nil, status: status})
+    end
+
+    defp tree(here, there, opts \\ []) do
+      entries = fn rows -> for r <- rows, do: %{key: r.id, row: r} end
+      hosts = there |> Enum.group_by(& &1.host) |> Map.to_list()
+      view = for {h, rows} <- hosts, do: {{h, "host_agents"}, %{host_agents: entries.(rows)}}
+      view = Map.new([{{"h", "agents"}, %{agents: entries.(here)}} | view])
+      Tree.agents(view, Keyword.put_new(opts, :heard, fn _ -> :heard end)).agents
+    end
+
+    defp places(agents), do: for(a <- agents, do: {a.name, a.host, a.state})
+
+    test "has the shape of one here, with its host's word on its state" do
+      since = %{why: "ordered", since: 5}
+      rows = [there("x", "mac", 1, "starting", since)]
+      assert [one, %{host: "mac", kind: "delegate"} = other] = tree([here("b", "running")], rows)
+      assert Map.keys(one) == Map.keys(other)
+      assert %{state: "starting", host_state: ^since} = other
+      assert one.host_state == nil
+    end
+
+    test "is unheard with its last state while its host is, and an end stays an end" do
+      states = ~w(starting working idle gone unread ended)
+      rows = for {s, n} <- Enum.with_index(states), do: there(s, "mac", n, s)
+      agents = tree([], rows, all: true, heard: fn "mac" -> {:unheard, 9} end)
+
+      for a <- agents, a.name in ~w(starting working idle) do
+        assert a.state == "unheard"
+        assert a.host_state == %{why: nil, since: 9, last: a.name}
+      end
+
+      for s <- ~w(gone unread ended), do: assert({s, "mac", s} in places(agents))
+      # A tracker that was given no `heard:` vouches for no host.
+      assert [%{state: "unheard"}] = tree([], [there("x", "mac", 1, "idle")], heard: nil)
+    end
+
+    test "is in the tree once: where it started last, and never beside one that lives here" do
+      old = there("x", "mac", 1, "ended")
+      new = there("x", "box", 2, "idle")
+      assert places(tree([], [old, new], all: true)) == [{"x", "box", "idle"}]
+
+      assert places(tree([here("x", "running")], [new])) |> Enum.map(&elem(&1, 1)) == ["h"]
+      assert places(tree([here("x", "ended")], [new])) == [{"x", "box", "idle"}]
+    end
+
+    test "is left out with `hosts: false`, and one that ended here is there again" do
+      ended = tree([here("x", "ended")], [there("x", "box", 2, "idle")], all: true, hosts: false)
+      assert places(ended) == [{"x", "h", "ended"}]
+    end
+
+    test "does not come back from an older host once its name was started here since" do
+      old = there("x", "mac", 1, "idle")
+      gone_here = there("x", "box", 2, "ended", %{here: true})
+      assert tree([here("x", "ended")], [old, gone_here]) == []
+      assert [{"x", "h", _}] = places(tree([here("x", "ended")], [old, gone_here], all: true))
+    end
+
+    test "that ended is left out, unless all are asked for" do
+      assert tree([], [there("x", "mac", 1, "ended")]) == []
+      assert [%{state: "ended"}] = tree([], [there("x", "mac", 1, "ended")], all: true)
+    end
+  end
+
   test "a delegate that ended keeps its place, as ended; a starting one says so" do
     m = Map.merge(@main, %{status: "declared", session_id: nil})
 

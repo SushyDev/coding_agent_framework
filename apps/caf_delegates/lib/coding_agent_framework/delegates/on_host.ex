@@ -4,13 +4,16 @@ defmodule CodingAgentFramework.Delegates.OnHost do
   has: whether the host takes one now, which of the start's options can go there, and one cap over all
   hosts. `Delegates` calls it. It starts no process and calls none, apart from the functions it was given.
 
-  `open/2` takes those, a map of three functions, or nil for an instance with no nodes:
+  `open/3` takes those, a map of three functions, or nil for an instance with no nodes:
 
     * `host:`, `fun.(name)`, what is known of a host now: `{:ok, t:host/0}`, or a refusal or an unknown,
       which the start is then answered. It runs in `Delegates`' own process, so it must be short;
     * `base:`, `fun.(project)`, the full id of the commit a new branch begins at: `{:ok, commit}`, or a
       refusal or an unknown. It may fetch, so it runs in the caller's process, and has a bound of its own;
     * `asked:`, `fun.(host)`, told after a start was stored. It must only send.
+
+  `notify` takes the cue `host_agents:<host>` once a start here or there changed what a host's row says of a
+  name (`tell/2`), always after the commit.
   """
 
   alias CodingAgentFramework.HostSeats
@@ -33,14 +36,40 @@ defmodule CodingAgentFramework.Delegates.OnHost do
           viewer: {pos_integer, pos_integer}
         }
 
-  @type t :: %{db: HostSeats.db(), host: fun, base: fun, asked: fun} | nil
+  @type t :: %{db: HostSeats.db(), host: fun, base: fun, asked: fun, notify: fun} | nil
 
-  @doc "The hosts' side of `Delegates`, with its tables in the store file at `path`."
-  @spec open(map | nil, String.t()) :: {:ok, t} | {:refused, term}
-  def open(nil, _path), do: {:ok, nil}
+  @doc "The hosts' side of `Delegates`, with its tables in the store file at `path`, and `Delegates`' `notify`."
+  @spec open(map | nil, String.t(), (map -> any)) :: {:ok, t} | {:refused, term}
+  def open(nil, _path, _notify), do: {:ok, nil}
 
-  def open(%{host: _, base: _, asked: _} = given, path),
-    do: with({:ok, db} <- HostSeats.open(path), do: {:ok, Map.put(given, :db, db)})
+  def open(%{host: _, base: _, asked: _} = given, path, notify) do
+    with {:ok, db} <- HostSeats.open(path),
+         do: {:ok, Map.merge(given, %{db: db, notify: notify})}
+  end
+
+  @doc """
+  Cues the newest row that a host has for `name`, if any, for who shows it. Call it after the commit that
+  changed the row: a cue before it would be read too early, and none would follow (`TrackerCue.tla`).
+  """
+  @spec tell(t, String.t()) :: :ok
+  def tell(nil, _name), do: :ok
+
+  def tell(%{db: db, notify: notify}, name) do
+    for host <- List.wrap(HostSeats.last_host(db, name)),
+        do: notify.(%{topic: "host_agents:#{host}", ids: [name]})
+
+    :ok
+  end
+
+  @doc """
+  One cue with no ids for each host that has a row, for the start of `Delegates`: the one before it may have
+  died after a commit and before its `tell/2` (`TrackerCue.tla`'s Started).
+  """
+  @spec started(t) :: :ok
+  def started(nil), do: :ok
+
+  def started(%{db: db, notify: notify}),
+    do: Enum.each(HostSeats.hosts(db), &notify.(%{topic: "host_agents:#{&1}"}))
 
   @doc """
   The host `name`, when it takes a start now. Refused: `{:no_node, name}`, `{:no_cap, name}`,
@@ -140,8 +169,10 @@ defmodule CodingAgentFramework.Delegates.OnHost do
   @spec resumes(t, HostSeats.db(), String.t()) :: :ok | {:refused, {:taken, String.t()}}
   def resumes(nil, _db, _name), do: :ok
 
-  def resumes(_on_host, db, name),
-    do: Store.transaction(db, fn -> HostSeats.here(db, name) end)
+  def resumes(on_host, db, name) do
+    with :ok <- Store.transaction(db, fn -> HostSeats.here(db, name) end),
+         do: tell(on_host, name)
+  end
 
   @doc """
   The start that `host` has for `name` already: `{:ok, start}` with `already: true` for the same parent, a
@@ -208,6 +239,7 @@ defmodule CodingAgentFramework.Delegates.OnHost do
          :ok <- clear.(),
          {:ok, row} <- HostSeats.ask(db, ask, opts) do
       on_host.asked.(host)
+      tell(on_host, name)
       own = Map.take(start, [:name, :host, :account, :brief_uuid])
       {:ok, Map.merge(own, %{start_id: row.id, session_id: nil})}
     end

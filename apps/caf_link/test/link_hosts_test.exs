@@ -135,6 +135,12 @@ defmodule CodingAgentFramework.LinkHostsTest do
     assert Hosts.start(links, "mac", 7) == :ok
     [_, link, _, _] = parts(links, "mac")
     assert {:ok, %{waiting: %{rows: 1}}} = Link.status(link)
+
+    # Each start of a part is told, also those of the supervisor's own restarts.
+    for _ <- 1..4,
+        do: assert_receive({:hosts, {"mac", {:link, :started}}}, TestHost.scaled(5_000))
+
+    refute_received {:hosts, {"mac", {:link, :started}}}
   end
 
   test "a host whose store does not open is down from the start, and comes up once it does", c do

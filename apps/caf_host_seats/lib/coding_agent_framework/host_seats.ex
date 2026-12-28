@@ -1115,6 +1115,18 @@ defmodule CodingAgentFramework.HostSeats do
     end
   end
 
+  @doc "The hosts that any start was asked for on, by name, also one that is not in the config any more."
+  @spec hosts(db) :: [String.t()]
+  def hosts(db),
+    do: List.flatten(Store.query(db, "SELECT DISTINCT host FROM host_seats ORDER BY host", []))
+
+  @doc "The host of `agent`'s newest start on any host, also one that is over, or nil."
+  @spec last_host(db, String.t()) :: String.t() | nil
+  def last_host(db, agent) do
+    sql = "SELECT host FROM host_seats WHERE agent = ?1 ORDER BY fence DESC LIMIT 1"
+    with [[host]] <- Store.query(db, sql, [agent]), do: host, else: ([] -> nil)
+  end
+
   @doc """
   A start of `agent` on this host, for the transaction that writes its own row. From then on `home/2` answers
   `:here`, until the name is asked for on another host again. `{:refused, {:taken, host}}` while a host has

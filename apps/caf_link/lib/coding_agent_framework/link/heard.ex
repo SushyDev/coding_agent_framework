@@ -26,6 +26,9 @@ defmodule CodingAgentFramework.Link.Heard do
   `fun.(message, ms)`, which sends this process `message` after `ms`.
 
   Supervise it with its `Link` as `:one_for_all`: each alone would miss what the other knew.
+
+  With `table:` (`table/0`) it also writes each change there, and `known/2` reads it with no call to any
+  process. One table serves the hosts of an instance. The process that made it must outlive this one.
   """
 
   use GenServer
@@ -56,9 +59,43 @@ defmodule CodingAgentFramework.Link.Heard do
     :exit, {reason, _} -> {:unknown, {:exit, reason}}
   end
 
+  @doc "A new table for the option `table:`, owned by the caller."
+  @spec table() :: :ets.table()
+  def table, do: :ets.new(__MODULE__, [:public, read_concurrency: true])
+
+  @doc """
+  What is known of `host` now, from the table alone: `:heard`, `:removed`, or `{:unheard, since}`. It never
+  waits, so a read of many agents may ask it. `since` is nil when nobody can say it: the host's process or
+  the table is gone, or no such host was started.
+
+      iex> alias CodingAgentFramework.Link.Heard
+      iex> table = Heard.table()
+      iex> {:ok, _heard} = Heard.start_link(host: "mac", table: table)
+      iex> {Heard.known(table, "mac"), Heard.known(table, "box")}
+      {:heard, {:unheard, nil}}
+  """
+  @spec known(:ets.table(), String.t()) :: :heard | :removed | {:unheard, integer | nil}
+  def known(table, host) do
+    case :ets.lookup(table, host) do
+      [{_host, pid, state, since}] ->
+        # The row of a process that ended says what was, and nobody counts for the host now.
+        cond do
+          not Process.alive?(pid) -> {:unheard, nil}
+          state == :unheard -> {:unheard, since}
+          true -> state
+        end
+
+      [] ->
+        {:unheard, nil}
+    end
+  rescue
+    ArgumentError -> {:unheard, nil}
+  end
+
   @impl true
   def init(opts) do
     defaults = [
+      table: nil,
       told: :state,
       after: 15_000,
       notify: fn _ -> :ok end,
@@ -68,8 +105,20 @@ defmodule CodingAgentFramework.Link.Heard do
 
     o = defaults |> Keyword.merge(opts) |> Map.new()
     _ = Map.fetch!(o, :host)
-    {:ok, count(%{o: o, since: nil, shown: false, removed: false, count: 0})}
+    {:ok, written(count(%{o: o, since: nil, shown: false, removed: false, count: 0}))}
   end
+
+  defp written(%{o: %{table: nil}} = s), do: s
+
+  defp written(s) do
+    {state, since} = shown(s)
+    :ets.insert(s.o.table, {s.o.host, self(), state, since})
+    s
+  end
+
+  defp shown(%{removed: true}), do: {:removed, nil}
+  defp shown(%{shown: true, since: since}), do: {:unheard, since}
+  defp shown(_s), do: {:heard, nil}
 
   # `count` numbers the times without a word, so a timer of an earlier one says nothing.
   defp count(s) do
@@ -80,35 +129,38 @@ defmodule CodingAgentFramework.Link.Heard do
   end
 
   @impl true
-  def handle_cast(:returned, s), do: {:noreply, count(%{s | removed: false})}
+  def handle_cast(:returned, s), do: {:noreply, written(count(%{s | removed: false}))}
   def handle_cast(_, %{removed: true} = s), do: {:noreply, s}
   # With no `since`, a timer that is still to come says nothing.
-  def handle_cast(:removed, s), do: {:noreply, %{s | removed: true, since: nil, shown: false}}
+  def handle_cast(:removed, s),
+    do: {:noreply, written(%{s | removed: true, since: nil, shown: false})}
+
   def handle_cast(:cut, %{since: nil} = s), do: {:noreply, count(s)}
   def handle_cast(:cut, s), do: {:noreply, s}
 
   def handle_cast(:hello, s) do
-    if s.shown, do: s.o.notify.({:heard, s.since})
-    {:noreply, %{s | since: nil, shown: false}}
+    now = %{s | since: nil, shown: false}
+    # The table before the event: who reads on the event finds what it says.
+    if s.shown do
+      written(now)
+      s.o.notify.({:heard, s.since})
+    end
+
+    {:noreply, now}
   end
 
   @impl true
   def handle_call(:read, _from, s) do
-    {state, since} =
-      cond do
-        s.removed -> {:removed, nil}
-        s.shown -> {:unheard, s.since}
-        true -> {:heard, nil}
-      end
-
+    {state, since} = shown(s)
     age = since && s.o.clock.() - since
     {:reply, {:ok, %{host: s.o.host, state: state, since: since, age: age, told: s.o.told}}, s}
   end
 
   @impl true
   def handle_info({:unheard, n}, %{count: n, since: since} = s) when since != nil do
+    s = written(%{s | shown: true})
     s.o.notify.({:unheard, since})
-    {:noreply, %{s | shown: true}}
+    {:noreply, s}
   end
 
   def handle_info({:notice, n}, %{count: n, since: since} = s) when since != nil do

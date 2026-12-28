@@ -953,7 +953,17 @@ defmodule CodingAgentFramework.DelegatesTest do
     }
 
     Process.exit(current(ctx), :kill)
-    opts = ctx.dopts |> Keyword.put(:mailbox, mailbox(ctx)) |> Keyword.put(:on_host, on_host)
+    # What a reader finds at the cue, on a connection of its own.
+    notify = fn
+      %{topic: "host_agents:" <> host} = cue ->
+        {:ok, own} = HostSeats.open(ctx.dopts[:db])
+        send(test, {:host_agents, host, HostSeats.Shown.read(own, host, cue[:ids] || :all)})
+
+      _ ->
+        :ok
+    end
+
+    opts = Keyword.merge(ctx.dopts, mailbox: mailbox(ctx), on_host: on_host, notify: notify)
     child = Supervisor.child_spec({Delegates, opts}, id: make_ref(), restart: :temporary)
     Process.put(:delegates, start_supervised!(child))
     {:ok, db} = HostSeats.open(ctx.dopts[:db])
@@ -1185,12 +1195,57 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   @tag :on_host
+  test "a start on another host cues its row there once it is stored", ctx do
+    with_host(ctx)
+    assert {:ok, _} = start_with(ctx, host: "mac")
+    assert_received {:host_agents, "mac", [%{name: "app-unit-one", state: "starting"}]}
+  end
+
+  @tag :on_host
+  test "a start here cues the row of the host that had the name", ctx do
+    had_on_host(ctx)
+    assert {:ok, %{id: _}} = start(ctx, "app", "unit/one")
+    assert_received {:host_agents, "mac", [%{name: "app-unit-one", here: true}]}
+  end
+
+  @tag :on_host
+  test "a resume here cues the row of the host that had the name, if any had", ctx do
+    {db, _id} = had_on_host(ctx)
+    test = self()
+    given = %{host: nil, base: nil, asked: nil}
+    {:ok, on_host} = OnHost.open(given, ctx.dopts[:db], &send(test, {:resumed, &1}))
+    assert OnHost.resumes(on_host, db, "app-unit-one") == :ok
+    assert_received {:resumed, %{topic: "host_agents:mac", ids: ["app-unit-one"]}}
+    assert OnHost.resumes(on_host, db, "never-there") == :ok
+    refute_received {:resumed, _}
+  end
+
+  @tag :on_host
+  test "a write whose cue was lost with its process is cued by the next one's start", ctx do
+    {db, id} = had_on_host(ctx)
+    :ok = Store.update(db, "host_seats", id, reason: "uncued")
+    refute_received {:host_agents, _, _}
+    with_host(ctx)
+    assert_receive {:host_agents, "mac", [%{name: "app-unit-one", why: "uncued"}]}, scaled(10_000)
+  end
+
+  # The agent's start on the mac is over, and its cue is read.
+  defp had_on_host(ctx) do
+    db = with_host(ctx)
+    {:ok, %{start_id: id}} = start_with(ctx, host: "mac")
+    over(db, id)
+    assert_received {:host_agents, "mac", _}
+    {db, id}
+  end
+
+  @tag :on_host
   test "a start that waits at a limit here makes the name one of here", ctx do
     db = with_host(ctx)
     assert {:ok, %{start_id: id}} = start_with(ctx, host: "mac")
     over(db, id)
     until = limit(ctx, 3_600)
     assert {:ok, %{waiting: ^until}} = start(ctx, "app", "unit/one")
+    assert_received {:host_agents, "mac", [%{here: true}]}
     assert HostSeats.home(db, "app-unit-one") == :here
     assert {:refused, {:taken, :here}} = start_with(ctx, host: "mac")
 

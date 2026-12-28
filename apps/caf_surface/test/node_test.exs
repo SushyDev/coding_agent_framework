@@ -25,7 +25,7 @@ defmodule CodingAgentFramework.NodeTest do
 
   alias CodingAgentFramework.{Accounts, Accounts.Declared, Acts, Accounts.LiveKeys, Prompts}
   alias CodingAgentFramework.{Intake, LoginEvents, Sessions, Store, Stream, Tmux, Transcripts}
-  alias CodingAgentFramework.{Mailbox, MCP, Runs, Scheduler, TestDbs, Watch}
+  alias CodingAgentFramework.{Mailbox, MCP, Runs, Scheduler, TestDbs, Tracker, Watch}
 
   # The project of `start_order/2`, as a node's config names it.
   @app %{"app" => %{setup: [], setup_timeout: 10_000, env: %{}}}
@@ -956,8 +956,14 @@ defmodule CodingAgentFramework.NodeTest do
 
     assert HostLinks.cue({"mac", {:link, {:cue, own}}}) == own
 
+    # A `Link` that starts says to read its host's agents again, and no other part's start says anything.
+    assert HostLinks.cue({"mac", {:link, :started}}) == %{topic: "host_agents:mac"}
+
     # The end of a connection reaches the carrier too, which says why.
     for event <- [
+          {:heard, :started},
+          {:reads, :started},
+          {:carrier, :started},
           {:link, {:took, 3}},
           {:link, {:said, 3}},
           {:link, {:cut, :no_answer}},
@@ -1059,6 +1065,58 @@ defmodule CodingAgentFramework.NodeTest do
     assert {:ok, :gone} = await(gone, scaled(20_000))
     assert MCP.who(there.mcp, token) == {:refused, :unknown_token}
     assert [_, _, _] = MCP.calls(parts.mcp)
+  end
+
+  # F-891, unit 11.
+  test "the instance's tree has a node's agent, moves on its host's cues, and says when it is unheard",
+       ctx do
+    %{c: c, parts: parts} = world = linked(ctx)
+    # The seat goes in first, as a start writes it with its order.
+    id = seat(c, "d1")
+    ordered(ctx, world)
+
+    there = fn state ->
+      await(
+        fn ->
+          {:ok, %{agents: agents}} = Tracker.agents(parts.tracker)
+          one = Enum.find(agents, &(&1.name == "d1"))
+          if one && one.state == state, do: {:ok, one}, else: {:not_yet, one}
+        end,
+        scaled(10_000)
+      )
+    end
+
+    # Its node says that it runs, and nothing but the cue makes the tree read it.
+    assert {:ok, %{host: "mac", kind: "delegate", parent: "main"} = one} = there.("idle")
+    assert %{why: nil} = one.host_state
+
+    # A run of the name that ended here is not in the tree, and its own row still has its turn.
+    {:ok, table} = Sessions.Table.open(Path.join(c.home, "caf.db"))
+    old = %{host: c.workstation, name: "d1", role: "delegate", parent: "main", project: "app"}
+    old = Map.put(old, :socket, "none")
+    row = Sessions.Table.starting(table, Map.merge(old, %{account: "work", session_id: "s-old"}))
+    Sessions.Table.update(table, row, status: "ended")
+    Tracker.cue(parts.tracker, %{topic: "sessions:#{c.workstation}", ids: [row]})
+    assert {:ok, [old]} = CodingAgentFramework.agent_rows(c.instance, session_id: "s-old")
+    assert old.turn == "ended"
+    assert {:ok, %{host: "mac"}} = there.("idle")
+
+    # A write whose cue was lost with its process: the link's next start says to read the host's rows.
+    {:ok, db} = HostSeats.open(Path.join(c.home, "caf.db"))
+    :ok = Store.update(db, "host_seats", id, lost: 1)
+    assert {:ok, %{agents: agents}} = Tracker.agents(parts.tracker)
+    assert "idle" in for(a <- agents, a.name == "d1", do: a.state)
+    {:ok, link} = Link.Hosts.part(parts.links, "mac", :link)
+    capture_log(fn -> Process.exit(link, :kill) && there.("unread") end)
+    assert {:ok, %{host_state: %{why: "store_lost"}}} = there.("unread")
+
+    :ok = Store.update(db, "host_seats", id, lost: 0)
+    row_when(c, "mac", &up?/1)
+    {:ok, link} = Link.Hosts.part(parts.links, "mac", :link)
+    capture_log(fn -> Process.exit(link, :kill) && there.("idle") end)
+
+    capture_log(fn -> spend(parts.links, "mac") end)
+    assert {:ok, %{host_state: %{last: "idle", since: nil}}} = there.("unheard")
   end
 
   # F-891, unit 11.

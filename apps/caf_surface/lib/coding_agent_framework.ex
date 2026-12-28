@@ -122,6 +122,7 @@ defmodule CodingAgentFramework do
   alias CodingAgentFramework.{
     Cues,
     DepsBump,
+    HostAgentsSource,
     HostReads,
     HostRules,
     Intake,
@@ -1309,7 +1310,7 @@ defmodule CodingAgentFramework do
   defp turns([], _tracker), do: {:ok, %{agents: []}}
 
   defp turns(_rows, tracker) do
-    case Tracker.agents(tracker, all: true) do
+    case Tracker.agents(tracker, all: true, hosts: false) do
       {:unknown, {why, topics}} when why in [:loading, :unread] ->
         {:ok, %{agents: [], owing: topics}}
 
@@ -1484,7 +1485,7 @@ defmodule CodingAgentFramework do
   | `logins:<host>` | `ids`: the login rows' ids (`Logins.Table`), at a change of an account's login state; or no `ids`, and `login:` `{:login, id, :screen | :done | :failed}`, a login from the panel (`login_start/2`) |
   | `records` | `ids`: the records' ids a write changed, links' ends included (`Records`) |
   | `links` | `ids`: the names of the other hosts whose link changed (`host_links/1`) |
-  | `host_agents:<host>` | `ids`: the names of the agents on another host whose rows changed (`Sessions.Hosts`) |
+  | `host_agents:<host>` | `ids`: the names of the agents on another host whose rows changed (`Sessions.Hosts`, `HostSeats`); no `ids` once `Delegates` or the host's link started again |
   | `host_prompts:<host>` | none: what that host's agents ask or tell a person changed (`Prompts.Hosts`) |
 
   An app's process that subscribes again whenever its tree comes back:
@@ -2215,6 +2216,8 @@ defmodule CodingAgentFramework do
     notify = Cues.notify(fn -> lookup(tab, :cues) end, writes(), w.c.undeclared_cues)
     # The app's subscriptions, owned by this supervisor so a restarted `Cues` keeps them.
     w = Map.put(w, :subscriptions, :ets.new(Cues, [:public]))
+    # Which hosts are heard, owned by this supervisor so it outlives each host's processes.
+    w = Map.put(w, :heard, Link.Heard.table())
 
     # A tree that runs no agent starts only what a lease needs (`Config.agentless/0`), with each
     # pool host's beat beside `Hosts`.
@@ -3298,6 +3301,7 @@ defmodule CodingAgentFramework do
           Config.options(c, :tracker,
             sources: sources(w),
             slow_read: c.slow_start,
+            heard: &Link.Heard.known(w.heard, &1),
             # An app hears that a kind is loaded; each row's change it hears from its writer.
             notify: fn cue -> if cue.topic in Tracker.writes(), do: notify.(cue), else: :ok end,
             name: {:via, Elixir.Registry, {names(c.instance), :tracker}}
@@ -3862,7 +3866,7 @@ defmodule CodingAgentFramework do
       # The app's own rule: a move's drain and a heavy command's lease are not that host's.
       rule = ToolHooks.callbacks(c.tool_hooks, pid)[:pre_tool_use]
       answers = &HostRules.answers(rule, fn name -> HostLinks.fence(w.host_agents, &1, name) end)
-      hosts = HostLinks.options(c, w.db, pid.(:reaper), told, answers)
+      hosts = HostLinks.options(c, w.db, pid.(:reaper), told, answers, w.heard)
       {Link.Hosts, hosts: hosts, restarts: c.restarts, notify: told}
     end
 
@@ -4281,7 +4285,15 @@ defmodule CodingAgentFramework do
        table: Jobs.Table, db: Config.path(c, Places.db(:jobs)), host: c.workstation},
       {Tracker.TableSource,
        table: Copies.Table, db: Config.path(c, "parts/copies/copies.db"), host: c.workstation}
-    ] ++ if(c.agents, do: agent_sources(w, on), else: [])
+    ] ++ if(c.agents, do: agent_sources(w, on) ++ host_sources(w), else: [])
+  end
+
+  # One for each host with a node, and for each that left the config and had an agent.
+  defp host_sources(%{host_seats: nil}), do: []
+
+  defp host_sources(%{host_seats: seats, c: c, db: db}) do
+    for host <- Enum.uniq(HostLinks.hosts(c.hosts) ++ HostSeats.hosts(seats)),
+        do: {HostAgentsSource, db: db, host: host}
   end
 
   defp agent_sources(%{c: c, tmux: tmux}, on) do

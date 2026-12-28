@@ -74,7 +74,8 @@ defmodule CodingAgentFramework.Tracker do
   `timer: false` (no timer sends a held cue; the caller calls `flush/2`, as tests do),
   `open_work: [until_flags: [{program, flag}]]` (F-443; default `[]`): the programs, by their
   file's base name, whose `flag` takes whole seconds, so a background command of one names
-  its end (`Tree.agents/2`; a call's own `timeout` always does), and
+  its end (`Tree.agents/2`; a call's own `timeout` always does),
+  `heard:`, a function of a host's name that says whether the host is heard (`Tree.agents/2`), and
   `name:`, a `GenServer` name the caller gives so an app finds it (a `:via` of the instance's
   own registry; never a global one), and `slow_read:` (ms, default #{@slow_read}): a source
   whose first read at the start takes longer is logged, with its topic, the ms its read and its
@@ -168,7 +169,8 @@ defmodule CodingAgentFramework.Tracker do
 
   @doc """
   The tree, read from the view as `view/2` gives it (`CodingAgentFramework.Tracker.Tree`).
-  Options: `:timeout`, `all: true` to keep the delegates that ended, and `groups:`, a map of
+  Options: `:timeout`, `all: true` to keep the delegates that ended, `hosts: false` to leave out the agents on
+  other hosts, and `groups:`, a map of
   host to a function that reads a process's groups on that host (`&StuckBackgrounds.Groups.read(procs, &1)`).
   Each running agent on such a host is read once, in the caller's process, and its
   `background` shows how many groups it leads, or `{:unknown, :no_proc}` on macOS (F-259).
@@ -184,7 +186,7 @@ defmodule CodingAgentFramework.Tracker do
   @spec agents(GenServer.server(), keyword) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def agents(tracker, opts \\ []) do
     with {:ok, groups} <- groups(tracker, Keyword.get(opts, :groups, %{}), opts),
-         do: call(tracker, {:tree, [all: opts[:all], groups: groups]}, opts)
+         do: call(tracker, {:tree, [groups: groups] ++ Keyword.take(opts, [:all, :hosts])}, opts)
   end
 
   defp groups(_tracker, readers, _opts) when map_size(readers) == 0, do: {:ok, %{}}
@@ -255,6 +257,7 @@ defmodule CodingAgentFramework.Tracker do
       clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
       timer: Keyword.get(opts, :timer, true),
       open_work: Keyword.get(opts, :open_work, []),
+      heard: opts[:heard],
       last: %{},
       held: %{},
       armed: MapSet.new(),
@@ -320,7 +323,7 @@ defmodule CodingAgentFramework.Tracker do
   # The tree and the tool calls are folded here from the kinds they read, so only their answer
   # is copied out. A fold that raises answers unknown and leaves the `Tracker` as it was.
   def handle_call({:tree, opts}, _from, state) do
-    opts = Keyword.put(opts, :open_work, state.open_work)
+    opts = opts ++ [open_work: state.open_work, heard: state.heard]
 
     answer(state, Tree.kinds(), fn state ->
       view = Fold.view(state.fold, state.clock.(), Tree.kinds())
