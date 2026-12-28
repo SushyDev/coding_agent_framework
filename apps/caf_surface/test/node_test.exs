@@ -33,7 +33,7 @@ defmodule CodingAgentFramework.NodeTest do
   }
 
   alias CodingAgentFramework.{Intake, LoginEvents, Sessions, Store, Stream, Tmux, Transcripts}
-  alias CodingAgentFramework.{Mailbox, MCP, Runs, Scheduler, TestDbs, Tracker, Watch}
+  alias CodingAgentFramework.{Mailbox, MCP, Operator, Runs, Scheduler, TestDbs, Tracker, Watch}
 
   # The project of `start_order/2`, as a node's config names it.
   @app %{"app" => %{setup: [], setup_timeout: 10_000, env: %{}}}
@@ -1583,6 +1583,101 @@ defmodule CodingAgentFramework.NodeTest do
              call.("look", all)
 
     assert call.("transcript", %{}) == cut
+  end
+
+  # F-891, unit 11h: no half is played but Claude Code's own lines. `host_interrupts_test.exs` has the other answers.
+  test "a person interrupts the turn of an agent on a node, and look tells what a late call did not",
+       ctx do
+    %{node: node, tree: tree, c: c, parts: parts} = world = linked(ctx)
+    seat(c, "d1")
+    {_path, session} = ordered(ctx, world)
+    there = CodingAgentFramework.parts(tree)
+    idle(%{sid: session}, there)
+    {:ok, link} = Link.Hosts.part(parts.links, "mac", :link)
+    {:ok, db} = HostSeats.open(Path.join(c.home, "caf.db"))
+    interrupt = fn -> Operator.interrupt(parts.mcp, "d1") end
+    assert interrupt.() == {:refused, {:interrupt, "mac", :no_turn}}
+
+    log = Path.join([node.home, "streams", session, "events.jsonl"])
+
+    writes = fn events ->
+      File.write!(log, for(e <- events, do: [JSON.encode!(e), "\n"]), [:append])
+      {:ok, _} = Stream.read(there.stream)
+    end
+
+    # A turn that stays open, once the instance knows of it. The stand-in writes `init` once for a process, and
+    # Claude Code writes one for each turn.
+    works = fn ->
+      uuid = Stream.uuid()
+      body = %{"uuid" => uuid, "text" => "retry"}
+      message = %{agent: "d1", kind: "message", fence: 1, body: body}
+      assert {:ok, [_]} = Link.write(link, &Sessions.Hosts.orders(&1, "mac", [message]))
+
+      open = fn ->
+        turn = Sessions.Hosts.open_turn(db, "mac", "d1")
+        if turn == uuid, do: {:ok, uuid}, else: {:not_yet, turn}
+      end
+
+      assert {:ok, ^uuid} = await(open, scaled(10_000))
+      writes.([%{type: "system", subtype: "init", session_id: session}])
+      uuid
+    end
+
+    # The id of the interrupt's line, once the agent took the line.
+    taken = fn uuid ->
+      took = fn ->
+        taken = HeadlessStandIn.taken(Path.join(ctx.dir, "agent-call"))
+        if List.last(taken) == "interrupt", do: {:ok, taken}, else: {:not_yet, taken}
+      end
+
+      assert {:ok, taken} = await(took, scaled(10_000))
+      assert Enum.take(taken, -2) == ["message #{uuid}", "interrupt"]
+      {:ok, %{rows: rows}} = Stream.rows(there.stream)
+      %{interrupt: %{id: id, turn: ^uuid}} = Enum.find(rows, &(&1.session == session))
+      id
+    end
+
+    # What Claude Code writes for it.
+    stops = fn uuid, id ->
+      said = %{type: "user", message: %{content: [%{text: "[Request interrupted by user]"}]}}
+      result = %{type: "result", result: "", uuid: "r-#{uuid}", user_message_uuids: [uuid]}
+      answer = %{type: "control_response", response: %{subtype: "success", request_id: id}}
+      writes.([answer, said, result])
+    end
+
+    stopped = {:ok, %{interrupted: :turn, host: "mac", subagents: [], count: 0}}
+    first = works.()
+    asked = Task.async(interrupt)
+    stops.(first, taken.(first))
+    assert Task.await(asked, scaled(20_000)) == stopped
+
+    # The next one gets no answer within the call's 5 s.
+    second = works.()
+    late = {:unknown, {:interrupt, "mac", :late}}
+    assert interrupt.() == late
+
+    last = fn ->
+      assert {:ok, %{interrupt: last}} = MCP.operate(parts.mcp, "look", %{"agent" => "d1"})
+      last
+    end
+
+    assert last.() == %{outcome: late, text: MCP.text(late)}
+    stops.(second, taken.(second))
+
+    told = fn ->
+      if last.().outcome == stopped, do: {:ok, last.().text}, else: {:not_yet, last.()}
+    end
+
+    assert {:ok, "The agent's turn on the host mac was stopped." <> _} =
+             await(told, scaled(10_000))
+
+    # The agent itself lives, and with its host gone nothing more is stored.
+    works.()
+    stop(node)
+    row_when(c, "mac", &(not up?(&1)))
+    assert interrupt.() == {:refused, {:interrupt, "mac", :host_cut}}
+    assert [_, _] = Link.orders(db, "mac", "d1", "interrupt", 0)
+    assert {:ok, [_, _]} = Acts.rows(parts.acts, act: "interrupt")
   end
 
   test "the conversation and the files of an agent on a node are read there, also once it ended",
