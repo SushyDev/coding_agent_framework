@@ -145,7 +145,9 @@ defmodule CodingAgentFramework.TestHost do
   listen on port 0) is in the ephemeral range, where any client connection on the host may
   take it before the tree binds it: this picks below that range instead. Each call in this VM
   takes a later port than the last, so two tests here never get one port, and a port another
-  program holds is skipped.
+  program holds is skipped. The port stays the calling process's until it ends (`keep_port/1`), so
+  no other test VM of this host is given it while nothing listens on it, as between a stop and the
+  next start (F-1017).
 
       free_port() #=> 24117
   """
@@ -155,16 +157,41 @@ defmodule CodingAgentFramework.TestHost do
 
   defp free_port(left) do
     port = next_port()
+    if keep_port(port) == :kept, do: port, else: free_port(left - 1)
+  end
 
-    # Bandit listens with `reuseaddr`, so a port whose old connections wait out TIME_WAIT is
-    # free to it, and to this check.
-    case :gen_tcp.listen(port, ip: {127, 0, 0, 1}, reuseaddr: true) do
-      {:ok, socket} ->
-        :gen_tcp.close(socket)
-        port
+  @doc """
+  Keeps `port` on 127.0.0.1 for the calling process, until it ends: `:kept`, or `:taken` when
+  another process keeps it, in this VM or another, or a program listens on it. What keeps it is a
+  UDP socket on the same number: only one can be open, a TCP listener does not meet it, and the
+  kernel closes it with its VM. A program that never asks here can still take the port.
+
+  Ask in the process that lives as long as the port is used. A test and its `setup` are one
+  process, which ends with the test; `setup_all`'s lives for its module; a server that asks in its
+  `init/1` keeps the port until it stops. A `Task`'s port is kept only until the task answers.
+
+      keep_port(24117) #=> :kept
+  """
+  @spec keep_port(:inet.port_number()) :: :kept | :taken
+  def keep_port(port) do
+    ip = {127, 0, 0, 1}
+
+    case :gen_udp.open(port, ip: ip, active: false) do
+      {:ok, kept} ->
+        # Bandit listens with `reuseaddr`, so a port whose old connections wait out TIME_WAIT is
+        # free to it, and to this check.
+        case :gen_tcp.listen(port, ip: ip, reuseaddr: true) do
+          {:ok, socket} ->
+            :gen_tcp.close(socket)
+            :kept
+
+          {:error, :eaddrinuse} ->
+            :gen_udp.close(kept)
+            :taken
+        end
 
       {:error, :eaddrinuse} ->
-        free_port(left - 1)
+        :taken
     end
   end
 
