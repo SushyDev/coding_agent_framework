@@ -2233,8 +2233,13 @@ defmodule CodingAgentFramework.Copies do
 
   # F-1000: one line for each turn kept past its job's end, naming what kept it, so the log tells
   # how often a step's side may still run. Never a command's text or output.
+  # `Copies` starts through here, so a row with no time must not raise.
   defp log_kept(row, word) do
-    at = row.until |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601()
+    at =
+      if is_integer(row.until),
+        do: row.until |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601(),
+        else: "an unknown time"
+
     where = "#{row.host}/#{row.project}/#{row.name}"
     Logger.info("copies: turn of #{where} kept for #{row.holder} until #{at} (#{word})")
   end
