@@ -7084,6 +7084,34 @@ agent's next tool call, or as a line at the turn's end when no call comes. The m
 - A subagent's call takes none: its hook's context goes to the subagent. `Intake` knows one by the
   `agent_id` in the hook's body.
 
+**An interrupt of an agent on another host** (F-891, `HostInterrupt.tla`; the model is checked, the code
+follows it). The line that Claude Code reads names no turn. So the order names one, by the message that began
+it, and the node looks before it writes.
+
+- That turn is also each turn that the agent begins by itself while a command or a background subagent of that
+  message is open. The instance has one open order for a turn. The next one is refused as claimed until the
+  outcome of the first is known, or its host is given up.
+- The node marks the order `begun`, in the order's connection. Then one step of `Stream` reads the log to its
+  end, looks and writes one line. One interrupt of an agent goes at a time.
+- A line that may not have been written is never written later, since another turn may run by then. It is taken
+  back: either it is back, and the order is refused, or it was written, and its answer comes.
+- It writes nothing, and refuses by name: `turn_ended`, `other_turn`; `stale`, for another connection than the
+  order's; `message_waiting`, for a message with no turn yet; and `commands_open`, for a command or a subagent
+  that is not the named message's. The end of such a command begins a turn, and the line would end the subagent.
+- Claude Code answers each interrupt, also one that finds no turn. So the answer says nothing, and the log does.
+  The turn was stopped if a user line that begins with `[Request interrupted by user` came between the answer
+  and the turn's result. The result's `terminal_reason` does not tell, since a Stop hook that stops a turn
+  gives `stop_hook_prevented` too.
+- **An interrupt ends every background subagent**, also when it finds no turn. A background command lives on,
+  and its end begins a turn. The outcome names the subagents that the log calls `stopped` between the line and
+  its answer, a bounded list with their count.
+- The outcome is `turn`; `own_turn`, for a turn that the agent began by itself after the named one;
+  `subagents`, when no turn was stopped; `unknown`; or a refusal, which says that nothing was stopped.
+- **The gap that stays.** The named turn may end between the look and the line, and the agent may begin one by
+  itself. The line stops that one, and `own_turn` says so. It never stops a turn of another message.
+- `unknown` is for a process that ended before the outcome was known, and for a host that was given up. There the
+  line may still be read until the process ends. A new order is safe: each later message is behind the line.
+
 **A held mailbox is never silent** (F-503b, `Stall.tla`'s `ShowHeld`, `HeldShown`,
 `NoSilentExpiry`). `Mailbox.held/2` names, for each agent whose rows wait with none `sending`,
 what holds them and since when: no agent row yet, a move under way, a usage limit and whose (the
