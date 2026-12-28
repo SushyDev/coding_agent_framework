@@ -47,9 +47,11 @@ defmodule CodingAgentFramework.ShellTest do
   test "a program past its timeout is killed and its outcome is unknown" do
     pidfile = Path.join(test_dir(), "pid")
     script = ~s(echo $$ > "$0"; exec #{program!(:cat)})
+    # The program writes its pid within it, also on a loaded host.
+    ms = scaled(300)
 
-    assert {:unknown, {:timeout, 300}} =
-             Shell.run(host(), program!(:sh), ["-c", script, pidfile], timeout: 300)
+    assert {:unknown, {:timeout, ^ms}} =
+             Shell.run(host(), program!(:sh), ["-c", script, pidfile], timeout: ms)
 
     {:ok, pid} = File.read(pidfile)
 
@@ -66,7 +68,7 @@ defmodule CodingAgentFramework.ShellTest do
     pidfile = Path.join(test_dir(), "pid")
     script = ~s(echo $$ > "$0"; exec #{program!(:cat)})
     {:ok, started} = Shell.start(host(), sh, ["-c", script, pidfile], [])
-    assert {:ok, :killed} = Shell.finish(started, 300, :kill)
+    assert {:ok, :killed} = Shell.finish(started, scaled(300), :kill)
     {:ok, pid} = File.read(pidfile)
 
     assert {:ok, :gone} =
