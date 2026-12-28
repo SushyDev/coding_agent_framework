@@ -9,13 +9,14 @@ defmodule CodingAgentFramework.HostSeatsTest do
   alias CodingAgentFramework.{HostSeats, Store}
   alias CodingAgentFramework.HostGit.Starts
   alias CodingAgentFramework.HostSeats.Symptoms
-  alias CodingAgentFramework.Sessions.{Hosts, Orders}
+  alias CodingAgentFramework.Sessions.{Hosts, Orders, Table}
 
   @base String.duplicate("a", 40)
   @at %{cap: 1, node: "c1", commit: "c1"}
 
   setup do
     path = Path.join(test_dir(), "seats.db")
+    {:ok, _} = Table.open(path)
     {:ok, db} = HostSeats.open(path)
     %{db: db, path: path}
   end
@@ -184,24 +185,96 @@ defmodule CodingAgentFramework.HostSeatsTest do
     {:ok, [_]} = order(db, id)
     assert HostSeats.here(db, "a") == {:refused, {:taken, "mac"}}
     assert HostSeats.home(db, "a") == {:host, "mac", 1}
-    assert HostSeats.edges(db) == [%{name: "a", project: "app", parent: "main"}]
+    assert HostSeats.edges(db, "ws") == [edge("a", "main", "mac")]
 
     # Its process may still run there, and the agent goes on here.
     {:ok, [_]} = write(db, &HostSeats.give_up(&1, id))
     assert HostSeats.home(db, "a") == {:unknown, :given_up}
     assert HostSeats.here(db, "a") == :ok
     assert HostSeats.home(db, "a") == :here
-    assert HostSeats.edges(db) == []
+    assert HostSeats.edges(db, "ws") == []
     assert %{state: "given_up", seat: true} = HostSeats.get(db, id)
 
     asked(db, "a", host: "box", branch: "fix/other", parent: "other-main")
     assert HostSeats.home(db, "a") == {:unknown, :starting}
-    assert HostSeats.edges(db) == [%{name: "a", project: "app", parent: "other-main"}]
+    assert HostSeats.edges(db, "ws") == [edge("a", "other-main", "box")]
+  end
+
+  defp edge(name, parent, host), do: %{name: name, project: "app", parent: parent, on_host: host}
+
+  # An agent of the workstation, as `Sessions` writes its row.
+  defp here(db, name, status, more \\ []) do
+    row = [
+      name: name,
+      host: "ws",
+      kind: "delegate",
+      parent: "main",
+      project: "app",
+      status: status
+    ]
+
+    row = Keyword.merge(row ++ [socket: name, started_at: 1, updated_at: 1], more)
+    Store.query(db, "DELETE FROM agents WHERE name = ?1", [name])
+    Store.insert(db, "agents", row)
+  end
+
+  defp edges(db) do
+    for e <- HostSeats.edges(db, "ws"), into: %{}, do: {e.name, {e.parent, e[:on_host]}}
+  end
+
+  test "the tree has each name once: an agent here that has not ended wins", %{db: db} do
+    here(db, "main", "running", kind: "main", parent: nil)
+    here(db, "far", "running", host: "another")
+    asked(db, "b", parent: "other")
+    main = %{"main" => {nil, nil}, "b" => {"other", "mac"}}
+    assert edges(db) == main
+
+    # A start waits, was ordered, and is over: the same edge.
+    id = asked(db, "a", parent: "other")
+    there = Map.put(main, "a", {"other", "mac"})
+    assert edges(db) == there
+    {:ok, [_]} = order(db, id)
+    assert edges(db) == there
+
+    for {status, wins} <- [
+          {"starting", :here},
+          {"running", :here},
+          {"stopped", :here},
+          {"ended", :host},
+          {"refused", :host}
+        ] do
+      here(db, "a", status)
+      want = if wins == :here, do: Map.put(main, "a", {"main", nil}), else: there
+      assert {status, edges(db)} == {status, want}
+    end
+  end
+
+  test "an agent that started here after its time on a host stands, once it ended too", %{db: db} do
+    here(db, "a", "ended")
+    id = asked(db, "a", parent: "other")
+    assert edges(db) == %{"a" => {"other", "mac"}}
+    {:ok, []} = stop(db, id)
+    assert edges(db) == %{"a" => {"other", "mac"}}
+
+    :ok = HostSeats.here(db, "a")
+    here(db, "a", "running")
+    assert edges(db) == %{"a" => {"main", nil}}
+    here(db, "a", "ended")
+    assert edges(db) == %{"a" => {"main", nil}}
+
+    # Until a host has the name again: that start is the later one.
+    id = asked(db, "a", parent: "third", host: "box")
+    assert edges(db) == %{"a" => {"third", "box"}}
+
+    # Its first start there does not come back once it starts here again.
+    {:ok, []} = stop(db, id)
+    :ok = HostSeats.here(db, "a")
+    assert edges(db) == %{"a" => {"main", nil}}
   end
 
   test "an agent that is over keeps its place in the tree", %{db: db} do
     {:ok, []} = stop(db, asked(db, "a"))
-    assert [%{name: "a"}] = HostSeats.edges(db)
+    assert [%{name: "a"}] = HostSeats.edges(db, "ws")
   end
 
   # A fact of the mac's node, for the agent's newest order of `kind` when it settles one.

@@ -7,7 +7,7 @@ defmodule CodingAgentFramework.MCPTest do
   doctest CodingAgentFramework.MCP.Table
   doctest CodingAgentFramework.MCP.Plug
   doctest CodingAgentFramework.MCP.Renamed
-  doctest CodingAgentFramework.MCP, only: [extensions: 3, tools: 1]
+  doctest CodingAgentFramework.MCP, only: [extensions: 3, tools: 1, text: 1]
 
   import CodingAgentFramework.TestHost, only: [scaled: 1, state_of: 1, test_dir: 0]
 
@@ -402,6 +402,48 @@ defmodule CodingAgentFramework.MCPTest do
       JSON.decode!(body)
 
     {JSON.decode!(text), hint}
+  end
+
+  # Each tool of the framework with an `agent`, so a new one is walked too. `to` is a message's.
+  test "every tool on an agent on another host is refused by its host's name, in words" do
+    tree = fn ->
+      [
+        %{name: "app-main", project: "app", parent: nil},
+        %{name: "app-far", project: "app", parent: "app-main", on_host: "box"}
+      ]
+    end
+
+    opts = Keyword.merge(mcp_opts("far"), grants: Grants.new(tree, operator: "op"))
+    mcp = start_supervised!({MCP, opts}, id: "far")
+    token = token(mcp, "app-main")
+    refused = {:refused, {:on_host, "box"}}
+
+    tools =
+      for %{name: name, inputSchema: %{properties: %{agent: _}}} <- MCP.tools(mcp, "op"),
+          do: name
+
+    for tool <-
+          ~w(look screen transcript interrupt answer resume end release move) ++
+            ~w(stop_background reload_plugins set_model allowed_actions) do
+      assert tool in tools
+    end
+
+    # Its `agent` is the operator's alone, so its schema has none.
+    for tool <- ["keep_background" | tools] do
+      args = %{"agent" => "app-far"}
+
+      assert {tool, hinted(mcp, token, tool, args)} ==
+               {tool, {%{"refused" => ["on_host", "box"]}, MCP.text(refused)}}
+
+      assert {tool, MCP.operate(mcp, tool, args)} == {tool, refused}
+    end
+
+    # Its request on that host is answered as ever: with no inbox here, that is what is missing.
+    args = %{"agent" => "app-far", "request" => "permission:host:7", "label" => "deny"}
+    assert MCP.operate(mcp, "answer", args) == {:refused, :no_prompts}
+
+    # A message is the mailbox's to refuse, since it knows whether its mail reaches that host.
+    assert %{"ok" => _} = tool(mcp, token, "message", %{"to" => "app-far", "text" => "hi"})
   end
 
   test "served on 127.0.0.1, it answers initialize and lists the tools", %{mcp: mcp, tokens: t} do

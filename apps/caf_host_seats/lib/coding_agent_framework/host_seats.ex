@@ -74,7 +74,7 @@ defmodule CodingAgentFramework.HostSeats do
 
   alias CodingAgentFramework.HostGit.Starts
   alias CodingAgentFramework.HostSeats.Removals
-  alias CodingAgentFramework.Sessions.{Hosts, Orders}
+  alias CodingAgentFramework.Sessions.{Agents, Hosts, Orders, Table}
   alias CodingAgentFramework.Store
 
   @flags ~w(seat prepared resumed lost headless seen noted here skipped)a
@@ -1110,17 +1110,52 @@ defmodule CodingAgentFramework.HostSeats do
   end
 
   @doc """
-  The agents of the hosts as `Grants` asks for the tree: each one's `name`, `project` and `parent`, in no
-  order. It is the newest start of each name that has a say, so a name that started here since is not among
-  them. One that is over stays, as an ended agent of this host does (`Sessions.Agents.read_edges/1`).
-  """
-  @spec edges(db) :: [%{name: String.t(), project: String.t(), parent: String.t()}]
-  def edges(db) do
-    # With one max(), SQLite takes the other columns from the row that has it.
-    sql = "SELECT agent, project, parent, here, max(fence) FROM host_seats GROUP BY agent"
+  The whole tree as `Grants` asks for it, the agents of `workstation` and those of the hosts: each one's `name`,
+  `project` and `parent`, in no order, and `on_host:` for one of a host. Each name is there once, by
+  `Sessions.Agents.with_hosts/2`.
 
-    for [name, project, parent, 0, _fence] <- Store.query(db, sql, []),
-        do: %{name: name, project: project, parent: parent}
+  A host's agent is the newest start of its name. The ask wrote it, so it is there before the agent runs. One
+  that is over stays, as an ended agent of this host does. A name that started here since is not
+  the host's any more (`here/2`).
+
+  Both tables are read in one statement, so an agent that goes from one to the other is never missing.
+  `agents` must be there (`Sessions.Table.open/1`).
+  """
+  @spec edges(db, String.t()) :: [
+          %{
+            required(:name) => String.t(),
+            required(:project) => String.t() | nil,
+            required(:parent) => String.t() | nil,
+            optional(atom) => term
+          }
+        ]
+  def edges(db, workstation) do
+    # This runs at each call of a tool. So a row of `agents` brings its kind and status only when a host had
+    # its name too: the others need no rule. With one max(), SQLite takes the other columns from the row that
+    # has it.
+    sql =
+      "SELECT agent, project, parent, host, NULL FROM (SELECT agent, project, parent, host, here, " <>
+        "max(fence) FROM host_seats GROUP BY agent) WHERE here = 0 UNION ALL " <>
+        "SELECT name, project, parent, NULL, CASE WHEN name IN (SELECT agent FROM host_seats) " <>
+        "THEN kind || ' ' || status END #{Table.from_tree()}"
+
+    split = fn
+      [name, project, parent, nil, nil], {here, both, there} ->
+        {[%{name: name, project: project, parent: parent} | here], both, there}
+
+      [name, project, parent, nil, state], {here, both, there} ->
+        [kind, status] = String.split(state, " ")
+        row = %{name: name, project: project, parent: parent, kind: kind, status: status}
+        {here, [row | both], there}
+
+      [name, project, parent, host, nil], {here, both, there} ->
+        {here, both, [%{name: name, project: project, parent: parent, on_host: host} | there]}
+    end
+
+    {here, both, there} =
+      db |> Store.query(sql, [workstation]) |> Enum.reduce({[], [], []}, split)
+
+    Agents.with_hosts(both, there) ++ here
   end
 
   @doc """

@@ -1727,8 +1727,26 @@ defmodule CodingAgentFramework.MCP do
   defp acted(ctx, agent, id, tool, args) do
     with :ok <- Renamed.arguments(tool, args),
          :ok <- in_time(ctx, tool, args),
+         {:ok, ctx} <- of_this_host(ctx, tool, args),
          do: act(ctx, agent, id, tool, args)
   end
+
+  # F-891: no tool reaches an agent on another host yet, but for the answer to its request. All are refused
+  # here, so a new tool with an `agent` is too. It hides nothing from a stranger: every agent may read the
+  # whole tree. The act then goes on with the same reading. An app's tool has its own words for its arguments.
+  defp of_this_host(ctx, "answer", %{"request" => "permission:host:" <> _}), do: {:ok, ctx}
+
+  defp of_this_host(ctx, tool, %{"agent" => agent})
+       when is_binary(agent) and not is_map_key(ctx.app, tool) do
+    ctx = read_once(ctx)
+
+    case Grants.on_host(ctx.grants, agent) do
+      nil -> {:ok, ctx}
+      host -> {:refused, {:on_host, host}}
+    end
+  end
+
+  defp of_this_host(ctx, _tool, _args), do: {:ok, ctx}
 
   defp in_time(%{age: nil}, _tool, _args), do: :ok
 
@@ -1826,6 +1844,27 @@ defmodule CodingAgentFramework.MCP do
   """
   @spec instructions() :: String.t()
   def instructions, do: @answer_rule <> "\n\n" <> @push_rule
+
+  @doc """
+  What an agent or a person reads of a refusal whose name does not say what to do, or nil for any other
+  answer. An agent gets it as a line after the answer (`CodingAgentFramework.MCP.Plug`).
+
+      iex> CodingAgentFramework.MCP.text({:refused, {:on_host, "box"}})
+      "This agent is on the host box. The framework can't do this to an agent there yet. " <>
+        "Nothing was done or stored."
+      iex> CodingAgentFramework.MCP.text({:refused, :operator_only})
+      nil
+  """
+  @spec text(term) :: String.t() | nil
+  def text({:refused, {:on_host, host}}) do
+    "This agent is on the host #{host}. The framework can't do this to an agent there yet. " <>
+      "Nothing was done or stored."
+  end
+
+  # As it comes back to a node: `json/1` made it a list at the instance.
+  def text({:refused, ["on_host", host]}), do: text({:refused, {:on_host, host}})
+
+  def text(_answer), do: nil
 
   @doc """
   An outcome as JSON data, for every term (F-771), so an act that was done is never answered

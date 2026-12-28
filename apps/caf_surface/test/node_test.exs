@@ -25,7 +25,7 @@ defmodule CodingAgentFramework.NodeTest do
 
   alias CodingAgentFramework.{Accounts, Accounts.Declared, Acts, Accounts.LiveKeys, Prompts}
   alias CodingAgentFramework.{Intake, LoginEvents, Sessions, Store, Stream, Tmux, Transcripts}
-  alias CodingAgentFramework.{MCP, Runs, Scheduler, TestDbs, Watch}
+  alias CodingAgentFramework.{Mailbox, MCP, Runs, Scheduler, TestDbs, Watch}
 
   # The project of `start_order/2`, as a node's config names it.
   @app %{"app" => %{setup: [], setup_timeout: 10_000, env: %{}}}
@@ -1027,16 +1027,26 @@ defmodule CodingAgentFramework.NodeTest do
     {path, _session} = ordered(ctx, world)
     there = CodingAgentFramework.parts(tree)
 
-    # Until 7f no agent of a host is in the instance's tree, so that is its answer.
+    # No start through the instance asked for it, so it has no place in the instance's tree.
     assert tool_call(path, "agents", %{}) == %{"refused" => ["unknown_agent", "d1"]}
     assert [%{agent: "d1", tool: "agents", state: "answered"}] = MCP.calls(parts.mcp)
+
+    # Its edges come from the seat that a start wrote. Its mail does not go to its host yet, and nor does a
+    # tool on it.
+    seat(c, "d1")
+    assert %{"ok" => _} = tool_call(path, "agents", %{})
+    assert [json, words] = tool_texts(path, "look", %{"agent" => "d1"})
+    assert JSON.decode!(json) == %{"refused" => ["on_host", "mac"]}
+    assert words == MCP.text({:refused, {:on_host, "mac"}})
+    assert Mailbox.notify(parts.mailbox, "d1", "a late end") == {:refused, {:on_host, "mac"}}
+    assert [_, _, _] = MCP.calls(parts.mcp)
 
     refute_file(node, "mcp/mcp.db")
 
     # What the node does itself makes no call there.
     assert %{"ok" => %{"tools" => tools}} = tool_call(path, "reload_tools", %{})
     assert "message" in tools
-    assert [_] = MCP.calls(parts.mcp)
+    assert [_, _, _] = MCP.calls(parts.mcp)
     assert CodingAgentFramework.refused_fact(c.instance, "mac") == {:ok, nil}
 
     # F-988: once it is stopped, by the node's own row, its token goes, and its files with it.
@@ -1048,7 +1058,25 @@ defmodule CodingAgentFramework.NodeTest do
     gone = fn -> if Enum.any?(files, &File.exists?/1), do: nil, else: {:ok, :gone} end
     assert {:ok, :gone} = await(gone, scaled(20_000))
     assert MCP.who(there.mcp, token) == {:refused, :unknown_token}
-    assert [_] = MCP.calls(parts.mcp)
+    assert [_, _, _] = MCP.calls(parts.mcp)
+  end
+
+  # F-891, unit 11.
+  test "an instance reads the hosts' starts only once there were any, also with no host left",
+       ctx do
+    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"))
+    db = Path.join(c.home, "caf.db")
+
+    said = fn sup ->
+      Mailbox.notify(CodingAgentFramework.parts(sup).mailbox, "d1", "a late end")
+    end
+
+    assert said.(start(c)) == {:refused, {:unknown_agent, "d1"}}
+    assert Store.read_only(db, "host_seats", :none, fn _ -> :there end) == {:ok, :none}
+    stop(c)
+
+    seat(c, "d1")
+    assert said.(start(c)) == {:refused, {:on_host, "mac"}}
   end
 
   # An agent `d1` on the node, that the instance knows with its fence. The instance orders its start. The node
@@ -1226,8 +1254,10 @@ defmodule CodingAgentFramework.NodeTest do
     %{at: DateTime.to_unix(at, :millisecond), kind: "show.event", data: %{"s" => 1}}
   end
 
+  defp tool_call(path, tool, args), do: JSON.decode!(hd(tool_texts(path, tool, args)))
+
   # Posts a call as the agent's Claude Code does, by the config that its start was given.
-  defp tool_call(path, tool, args) do
+  defp tool_texts(path, tool, args) do
     %{"mcpServers" => %{"caf" => server}} = path |> File.read!() |> JSON.decode!()
     headers = for {k, v} <- server["headers"], do: {to_charlist(k), to_charlist(v)}
     params = %{"name" => tool, "arguments" => args}
@@ -1240,7 +1270,7 @@ defmodule CodingAgentFramework.NodeTest do
     # A tool that changes the list is answered as a stream, whose last message is the result.
     [line] = answer |> to_string() |> String.split("\n") |> Enum.filter(&(&1 =~ ~s("result")))
     answer = line |> String.replace_prefix("data: ", "") |> JSON.decode!()
-    JSON.decode!(hd(answer["result"]["content"])["text"])
+    for item <- answer["result"]["content"], do: item["text"]
   end
 
   # The one symptom of the link, once the `Watch` has it with this status.

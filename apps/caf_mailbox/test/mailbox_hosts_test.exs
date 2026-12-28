@@ -49,6 +49,34 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     start_supervised!(Supervisor.child_spec({Mailbox, opts}, id: :mailbox, restart: :temporary))
   end
 
+  test "nothing is stored for an agent on a host that the mail does not reach yet", ctx do
+    tree = [
+      %{name: "main", project: "app", parent: nil},
+      %{name: "d1", project: "app", parent: "main", on_host: "box"}
+    ]
+
+    :ok = stop_supervised(:mailbox)
+    hosts = %{home: fn _ -> :here end, order: &order(ctx, self(), &1, &2)}
+    refused = {:refused, {:on_host, "box"}}
+
+    for more <- [[hosts: nil], [hosts: hosts]] do
+      mailbox = start(ctx, [grants: Grants.new(fn -> tree end)] ++ more)
+      assert Mailbox.message(mailbox, "main", "d1", "hello") == refused
+      assert Mailbox.notify(mailbox, "d1", "a late end") == refused
+      assert Mailbox.message(mailbox, "main", "d2", "x") == {:refused, {:unknown_agent, "d2"}}
+      {:ok, db} = Store.open(ctx.db, "")
+      assert Store.query(db, "SELECT count(*) FROM messages", []) == [[0]]
+      # What the agent writes to its parent is as ever.
+      assert {:ok, {:queued, id}} = Mailbox.message(mailbox, "d1", "main", "done")
+      Store.query(db, "DELETE FROM messages WHERE id = ?1", [id])
+      :ok = stop_supervised(:mailbox)
+    end
+
+    mailbox = start(ctx, grants: Grants.new(fn -> tree end))
+    assert {:ok, {:queued, _}} = Mailbox.message(mailbox, "main", "d1", "hello")
+    assert_receive {:asked, _order, {:ok, _}}, scaled(5_000)
+  end
+
   # `d1` runs on the other host, `main` and `d2` here.
   defp home(ctx, "d1"), do: world(ctx).home
   defp home(_ctx, _name), do: :here

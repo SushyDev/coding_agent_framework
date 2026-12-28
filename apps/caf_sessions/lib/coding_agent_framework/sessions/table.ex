@@ -752,12 +752,20 @@ defmodule CodingAgentFramework.Sessions.Table do
   """
   @spec edges(db, String.t()) :: [map]
   def edges(db, host) do
-    sql =
-      "SELECT name, project, parent FROM agents WHERE host = ?1 AND " <>
-        "(kind = 'main' OR (kind = 'delegate' AND parent IS NOT NULL))"
+    sql = "SELECT name, project, parent " <> from_tree()
 
     for [name, project, parent] <- Store.query(db, sql, [host]),
         do: %{name: name, project: project, parent: parent}
+  end
+
+  @doc """
+  The rows of `edges/2` as the end of a SELECT of `agents`, with the host as `?1`: for a statement that reads
+  them with another table's at one instant (`HostSeats.edges/2`).
+  """
+  @spec from_tree() :: String.t()
+  def from_tree do
+    "FROM agents WHERE host = ?1 AND " <>
+      "(kind = 'main' OR (kind = 'delegate' AND parent IS NOT NULL))"
   end
 
   @doc "The host's rows, oldest first."

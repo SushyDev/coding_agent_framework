@@ -240,14 +240,48 @@ defmodule CodingAgentFramework.GrantsTest do
     assert Grants.may_start_delegate?(g, "app-main") == {:refused, {:unknown_agent, "app-main"}}
   end
 
-  test "a delegate named with two parents refuses every check" do
-    g =
-      grants([
-        %{name: "app-d1", project: "app", parent: "app-main"},
-        %{name: "app-d1", project: "app", parent: "web-main"}
-      ])
+  test "a name with two parents has no edge, and refuses nobody else" do
+    here = %{name: "app-d1", project: "app", parent: "app-main"}
+    there = %{name: "app-d1", project: "app", parent: "web-main", on_host: "box"}
+    child = %{name: "app-d1-sub", project: "app", parent: "app-d1"}
 
-    assert Grants.may_fix?(g, "app-main", "app-d1") == {:refused, {:two_parents, "app-d1"}}
+    for two <- [[here, there], [there, here], [here, %{there | parent: nil}]] do
+      g = grants([child, %{name: "web-d1", project: "web", parent: "web-main"}] ++ two)
+      refused = {:refused, {:two_parents, "app-d1"}}
+
+      for main <- ~w(app-main web-main op) do
+        assert Grants.may_fix?(g, main, "app-d1") == refused
+        assert Grants.may_message?(g, "app-d1", main) == refused
+      end
+
+      assert Grants.may_start_delegate?(g, "app-d1") == refused
+      assert Grants.main_of(g, "app-d1-sub") == refused
+
+      assert Grants.may_fix?(g, "web-main", "web-d1") == :ok
+      assert Grants.may_message?(g, "web-d1", "web-main") == :ok
+      assert Grants.may_message?(g, "app-main", "web-main") == :ok
+      assert Grants.may_fix?(g, "op", "app-d1-sub") == :ok
+      assert Grants.project_mains(g, "app") == {:ok, ["app-main"]}
+    end
+
+    op = &%{name: "op", project: "app", parent: &1}
+
+    assert Grants.may_use?(grants([op.("app-main"), op.("web-main")]), "app-main") ==
+             {:refused, {:reserved, "op"}}
+  end
+
+  test "an agent on another host has the edges of one here, and no more" do
+    delegate = %{name: "app-d1", project: "app", parent: "app-main"}
+    names = ~w(app-main web-main app-d1 op)
+    here = Grants.read(grants([delegate]))
+    there = Grants.read(grants([Map.put(delegate, :on_host, "box")]))
+
+    for c <- names, t <- names, check <- [:may_message?, :may_read?, :may_fix?] do
+      assert apply(Grants, check, [there, c, t]) == apply(Grants, check, [here, c, t])
+    end
+
+    assert Enum.map(names, &Grants.on_host(there, &1)) == [nil, nil, "box", nil]
+    assert Grants.on_host(here, "app-d1") == nil
   end
 
   test "the tree is read at each check, never kept" do

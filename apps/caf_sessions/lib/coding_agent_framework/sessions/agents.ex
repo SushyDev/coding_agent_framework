@@ -256,6 +256,31 @@ defmodule CodingAgentFramework.Sessions.Agents do
         ]
   def read_edges(%__MODULE__{db: db, host: host}), do: Table.edges(db, host)
 
+  @doc """
+  One entry for each name, of the entries `here` and those of other hosts, `there` (F-891). Both have `name`,
+  and one here has its row's `kind` and `status` too.
+
+  An agent here that has not ended always wins, so one of a host never hides it. One that ended gives way to
+  the host's. `there` has each name once, and none that was started here since
+  (`HostSeats.edges/2`): so an agent that was started here after its time on a host, and ended, stands.
+
+      iex> alias CodingAgentFramework.Sessions.Agents
+      iex> here = [%{name: "a", kind: "delegate", status: "running"},
+      ...>   %{name: "b", kind: "delegate", status: "ended"}]
+      iex> there = for name <- ~w(a b c), do: %{name: name, on_host: "box"}
+      iex> for e <- Agents.with_hosts(here, there), do: {e.name, e[:on_host]}
+      [{"a", nil}, {"b", "box"}, {"c", "box"}]
+  """
+  @spec with_hosts([map], [map]) :: [map]
+  def with_hosts(here, []), do: here
+
+  def with_hosts(here, there) do
+    names = MapSet.new(there, & &1.name)
+    kept = Enum.reject(here, &(ended?(&1) and &1.name in names))
+    live = MapSet.new(kept, & &1.name)
+    kept ++ Enum.reject(there, &(&1.name in live))
+  end
+
   @doc "The tree of `rows`, as the module doc says: a total function of the rows it is given."
   @spec tree([row]) :: [map]
   def tree(rows) when is_list(rows) do
