@@ -11,7 +11,7 @@ defmodule CodingAgentFramework.Runs.NodePlug do
 
   **The snapshot.** Before the instance is told of a run, this makes the snapshot of the agent's worktree
   (`Runs.RunTree`), so that the run can go to another host. With none, as when git fails or the wrapper is in another
-  folder, the run stays on this host, and a line `queued …` says why.
+  folder, the run stays on this host, and the wrapper prints `here only (…)`, which says why.
 
   **A run on another host** (`model/tla/HostLog.tla`): once its order names a job, the connection says `started …`,
   and `followed`, which has the wrapper ask again when it is cut. Then come the job's log from its file here
@@ -170,13 +170,14 @@ defmodule CodingAgentFramework.Runs.NodePlug do
       )
   end
 
-  # A write that fails is seen again at the next one.
+  # A `note`, which the wrapper prints and waits on. A line that began with `here` would be an answer to it: it
+  # would run its command with no lease. A write that fails is seen again at the next one.
   defp alone(conn, nil), do: {:ok, conn}
 
   defp alone(conn, why) do
     conn = Runs.Plug.chunked(conn)
 
-    case Plug.Conn.chunk(conn, "queued (on this host only: #{why})\n") do
+    case Plug.Conn.chunk(conn, "note here only (#{why})\n") do
       {:ok, conn} -> {:ok, conn}
       {:error, _} -> {:ok, conn}
     end

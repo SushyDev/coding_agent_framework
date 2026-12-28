@@ -543,7 +543,7 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
     assert git(repo, ["show", asked.body["commit"] <> ":a.txt"]) == "one\n"
     order(ctx, asked, "granted 7")
     assert ended(run) == {0, "two\n"}
-    refute File.read!(run.err) =~ "on this host only"
+    refute File.read!(run.err) =~ "here only"
     fact(ctx, "run_over", "toolu_1")
     no_trees(ctx)
   end
@@ -562,9 +562,17 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
       run = wrapped(Map.put(ctx, :tree, tree), id, "echo ran")
       asked = fact(ctx, "run", id)
       assert %{"commit" => nil} = asked.body
-      said(run, "caf-run: queued (on this host only: #{why})\n")
+      said(run, "caf-run: here only (#{why})\n")
+      # It is no answer: the wrapper waits on, is told its place, and asks a new node again.
+      order(ctx, asked, "queued (position 2)")
+      said(run, "caf-run: queued (position 2)\n")
+      :ok = stop_supervised(:asker)
+      said(run, "caf-run: not granted yet (node_restart); asking again for up to ")
+      asker!(Map.put(ctx, :tree, plain))
+      assert Task.yield(run.task, 0) == nil
       order(ctx, asked, "granted 7")
       assert ended(run) == {0, "ran\n"}
+      assert [_, _] = String.split(File.read!(run.err), "here only")
     end
   end
 
