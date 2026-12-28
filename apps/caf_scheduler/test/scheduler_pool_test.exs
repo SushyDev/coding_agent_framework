@@ -231,8 +231,29 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
     assert_receive {:lease, "r3", {:ok, %{host: "a"}}}
 
     assert {:refused, {:no_lease, 999}} = Scheduler.bar(s, 999)
-    assert {:ok, %{id: unnamed}} = Scheduler.request(s, pool("r5", %{cores: 0}))
+    assert {:ok, %{id: unnamed}} = Scheduler.request(s, pool("r5", %{cores: 1}))
     assert {:refused, {:no_run, ^unnamed}} = Scheduler.bar(s, unnamed)
+  end
+
+  test "a refusal on a host that never beats again is kept for the pool's `lost`, then forgotten",
+       ctx do
+    beat(ctx, "a")
+    s = start(ctx)
+    r1 = Map.put(pool("r1", %{cores: 1}), :run, "one")
+    assert {:ok, %{id: id, host: "a"}} = Scheduler.request(s, r1)
+    assert {:ok, "a"} = Scheduler.bar(s, id)
+    Agent.update(ctx.world, &%{&1 | beats: %{}})
+    marked = now(ctx)
+
+    # A request that waits brings a pass at each cue.
+    assert {:queued, _} = Scheduler.request(s, pool("r2", %{cores: 1}))
+    at(ctx, marked + 9_999)
+    Scheduler.cue(s, %{topic: "jobs:ws"})
+    assert %{refusals: %{{"a", "one"} => ^marked}} = state_of(s)
+
+    at(ctx, marked + 10_000)
+    Scheduler.cue(s, %{topic: "jobs:ws"})
+    assert state_of(s).refusals == %{}
   end
 
   test "a run is granted no host where its own lease is unreleased (Pool.tla's NoGrantBesideOwn)",

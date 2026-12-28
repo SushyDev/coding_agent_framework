@@ -3612,6 +3612,8 @@ any reply does (new-4).
     such as a tree too large to copy in time, so every other run may still go there. The job says
     so by `Scheduler.bar/3`, and the bar ends at the host's next beat too. **The workstation has no
     beat** (`WsMarkEnds`): a mark or a bar on it holds for the pool's `interval:`, a beat's period.
+    A queue note then says `ws no reply`: one start there had no reply within its bound, and the
+    workstation is not down.
     A reason that every host would give, such as a project with no checkout, ends the run at once,
     `refused <reason>` (`Jobs.refused_by/1` holds the names). The mark
     is in the `Scheduler`'s memory: a restart forgets it, and the host is granted at most once
