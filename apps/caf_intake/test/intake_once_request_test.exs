@@ -8,10 +8,10 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.IntakeSetup
-  import CodingAgentFramework.TestHost, only: [scaled: 1, state_of: 1]
+  import CodingAgentFramework.TestHost, only: [await: 2, scaled: 1, state_of: 1]
   import ExUnit.CaptureLog
 
-  alias CodingAgentFramework.Intake
+  alias CodingAgentFramework.{Intake, Store}
 
   @input %{"command" => "rm -rf build/*", "description" => "Clean"}
 
@@ -34,7 +34,7 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
 
     wraps = fn event, input -> {:allow, updated_input: input} == wrap(event) end
     deadline = List.wrap(context[:tool_deadline] && {:tool_deadline, context.tool_deadline})
-    {:ok, intake: start.([pre_tool_use: pre, wraps: wraps] ++ deadline)}
+    {:ok, intake: start.([pre_tool_use: pre, wraps: wraps, repay: 100] ++ deadline)}
   end
 
   # Rules that answer when the test says so, or never.
@@ -197,13 +197,15 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
   # The callback tells the plug first, so the deadline's message can reach `Intake` before its deny.
   @tag answer: :by_hand
   test "a deny given in time goes out though the deadline comes first", %{intake: intake} do
-    allow_once(intake)
+    hold = allow_once(intake)
     {task, callback, id} = by_hand!(intake, "t2")
     :ok = :sys.suspend(intake)
     send(intake, {:expire, id})
     answer!(callback, {:deny, "Not here."})
     :ok = :sys.resume(intake)
     assert %{"permissionDecision" => "deny"} = output(Task.await(task, scaled(10_000)))
+    # The plug had the `ask`, and wrote the deny in its place (F-1006).
+    assert %{call: nil, spent: false} = state_of(intake).grants[hold]
   end
 
   # The hold must still be open when the test stops `Intake`, which a loaded host may take long to do.
@@ -219,6 +221,165 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
     assert %{call: nil, spent: false} = state_of(intake).grants[hold]
   end
 
+  # F-1006, `AllowOnce.tla`'s DeadlineDrops, and FreeKeepsWrap for the wrapped call.
+  for {name, answer} <- [
+        {"a call", :pass},
+        {"a call in the framework's wrapper", :wrapped}
+      ] do
+    @tag answer: :by_hand, tool_deadline: 4_000
+    test "the ask of #{name} that a busy store drops at its deadline frees the grant",
+         %{db: db, intake: intake} do
+      hold = allow_once(intake)
+      %{deadline: deadline} = state_of(intake).grants[hold]
+      {task, callback, _id} = by_hand!(intake, "t2")
+      locked = lock(db)
+
+      log =
+        capture_log(fn ->
+          answer!(callback, unquote(answer), "t2")
+          assert output(Task.await(task, scaled(10_000))) == ""
+          assert %{call: nil, spent: false, deadline: ^deadline} = state_of(intake).grants[hold]
+        end)
+
+      assert log =~ "the ask for the call allowed once by refusal:work:s1:t1 was not sent"
+      :ok = Store.let_go(locked)
+      runs_again(intake, hold, unquote(answer))
+    end
+  end
+
+  # ClosedFirst, for an `ask` that waits for the store.
+  @tag answer: :by_hand, capture_log: true
+  test "an owed ask whose request ends frees the grant", %{db: db, intake: intake} do
+    hold = allow_once(intake)
+    {task, callback, id} = by_hand!(intake, "t2")
+    locked = lock(db)
+    answer!(callback, :pass)
+    owed = fn -> if {:owed_decision, id} in state_of(intake).owed, do: {:ok, :owed} end
+    assert {:ok, :owed} = await(owed, scaled(10_000))
+    assert %{call: "t2"} = state_of(intake).grants[hold]
+    kill!(task)
+    assert %{call: nil, spent: false} = state_of(intake).grants[hold]
+    :ok = Store.let_go(locked)
+    runs_again(intake, hold, :pass)
+  end
+
+  # ClosedFirst, for a request that ended before `Intake` came to the answer.
+  @tag answer: :by_hand, capture_log: true
+  test "an ask sent to a request that had ended frees the grant", %{intake: intake} do
+    hold = allow_once(intake)
+    {task, callback, _id} = by_hand!(intake, "t2")
+    :ok = :sys.suspend(intake)
+    answer!(callback, :pass)
+    kill!(task)
+    :ok = :sys.resume(intake)
+    assert %{call: nil, spent: false} = state_of(intake).grants[hold]
+    runs_again(intake, hold, :pass)
+  end
+
+  # ClosedFirst by the plug's own word. A web server's process lives on after a request, so nothing
+  # else tells `Intake`. The store holds `Intake` past the plug's bound, and is free before its own.
+  @tag answer: :by_hand, tool_deadline: 1_000, capture_log: true
+  test "an ask that comes after the plug's own bound frees the grant", %{db: db, intake: intake} do
+    hold = allow_once(intake)
+    me = self()
+    event = call("PreToolUse", %{"tool_use_id" => "t2"})
+
+    server =
+      start_supervised!(
+        {Task,
+         fn ->
+           send(me, {:out, output(post(intake, event))})
+           receive do: (:stop -> :ok)
+         end}
+      )
+
+    assert_receive {:asked, _callback}, scaled(5_000)
+    locked = lock(db)
+    assert_receive {:out, ""}, scaled(10_000)
+    :ok = Store.let_go(locked)
+    assert %{call: nil, spent: false} = state_of(intake).grants[hold]
+    assert Process.alive?(server)
+
+    # The request's process ends later, when the next repeat has the grant: it keeps it.
+    assert repeat(intake, "t3", :pass) == "ask"
+    :ok = stop_supervised(Task)
+    assert %{call: "t3", spent: false} = state_of(intake).grants[hold]
+    assert allowed?(out(intake, "PermissionRequest"))
+    assert spent?(intake, hold)
+  end
+
+  # AskUnsure: the plug had the `ask`, and ended before it said that it wrote it.
+  @tag answer: :by_hand
+  test "an ask that may have been read keeps the grant", %{db: db, intake: intake} do
+    hold = allow_once(intake)
+    {task, callback, id} = by_hand!(intake, "t2")
+    true = :erlang.suspend_process(task.pid)
+    answer!(callback, :pass)
+    assert %{deciding: true} = state_of(intake).holds[id]
+    kill!(task)
+    assert %{call: "t2", spent: false} = state_of(intake).grants[hold]
+    assert ["unknown"] = for(%{id: ^id, hold: hold} <- rows(intake, db), do: hold)
+    assert repeat(intake, "t3", :pass) == nil
+    # Its menu may be up, and its request runs it.
+    assert allowed?(out(intake, "PermissionRequest"))
+    assert spent?(intake, hold)
+  end
+
+  # FreeSpent: another call of the same input has its menu up, and its request comes between.
+  @tag answer: :by_hand
+  test "an ask not sent frees no grant that another call spent meanwhile", %{intake: intake} do
+    hold = allow_once(intake)
+    {task, callback, _id} = by_hand!(intake, "t2")
+    :ok = :sys.suspend(intake)
+    answer!(callback, :pass)
+    queued = queue(intake)
+    request = Task.async(fn -> out(intake, "PermissionRequest") end)
+    more = fn -> if queue(intake) > queued, do: {:ok, :more} end
+    assert {:ok, :more} = await(more, scaled(5_000))
+    kill!(task)
+    :ok = :sys.resume(intake)
+    assert allowed?(Task.await(request, scaled(10_000)))
+    assert %{call: "t2", spent: true} = state_of(intake).grants[hold]
+    assert repeat(intake, "t3", :pass) == nil
+    assert out(intake, "PermissionRequest") == ""
+  end
+
+  # The next repeat is asked, and its request runs it: the person is not asked again.
+  defp runs_again(intake, hold, answer) do
+    free = fn -> if state_of(intake).owed == [], do: {:ok, :free} end
+    assert {:ok, :free} = await(free, scaled(10_000))
+    assert repeat(intake, "t3", answer) == "ask"
+    input = if answer == :wrapped, do: wrapped("t3", @input), else: @input
+    assert allowed?(out(intake, "PermissionRequest", %{"tool_input" => input}))
+    assert spent?(intake, hold)
+  end
+
+  defp repeat(intake, id, answer) do
+    {task, callback, _id} = by_hand!(intake, id)
+    answer!(callback, answer, id)
+
+    case output(Task.await(task, scaled(10_000))) do
+      "" -> nil
+      output -> output["permissionDecision"]
+    end
+  end
+
+  # One try is a race with Intake's own writes, which take the lock for a moment too.
+  defp lock(db) do
+    {:ok, locked} = await(fn -> Store.hold(db) end, scaled(10_000))
+    locked
+  end
+
+  # Ends the process of a request, as a web server's ends with its connection.
+  defp kill!(task) do
+    Process.unlink(task.pid)
+    mon = Process.monitor(task.pid)
+    Process.exit(task.pid, :kill)
+    assert_receive {:DOWN, ^mon, :process, _, :killed}, scaled(5_000)
+  end
+
+  defp queue(intake), do: elem(Process.info(intake, :message_queue_len), 1)
+
   # Posts the call, whose rules wait for the test: its request, their process and its hold.
   defp by_hand!(intake, id) do
     task = Task.async(fn -> post(intake, call("PreToolUse", %{"tool_use_id" => id})) end)
@@ -226,7 +387,12 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
     {task, callback, held(intake, :tool)}
   end
 
-  defp answer!(callback, answer) do
+  defp answer!(callback, answer, id \\ nil)
+
+  defp answer!(callback, :wrapped, id),
+    do: answer!(callback, wrap(%{tool_use_id: id, tool_input: @input}))
+
+  defp answer!(callback, answer, _id) do
     mon = Process.monitor(callback)
     send(callback, {:answer, answer})
     assert_receive {:DOWN, ^mon, :process, _, :normal}, scaled(5_000)

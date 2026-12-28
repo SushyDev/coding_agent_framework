@@ -1253,6 +1253,14 @@ defmodule CodingAgentFramework.Intake do
   @spec written(GenServer.server(), term, reference) :: :ok
   def written(intake, id, ref), do: GenServer.cast(intake, {:written, id, ref})
 
+  @doc """
+  Tells the `Intake` that the plug ended hold `id`'s request without the `Intake`'s decision: at the
+  plug's own bound, or with a deny it kept. An allow once's grant that was asked for there is free
+  again (`AllowOnce.tla`'s `ClosedFirst`).
+  """
+  @spec unsent(GenServer.server(), term, reference) :: :ok
+  def unsent(intake, id, ref), do: GenServer.cast(intake, {:unsent, id, ref})
+
   @doc "Tells the `Intake` that a write to waiter `key`'s connection failed: the hold ends."
   @spec closed(GenServer.server(), term, reference) :: :ok
   def closed(intake, key, ref), do: GenServer.cast(intake, {:closed, key, ref})
@@ -2198,6 +2206,8 @@ defmodule CodingAgentFramework.Intake do
   # Hold's Decides: the row says deciding, so the decision goes out. A closed hook that broke off
   # reads nothing: its row keeps the decision for the next ask.
   defp decided_now(state, id, hold, body) do
+    # Read before the decision is sent: a request that has ended by then never writes it.
+    hold = if Process.alive?(hold.pid), do: hold, else: Map.put(hold, :unread, true)
     tell(hold, {:decision, body})
     cue(state, hold, [id])
     state = if body == @no_row, do: warn_no_row(state, hold), else: state
@@ -2547,6 +2557,17 @@ defmodule CodingAgentFramework.Intake do
     end
   end
 
+  # The hold and its row end as before: by the plug's mark, or once its process ends.
+  def handle_cast({:unsent, id, ref}, state) do
+    case state.holds[id] do
+      %{ref: ^ref} = hold ->
+        {:noreply, free_grant(put_in(state.holds[id][:unread], true), hold)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_cast(:once_settled, state) do
     waiting = for {id, %{waits: step}} <- Enum.sort(state.holds), do: {id, step}
 
@@ -2677,7 +2698,7 @@ defmodule CodingAgentFramework.Intake do
       # On a busy store the `ask` is owed, and the grant is bound to the call at once, so no
       # other call takes it meanwhile.
       {:busy, state, {grant_id, call, input}, body} ->
-        state = bind_grant(state, grant_id, call, input)
+        state = bind_grant(state, id, grant_id, call, input)
         {:noreply, owe_decision(state, id, step(body, "once", nil))}
 
       :none ->
@@ -2948,7 +2969,7 @@ defmodule CodingAgentFramework.Intake do
   # AllowOnce.tla's Init: until the message that names the call is read, the deadline is a
   # backstop, `wait` (the bound `Refusals` gives the message) plus one window.
   defp put_grant(state, hold, key, refusal, wait) do
-    grant = %{key: key, call: nil, spent: false, deadline: nil, ref: nil, timer: nil}
+    grant = %{key: key, denied: key, call: nil, spent: false, deadline: nil, ref: nil, timer: nil}
     grant = Map.merge(grant, %{refusal: refusal, near: 0})
     arm_grant(state, hold, grant, now() + wait + state.grant_deadline)
   end
@@ -3017,7 +3038,7 @@ defmodule CodingAgentFramework.Intake do
     with {:ok, body, input} <- once_ask(answer, wrapped?),
          {:ok, grant_id, call} <- grant_for(state, hold) do
       case decide(state, id, body, "once") do
-        {:ok, state} -> {:ok, bind_grant(state, grant_id, call, input)}
+        {:ok, state} -> {:ok, bind_grant(state, id, grant_id, call, input)}
         :not_held -> {:ok, state}
         {:busy, state} -> {:busy, state, {grant_id, call, input}, body}
       end
@@ -3071,17 +3092,39 @@ defmodule CodingAgentFramework.Intake do
   defp once_ask(_answer, _wrapped?), do: :none
 
   # The asked call's request carries the input its `ask` gave, so from here on the grant is looked
-  # for by that one.
-  defp bind_grant(state, grant_id, call, input) do
+  # for by that one. The hold names its grant until it ends (`drop/3`).
+  defp bind_grant(state, id, grant_id, call, input) do
+    state = put_in(state.holds[id][:once], {grant_id, call})
+
     update_in(state.grants[grant_id], fn %{key: key} = grant ->
       %{grant | call: call, key: if(input, do: put_elem(key, 4, input), else: key)}
     end)
   end
 
+  # AllowOnce.tla's Free (F-1006): nobody read the `ask`, so the next repeat may take the grant, by
+  # the input the person allowed and within the deadline it has. One that another call's request
+  # spent meanwhile, that `Refusals` ended, or that a repeat has taken since, stays as it is.
+  defp free_grant(state, %{once: {grant_id, call}}) do
+    case state.grants[grant_id] do
+      %{call: ^call, spent: false} = grant ->
+        Logger.info(
+          "Intake: the ask for the call allowed once by #{grant.refusal} was not sent: its grant " <>
+            "is free again"
+        )
+
+        put_in(state.grants[grant_id], %{grant | call: nil, key: grant.denied})
+
+      _ ->
+        state
+    end
+  end
+
+  defp free_grant(state, _hold), do: state
+
   # The free grant that a tool hold's call takes, with the call it binds to: the oldest free one of
   # the same call, before its deadline. The deadline is read too, since the timer's message may
   # still wait behind this one. A hold that this process reaches past the plug's own bound takes
-  # none: its request is answered, so the `ask` would go to nobody and the grant would be lost.
+  # none: its request is answered, so the `ask` would go to nobody.
   defp grant_for(state, %{kind: :tool, data: data} = hold) when not is_map_key(hold, :deciding) do
     with {:ok, %{"tool_use_id" => call} = event} <- JSON.decode(data || ""),
          key = grant_key(hold.account, hold.session, event),
@@ -3164,12 +3207,18 @@ defmodule CodingAgentFramework.Intake do
   defp unwatch(hold), do: hold
 
   # One drop for every kind: whatever comes for this hold after it is dropped. A decision still
-  # owed goes with it, and the `now` rows it carried go back (F-808).
+  # owed goes with it, and the `now` rows it carried go back (F-808). An `ask` that never went out
+  # frees its grant. One that did, or may have, keeps it: its menu may be up (F-1006).
   defp drop(state, id, hold) do
     hold = unwatch(hold)
     Process.demonitor(hold.mon, [:flush])
     Process.cancel_timer(hold.timer)
     cue(state, hold, [id])
+
+    state =
+      if hold[:deciding] == true and not is_map_key(hold, :unread),
+        do: state,
+        else: free_grant(state, hold)
 
     state =
       case hold do
