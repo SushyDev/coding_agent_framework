@@ -37,6 +37,10 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
       "b" => TestSshd.start(Path.join(dir, "sshd-b"), name: "b")
     }
 
+    {:ssh, ssh, to} = sshd["b"].host.reach
+    ssh = if tags[:no_reply], do: no_reply(ssh, dir), else: ssh
+    sshd = put_in(sshd["b"].host.reach, {:ssh, ssh, to})
+
     pg = TestPostgres.start(Path.join(dir, "pg"))
 
     decl = fn name ->
@@ -164,7 +168,8 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
       # waits for the test's `go`, written once the run went again on b, and a loaded host slows
       # those steps past 30 s (F-701).
       pool_timeout: scaled(30_000),
-      lease_read: 300
+      lease_read: 300,
+      start_timeout: scaled(5_000)
     ]
 
     follow =
@@ -392,6 +397,54 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
              Enum.reject(rows, &(&1.state == "refused"))
 
     assert Enum.all?(rows -- [row(c, last)], &(&1.host == "b" and &1.reason == "host_away"))
+  end
+
+  # F-1015: under the tag `no_reply`, no start of a job on b reaches it: ssh ends 255, with no reply.
+  # It is cut at ssh, not at dtach: where the tests run as `caf`, `Hosts` takes the programs a pool
+  # host publishes, and no program of the test's own `bin`.
+  defp no_reply(ssh, dir) do
+    path = Path.join(dir, "ssh-no-reply")
+
+    File.write!(path, """
+    #!#{program!(:sh)}
+    case "$*" in *caf-job*) exit 255 ;; esac
+    exec "#{ssh}" "$@"
+    """)
+
+    File.chmod!(path, 0o755)
+    path
+  end
+
+  @tag :no_reply
+  test "PoolFence: a start with no reply never ran, and the run asks again and goes to the other host",
+       c do
+    beat(c, "b", free_cores: 8)
+    command = ": suite; echo ran >> '#{c.dir}/ran'; echo \"on $PWD\""
+
+    # b keeps its fresh beat: only the mark keeps the second grant off it.
+    assert {:ok, %{status: 0, output: out}} = wrapped(c, "toolu_n1", command)
+    assert out =~ "caf-run: run-toolu_n1-1 on b: start failed (start); wait\n"
+    assert out =~ "caf-run: run-toolu_n1-1 start not_held; asking the pool again\n"
+    assert out =~ "caf-run: started on a (job run-toolu_n1-2)\n"
+    refute out =~ " last b "
+    assert File.read!(Path.join(c.dir, "ran")) == "ran\n"
+    assert %{host: "b", state: "refused", lease: one} = row(c, "run-toolu_n1-1")
+    assert %{host: "a", state: "exited", lease: two} = row(c, "run-toolu_n1-2")
+    # KeepsTime: both asks carry the time of the run's first one.
+    leases = Map.new(Scheduler.leases(c.scheduler), &{&1.id, &1.asked_at})
+    assert leases[one] == leases[two]
+  end
+
+  @tag :no_reply
+  test "a run whose last grant never started says so when its wait is over", c do
+    no_beat(c, "a")
+    wait = "CAF_RUN_WAIT=#{div(scaled(15_000), 1000)}"
+
+    # b takes no grant after the first, since it has no newer beat, so the `Scheduler` ends the wait.
+    assert {:ok, %{status: 75, output: out}} = wrapped(c, "toolu_n2", ": suite; echo no", wait)
+    assert out =~ "caf-run: run-toolu_n2-1 start not_held; asking the pool again\n"
+    assert out =~ ~r/^caf-run: run-toolu_n2-2 last b not started within \d+ ms$/m
+    assert out =~ "caf-run: not run: the lease was refused (caller_gone)"
   end
 
   test "Regrant: a run whose host goes quiet and expires is asked again under its next job id, and the older job is stopped",

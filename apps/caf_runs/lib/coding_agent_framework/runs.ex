@@ -186,7 +186,8 @@ defmodule CodingAgentFramework.Runs do
   rewritten with `--pool`, and the wrapper sends its command and its directory as for a host.
   The run goes where the `Scheduler`'s pool grant says (`Runs.Remote`), and the wrapper prints
   `caf-run: started on <host> (job run-<id>-<n>)`, the run's `n`th grant. A grant whose
-  placement was refused, or whose host went quiet until its lease was lost, is asked again,
+  placement was refused, whose start had no reply and never ran (F-1015), or whose host went quiet
+  until its lease was lost, is asked again,
   `caf-run: run-<id>-1 lost on a; asking the pool again`. When that host answers again before the
   new job was sent, the run goes back to the lost job, `caf-run: following run-<id>-1 on a again`,
   and ends with that job's log, files and exit (F-913). Its exits are a host run's, and two

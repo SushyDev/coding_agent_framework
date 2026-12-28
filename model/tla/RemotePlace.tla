@@ -52,6 +52,18 @@
 (* runs here while a member takes it (`HereOnlyWhenNone`, Break            *)
 (* `HereAnyway`).                                                          *)
 (*                                                                         *)
+(* A start that never ran asks again (F-1015, `PoolFence`). The start's    *)
+(* reply did not come in time, and the read of the host took the job's     *)
+(* fence: that job never runs, so its lease goes back and the run waits in *)
+(* the queue again. Without the fence nothing is known, and the run stays  *)
+(* with its job, on a host that answers and on one that does not           *)
+(* (`MovedOnlyWhenLost`, Break `AgainUnfenced`: the command runs twice).   *)
+(* The host is marked away as after a refused placement, so it takes the   *)
+(* run at most once per beat (`OncePerBeat`, Break `FencedUnmarked`). The  *)
+(* new ask carries the time of the run's first ask (`KeepsTime`, Break     *)
+(* `FencedAsksNew`); Schedule.tla orders the queue by that time. The run's *)
+(* wait still ends it (`Deadline`, `RunEnds`).                             *)
+(*                                                                         *)
 (* Models CodingAgentFramework.Runs.Plug (the choice over the entry's      *)
 (* hosts, read from `Hosts.held/2` and the holds from                      *)
 (* `Scheduler.held_hosts/2`, and the one fallback; the pool ask and        *)
@@ -107,6 +119,9 @@ Breaks == {
     "RegrantUnsent",    \* a lost lease is granted again without reading whether its job was sent
     "RegrantEarly",     \* a run whose host is away, its lease not lost, is granted again
     "SilentStage",      \* a stage that fails after the grant ends the run without naming itself
+    "AgainUnfenced",    \* a start not settled is asked again with no fence taken (F-1015)
+    "FencedUnmarked",   \* a fenced start does not mark its host away to the grant
+    "FencedAsksNew",    \* a run asked again after a fenced start is queued as one just asked
     \* Holds (F-624):
     "HoldIgnored",      \* the plug's choice and fallback do not read the holds
     "WsHoldIgnored",    \* the pool's grant on the workstation member does not read its hold
@@ -152,14 +167,17 @@ VARIABLES
     placing,  \* r -> a placement under the run's lease on r is under way, nothing sent yet
     grants,   \* how many grants the run was given
     told,     \* r -> the stage the run's stream named for its grant on r, "pending" until then
+    failed,   \* r -> a grant of the run failed there and no beat came since (F-1015)
+    asked,    \* the time its request in the queue carries: its "first" ask's, or a "new" one
     hold      \* h -> the operator holds h (F-624), in either shape
 
 runVars ==
-    <<up, kept, step, at, finding, falls, lease, job, ran, out, beat, lost, placing, grants, told>>
+    <<up, kept, step, at, finding, falls, lease, job, ran, out, beat, lost, placing, grants, told,
+      failed, asked>>
 vars ==
     <<up, kept, step, at, finding, falls, lease, job, ran, out, beat, lost, placing, grants, told,
-      hold>>
-poolVars == <<beat, lost, placing, grants, told>>
+      failed, asked, hold>>
+poolVars == <<beat, lost, placing, grants, told, failed, asked>>
 orderVars == <<kept, finding, falls>>
 
 -----------------------------------------------------------------------------
@@ -221,6 +239,8 @@ Init ==
     /\ placing = [r \in Remote |-> FALSE]
     /\ grants = 0
     /\ told = [r \in Remote |-> "ungranted"]
+    /\ failed = [r \in Remote |-> FALSE]
+    /\ asked = "first"
 
 \* The plug's choice: no ssh, only what `Hosts` keeps and the holds; every host held, refused.
 Choose ==
@@ -488,7 +508,7 @@ PoolGrant(r) ==
     /\ placing' = [placing EXCEPT ![r] = TRUE]
     /\ grants' = grants + 1
     /\ told' = [told EXCEPT ![r] = "pending"]
-    /\ UNCHANGED <<up, ran, out, beat, lost>> /\ UNCHANGED orderVars
+    /\ UNCHANGED <<up, ran, out, beat, lost, failed, asked>> /\ UNCHANGED orderVars
 
 \* The grant names the workstation, a member too (F-619), unless the operator holds it (not
 \* under WsHoldIgnored). The run's wrapper runs it in its own worktree under the lease: nothing
@@ -505,7 +525,7 @@ PoolGrantWs ==
     /\ job' = [job EXCEPT ![Local] = "live"]
     /\ ran' = ran + 1
     /\ grants' = grants + 1
-    /\ UNCHANGED <<up, out, beat, lost, placing, told>> /\ UNCHANGED orderVars
+    /\ UNCHANGED <<up, out, beat, lost, placing, told, failed, asked>> /\ UNCHANGED orderVars
 
 \* The placement finds its host and sends the start, whatever the run does meanwhile: it runs
 \* in the job's own call, which nothing but its own answer ends.
@@ -515,7 +535,7 @@ Place(r) ==
     /\ job[r] = "none"
     /\ job' = [job EXCEPT ![r] = "sent"]
     /\ placing' = [placing EXCEPT ![r] = FALSE]
-    /\ UNCHANGED <<up, step, at, lease, ran, out, beat, lost, grants, told>>
+    /\ UNCHANGED <<up, step, at, lease, ran, out, beat, lost, grants, told, failed, asked>>
     /\ UNCHANGED orderVars
 
 \* The placement finds the host away and sends nothing: the lease is released (kept under the
@@ -527,6 +547,7 @@ Refuse(r) ==
     /\ ~up[r]
     /\ placing' = [placing EXCEPT ![r] = FALSE]
     /\ told' = [told EXCEPT ![r] = "ssh"]
+    /\ failed' = [failed EXCEPT ![r] = TRUE]
     /\ beat' = [beat EXCEPT ![r] = IF @ = "fresh" THEN "late" ELSE @]
     /\ IF Break = "PlaceKeepsLease"
          THEN UNCHANGED <<lease, lost>>
@@ -536,7 +557,7 @@ Refuse(r) ==
          THEN /\ step' = "queued"
               /\ at' = "none"
          ELSE UNCHANGED <<step, at>>
-    /\ UNCHANGED <<up, job, ran, out, grants>> /\ UNCHANGED orderVars
+    /\ UNCHANGED <<up, job, ran, out, grants, asked>> /\ UNCHANGED orderVars
 
 \* F-629: on a host that answers, a stage after the find refuses with nothing sent (the copy's
 \* sync, a setup step, or the start's own steps). The lease is released, and the run ends
@@ -554,33 +575,49 @@ Fail(r, s) ==
          THEN /\ step' = "done"
               /\ out' = "refused"
          ELSE UNCHANGED <<step, out>>
-    /\ UNCHANGED <<up, at, job, ran, beat, grants>> /\ UNCHANGED orderVars
+    /\ UNCHANGED <<up, at, job, ran, beat, grants, failed, asked>> /\ UNCHANGED orderVars
 
-\* A start sent and fenced, never run: the stream names the start.
+\* A start sent and fenced, never run (F-1015): the stream names the start, the lease is released,
+\* and the run waits in the queue again, under the time of its first ask. The host is marked away
+\* to the grant as in Refuse. Under AgainUnfenced no fence is taken, and the job may still land.
 PoolFence(r) ==
-    /\ Fence(r)
+    /\ step = "starting"
+    /\ at = r
+    /\ job[r] = "sent"
+    /\ up[r] \/ Break = "AgainUnfenced"
+    /\ IF Break = "AgainUnfenced"
+         THEN UNCHANGED <<job, lease, lost>>
+         ELSE /\ job' = [job EXCEPT ![r] = "fenced"]
+              /\ lease' = [lease EXCEPT ![r] = FALSE]
+              /\ lost' = [lost EXCEPT ![r] = FALSE]
+    /\ step' = "queued"
+    /\ at' = "none"
     /\ told' = [told EXCEPT ![r] = "start"]
-    /\ UNCHANGED <<beat, lost, placing, grants>>
+    /\ failed' = [failed EXCEPT ![r] = TRUE]
+    /\ beat' = [beat EXCEPT ![r] = IF @ = "fresh" /\ Break # "FencedUnmarked" THEN "late" ELSE @]
+    /\ asked' = IF Break = "FencedAsksNew" THEN "new" ELSE asked
+    /\ UNCHANGED <<up, ran, out, placing, grants>> /\ UNCHANGED orderVars
 
 \* The framework beats a host that answers; a period passes with no beat, then the next one,
 \* and the host expires: every lease of the run there is marked lost, sent or not.
 Beat(r) ==
     /\ up[r]
     /\ beat' = [beat EXCEPT ![r] = "fresh"]
-    /\ UNCHANGED <<up, step, at, lease, job, ran, out, lost, placing, grants, told>>
+    /\ failed' = [failed EXCEPT ![r] = FALSE]
+    /\ UNCHANGED <<up, step, at, lease, job, ran, out, lost, placing, grants, told, asked>>
     /\ UNCHANGED orderVars
 
 Late(r) ==
     /\ beat[r] = "fresh"
     /\ beat' = [beat EXCEPT ![r] = "late"]
-    /\ UNCHANGED <<up, step, at, lease, job, ran, out, lost, placing, grants, told>>
+    /\ UNCHANGED <<up, step, at, lease, job, ran, out, lost, placing, grants, told, failed, asked>>
     /\ UNCHANGED orderVars
 
 Lapse(r) ==
     /\ beat[r] = "late"
     /\ beat' = [beat EXCEPT ![r] = "expired"]
     /\ lost' = [lost EXCEPT ![r] = lease[r]]
-    /\ UNCHANGED <<up, step, at, lease, job, ran, out, placing, grants, told>>
+    /\ UNCHANGED <<up, step, at, lease, job, ran, out, placing, grants, told, failed, asked>>
     /\ UNCHANGED orderVars
 
 \* The run's host is away past the away bound, its lease lost, and its job's row reads sent:
@@ -642,7 +679,7 @@ PoolRelease(r) ==
     /\ up[r]
     /\ lease' = [lease EXCEPT ![r] = FALSE]
     /\ lost' = [lost EXCEPT ![r] = FALSE]
-    /\ UNCHANGED <<up, step, at, job, ran, out, beat, placing, grants, told>>
+    /\ UNCHANGED <<up, step, at, job, ran, out, beat, placing, grants, told, failed, asked>>
     /\ UNCHANGED orderVars
 
 \* The steps both shapes share: the start lands, the job ends and is read, the host goes and
@@ -708,6 +745,8 @@ TypeOK ==
     /\ placing \in [Remote -> BOOLEAN]
     /\ grants \in 0..MaxGrants
     /\ told \in [Remote -> Told]
+    /\ failed \in [Remote -> BOOLEAN]
+    /\ asked \in {"first", "new"}
     /\ hold \in [Hosts -> BOOLEAN]
 
 \* The hosts the run has something at: a find under way, a slot, or a start sent or running.
@@ -747,9 +786,17 @@ SentUnderCurrent ==
 StatedEnd ==
     \A r \in Remote : told[r] = "pending" /\ ~lease[r] => job[r] \in {"live", "ended"}
 
-\* The run leaves a host its job was sent to only once that lease is lost there.
+\* The run leaves a host its job was sent to only once that lease is lost there, or the job's fence
+\* is taken, so it never runs (F-1015).
 MovedOnlyWhenLost ==
-    [][\A r \in Remote : at = r /\ at' # r /\ job[r] # "none" => lost[r]]_vars
+    [][\A r \in Remote : at = r /\ at' # r /\ job[r] # "none" => lost[r] \/ job'[r] = "fenced"]_vars
+
+\* A host where a grant of the run failed takes it again only after a new beat (F-1015).
+OncePerBeat ==
+    [][\A r \in Remote : grants' > grants /\ at' = r => ~failed[r]]_vars
+
+\* A run asked again keeps the time of its first ask, and so its order in the queue (F-1015).
+KeepsTime == step = "queued" => asked = "first"
 
 \* No new placement goes to a host the operator holds (F-624): neither the order's choice nor
 \* its fallback, nor the pool's grant on a remote member or on the workstation.

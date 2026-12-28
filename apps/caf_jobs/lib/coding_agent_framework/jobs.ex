@@ -54,7 +54,9 @@ defmodule CodingAgentFramework.Jobs do
   nothing: the row is `refused` with that reason, so its lease is released, and the caller,
   which may ask again, hears `{:refused, {:placement, reason}}`. Before it answers
   `:host_away` it marks the host away to the grant (`Scheduler.away/3`, F-394), so the ask
-  again is not granted that host before its next beat. The request names the job's `run:`, its
+  again is not granted that host before its next beat. It does so too before it answers
+  `{:refused, {:start, :not_held}}`, a start with no reply whose fence it took (F-1015).
+  The request names the job's `run:`, its
   copy (`copy:`, its project and name, on every pool request, F-402) and whether it is
   `alone:`, so the `Scheduler` grants no host where an older job of the same run still holds
   its lease (lost, its end not yet read, F-399), nor, to a job alone, one where another job of
@@ -603,6 +605,8 @@ defmodule CodingAgentFramework.Jobs do
                  job = %{alone: alone, record: record, worktree: worktree} do
               to_end(ctx, job, {bound, interval, check}, put, opts)
             end
+
+          if answer == {:refused, {:start, :not_held}}, do: never_ran(config.scheduler, lease)
 
           # The call's hold of the forward ends before it answers (F-330): a job whose end it read
           # has its forward ended now; one that may still run keeps it, ended on the host with it.
@@ -1385,6 +1389,13 @@ defmodule CodingAgentFramework.Jobs do
         unplaced(jobs, id, other)
     end
   end
+
+  # F-1015, `RemotePlace.tla`'s `OncePerBeat`: the host of a pool job whose start had no reply is
+  # marked as one found away, so the run's next ask is not granted it before its next beat.
+  defp never_ran(scheduler, %{id: id, host: host}) when is_binary(host),
+    do: mark_away(scheduler, id)
+
+  defp never_ran(_scheduler, _lease), do: :unmarked
 
   # A mark the Scheduler did not take changes nothing the job answers: the placement was
   # refused either way, and at worst the host is granted once more before its next beat.
