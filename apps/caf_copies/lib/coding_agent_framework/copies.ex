@@ -388,7 +388,7 @@ defmodule CodingAgentFramework.Copies do
   Answers `{:ok, :ran}` or `{:ok, :skipped}` (its marker held the digest), the turn still the
   run's, also when the side's verdict came with a lost status (`Setup.outcome/2`). Otherwise `{:refused, {:setup, tree, reason}}`, the turn settled as after a sync: a
   side that has exited (`{:exit, status, tail}`, `{:no_key, path}`, `{:lock, ms}`, `{:marker,
-  tail}`) gives it back, and one that may still run (`{:timeout, ms}` or another cut) keeps it
+  tail}`) gives it back, and one that may still run (`{:timeout, _}` or another cut) keeps it
   until it can no longer take the lock. A copy with no tree, or a host that lacks a program
   (`{:no_program, names}`), is refused before anything is sent, the turn left as it was.
 
@@ -614,9 +614,9 @@ defmodule CodingAgentFramework.Copies do
   `names`, whole and before the run's first sync (F-923): a build that looks for `../<sibling>`
   would else find another worktree's. Options: `sync/5`'s `:timeout`, `:lock_wait` and `:reaper`.
   Answers `{:ok, removed}`, the turn as it was, or `{:refused, {:sync, reason}}`, the turn
-  settled as after a cut sync; the step a timeout names is `trees`. A tree whose removal was cut is marked, so a later run that names
-  it builds it from nothing, and one that does not removes it again. A copy with no number is
-  left alone.
+  settled as after a cut sync; the step a timeout names is `trees`. A tree whose removal was cut
+  is marked, so a later run that names it builds it from nothing, and one that does not removes it
+  again. A copy with no number is left alone.
 
       {:ok, ["lib_beta"]} = Copies.only_trees(copies, copy, "job-7", ["app_alpha"],
         timeout: 60_000, lock_wait: 30_000)

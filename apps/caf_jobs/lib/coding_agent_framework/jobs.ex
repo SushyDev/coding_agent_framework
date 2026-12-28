@@ -795,7 +795,7 @@ defmodule CodingAgentFramework.Jobs do
       wait}}`;
     * an answer that never came or a lost connection (ssh's status 255): `{:sync, {:git, step,
       255, out}}`, `{:sync, {:status, 255, out}}`, `{:setup, tree, {:status, 255, out}}`, a sync
-      or setup `{:timeout, ms}`, `{:host, {:unknown, why}}`;
+      or setup `{:timeout, _}`, `{:host, {:unknown, why}}`;
     * the pool: `{:placement, :host_away | :copy_busy | :held | {:unknown, why}}`, `{:lease,
       why}`, `{:fence, other}`, `{:start, :not_held}`;
     * a sibling's sync refused for one of these, `{:beside, name, why}`;
@@ -816,6 +816,9 @@ defmodule CodingAgentFramework.Jobs do
       :final
       iex> CodingAgentFramework.Jobs.refusal_class({:sync, {:lock, 30_000}})
       :wait
+      iex> cut = {:timeout, %{ms: 59_613, step: :reset, took: [head: 41]}}
+      iex> CodingAgentFramework.Jobs.refusal_class({:sync, cut})
+      :wait
   """
   @spec refusal_class(term) :: :final | :wait
   def refusal_class(:sweeping), do: :wait
@@ -832,7 +835,7 @@ defmodule CodingAgentFramework.Jobs do
   def refusal_class(_why), do: :final
 
   defp step_class({:lock, _wait}), do: :wait
-  defp step_class({:timeout, _ms}), do: :wait
+  defp step_class({:timeout, _at}), do: :wait
   defp step_class({:git, _step, 255, _out}), do: :wait
   defp step_class({:status, 255, _out}), do: :wait
   defp step_class(why) when is_tuple(why), do: refusal_class(why)
