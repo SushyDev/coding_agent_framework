@@ -19,7 +19,9 @@
 (*                                                                         *)
 (* When the agent's scope has no process left, or is stopped, systemd ends *)
 (* what is bound to it. A run that has no scope of its own keeps the       *)
-(* agent's loaded until the next start of the name stops it (Scope.tla).   *)
+(* agent's loaded. So a stop settles the scope once the agent's program is *)
+(* gone, as a start does (Scope.tla), and is answered only when the unit   *)
+(* is not loaded any more.                                                 *)
 (*                                                                         *)
 (* Models what F-1004 adds to the wrapper of CodingAgentFramework.Runs,    *)
 (* and the part that runs the pass. Schedule.tla holds the lease itself:   *)
@@ -51,7 +53,8 @@ Breaks == {
     "LeasesFirst",  \* a pass reads the leases before it lists the scopes
     "CueOnly",      \* a pass runs at a lease's change alone, never by itself
     "Unbound",      \* the run's scope is not bound to the agent's
-    "PartOf"        \* it ends with a stop of the agent's scope, not with its last process
+    "PartOf",       \* it ends with a stop of the agent's scope, not with its last process
+    "TellsEarly"    \* a stop is answered once the agent's program is gone
 }
 
 ASSUME Break \in Breaks
@@ -60,6 +63,7 @@ VARIABLES
     up,       \* whether the framework runs
     crashes,  \* its restarts so far
     agent,    \* the agent's own program: "running" or "gone"
+    told,     \* the stop of the agent was answered as done
     proc,     \* run -> its process: "asking", "granted", "running", "ended", "refused"
     place,    \* run -> the scope its process is in, or was last: "agent" or "own"
     kid,      \* run -> the scope of a child it started: "none", "agent", "own"
@@ -71,7 +75,7 @@ VARIABLES
     seen,     \* what its first read found
     low       \* the runs it still has to lower
 
-vars == <<up, crashes, agent, proc, place, kid, call, raised, lease, cue, pass, seen, low>>
+vars == <<up, crashes, agent, told, proc, place, kid, call, raised, lease, cue, pass, seen, low>>
 passing == <<cue, pass, seen, low>>
 
 Alive(r) == proc[r] \in {"asking", "granted", "running"}
@@ -91,6 +95,7 @@ Init ==
     /\ up = TRUE
     /\ crashes = 0
     /\ agent = "running"
+    /\ told = FALSE
     /\ proc = [r \in Runs |-> "asking"]
     /\ place = [r \in Runs |-> "agent"]
     /\ kid = [r \in Runs |-> "none"]
@@ -111,14 +116,14 @@ Grant(r) ==
     /\ lease' = [lease EXCEPT ![r] = "held"]
     /\ proc' = [proc EXCEPT ![r] = "granted"]
     /\ cue' = TRUE
-    /\ UNCHANGED <<up, crashes, agent, place, kid, call, raised, pass, seen, low>>
+    /\ UNCHANGED <<up, crashes, agent, told, place, kid, call, raised, pass, seen, low>>
 
 \* The wrapper sends the call for the run's scope.
 Call(r) ==
     /\ proc[r] = "granted"
     /\ call[r] = "none"
     /\ call' = [call EXCEPT ![r] = "open"]
-    /\ UNCHANGED <<up, crashes, agent, proc, place, kid, raised, lease, passing>>
+    /\ UNCHANGED <<up, crashes, agent, told, proc, place, kid, raised, lease, passing>>
 
 \* systemd makes the scope and moves the process into it: in time, or after the wrapper went on.
 \* A process that is gone has no scope made.
@@ -128,12 +133,12 @@ Made(r) ==
     /\ call' = [call EXCEPT ![r] = "over"]
     /\ place' = [place EXCEPT ![r] = "own"]
     /\ raised' = [raised EXCEPT ![r] = TRUE]
-    /\ UNCHANGED <<up, crashes, agent, proc, kid, lease, passing>>
+    /\ UNCHANGED <<up, crashes, agent, told, proc, kid, lease, passing>>
 
 CallFails(r) ==
     /\ call[r] = "open"
     /\ call' = [call EXCEPT ![r] = "over"]
-    /\ UNCHANGED <<up, crashes, agent, proc, place, kid, raised, lease, passing>>
+    /\ UNCHANGED <<up, crashes, agent, told, proc, place, kid, raised, lease, passing>>
 
 \* The wrapper becomes its command: the call is over, or its bound passed.
 GoOn(r) ==
@@ -142,27 +147,27 @@ GoOn(r) ==
     /\ Break = "WaitsForBus" => call[r] = "over"
     /\ proc' = [proc EXCEPT ![r] =
            IF Break = "FailsRun" /\ place[r] = "agent" THEN "refused" ELSE "running"]
-    /\ UNCHANGED <<up, crashes, agent, place, kid, call, raised, lease, passing>>
+    /\ UNCHANGED <<up, crashes, agent, told, place, kid, call, raised, lease, passing>>
 
 \* The command starts a child that may outlive it, in the scope it is in.
 Fork(r) ==
     /\ proc[r] = "running"
     /\ kid[r] = "none"
     /\ kid' = [kid EXCEPT ![r] = place[r]]
-    /\ UNCHANGED <<up, crashes, agent, proc, place, call, raised, lease, passing>>
+    /\ UNCHANGED <<up, crashes, agent, told, proc, place, call, raised, lease, passing>>
 
 \* The run's process ends at any step, by itself or killed. An empty scope goes with its weight.
 End(r) ==
     /\ Alive(r)
     /\ proc' = [proc EXCEPT ![r] = "ended"]
     /\ raised' = [raised EXCEPT ![r] = @ /\ kid[r] = "own"]
-    /\ UNCHANGED <<up, crashes, agent, place, kid, call, lease, passing>>
+    /\ UNCHANGED <<up, crashes, agent, told, place, kid, call, lease, passing>>
 
 KidEnds(r) ==
     /\ kid[r] /= "none"
     /\ kid' = [kid EXCEPT ![r] = "none"]
     /\ raised' = [raised EXCEPT ![r] = @ /\ Alive(r)]
-    /\ UNCHANGED <<up, crashes, agent, proc, place, call, lease, passing>>
+    /\ UNCHANGED <<up, crashes, agent, told, proc, place, call, lease, passing>>
 
 \* The Scheduler reads the process gone and releases its lease, once.
 Release(r) ==
@@ -171,7 +176,7 @@ Release(r) ==
     /\ ~Alive(r)
     /\ lease' = [lease EXCEPT ![r] = "released"]
     /\ cue' = TRUE
-    /\ UNCHANGED <<up, crashes, agent, proc, place, kid, call, raised, pass, seen, low>>
+    /\ UNCHANGED <<up, crashes, agent, told, proc, place, kid, call, raised, pass, seen, low>>
 
 \* The lease is lost or expires while the run goes on.
 Lose(r) ==
@@ -180,7 +185,7 @@ Lose(r) ==
     /\ Alive(r)
     /\ lease' = [lease EXCEPT ![r] = "released"]
     /\ cue' = TRUE
-    /\ UNCHANGED <<up, crashes, agent, proc, place, kid, call, raised, pass, seen, low>>
+    /\ UNCHANGED <<up, crashes, agent, told, proc, place, kid, call, raised, pass, seen, low>>
 
 -----------------------------------------------------------------------------
 
@@ -192,7 +197,7 @@ Begin ==
     /\ cue' = FALSE
     /\ pass' = "first"
     /\ seen' = IF Break = "LeasesFirst" THEN NotHeld ELSE Raised
-    /\ UNCHANGED <<up, crashes, agent, proc, place, kid, call, raised, lease, low>>
+    /\ UNCHANGED <<up, crashes, agent, told, proc, place, kid, call, raised, lease, low>>
 
 Second ==
     /\ up
@@ -200,7 +205,7 @@ Second ==
     /\ pass' = "lowering"
     /\ low' = seen \cap (IF Break = "LeasesFirst" THEN Raised ELSE NotHeld)
     /\ seen' = {}
-    /\ UNCHANGED <<up, crashes, agent, proc, place, kid, call, raised, lease, cue>>
+    /\ UNCHANGED <<up, crashes, agent, told, proc, place, kid, call, raised, lease, cue>>
 
 \* The unit named by the run's lease gets the plain weight. A unit gone by then is no error.
 Lower(r) ==
@@ -210,20 +215,20 @@ Lower(r) ==
     /\ raised' = IF Break = "OneUnit"
                  THEN [x \in Runs |-> FALSE]
                  ELSE [raised EXCEPT ![r] = FALSE]
-    /\ UNCHANGED <<up, crashes, agent, proc, place, kid, call, lease, cue, pass, seen>>
+    /\ UNCHANGED <<up, crashes, agent, told, proc, place, kid, call, lease, cue, pass, seen>>
 
 LowerFails(r) ==
     /\ up
     /\ r \in low
     /\ low' = low \ {r}
-    /\ UNCHANGED <<up, crashes, agent, proc, place, kid, call, raised, lease, cue, pass, seen>>
+    /\ UNCHANGED <<up, crashes, agent, told, proc, place, kid, call, raised, lease, cue, pass, seen>>
 
 Passed ==
     /\ up
     /\ pass = "lowering"
     /\ low = {}
     /\ pass' = "idle"
-    /\ UNCHANGED <<up, crashes, agent, proc, place, kid, call, raised, lease, cue, seen, low>>
+    /\ UNCHANGED <<up, crashes, agent, told, proc, place, kid, call, raised, lease, cue, seen, low>>
 
 \* The framework ends between any two steps, and all it held in memory goes.
 Crash ==
@@ -235,12 +240,12 @@ Crash ==
     /\ pass' = "idle"
     /\ seen' = {}
     /\ low' = {}
-    /\ UNCHANGED <<agent, proc, place, kid, call, raised, lease>>
+    /\ UNCHANGED <<agent, told, proc, place, kid, call, raised, lease>>
 
 Restart ==
     /\ ~up
     /\ up' = TRUE
-    /\ UNCHANGED <<crashes, agent, proc, place, kid, call, raised, lease, passing>>
+    /\ UNCHANGED <<crashes, agent, told, proc, place, kid, call, raised, lease, passing>>
 
 -----------------------------------------------------------------------------
 
@@ -257,14 +262,14 @@ Cleared(runs, where) ==
 AgentGoes ==
     /\ agent = "running"
     /\ agent' = "gone"
-    /\ UNCHANGED <<up, crashes, proc, place, kid, call, raised, lease, passing>>
+    /\ UNCHANGED <<up, crashes, told, proc, place, kid, call, raised, lease, passing>>
 
 \* `systemctl stop` of the agent's scope: with the agent in it, or of what it left behind.
 StopScope ==
     /\ AgentLoaded
     /\ agent' = "gone"
     /\ Cleared(Runs, IF Break = "PartOf" THEN {"agent", "own"} ELSE {"agent"})
-    /\ UNCHANGED <<up, crashes, place, call, lease, passing>>
+    /\ UNCHANGED <<up, crashes, told, place, call, lease, passing>>
 
 \* The agent's scope is gone, and systemd ends a scope bound to it.
 EndBound(r) ==
@@ -272,7 +277,17 @@ EndBound(r) ==
     /\ ~AgentLoaded
     /\ OwnLoaded(r)
     /\ Cleared({r}, {"own"})
-    /\ UNCHANGED <<up, crashes, agent, place, call, lease, passing>>
+    /\ UNCHANGED <<up, crashes, agent, told, place, call, lease, passing>>
+
+\* The framework answers the stop as done, once the unit of the agent reads not loaded. systemd
+\* keeps that unit loaded while a scope bound to it is there.
+Tell ==
+    /\ up
+    /\ ~told
+    /\ agent = "gone"
+    /\ Break /= "TellsEarly" => ~AgentLoaded /\ \A r \in Runs : ~OwnLoaded(r)
+    /\ told' = TRUE
+    /\ UNCHANGED <<up, crashes, agent, proc, place, kid, call, raised, lease, passing>>
 
 -----------------------------------------------------------------------------
 
@@ -280,11 +295,12 @@ Next ==
     \/ \E r \in Runs :
         \/ Grant(r) \/ Call(r) \/ Made(r) \/ CallFails(r) \/ GoOn(r) \/ Fork(r) \/ End(r)
         \/ KidEnds(r) \/ Release(r) \/ Lose(r) \/ Lower(r) \/ LowerFails(r) \/ EndBound(r)
-    \/ Begin \/ Second \/ Passed \/ Crash \/ Restart \/ AgentGoes \/ StopScope
+    \/ Begin \/ Second \/ Passed \/ Crash \/ Restart \/ AgentGoes \/ StopScope \/ Tell
 
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(Restart) /\ WF_vars(Begin) /\ WF_vars(Second) /\ WF_vars(Passed)
+    /\ WF_vars(Tell)
     /\ WF_vars(agent = "gone" /\ StopScope)
     /\ \A r \in Runs :
         /\ WF_vars(Grant(r)) /\ WF_vars(Release(r)) /\ WF_vars(Call(r)) /\ WF_vars(GoOn(r))
@@ -296,6 +312,7 @@ TypeOK ==
     /\ up \in BOOLEAN
     /\ crashes \in 0..MaxCrashes
     /\ agent \in {"running", "gone"}
+    /\ told \in BOOLEAN
     /\ proc \in [Runs -> {"asking", "granted", "running", "ended", "refused"}]
     /\ place \in [Runs -> {"agent", "own"}]
     /\ kid \in [Runs -> {"none", "agent", "own"}]
@@ -319,6 +336,9 @@ NeverRefused == \A r \in Runs : proc[r] /= "refused"
 \* A lease never waits for a weight: an asking run may be granted in every state.
 LeaseNeverWaits == \A r \in Runs : up /\ proc[r] = "asking" => ENABLED Grant(r)
 
+\* An answered stop is whole: nothing of the runs is alive then, and nothing starts after it.
+ToldIsWhole == told => \A r \in Runs : ~Alive(r) /\ kid[r] = "none"
+
 \* A run that holds its lease keeps its weight for as long as its scope is there.
 HeldKeepsWeight ==
     [][\A r \in Runs :
@@ -333,5 +353,8 @@ GrantedRuns == \A r \in Runs : proc[r] = "granted" ~> proc[r] /= "granted"
 \* Once the agent is gone, so is everything of its runs.
 EndsWithAgent ==
     agent = "gone" ~> \A r \in Runs : ~Alive(r) /\ kid[r] = "none" /\ ~raised[r]
+
+\* A stop is answered at some time.
+IsTold == agent = "gone" ~> told
 
 =============================================================================
