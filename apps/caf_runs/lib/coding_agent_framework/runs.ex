@@ -1436,6 +1436,25 @@ defmodule CodingAgentFramework.Runs do
   def here(%__MODULE__{} = runs, event, answer),
     do: rewrite(runs, event, answer, nil, fn _, _, _ -> [] end)
 
+  @doc """
+  Whether `input` is the rewrite of `event`'s own call, for `Intake`'s `wraps:` (F-1001): the wrapper only makes
+  the call wait for its lease, so a person who allowed the call once allowed this one. The rewrite of a
+  command that the app corrected is not, nor is one that names another call.
+
+      iex> {:ok, runs} = CodingAgentFramework.Runs.new("/srv/caf",
+      ...>   CodingAgentFramework.TestHost.programs(), [%{match: "^make", class: :delegate}])
+      iex> event = %{agent: "fix-1", tool_name: "Bash", tool_use_id: "toolu_1",
+      ...>   tool_input: %{"command" => "make it"}}
+      iex> line = "'/srv/caf/bin/caf-run' delegate 'toolu_1' 'fix-1' -- "
+      iex> CodingAgentFramework.Runs.wraps?(runs, event, %{"command" => line <> "'make it'"})
+      true
+      iex> CodingAgentFramework.Runs.wraps?(runs, event, %{"command" => line <> "'make all'"})
+      false
+  """
+  @spec wraps?(t, map, term) :: boolean
+  def wraps?(%__MODULE__{} = runs, event, input),
+    do: rewrite(runs, event, :pass) == {:allow, [updated_input: input]}
+
   defp rewrite(runs, event, answer), do: rewrite(runs, event, answer, answer, &on/3)
 
   defp rewrite(runs, event, answer, as_is, on) do

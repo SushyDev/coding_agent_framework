@@ -9,6 +9,7 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
 
   import CodingAgentFramework.IntakeSetup
   import CodingAgentFramework.TestHost, only: [scaled: 1, state_of: 1]
+  import ExUnit.CaptureLog
 
   alias CodingAgentFramework.Intake
 
@@ -16,9 +17,19 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
 
   setup {CodingAgentFramework.IntakeSetup, :intake}
 
-  setup %{start: start} do
-    {:ok, intake: start.(pre_tool_use: fn _ -> :pass end)}
+  # Tag `answer:` is what the app's callback answers each call. `:wrap` plays the framework's own
+  # wrapper around a heavy command, and `wraps:` knows that line alone.
+  setup %{start: start} = context do
+    answer = context[:answer] || :pass
+    pre = fn event -> if answer == :wrap, do: wrap(event), else: answer end
+    wraps = fn event, input -> {:allow, updated_input: input} == wrap(event) end
+    {:ok, intake: start.(pre_tool_use: pre, wraps: wraps)}
   end
+
+  defp wrap(%{tool_use_id: id, tool_input: input}),
+    do: {:allow, updated_input: wrapped(id, input)}
+
+  defp wrapped(id, input), do: Map.update!(input, "command", &"caf-run heavy '#{id}' -- '#{&1}'")
 
   # The hook's output that Claude Code reads for one post, or "" for an empty body.
   defp out(intake, event, more \\ %{}) do
@@ -76,6 +87,84 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
     # The hook posted twice, or a second menu of the same input: the grant is spent.
     assert out(intake, "PermissionRequest") == ""
     assert [_] = unheld(db)
+  end
+
+  # F-1001: a warning rule of the app's changes nothing of the call the person allowed.
+  for word <- [:allow, :pass, :ask] do
+    @tag answer: {word, additional_context: "`build` is shared."}
+    test "an answer {#{inspect(word)}, note} runs the allowed call, and the ask carries the note",
+         %{intake: intake} do
+      hold = allow_once(intake)
+
+      assert %{
+               "permissionDecision" => "ask",
+               "permissionDecisionReason" => "The operator allowed this call once.",
+               "additionalContext" => "`build` is shared."
+             } = asked = out(intake, "PreToolUse", %{"tool_use_id" => "t2"})
+
+      refute is_map_key(asked, "updatedInput")
+      assert allowed?(out(intake, "PermissionRequest"))
+      assert spent?(intake, hold)
+    end
+  end
+
+  @tag answer: :wrap
+  test "a call in the framework's own wrapper runs, found by the wrapped input",
+       %{intake: intake} do
+    hold = allow_once(intake)
+    line = wrapped("t2", @input)
+
+    assert %{"permissionDecision" => "ask", "updatedInput" => ^line} =
+             out(intake, "PreToolUse", %{"tool_use_id" => "t2"})
+
+    # Neither the bare call nor the wrapped line of another call is the one that was asked.
+    for input <- [@input, wrapped("t3", @input)] do
+      assert out(intake, "PermissionRequest", %{"tool_input" => input}) == ""
+      refute spent?(intake, hold)
+    end
+
+    assert allowed?(out(intake, "PermissionRequest", %{"tool_input" => line}))
+    assert spent?(intake, hold)
+  end
+
+  for {name, answer, decision} <- [
+        {"a correction of the app's own", {:allow, updated_input: %{"command" => "ls"}}, "allow"},
+        {"a deny", {:deny, "Not here."}, "deny"},
+        {"a note out of shape", {:allow, additional_context: 7}, nil}
+      ] do
+    @tag answer: answer
+    test "#{name} goes out as the app's, and the grant stays free", %{intake: intake} do
+      hold = allow_once(intake)
+      assert ask(intake, "t2") == unquote(decision)
+      assert %{call: nil, spent: false} = state_of(intake).grants[hold]
+    end
+  end
+
+  # F-1001: the log tells a repeat that was changed from one that never came.
+  test "a call that differs from the one allowed once is logged by what differs, without its text",
+       %{intake: intake} do
+    allow_once(intake, %{"tool_use_id" => "near"})
+
+    said = fn id, more ->
+      log = capture_log(fn -> assert ask(intake, id, more) != "deny" end)
+      for line <- String.split(log, "\n"), line =~ "refusal:work:s1:near", do: line
+    end
+
+    longer = %{"command" => "rm -rf build/* secret", "timeout" => 5}
+    assert [line] = said.("n1", %{"tool_input" => longer})
+
+    assert line =~
+             "a Bash call is not the one allowed once by refusal:work:s1:near: it differs in " <>
+               "command (14 bytes allowed, 21 came, the same up to byte 14), description, timeout"
+
+    refute line =~ "secret"
+    assert said.("n2", %{"tool_name" => "Monitor"}) == []
+    assert said.("n3", %{"agent_id" => "a1"}) == []
+    for n <- 4..7, do: assert([_] = said.("n#{n}", %{"tool_input" => longer}))
+    # Five lines for each grant, and then no more.
+    assert said.("n8", %{"tool_input" => longer}) == []
+    assert said.("n9", %{}) == []
+    assert allowed?(out(intake, "PermissionRequest"))
   end
 
   test "of two identical calls up at once, one runs", %{db: db, intake: intake} do

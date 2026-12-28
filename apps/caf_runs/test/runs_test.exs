@@ -70,6 +70,22 @@ defmodule CodingAgentFramework.RunsTest do
       assert {:allow, _} = crash.(bash("make"))
     end
 
+    # F-1001: an allow once covers the framework's wrap of the call, and no input of the app's own.
+    test "wraps?/3 knows the rewrite of the call itself, and no other input", %{runs: runs} do
+      call = bash("make", %{"timeout" => 9})
+      {:allow, updated_input: own} = Runs.pre_tool_use(runs, nil).(call)
+      assert Runs.wraps?(runs, call, own)
+
+      fix = fn _ -> {:allow, updated_input: %{"command" => "make -j2", "timeout" => 9}} end
+      {:allow, updated_input: corrected} = Runs.pre_tool_use(runs, fix).(call)
+      refute Runs.wraps?(runs, call, corrected)
+
+      refute Runs.wraps?(runs, call, call.tool_input)
+      refute Runs.wraps?(runs, call, %{own | "timeout" => 10})
+      refute Runs.wraps?(runs, %{call | tool_use_id: "toolu_02B"}, own)
+      refute Runs.wraps?(runs, bash("ls"), %{"command" => "ls"})
+    end
+
     # F-992: `Intake` takes a correction with no decision too, and its heavy command took no lease.
     test "a pass with options is rewritten as an allow with them is", %{runs: runs} do
       wrapped = &"'/srv/the home/bin/caf-run' heavy 'toolu_01A' 'fix-1' -- '#{&1}'"

@@ -3170,7 +3170,11 @@ defmodule CodingAgentFramework do
          own =
            if c.role == :node,
              do: [closed: true, tool_context: node_context],
-             else: [previous: w.previous, tool_context: tool_context]
+             else: [
+               previous: w.previous,
+               tool_context: tool_context,
+               wraps: &Runs.wraps?(w.runs, &1, &2)
+             ]
 
          {Intake, opts ++ own ++ tools}
        end},
