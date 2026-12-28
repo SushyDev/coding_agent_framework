@@ -161,8 +161,8 @@ defmodule CodingAgentFramework.MCP do
     is the open request's id: a headless delegate's `can_use_tool` request, or the
     `PermissionRequest` row `Intake` holds for an interactive delegate or a main session;
     `label` `allow` or `deny`; or an interactive delegate's `unreadable:<agent>:<at>` prompt,
-    `label` `redraw` or `interrupt`, its way out through `Sessions.answer_unreadable/5`,
-    F-503c), `resume(agent)` (a delegate whose
+    `label` `redraw`, its way out through `Sessions.answer_unreadable/5`, F-503c; `interrupt`
+    is the operator's, any other caller is refused `{:operator_only, :interrupt}`, F-996), `resume(agent)` (a delegate whose
     process died; for a main session also `model`, which it runs on from then, F-915, refused
     `{:model_of_a_delegate, agent}` for a delegate) and `end(agent)` of a delegate (once its report is delivered; one already
     stopped answers `ok{already_stopped}` with no claim, F-461; a start waiting at a usage limit,
@@ -848,7 +848,7 @@ defmodule CodingAgentFramework.MCP do
         "Answers your delegate's open permission request (request: its id) with allow or deny, " <>
           "its auto mode denial (request: denied:<id>) or its request on another host (request: " <>
           "permission:host:<id>) with deny only, since an allow is the operator's, or its unreadable screen's prompt (request: unreadable:<agent>:<at>) " <>
-          "with redraw or interrupt.",
+          "with redraw only, since an interrupt there is the operator's.",
       inputSchema: %{
         type: "object",
         properties: %{
@@ -3341,6 +3341,14 @@ defmodule CodingAgentFramework.MCP do
     if caller == Grants.operator(ctx.grants), do: :ok, else: {:refused, {:operator_only, :force}}
   end
 
+  # Escape over a screen no reading knows can refuse the call of a question only a person may
+  # answer, so an agent's way out of its delegate's unreadable screen is `redraw` alone (F-996).
+  defp forced_by(ctx, caller, {:answer, "unreadable:" <> _, "interrupt"}) do
+    if caller == Grants.operator(ctx.grants),
+      do: :ok,
+      else: {:refused, {:operator_only, :interrupt}}
+  end
+
   defp forced_by(_ctx, _caller, _fix), do: :ok
 
   # A forced act says so on its claim, before it acts: `Mailbox` reads it as the evidence that
@@ -3396,6 +3404,10 @@ defmodule CodingAgentFramework.MCP do
 
   # `Team.tla`'s AnswerClaimed: the id an answer names is one the state holds, else no claim is
   # taken. A state that names no `held` holds none.
+  # An unreadable screen's prompt is no request the state holds: `Sessions` checks its id, and a
+  # refusal there frees the claim (F-996: a parent's redraw was refused here, `not_held`).
+  defp held({:answer, "unreadable:" <> _, _label}, _state), do: :ok
+
   defp held({:answer, request, _label}, state) do
     if request in Map.get(state, :held, []), do: :ok, else: {:refused, {:not_held, request}}
   end

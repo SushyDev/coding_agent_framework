@@ -527,6 +527,26 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
              List.duplicate("answered", 4)
   end
 
+  # F-996: Escape over a screen no reading knows may refuse a call only a person may answer.
+  # This delegate is headless and has no such prompt, so an answer that reaches `Sessions` is
+  # refused there, `settled`.
+  test "an unreadable screen's prompt: a parent may redraw, only the operator interrupts", ctx do
+    File.write!(Path.join(ctx.dir, "hold"), "")
+    {_req, _} = stuck(ctx, "unit/one")
+    id = "unreadable:app-unit-one:7"
+    args = &%{"agent" => "app-unit-one", "request" => id, "label" => &1}
+
+    assert tool(ctx, "main", "answer", args.("interrupt")) ==
+             %{"refused" => ["operator_only", "interrupt"]}
+
+    assert {:ok, []} = Acts.rows(ctx.acts)
+
+    # The refusal frees the state each time, so the next answer is not refused as claimed.
+    assert tool(ctx, "main", "answer", args.("redraw")) == %{"refused" => "settled"}
+    assert Operator.answer(ctx.mcp, "app-unit-one", id, "interrupt") == {:refused, :settled}
+    assert tool(ctx, "main", "answer", args.("redraw")) == %{"refused" => "settled"}
+  end
+
   test "an interrupt goes in under a claim; a stop only once the report is delivered", ctx do
     args = Map.put(start_args("unit/one"), "timeout", 60_000)
     call = Task.async(fn -> tool(ctx, "main", "run_delegate", args) end)

@@ -202,14 +202,65 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
     refute_received {:write, _}
   end
 
+  # F-996: 2.1.354's menu with no numbers draws No first, so the marker must be read on Yes
+  # before the Enter: an Enter with the marker still on No would refuse the call.
+  describe "the menu with no numbers" do
+    setup ctx do
+      [no, yes] = screens = unnumbered()
+      idle = fixture("idle-empty.txt", "2.1.354")
+      Agent.update(ctx.state, &%{&1 | screens: List.to_tuple(screens), idle: idle})
+      {:ok, no: no, yes: yes, menu: menu(no, "2.1.354")}
+    end
+
+    test "Yes moves the marker, is read back, then Enter; No is Enter alone", ctx do
+      press = press(ctx.inlet, "2.1.354")
+      assert {:ok, :sent} = Inlet.choose(ctx.inlet, "alpha", ctx.menu, "Yes", press)
+      assert_received {:write, {:keys, ["Down"]}}
+      assert_received {:write, {:keys, ["Enter"]}}
+      assert Agent.get(ctx.state, & &1.answered) == 2
+
+      Agent.update(ctx.state, &%{&1 | answered: nil, marker: 1})
+      assert {:ok, :sent} = Inlet.choose(ctx.inlet, "alpha", ctx.menu, "No", press)
+      assert_received {:write, {:keys, ["Enter"]}}
+      refute_received {:write, _}
+      assert Agent.get(ctx.state, & &1.answered) == 1
+    end
+
+    test "a marker that stays on No gets no Enter for a Yes", ctx do
+      Agent.update(ctx.state, &%{&1 | next: {"Down", {ctx.no, ctx.no}}})
+      press = press(ctx.inlet, "2.1.354")
+
+      assert {:unknown, {:not_selected, {:ok, %{selected: "No"}}}} =
+               Inlet.choose(ctx.inlet, "alpha", ctx.menu, "Yes", press)
+
+      assert_received {:write, {:keys, ["Down"]}}
+      refute_received {:write, _}
+    end
+
+    # An unreadable prompt opened over it on an older reading: the look before the key reads it.
+    test "a way out of an unreadable screen sends no key over it", ctx do
+      for way <- [:redraw, :interrupt] do
+        assert Inlet.mend(ctx.inlet, "alpha", way, release: "2.1.354") == {:ok, :readable}
+      end
+
+      refute_received {:write, _}
+    end
+  end
+
+  # The capture, its marker on No, and the same with the marker on Yes.
+  defp unnumbered do
+    no = fixture("permission-menu-unnumbered-marker-1.txt", "2.1.354")
+    [no, String.replace(no, " ❯ No\n   Yes\n", "   No\n ❯ Yes\n")]
+  end
+
   # The next call's menu, its marker drawn on option `first` until a key moves it.
   defp another(first \\ 1) do
     for(n <- [first, 2, 3], do: made(n, @another)) |> List.to_tuple()
   end
 
-  defp menu(screen) do
+  defp menu(screen, release \\ @release) do
     {:ok, %{title: title, detail: detail, options: options} = read} =
-      Screen.read(screen, @release)
+      Screen.read(screen, release)
 
     {:menu, title, detail, options, read[:count]}
   end
@@ -222,9 +273,9 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
 
   defp title(count), do: "Bash command#{String.duplicate(" ", 80)}#{count}"
 
-  defp press(inlet) do
+  defp press(inlet, release \\ @release) do
     {:ok, bound} = Inlet.press_bound(inlet)
-    [release: @release, timeout: Inlet.press_timeout(bound)]
+    [release: release, timeout: Inlet.press_timeout(bound)]
   end
 
   # The fixture's options and footer replaced, the box's named rule under them.
@@ -244,8 +295,8 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
     Enum.join([head | drawn] ++ [" " <> footer, List.last(named)], "\n")
   end
 
-  defp fixture(name) do
-    path = Path.expand("../../caf_screen/test/fixtures/#{@release}/#{name}", __DIR__)
+  defp fixture(name, release \\ @release) do
+    path = Path.expand("../../caf_screen/test/fixtures/#{release}/#{name}", __DIR__)
     File.read!(path)
   end
 end

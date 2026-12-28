@@ -1934,8 +1934,8 @@ defmodule CodingAgentFramework.Prompts do
       text =
         "screen unreadable: the screen of #{row.name} still reads unrecognized after one " <>
           "redraw, so messages to it wait. Ways out: redraw (one more redraw key), interrupt " <>
-          "(Escape), end. A parent answers with answer(agent: #{row.name}, request: #{id}, " <>
-          "label: redraw or interrupt), or end(agent: #{row.name})."
+          "(Escape, a person's only), end. A parent answers with answer(agent: #{row.name}, " <>
+          "request: #{id}, label: redraw), or end(agent: #{row.name})."
 
       fields = %{
         id: id,

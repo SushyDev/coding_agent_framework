@@ -10,6 +10,7 @@ defmodule CodingAgentFramework.ScreenMenuHintsTest do
     * `small-sub`: that call in a pane 60 columns wide, which cuts that hint with `…`;
     * `hook`: the call a PreToolUse hook answers `ask`, two options, the marker on each, then
       Tab on Yes and a comment typed; `plain-no`: Tab on No and a comment typed;
+    * `unnumbered`: a background subagent's Write that auto mode can't check (F-996);
     * `sub-again`: a `sub` menu after the default key that stops background agents was pressed
       once, which says "again" in that hint.
   """
@@ -89,6 +90,64 @@ defmodule CodingAgentFramework.ScreenMenuHintsTest do
       assert [{"Bash command" <> _, [_ | _] = detail}] = Enum.uniq(read)
       assert "touch ran" in detail
     end
+  end
+
+  # F-996: 2.1.354's menu for a call auto mode can't check, No first and no numbers. Only the
+  # marker on No was captured; the others here are made from that capture.
+  describe "the menu with no numbers" do
+    test "it reads as a menu with the marker on each option" do
+      no = fixture("2.1.354", "unnumbered-marker-1")
+      assert {:ok, menu} = Screen.read(no, "2.1.354")
+
+      assert menu == %{
+               state: :dialog,
+               kind: :menu,
+               title: "Create file · from the helper-fg agent",
+               detail: [
+                 "../../outside/fg.txt",
+                 "1 note",
+                 "Auto mode can't check actions in this session, so this one needs your approval",
+                 "Do you want to create fg.txt?"
+               ],
+               options: ["No", "Yes"],
+               selected: "No"
+             }
+
+      yes = options(no, ["   No", " ❯ Yes"])
+      assert Screen.read(yes, "2.1.354") == {:ok, %{menu | selected: "Yes"}}
+      assert Screen.option_keys(menu, "Yes") == {:ok, ["Down"]}
+    end
+
+    test "other labels, another order, no one marker or another option above are not read" do
+      no = fixture("2.1.354", "unnumbered-marker-1")
+
+      for drawn <- [
+            [" ❯ Yes", "   No"],
+            [" ❯ No", "   Yes, always"],
+            ["   No", "   Yes"],
+            [" ❯ No", " ❯ Yes"],
+            [" ❯ No", "     Yes"],
+            ["   Later", " ❯ No", "   Yes"],
+            [" ❯ No", "   Yes", "   Later"]
+          ] do
+        assert {:unknown, {:unrecognized, _}} = Screen.read(options(no, drawn), "2.1.354"),
+               inspect(drawn)
+      end
+    end
+
+    # A plain dialog's footer says nothing of a permission menu, and 2.1.322's was not captured.
+    test "it is read under a permission menu's hints alone, on the release captured" do
+      no = fixture("2.1.354", "unnumbered-marker-1")
+      lines = no |> String.trim_trailing() |> String.split("\n")
+      plain = lines |> List.replace_at(-1, " enter to confirm · esc to cancel") |> Enum.join("\n")
+      old = lines |> List.replace_at(-1, " Esc to cancel · Tab to amend") |> Enum.join("\n")
+
+      assert {:unknown, {:unrecognized, _}} = Screen.read(plain, "2.1.354")
+      assert {:unknown, {:unrecognized, _}} = Screen.read(old, "2.1.322")
+    end
+
+    defp options(screen, drawn),
+      do: String.replace(screen, " ❯ No\n   Yes\n", Enum.join(drawn, "\n") <> "\n")
   end
 
   # Each a last line Claude Code does not draw, in place of a recorded `sub` menu's.

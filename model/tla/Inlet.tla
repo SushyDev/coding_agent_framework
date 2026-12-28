@@ -342,7 +342,8 @@ End ==
 Keyed(w, p) == IF w = "redraw" THEN Redrawn(p)
                ELSE IF p = "dialog" THEN {"empty", "dialog"} ELSE {p}
 
-\* A way out, `redraw` or `interrupt`, picked by the parent or a person: one
+\* A way out, `redraw` picked by the parent or a person, or `interrupt` by a
+\* person alone (F-996: MCP refuses it to a parent before this step): one
 \* Inlet call, run while no other runs. It reads the screen first, and a
 \* recognized read sends no key, closing the prompt and the spell. Over an
 \* unrecognized read it sends its key and reads again: recognized closes
