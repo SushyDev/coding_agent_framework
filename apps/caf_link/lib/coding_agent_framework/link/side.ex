@@ -52,6 +52,10 @@ defmodule CodingAgentFramework.Link.Side do
   other side's, and `{:link_line, hello, message}`. It sends `{:read_out, hello, line}`, which is
   dropped once `hello` is over.
 
+  **A connection has a name** (`model/tla/HostIdle.tla`, rule 4). The instance makes a random one for each hello
+  that it takes in, and its own hello carries it. So an order can say for which connection it is. Each hello also
+  has what its side knows besides the version, its option `knows:`. `connection` answers both.
+
   **Bounds**: a line is at most `Wire.longest/0`, at most 32 rows are out before the other side
   said it has them, and each row is taken in a transaction of its own. So a long backlog holds the
   store's write lock for one row at a time.
@@ -160,6 +164,7 @@ defmodule CodingAgentFramework.Link.Side do
     # Only `Link` gives the two bounds.
     quiet = %{ask: opts[:ask], answer: opts[:answer], timer: nil}
     s = %{role: role, opts: opts, side: nil, failed: nil, notify: notify, reads: nil, kinds: []}
+    s = Map.merge(s, %{name: nil, known: []})
 
     case open(down(Map.merge(quiet, s))) do
       {:refused, reason} -> {:stop, reason}
@@ -185,7 +190,7 @@ defmodule CodingAgentFramework.Link.Side do
   # `held` is the row it is stuck at, as long as the carrier that brought it is there.
   defp down(s) do
     s = Map.merge(s, %{state: :down, carrier: nil, mon: nil, sent: 0, commit: nil})
-    Map.merge(s, %{hello: nil, held: nil, theirs: []})
+    Map.merge(s, %{hello: nil, held: nil, theirs: [], name: nil, known: []})
   end
 
   @impl true
@@ -280,6 +285,11 @@ defmodule CodingAgentFramework.Link.Side do
   rescue
     Store.Busy -> {:reply, {:refused, {:sqlite, :busy}}, s}
   end
+
+  defp answer(:connection, %{state: state} = s) when carries(state),
+    do: {:reply, {:ok, %{name: s.name, knows: s.known}}, s}
+
+  defp answer(:connection, s), do: {:reply, {:ok, nil}, s}
 
   defp answer(:held, s) do
     held = if s.held, do: Map.put(s.held, :node, s.side.node)
@@ -388,6 +398,9 @@ defmodule CodingAgentFramework.Link.Side do
         s = %{s | sent: s.role.cursors(side).said}
         # A side of a release before the questions names none.
         s = %{s | theirs: if(is_list(hello["reads"]), do: hello["reads"], else: [])}
+        # One of a release before the names has neither.
+        s = %{s | known: if(is_list(hello["knows"]), do: hello["knows"], else: [])}
+        s = %{s | name: name(s, hello)}
         unless s.role.first?(), do: say(s, hello(s, state))
         tell(s, {:link_now, self(), now(s)})
         s.notify.({:state, state})
@@ -441,7 +454,19 @@ defmodule CodingAgentFramework.Link.Side do
 
   defp cue(s, cues), do: Enum.each(cues, &s.notify.({:cue, &1}))
 
-  defp hello(s, state), do: {:hello, Map.put(s.role.hello(s.side, state), :reads, s.kinds)}
+  defp hello(s, state) do
+    said = %{reads: s.kinds, knows: s.opts[:knows] || []}
+    said = if s.role.first?(), do: said, else: Map.put(said, :name, s.name)
+    {:hello, Map.merge(s.role.hello(s.side, state), said)}
+  end
+
+  defp name(%{role: role}, hello) do
+    cond do
+      not role.first?() -> Base.encode16(:crypto.strong_rand_bytes(8))
+      is_binary(hello["name"]) -> hello["name"]
+      true -> nil
+    end
+  end
 
   defp now(%{state: state} = s) when carries(state), do: {:up, s.hello, s.theirs}
   defp now(_), do: :down
