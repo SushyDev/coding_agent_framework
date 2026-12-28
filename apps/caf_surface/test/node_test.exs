@@ -1157,7 +1157,8 @@ defmodule CodingAgentFramework.NodeTest do
     {:ok, _} =
       await(fn -> {:ok, HostSeats.get(db, id)} end, &(&1.state == "over"), scaled(20_000))
 
-    assert %{status: "stopped"} = running.()
+    # The order's word ends the seat. That the agent stopped is a fact of its own, which comes after it.
+    {:ok, _} = await(fn -> {:ok, running.()} end, &(&1.status == "stopped"))
 
     assert {:ok, %{agents: [line]}} =
              MCP.operate(parts.mcp, "agents", %{"name" => "d1", "all" => true})
