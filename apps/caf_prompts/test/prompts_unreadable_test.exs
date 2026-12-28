@@ -100,6 +100,12 @@ defmodule CodingAgentFramework.PromptsUnreadableTest do
     assert p.options == ~w(redraw interrupt end)
     assert p.text =~ "screen unreadable: the screen of alpha still reads unrecognized"
 
+    # What Escape does to a waiting call (F-1014), the agent's own and a subagent's, as F-996's
+    # note records it.
+    assert p.text =~ "interrupt refuses the call it asks about"
+    assert p.text =~ "the agent's own call, and its turn ends too"
+    assert p.text =~ "a subagent's call, and only that call"
+
     asked = %{"until" => 9, "step" => "prompt", "window" => "five_hour", "away" => 9}
     assert {:ok, _} = Sessions.put_limit(ctx.sessions, "alpha", asked)
     Prompts.cue(prompts, %{topic: "sessions:test"})
@@ -127,6 +133,7 @@ defmodule CodingAgentFramework.PromptsUnreadableTest do
     assert text =~ "waiting on unreadable: screen unreadable"
     assert text =~ "(prompt #{id})"
     assert text =~ "interrupt (Escape, a person's only)"
+    assert text =~ "interrupt refuses the call it asks about"
     assert text =~ "answer(agent: d1, request: #{id}, label: redraw)"
     assert text =~ "end(agent: d1)"
   end

@@ -2058,6 +2058,8 @@ agent ends, or when a way out is picked:
 - `interrupt`, a person's alone: Escape the same way. Still unrecognized, it ends the
   spell and closes the prompt, so the next typed write sends its own key. The screen may be a
   dialog no reading knows, whose question only a person may answer, and Escape could refuse it.
+  So the prompt's text says what Escape does to a permission menu's call (F-1014): the agent's own
+  is refused and its turn ends; of a subagent's, only the call is refused.
   So a parent's `answer` with it is refused `{:operator_only, :interrupt}`, with no claim (F-996).
 - `end`: a delegate's is its parent's `end`. A person's through the inbox is the same act
   (F-561): the state read, checked and claimed in `Acts` (act `end`, actor the person), then
