@@ -9,12 +9,16 @@ defmodule CafRuns.MixProject do
       deps_path: "../../deps",
       lockfile: "../../mix.lock",
       elixir: "~> 1.20",
+      elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps()
     ]
   end
 
   # `Runs.Drain` logs a follower it did not hear from at a stop.
   def application, do: [extra_applications: [:logger]]
+
+  defp elixirc_paths(:test), do: ["lib", "test/support"]
+  defp elixirc_paths(_), do: ["lib"]
 
   defp deps do
     [
