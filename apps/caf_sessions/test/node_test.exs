@@ -1377,7 +1377,10 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     # `Cues` hands `Sessions` the stream's cue in an app; it finds the program gone.
     cue = fn -> Sessions.cue(ctx.sessions, %{topic: "stream:test"}) end
     read = fn -> {:ok, {row(ctx).status, outcome(ctx, lost)}} end
-    {:ok, _} = await_cued(ctx.sessions, cue, read, &(&1 == {"stopped", :undelivered}))
+
+    # Some runs settle only after 5 s, whatever the load (F-1019), so the wait is longer than that.
+    done? = &(&1 == {"stopped", :undelivered})
+    {:ok, _} = await_cued(ctx.sessions, cue, read, done?, scaled(15_000))
     {lost, row(ctx).session_id}
   end
 

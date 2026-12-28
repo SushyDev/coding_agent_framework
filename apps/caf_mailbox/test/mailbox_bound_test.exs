@@ -11,7 +11,8 @@ defmodule CodingAgentFramework.MailboxBoundTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Grants, HeadlessStandIn, Mailbox, Sessions, SessionsSetup, Stream}
+  alias CodingAgentFramework.{Grants, HeadlessStandIn, Mailbox, Sessions, SessionsSetup, Store}
+  alias CodingAgentFramework.Stream
   alias CodingAgentFramework.Mailbox.Table
 
   # Long enough for a delegate's start and its brief's replay on a loaded host.
@@ -65,13 +66,16 @@ defmodule CodingAgentFramework.MailboxBoundTest do
 
     old = System.os_time(:millisecond) - @bound - 1
 
+    # In one transaction: a pass that reads a row before its attempt is stored writes its own over it.
     [one, two] =
-      for text <- ["one", "two"] do
-        row = %{from: "d1", to: "main", text: text, uuid: Stream.uuid(), kind: "msg"}
-        id = Table.store(ctx.mtable, row)
-        :ok = Table.update(ctx.mtable, id, created_at: old, attempt: {:too_long, :no_home})
-        id
-      end
+      Store.transaction(ctx.mtable, fn ->
+        for text <- ["one", "two"] do
+          row = %{from: "d1", to: "main", text: text, uuid: Stream.uuid(), kind: "msg"}
+          id = Table.store(ctx.mtable, row)
+          :ok = Table.update(ctx.mtable, id, created_at: old, attempt: {:too_long, :no_home})
+          id
+        end
+      end)
 
     assert {:ok, row} = until(ctx, two, &(&1.status == "undelivered"))
 
