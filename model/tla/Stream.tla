@@ -49,11 +49,13 @@
 (* (PipeOpens), and the follow removes an older mark of that name. A claim *)
 (* waits for the mark before it removes the spool, so a line of a process  *)
 (* that never opened its FIFO surely did not go in. Then it opens the FIFO *)
-(* read-write, which waits for no reader: the line of a process that has   *)
-(* died since is lost with its pipe, and the claim says "written" all the  *)
-(* same. So "written" says nothing of the outcome (WrittenIsTaken): the    *)
-(* replay, or the transcript at the exit, does. No line reaches a later    *)
-(* process, which reads another FIFO. So "undelivered" at an exit          *)
+(* in a way that waits for no reader and is none itself: the line of a     *)
+(* process that has died since breaks at once, with nothing read           *)
+(* ("broken"). A line that went in whole may still be lost with a process  *)
+(* that dies before it reads it, so "done" says nothing of the outcome     *)
+(* (WrittenIsTaken): the replay, or the transcript at the exit, does. No   *)
+(* line reaches a later process, which reads another FIFO, and its spool   *)
+(* names that FIFO's run. So "undelivered" at an exit                      *)
 (* is final, and a resend is a new line, and a new spool, under its       *)
 (* message's same uuid. An answer or an end line is at most the atomic    *)
 (* size, so its write is one step here.                                   *)
@@ -178,7 +180,7 @@ VARIABLES
     ansTaken,   \* r -> answers that settled r
     \* on disk, outside the framework
     spool,      \* l -> "none" or "claimed": the spool file is gone, its line goes in
-    cat,        \* l -> the claim command: "none", "running", "writing" (part written), "done"
+    cat,        \* l -> the claim command: "none", "running", "writing" (part written), "done", "broken"
     cfifo,      \* l -> the FIFO its claim command names: in.<cfifo[l]>
     aspool,     \* r -> "none" or "claimed", for an answer's line
     \* the framework: tables, then memory
@@ -413,12 +415,11 @@ Marked(n) == n \in fifos \/ Break \in {"NoOpenWait", "StaleMark"}
 \* process reads the one FIFO.
 Reads(l) == Open /\ (cfifo[l] = lives - 1 \/ Break = "OneFifo")
 
-\* It opens the FIFO read-write, which waits for no one. While a process reads
-\* it, the line's first part goes in. With none, the line is lost with the pipe,
-\* which nobody else has open. The command can't tell the two apart.
+\* It opens the FIFO without waiting for a reader. While a process reads it, the
+\* line's first part goes in. With none, the write breaks and nothing went in.
 CatBegins(l) ==
     /\ cat[l] = "running"
-    /\ cat' = [cat EXCEPT ![l] = "writing"]
+    /\ cat' = [cat EXCEPT ![l] = IF Reads(l) THEN "writing" ELSE "broken"]
     /\ pipe' = IF Reads(l) THEN Append(pipe, MsgLine(l, FALSE)) ELSE pipe
     /\ written' = IF Reads(l) THEN [written EXCEPT ![l] = @ + 1] ELSE written
     /\ UNCHANGED <<alive, lives, fifos, turn, tail, cutEnd, log, heard, turns, req, ansTaken, spool,
@@ -430,7 +431,7 @@ CatBegins(l) ==
 \* that died took the pipe with it.
 CatEnds(l) ==
     /\ cat[l] = "writing"
-    /\ cat' = [cat EXCEPT ![l] = "done"]
+    /\ cat' = [cat EXCEPT ![l] = IF Reads(l) THEN "done" ELSE "broken"]
     /\ pipe' = IF pipe # <<>> /\ pipe[Len(pipe)] = MsgLine(l, FALSE)
                  THEN [pipe EXCEPT ![Len(pipe)] = MsgLine(l, TRUE)] ELSE pipe
     /\ UNCHANGED <<alive, lives, fifos, turn, tail, cutEnd, log, heard, turns, req, ansTaken, spool,
@@ -730,7 +731,7 @@ TypeOK ==
     /\ hold \in [Reqs -> {"none", "held", "answering", "answered", "canceled", "lost"}]
     /\ req \in [Reqs -> {"none", "pending", "answered", "canceled", "gone"}]
     /\ spool \in [Lines -> {"none", "claimed"}]
-    /\ cat \in [Lines -> {"none", "running", "writing", "done"}]
+    /\ cat \in [Lines -> {"none", "running", "writing", "done", "broken"}]
     /\ cfifo \in [Lines -> 0..MaxResumes] /\ cutEnd \in BOOLEAN /\ telling \in BOOLEAN
     /\ report \in {"none", "ready", "delivered"} /\ ending \in {"none", "marked", "claimed"}
 
@@ -749,10 +750,10 @@ NeverMalformed == ~malformed
 \* Each line enters the pipe at most once.
 WrittenOnce == \A l \in Lines : written[l] <= 1
 
-\* No line goes into the FIFO of a live process that has not opened it: it
+\* No line is written to the FIFO of a live process that has not opened it: it
 \* would be lost, and its row would wait on a process that never got it.
 NoneMissed ==
-    [][\A l \in Lines : cat[l] = "running" /\ cat'[l] = "writing" /\ alive /\ cfifo[l] = lives - 1
+    [][\A l \in Lines : cat[l] = "running" /\ cat'[l] # "running" /\ alive /\ cfifo[l] = lives - 1
                           => lives - 1 \in fifos]_vars
 
 \* Claude Code runs no message twice, across resumes: a message found

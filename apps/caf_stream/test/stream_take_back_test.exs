@@ -2,7 +2,7 @@ defmodule CodingAgentFramework.StreamTakeBackTest do
   @moduledoc """
   F-891 (`StreamLink.tla`, rules 3 and 5): a spooled line is claimed or taken back, never both.
   The commands are the ones `Stream` runs, on real files in this test's own directory; a plain
-  file stands for the FIFO, so what a claim wrote can be read afterwards.
+  file with its mark stands for an open FIFO, so what a claim wrote can be read afterwards.
   """
   use ExUnit.Case, async: true
 
@@ -20,8 +20,10 @@ defmodule CodingAgentFramework.StreamTakeBackTest do
 
   setup do
     dir = test_dir()
-    p = Map.new([:rm, :mv, :cat], &{&1, program!(&1)})
-    {:ok, %{dir: dir, p: p, spool: Path.join(dir, "u1.json"), pipe: Path.join(dir, "pipe")}}
+    p = Map.new([:rm, :mv, :cat, :sleep], &{&1, program!(&1)})
+    pipe = Path.join(dir, "pipe")
+    File.write!(pipe <> ".open", "")
+    {:ok, %{dir: dir, p: p, spool: Path.join(dir, "u1.json"), pipe: pipe}}
   end
 
   test "a claim and a take-back that race for one file never both win", ctx do
@@ -42,26 +44,58 @@ defmodule CodingAgentFramework.StreamTakeBackTest do
     File.chmod!(rm, 0o700)
 
     {"", 0} = sh(Spool.write(ctx.p, ctx.spool, @line))
-    claim = Task.async(fn -> sh(Spool.claim(%{ctx.p | rm: rm}, ctx.spool, ctx.pipe)) end)
+    claim = Task.async(fn -> sh(Spool.claim(%{ctx.p | rm: rm}, ctx.spool, ctx.pipe, 1)) end)
     assert {"open\n", 0} = System.cmd(program!(:cat), [at])
 
     assert {"", 0} = sh(Spool.take_back(ctx.p, ctx.spool, :spooled))
     File.write!(go, "go\n")
     assert {_, status} = Task.await(claim, scaled(5_000))
     refute status in [0, 9, 10]
-    refute File.exists?(ctx.pipe)
+    assert written(ctx.pipe) == ""
     # The next claim of the line, as a later read starts it, learns that it is back.
-    assert {"", 10} = sh(Spool.claim(ctx.p, ctx.spool, ctx.pipe))
-    refute File.exists?(ctx.pipe)
+    assert {"", 10} = sh(Spool.claim(ctx.p, ctx.spool, ctx.pipe, 1))
+    assert written(ctx.pipe) == ""
   end
 
   test "a line written again after it was taken back is a new one", ctx do
     {"", 0} = sh(Spool.write(ctx.p, ctx.spool, @line))
     assert {"", 0} = sh(Spool.take_back(ctx.p, ctx.spool, :spooled))
     {"", 0} = sh(Spool.write(ctx.p, ctx.spool, @line))
-    assert {"", 0} = sh(Spool.claim(ctx.p, ctx.spool, ctx.pipe))
+    assert {"", 0} = sh(Spool.claim(ctx.p, ctx.spool, ctx.pipe, 1))
     assert File.read!(ctx.pipe) == @line
     assert {"", 9} = sh(Spool.take_back(ctx.p, ctx.spool, nil))
+  end
+
+  # Stream.tla: CatBegins with no reader. A pipe holds 64 KiB, and one argument, which
+  # `Spool.write/3` gives the line as, 128 KiB on Linux: the second line is between the two.
+  test "a claim whose process is gone breaks at once, and says so", ctx do
+    fifo = fifo!(ctx, "in.0")
+
+    for line <- [@line, String.duplicate("x", 100_000)] do
+      {"", 0} = sh(Spool.write(ctx.p, ctx.spool, line))
+      assert {_, status} = sh(Spool.claim(ctx.p, ctx.spool, fifo, 1))
+      refute status in [0, 9, 10, 11]
+      refute File.exists?(ctx.spool)
+    end
+  end
+
+  test "a claim writes a line longer than the pipe to a process that reads it", ctx do
+    fifo = fifo!(ctx, "in.0")
+    line = String.duplicate("x", 100_000) <> "\n"
+    {"", 0} = sh(Spool.write(ctx.p, ctx.spool, line))
+    reader = Task.async(fn -> System.cmd(program!(:cat), [fifo]) end)
+    assert {"", 0} = sh(Spool.claim(ctx.p, ctx.spool, fifo, 1))
+    assert {^line, 0} = Task.await(reader, scaled(5_000))
+  end
+
+  test "a claim leaves the line where it is until the FIFO has its mark", ctx do
+    fifo = fifo!(ctx, "in.0")
+    File.rm!(fifo <> ".open")
+    {"", 0} = sh(Spool.write(ctx.p, ctx.spool, @line))
+    assert {"", 11} = sh(Spool.claim(ctx.p, ctx.spool, fifo, 2))
+    assert File.read!(ctx.spool) == @line
+    assert {"", 0} = sh(Spool.take_back(ctx.p, ctx.spool, :spooled))
+    assert {"", 10} = sh(Spool.claim(ctx.p, ctx.spool, fifo, 2))
   end
 
   describe "Stream.take_back/4" do
@@ -118,6 +152,21 @@ defmodule CodingAgentFramework.StreamTakeBackTest do
       assert Stream.take_back(s, "s1", "u1") == {:ok, :back}
     end
 
+    test "takes back a line that the release before spooled", ctx do
+      s = planted(ctx, "s1", :spooled, false)
+      assert File.exists?(out(ctx, "s1", "u1.json"))
+      assert Stream.take_back(s, "s1", "u1") == {:ok, :back}
+      assert File.exists?(out(ctx, "s1", "u1.json.back"))
+    end
+
+    test "finds the file of the run a message was written to, once its session is resumed", ctx do
+      s = planted(ctx, "s1", :spooled)
+      {:ok, %{fifo: fifo}} = Stream.follow(s, "s1", "s1", "/none")
+      assert Path.basename(fifo) == "in.1"
+      assert Stream.take_back(s, "s1", "u1") == {:ok, :back}
+      assert File.exists?(out(ctx, "s1") <> ".back")
+    end
+
     test "refuses a message or a session it does not know", ctx do
       s = planted(ctx, "s1", :spooled)
       assert Stream.take_back(s, "s1", "u2") == {:refused, :no_message}
@@ -130,8 +179,14 @@ defmodule CodingAgentFramework.StreamTakeBackTest do
 
   defp race(ctx, wins, round) do
     [file, pipe] = for path <- [ctx.spool, ctx.pipe], do: "#{path}.#{round}"
+    File.write!(pipe <> ".open", "")
     {"", 0} = sh(Spool.write(ctx.p, file, @line))
-    sides = [claim: Spool.claim(ctx.p, file, pipe), back: Spool.take_back(ctx.p, file, :spooled)]
+
+    sides = [
+      claim: Spool.claim(ctx.p, file, pipe, 1),
+      back: Spool.take_back(ctx.p, file, :spooled)
+    ]
+
     # Each side starts first in every other round.
     sides = if rem(round, 2) == 0, do: sides, else: Enum.reverse(sides)
 
@@ -144,7 +199,7 @@ defmodule CodingAgentFramework.StreamTakeBackTest do
       {_, 0} ->
         # Taken back: whatever the claim answered, it wrote nothing.
         refute match?({_, status} when status in [0, 9], ran.claim), inspect(ran)
-        refute File.exists?(pipe)
+        assert written(pipe) == ""
         assert File.read!(file <> ".back") == @line
         race(ctx, %{wins | back: wins.back + 1}, round + 1)
 
@@ -155,26 +210,37 @@ defmodule CodingAgentFramework.StreamTakeBackTest do
     end
   end
 
+  defp fifo!(ctx, name) do
+    fifo = Path.join(ctx.dir, name)
+    {_, 0} = System.cmd(program!(:mkfifo), [fifo])
+    File.write!(fifo <> ".open", "")
+    fifo
+  end
+
+  # What a claim wrote to the file that stands for the FIFO. Its open alone makes the file.
+  defp written(pipe), do: if(File.exists?(pipe), do: File.read!(pipe), else: "")
+
   defp sh({script, args}),
     do: System.cmd(program!(:sh), ["-c", script, "sh" | args], stderr_to_stdout: true)
 
   # A Stream started on what one that died left: message u1 marked, or spooled and unclaimed. No
-  # process is held, so no read claims it.
-  defp planted(ctx, session, phase) do
+  # process is held, so no read claims it. `marks?` false: the release before left it.
+  defp planted(ctx, session, phase, marks? \\ true) do
     s = start!(ctx)
     {:ok, _} = Stream.follow(s, session, session, "/none")
     :ok = GenServer.stop(s)
     {:ok, db} = Table.open(ctx.db)
     %{^session => d} = Table.delegates(db, "test")
     {:ok, line} = Line.encode({:message, "u1", "hi"})
-    fold = Fold.mark(d.fold, {:message, "u1", "hi"}, line, 0)
+    fold = Fold.mark(%{d.fold | marks: marks?}, {:message, "u1", "hi"}, line, 0)
     fold = if phase == :spooled, do: Fold.phase(fold, "u1", :spooled), else: fold
-    if phase == :spooled, do: File.write!(out(ctx, session), line)
+    if phase == :spooled, do: File.write!(out(ctx, session, Fold.spool(fold, "u1")), line)
     Table.write(db, "test", [{session, %{d | fold: fold}}], nil)
     start!(ctx)
   end
 
-  defp out(ctx, session), do: Path.join([ctx.dir, "streams", session, "out", "u1.json"])
+  defp out(ctx, session, file \\ "u1.0.json"),
+    do: Path.join([ctx.dir, "streams", session, "out", file])
 
   defp start!(ctx) do
     {:ok, s} =

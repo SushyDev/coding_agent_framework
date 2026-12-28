@@ -6798,17 +6798,17 @@ and sends no `can_use_tool`, F-221), and a resume names
 once; sources in `docs/build-notes/F-31.md`). `Stream.tla` models this section. This removes screen
 reading for delegates:
 
-- **Held, apart from the framework.** Each delegate has a directory
-  `<home>/streams/<session id>/`. It is named by the session id, which a resume keeps and a new
-  start does not, so a new start of a name that ended never reads the old log. Each process has
-  its own FIFO `in.<n>`, with `n` the row's resume count, made with `mkfifo` by the follow
-  before the process starts; an old one stays, unread. dtach holds this wrapper, run by `sh` in
-  the clean environment, with the directory, the FIFO, the host's `ps` and `sleep`, and the
-  command:
+- **Held, apart from the framework.** Each delegate has a directory `<home>/streams/<session id>/`.
+  It is named by the session id, which a resume keeps and a new start does not, so a new start of a
+  name that ended never reads the old log. Each process has its own FIFO `in.<n>`, with `n` the
+  row's resume count, made with `mkfifo` by the follow before the process starts; an old one stays,
+  unread. The wrapper leaves the mark `in.<n>.open` once it has opened the FIFO, and the follow
+  first removes one that an earlier FIFO of that name left. dtach holds this wrapper, run by `sh` in
+  the clean environment, with the directory, the FIFO, the host's `ps` and `sleep`, and the command:
 
   ```sh
   d=$1 f=$2 p=$3 s=$4; shift 4
-  exec 3<>"$f"
+  exec 3<>"$f" && : > "$f.open" || exit
   ( while t=$("$p" -o stat= -p $$); do case $t in *Z*) exit;; esac; "$s" 1; done ) </dev/null 3<&- &
   exec "$@" <&3 3<&- >>"$d/events.jsonl" 2>>"$d/stderr.log"
   ```
@@ -6872,21 +6872,25 @@ reading for delegates:
   Nothing removes such a row yet.
 - **Writes are lines, claimed once.** A message, an answer, an interrupt or an end is one JSON
   line. Its row is marked first (a message's in `Mailbox`, an answer's, an interrupt's or an
-  end's in `Stream`), then the line goes to a spool file `out/<uuid>.json`, and the
-  host's one writer starts `sh -c 'exec 3<"$1" && rm "$1" && exec cat <&3 >"$2"' sh <spool>
-  <fifo>`, with the FIFO of the process the write was checked live for. Removing the spool is the
-  claim: once it is gone, the line goes in whole, by a process that does not end with the
-  framework (it runs with no reaper); while it is there, nothing of it went in, and after a
-  restart the writer starts it again. So a line is never written twice and never cut, whatever
-  its length. `Stream.take_back/4` takes a message back that no claim took, by a rename of its
-  file to `out/<uuid>.json.back` (F-891, `StreamLink.tla`). Only one of the rename and a claim's
-  remove finds the file, so a message taken back never goes in, and one that was claimed is
-  refused as `:claimed` and left to its evidence. A claim names one process's FIFO, so a line waiting at that process's exit never
-  reaches the next process beside its resend (F-51's build note, new-1). One message line is in
-  flight per delegate at a time, and every other line is kept
-  within the pipe's atomic size (512 bytes on macOS; a deny's message is cut to fit), so lines
-  written together never mix. A line that does not parse ends the session, so each is built by
-  one encoder.
+  end's in `Stream`), then the line goes to a spool file `out/<uuid>.<n>.json`, with the
+  `n` of the FIFO it is for, and the host's one writer starts a claim command with that FIFO:
+
+  ```sh
+  exec 3<"$1" && exec 4<>"$2" 5>"$2" 4>&- && rm "$1" && exec cat <&3 >&5
+  ```
+
+  Removing the spool is the claim: once it is gone, the command writes the line, and it does not end
+  with the framework (it runs with no reaper); while it is there, nothing of it went in, and after a
+  restart the writer starts it again. So a line is never written twice, and a process that lives
+  gets it whole, whatever its length. `Stream.take_back/4` takes a message back that no claim took,
+  by a rename of its file to `out/<uuid>.<n>.json.back` (F-891, `StreamLink.tla`). Only one of the
+  rename and a claim's remove finds the file, so a message taken back never goes in, and one that
+  was claimed is refused as `:claimed` and left to its evidence. A claim names one process's FIFO,
+  so a line waiting at that process's exit never reaches the next process beside its resend (F-51's
+  build note, new-1). One message line is in flight per delegate at a time, and every other line is
+  kept within the pipe's atomic size (512 bytes on macOS; a deny's message is cut to fit), so lines
+  written together never mix. A line that does not parse ends the session, so each is built by one
+  encoder.
 - **Turns are events.** A turn ends with exactly one `result`, whose `user_message_uuids` name
   the messages it took. A message goes in only after its delegate's turn has ended: one written
   during a turn joins it. A delegate can start a turn by itself (a background task that ends
@@ -6906,11 +6910,18 @@ reading for delegates:
   process reaches a later one, "undelivered" is final. `Mailbox` makes it due again for the
   resumed process, first, under its same uuid, before any other row to that delegate. Claude Code drops a user line whose uuid its transcript holds; with a FIFO per process
   the framework does not rely on that, and the same uuid is defense in depth.
-- **A claim needs a reader.** Opening the pipe for writing waits while no process reads it, so
-  the writer starts a claim only for a live delegate, under the write's deadline, and
-  `Recoveries` ends a claim command still waiting past it, by its pid and start time. One left
-  waiting at an exit waits on a FIFO no process reads until then. The
-  wrapper's pipe is made with `mkfifo`, which `Programs` names.
+- **A claim waits for the mark, not for a reader** (F-1021). A claim looks for `in.<n>.open` before
+  it removes the spool. A write looks for at least half of its deadline, and never past it. If the
+  mark never comes, the line did not go in, its file stays, and the write answers unknown.
+  `Stream`'s next read, on its own interval, claims it again with one look. Opening a pipe for
+  writing alone waits for a reader, so the command opens it read-write first, then write-only, and
+  closes the first. It is then no reader itself: when the process has died since, its write breaks
+  at once, whatever the line's length. The file is gone then, and the message is settled by its
+  replay or at the exit, as for any death after a write. "In the pipe" never means delivered: a
+  process may die before it reads. A live process that does not read its pipe holds a line longer
+  than the pipe's room until the deadline. A process of a release from before the mark keeps that
+  release's claim and file names (`out/<uuid>.json`), which the fold knows by `marks`. The wrapper's
+  pipe is made with `mkfifo`, which `Programs` names.
 - **Permissions.** A request is a `control_request` with `subtype` `can_use_tool`, its
   `request_id`, `tool_name`, `input` and `tool_use_id`. Its row is held, then answering, then
   answered when the answer's replay is in the log; a `control_cancel_request` with its id

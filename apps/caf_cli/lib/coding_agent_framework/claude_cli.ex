@@ -354,7 +354,9 @@ defmodule CodingAgentFramework.ClaudeCLI do
   # holds a writer itself and never reads end of file; `exec` makes claude the held process.
   # The pid is `Holder.Process`'s record, with its start time, written by the hold around this
   # (F-118's new-4). Each process reads its own FIFO, so a line left waiting for an earlier one
-  # never reaches it.
+  # never reaches it. The mark `<fifo>.open` says that the FIFO is open, so that a line written now
+  # has a reader: a claim waits for it (`Stream.tla`, PipeOpens). With no mark no line would ever go
+  # in, so a mark that can't be made ends the wrapper.
   #
   # The keeper (F-363): once no process holds the pty, dtach's master reads EIO and waits in
   # wait() for the program, and accepts no connection until it exits, so after 128 checks
@@ -370,7 +372,7 @@ defmodule CodingAgentFramework.ClaudeCLI do
   # socket goes within one poll of the program's end.
   @wrapper ~S"""
   d=$1 f=$2 p=$3 s=$4; shift 4
-  exec 3<>"$f"
+  exec 3<>"$f" && : > "$f.open" || exit
   ( while t=$("$p" -o stat= -p $$); do case $t in *Z*) exit;; esac; "$s" 1; done ) </dev/null 3<&- &
   exec "$@" <&3 3<&- >>"$d/events.jsonl" 2>>"$d/stderr.log"
   """
