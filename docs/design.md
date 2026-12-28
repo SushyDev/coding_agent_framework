@@ -9515,6 +9515,21 @@ fails `AtMostOnce`); liveness `LeavesWhenGone` (the row's menu,
 and so its prompt, goes once the pane shows none) and `MenuShown`. Each has a `Break_Menu_*`
 configuration.
 
+F-1011 adds equal calls, whose menus read the same. A press answers only the menu its card was
+read from. Calls side by side are told apart by the count drawn on their menus. Calls one after
+another are told apart by a sign: an equal `PreToolUse` posted after the card's read. A read is
+three steps, with the calls posted read before the pane and again after it, because the card's
+own call may be posted between (`Break_Menu_OneId` reads them once, and fails `OnRead`). Only an
+equal call counts, because a subagent posts its own calls under the same session's id. If every
+call counted, a working subagent would get each press refused (`Break_Menu_EveryCall`).
+Invariants: `OnRead` (an Enter or Escape goes only on the menu the card was read from),
+`ToldTrue` (the answer to a press agrees with what the pane showed) and `RefusedOnce` (a press
+on the menu that stands is refused for the sign once at most). Liveness: `FreshCard` (the row
+comes to hold the menu that stands). `Menu_Equal` checks them with two menus,
+`slow/Menu_EqualAgain` with an answer given again, `slow/Menu_EqualRestart` with a restart, and
+`slow/Menu_EqualThree` with three menus. The code of the sign is F-1011's next unit; until then the
+code does not hold `OnRead`, `ToldTrue` and `FreshCard` for equal calls one after another.
+
 `Checkout.tla` (F-141) models a project's checkout ("Main sessions"): the clone made once under
 a temporary name and renamed whole, the pull owed after a landing and at each start of `Mains`,
 cleared before its fetch, held back while the checkout is not clean and owed still, and git's
