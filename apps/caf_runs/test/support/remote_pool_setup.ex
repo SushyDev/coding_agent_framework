@@ -265,7 +265,9 @@ defmodule CodingAgentFramework.RemotePoolSetup do
     :ok
   end
 
-  # A fresh beat of `host` at the world's now: a Linux host of 4 free cores, or `more`.
+  @doc """
+  A fresh beat of `host` at the world's now: a Linux host of 4 free cores, or `more`.
+  """
   def beat(c, host, more \\ []) do
     Agent.update(c.world, fn w ->
       row = %{
@@ -285,17 +287,22 @@ defmodule CodingAgentFramework.RemotePoolSetup do
     end)
   end
 
+  @doc "`host` has no beat any more."
   def no_beat(c, host), do: Agent.update(c.world, &%{&1 | beats: Map.delete(&1.beats, host)})
 
-  # Every beat goes past its expiry, and `host` alone is beaten again: the others' leases are
-  # marked lost at the `Scheduler`'s next check.
+  @doc """
+  Every beat goes past its expiry, and `host` alone is beaten again: the others' leases are
+  marked lost at the `Scheduler`'s next check.
+  """
   def expire_all_but(c, host) do
     Agent.update(c.world, &%{&1 | now: &1.now + 200_000})
     beat(c, host)
   end
 
-  # The call as Claude Code runs it once the policy rewrote it, in the agent's worktree.
-  # `env` goes before the wrapper's line, as a caller's `CAF_RUN_WAIT` or `CAF_RUN_PLACE` does.
+  @doc """
+  The call as Claude Code runs it once the policy rewrote it, in the agent's worktree.
+  `env` goes before the wrapper's line, as a caller's `CAF_RUN_WAIT` or `CAF_RUN_PLACE` does.
+  """
   def wrapped(c, id, command, env \\ "") do
     pre = Runs.pre_tool_use(c.runs, nil)
     event = %{agent: "fix-1", tool_name: "Bash", tool_use_id: id}
@@ -307,22 +314,28 @@ defmodule CodingAgentFramework.RemotePoolSetup do
     Shell.run(host(), program!(:sh), ["-c", sh], timeout: scaled(90_000))
   end
 
-  # The job prints its copy's directory; on host a it first waits (bounded) for the test's `go`.
+  @doc """
+  The job prints its copy's directory; on host a it first waits (bounded) for the test's `go`.
+  """
   def waits_on_a(c, word) do
     wait = shell_until_file("#{c.dir}/go")
     ~s(: #{word}; case "$PWD" in '#{c.dir}/a/'*\) #{wait} ;; esac; echo "on $PWD")
   end
 
+  @doc "The row of the job `id`."
   def row(c, id) do
     {:ok, row} = Jobs.row(c.jobs, id)
     row
   end
 
+  @doc "Waits until the row of the job `id` is as `wanted` says."
   def await_row(c, id, wanted, timeout \\ scaled(20_000)),
     do: TestHost.await(fn -> Jobs.row(c.jobs, id) end, wanted, timeout)
 
-  # F-913, `LostJob.tla`: a run on host a, which goes quiet and expires, so the run asks again as
-  # its job 2. `finish` ends its command on a, once the test wrote `go`.
+  @doc """
+  F-913, `LostJob.tla`: a run on host a, which goes quiet and expires, so the run asks again as
+  its job 2. `finish` ends its command on a, once the test wrote `go`.
+  """
   def lose_on_a(c, id, finish, quiet, env \\ "") do
     beat(c, "a", free_cores: 8)
     command = waits_on_a(c, "suite; echo first") <> "; " <> finish
@@ -336,7 +349,9 @@ defmodule CodingAgentFramework.RemotePoolSetup do
     {t, job}
   end
 
-  # The process that reads a lost job for its run, by the function it runs: it has no name.
+  @doc """
+  The process that reads a lost job for its run, by the function it runs: it has no name.
+  """
   def lost_reader do
     reader? = fn pid ->
       case Process.info(pid, :backtrace) do
@@ -348,11 +363,14 @@ defmodule CodingAgentFramework.RemotePoolSetup do
     {:ok, Enum.find(Process.list() -- [self()], reader?)}
   end
 
+  @doc "The lease row of `request`, or nil."
   def lease(c, request),
     do: Enum.find(Scheduler.leases(c.scheduler), &(&1.request_id == request))
 
-  # The `Scheduler` lists no queued pool request (its `waiting/1` counts units, and a pool
-  # request holds none), so the test reads its queue until `ids` are all in it.
+  @doc """
+  The `Scheduler` lists no queued pool request (its `waiting/1` counts units, and a pool
+  request holds none), so the test reads its queue until `ids` are all in it.
+  """
   def queued(c, ids) do
     TestHost.await(
       fn -> {:ok, Enum.map(state_of(c.scheduler).entries, & &1.req.id)} end,
@@ -361,8 +379,10 @@ defmodule CodingAgentFramework.RemotePoolSetup do
     )
   end
 
-  # Granted b alone, the run ends `refused <reason>` (75) with nothing run; the notes before it
-  # name the stage and host, and the last lines of what the stage printed.
+  @doc """
+  Granted b alone, the run ends `refused <reason>` (75) with nothing run; the notes before it
+  name the stage and host, and the last lines of what the stage printed.
+  """
   def stated(c, id, stage, reason, tail, class \\ "final") do
     no_beat(c, "a")
     job = "run-#{id}-1"

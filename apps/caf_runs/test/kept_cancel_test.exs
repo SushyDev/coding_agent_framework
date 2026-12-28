@@ -2,7 +2,7 @@ defmodule CodingAgentFramework.Runs.KeptCancelTest do
   # F-879, `KeptCancel.tla`: a stopped wrapper marks its run's cancel before it asks, so the
   # cancel is taken however the ask ends. The wrapper runs against a stand-in listener that takes
   # the ask and gives it no answer; `Runs.Follow` runs on a stand-in `Jobs` that tells the test
-  # each request. `remote_follow_test.exs` has both on a real job.
+  # each request. `remote_follow_cut_test.exs` has both on a real job.
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
