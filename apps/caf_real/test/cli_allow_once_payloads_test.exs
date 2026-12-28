@@ -57,7 +57,8 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
       {"bash-corrected", "Bash", bash, :corrected},
       {"bash-answered", "Bash", bash, :answered},
       {"bash-allowed", "Bash", bash, :allowed},
-      {"fetch-ask", "WebFetch", fetch, :ask}
+      {"fetch-ask", "WebFetch", fetch, :ask},
+      {"fetch-allowed", "WebFetch", fetch, :allowed}
     ]
 
     script =
@@ -263,7 +264,7 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
     screen = capture(ctx, name)
 
     cond do
-      screen =~ "Enter to stay in auto mode" ->
+      screen =~ ~r/enter to stay in auto mode/i ->
         {:not_yet, tmux(ctx, ["send-keys", "-t", "=#{name}:", "Enter"])}
 
       menu?(screen) ->
