@@ -971,6 +971,7 @@ Each guard was taken out, and its test failed:
 |---|---|
 | an end of the run before holds nothing after the resume's turn | the test of a run that died with it |
 | an end that the resumed run took holds | the test of an end stored before the resume |
+| that end holds nothing either when the resume's turn had no text | the test of a word with no text |
 | a turn of the run before is older than the resume's | its test, and that of a turn with no text |
 | a call counts as open work | OwedUncounted, GoneWaits |
 | the calls are read before the runs, and the ends last | EndsFirst |
