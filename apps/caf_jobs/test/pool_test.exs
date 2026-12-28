@@ -46,7 +46,8 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     pool = %{revision: "r1"}
     hosts = start_supervised!({Hosts, hosts: decls, dir: Path.join(dir, "hosts"), pool: pool})
 
-    {:ok, world} = Agent.start_link(fn -> %{beats: %{}, now: System.os_time(:millisecond)} end)
+    now = System.os_time(:millisecond)
+    {:ok, world} = Agent.start_link(fn -> %{beats: %{}, links: [], now: now} end)
     {:ok, work} = Jobs.Work.open(Path.join(dir, "jobs"))
 
     scheduler =
@@ -55,12 +56,16 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
          db: Path.join(dir, "leases.db"),
          host: "test",
          resources: %{"slot" => 1},
-         holders: %{"job" => &Jobs.Work.states(work, &1)},
+         holders: %{
+           "job" => &Jobs.Work.states(work, &1),
+           "host_run" => each_key(fn _key -> :live end)
+         },
          clock: fn -> Agent.get(world, & &1.now) end,
          interval: 100,
          pool: [
            hosts: ["a", "b"],
            beats: fn -> Agent.get(world, &Map.values(&1.beats)) end,
+           links: fn -> Agent.get(world, & &1.links) end,
            lost: 600_000
          ]}
       )
@@ -165,6 +170,24 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     assert host in ["a", "b"]
     assert String.starts_with?(log, Path.join(c.dir, host) <> "/")
     assert {:ok, _} = released(c, "p1")
+  end
+
+  # F-891. The caller is a wrapper on host a, which the pool may grant it to run the command itself.
+  test "OwnIsHome: a grant of the caller's own host sends nothing; one elsewhere runs the job",
+       c do
+    holder = {"host_run", "a r1"}
+    own = pool(local: %{host: "a", holder: holder})
+
+    # Its link is down: the run goes to b, as a job.
+    assert {:ok, %{exit: 0}} = run(c, "o1", own)
+    assert %{state: "exited", host: "b"} = row(c, "o1")
+    assert %{host: "b", holder: {"job", "o1"}} = lease_of(c, "o1")
+
+    Agent.update(c.world, &%{&1 | beats: Map.delete(&1.beats, "b"), links: ["a"]})
+    assert {:ok, %{local: %{id: id, host: "a", holder: ^holder}}} = run(c, "o2", own)
+    assert %{state: "refused", reason: "local"} = row(c, "o2")
+    assert %{id: ^id, released_at: nil} = lease_of(c, "o2")
+    refute ran?(c, "o2")
   end
 
   # F-874: one clock from the ask. A stand-in `Scheduler` answers the request `queued` only once

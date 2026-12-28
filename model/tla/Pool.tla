@@ -308,6 +308,20 @@
 (* again. Here both runs name host a, which alone registers, and run 1 is  *)
 (* its own. Models CodingAgentFramework.Scheduler (`lose`, by the holder). *)
 (*                                                                         *)
+(* A run whose wrapper is on a pool host may run there, or go elsewhere    *)
+(* (F-891, the shape "elsewhere"): one request, and one grant. A grant on  *)
+(* the wrapper's own host is held by the wrapper (`own`), as above, and    *)
+(* one on another host is held by its job (`OwnIsHome`; Break OwnForOther).*)
+(* The wrapper hears of its grant over the link to its host. That link and *)
+(* the host's beat are apart, so the own host is granted only while the    *)
+(* link is up (`OwnNeedsLink`; Break OwnUnlinked): a slot there would      *)
+(* stand empty, while another host could take the run. A link that is cut  *)
+(* later changes nothing of a lease. After a grant of the own host the run *)
+(* is asked for no more, however long the host is silent: the command may  *)
+(* run there (`OwnIsLast`; Break OwnAskedAgain). Here run 1's wrapper is   *)
+(* on host a. Models CodingAgentFramework.Scheduler (`local:` with a host, *)
+(* the pool's `links:`).                                                   *)
+(*                                                                         *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_Pool_<value>.cfg that TLC must fail.                        *)
 (***************************************************************************)
@@ -328,7 +342,8 @@ CONSTANTS
                \* three runs, one of which may leave the slow host a for the fast b (F-904);
                \* "turn": a whole run on host a beside small runs that never stop asking (F-969);
                \* "turns": the same on two hosts, one of which may be held; "load": two hosts, one
-               \* with load from outside the pool; "own": run 1 is host a's own, with no timeout
+               \* with load from outside the pool; "own": run 1 is host a's own, with no timeout;
+              \* "elsewhere": run 1 only, whose wrapper is on host a, and which fits b too
 
 Breaks == {
     "none",
@@ -367,19 +382,23 @@ Breaks == {
     "NoTurn",           \* no host is kept for a whole run past its bound (F-969)
     "TurnOutlives",     \* a host stays kept when the whole run's request is gone
     "LoadHeld",         \* a host with load from outside the pool stays kept
-    "OwnReleased"       \* a lost lease of a host's own run is released past the bound (F-891)
+    "OwnReleased",      \* a lost lease of a host's own run is released past the bound (F-891)
+    "OwnForOther",      \* a grant on another host is held by the wrapper too, as its own host's is
+    "OwnUnlinked",      \* the own host is granted while its link is down
+    "OwnAskedAgain"     \* a run is asked for again when its own host falls silent
 }
 
 ASSUME Break \in Breaks
 ASSUME MaxGrants \in Nat
 ASSUME Shape \in {"whole", "shared", "copy", "mixed", "held", "labels", "ws", "wswhole", "named",
-                  "member", "runs", "faster", "turn", "turns", "load", "own"}
+                  "member", "runs", "faster", "turn", "turns", "load", "own", "elsewhere"}
 
 \* The shape "held" (F-465): host a may be held by the operator. The shape "member" (F-635)
 \* asks run 1 alone too, and may hold host a.
 HeldShape == Shape = "held"
 MemberShape == Shape = "member"
-OneRun == HeldShape \/ MemberShape
+ElsewhereShape == Shape = "elsewhere"
+OneRun == HeldShape \/ MemberShape \/ ElsewhereShape
 
 \* The shape "ws" (F-619): the workstation is a member, and host b the one remote member.
 \* The shape "named" (F-623) is "ws" with a slot request naming host b.
@@ -391,9 +410,10 @@ NamedShape == Shape = "named"
 \* The shape "runs" (F-820): host a alone registers, and takes one run at a time.
 RunsShape == Shape = "runs"
 
-\* The shape "own" (F-891): run 1 is host a's own.
+\* The shape "own" (F-891): run 1 is host a's own. In both shapes its wrapper is on host a.
 OwnShape == Shape = "own"
-Own(r) == OwnShape /\ r = 1
+HasHome(r) == (OwnShape \/ ElsewhereShape) /\ r = 1
+Home(r) == IF HasHome(r) THEN "a" ELSE "none"
 
 \* The shape "faster" (F-904): run 2 may leave the slow host for the fast one.
 FasterShape == Shape = "faster"
@@ -488,9 +508,10 @@ HostStates == {"none", "live", "expired", "gone"}
 \* A lease: its run, host and fence; `st` granted (nothing sent), running (its job runs on the
 \* host) or ended (its job ended there, its end not yet read); `lost` once its host expired
 \* after its job was sent; `stop` once a hold that asked `end` marked it (F-465); `ws` when it
-\* holds a unit of the workstation's too, which only the break RemoteTakesWs writes (F-623).
+\* holds a unit of the workstation's too, which only the break RemoteTakesWs writes (F-623); `own`
+\* when the run's wrapper holds it, not a job (F-891).
 Leases == [r : Runs, h : Hosts, f : 1..MaxGrants, st : {"granted", "running", "ended"},
-           lost : BOOLEAN, stop : BOOLEAN, ws : BOOLEAN]
+           lost : BOOLEAN, stop : BOOLEAN, ws : BOOLEAN, own : BOOLEAN]
 
 VARIABLES
     rq,      \* r -> one of States
@@ -516,11 +537,12 @@ VARIABLES
     past,    \* r -> the bound on r's wait has passed: for a faster host (F-904), or before a host
              \* is kept for the whole run r (F-969)
     idle,    \* h -> it has had no lease for long, and beats came since (F-969)
-    ord      \* the hosts granted a run but a landing, the last granted last (F-969)
+    ord,     \* the hosts granted a run but a landing, the last granted last (F-969)
+    link     \* the link to the wrapper's own host is up (F-891)
 
 vars == <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held, seen, said,
-          wsp, lq, wsveto, quiet, worth, past, idle, ord>>
-fvars == <<worth, past, idle, ord>>
+          wsp, lq, wsveto, quiet, worth, past, idle, ord, link>>
+fvars == <<worth, past, idle, ord, link>>
 wsvars == <<wsp, lq, wsveto>>
 
 -----------------------------------------------------------------------------
@@ -637,6 +659,7 @@ Init ==
     /\ past = [r \in Runs |-> FALSE]
     /\ idle = [h \in Hosts |-> FALSE]
     /\ ord = <<>>
+    /\ link = TRUE
 
 \* A run is asked for with its needs, into the one queue. The shapes "held" and "member" ask
 \* run 1 only. One no member can take before its deadline is refused at once (F-635).
@@ -693,7 +716,7 @@ Expire(h) ==
 \* timeout, which is the environment's promise the bound rests on. The host's own run has none.
 Gone(h) ==
     /\ hs[h] = "expired"
-    /\ \A l \in On(h) : l.st # "running" \/ Own(l.r)
+    /\ \A l \in On(h) : l.st # "running" \/ l.own
     /\ hs' = [hs EXCEPT ![h] = "gone"]
     /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, rq, waits, fence, result, next, leases, age, meas, veto, away, tried>>
 
@@ -702,7 +725,7 @@ ReleaseLost(l) ==
     /\ l \in leases
     /\ l.lost
     /\ hs[l.h] = "gone" \/ Break = "ReleaseEarly"
-    /\ ~Own(l.r) \/ Break = "OwnReleased"
+    /\ ~l.own \/ Break = "OwnReleased"
     /\ leases' = leases \ {l}
     /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, rq, waits, fence, result, next, hs, age, meas, veto, away, tried>>
 
@@ -777,6 +800,7 @@ Grant(r, h) ==
     /\ DeclaredRoom(r, h) \/ Break = "RoomIgnored"
     /\ Alone(r, h) \/ Break = "WholeShared"
     /\ CopyFree(r, h) \/ Break = "BesideOwn"
+    /\ h = Home(r) => link \/ Break = "OwnUnlinked"
     /\ ~HeldBack(r, h)
     /\ ~KeptFrom(r, h)
     /\ Break = "HeldBackBlocks" => ~BehindHeld(r)
@@ -786,20 +810,23 @@ Grant(r, h) ==
     /\ fence' = [fence EXCEPT ![r] = Id(r)]
     /\ next' = IF TurnShape THEN next ELSE next + 1
     /\ leases' = leases \cup {[r |-> r, h |-> h, f |-> Id(r), st |-> "granted", lost |-> FALSE,
-                                stop |-> FALSE, ws |-> Break = "RemoteTakesWs"]}
+                                stop |-> FALSE, ws |-> Break = "RemoteTakesWs",
+                                own |-> h = Home(r) \/ (Break = "OwnForOther" /\ HasHome(r))]}
     /\ meas' = [meas EXCEPT ![h] = IF @ < NeedCores[r] THEN 0 ELSE @ - NeedCores[r]]
     /\ idle' = [idle EXCEPT ![h] = FALSE]
     /\ ord' = IF TurnShape /\ ~Landing(r) THEN Append(SelectSeq(ord, LAMBDA g : g # h), h) ELSE ord
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, worth, past, held, seen, said, waits, result, hs, age, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, worth, past, link, held, seen, said, waits, result, hs, age, veto, away, tried>>
 
 \* The placement on the granted host, sent once the host answers while it is live and its
-\* lease is not marked to end (F-465: Jobs reads the mark just before the start).
+\* lease is not marked to end (F-465: Jobs reads the mark just before the start). A wrapper on its
+\* own host hears of the grant over the link, and starts the command.
 Place(l) ==
     /\ l \in leases
     /\ l.st = "granted"
     /\ Sends(l.r)
     /\ rq[l.r] = "granted"
     /\ hs[l.h] = "live"
+    /\ l.own => link
     /\ ~l.stop
     /\ leases' = (leases \ {l}) \cup {[l EXCEPT !.st = "running"]}
     /\ rq' = [rq EXCEPT ![l.r] = "sent"]
@@ -836,6 +863,7 @@ End(l) ==
 Read(l) ==
     /\ l \in leases
     /\ l.st = "ended"
+    /\ l.own => link
     /\ leases' = leases \ {l}
     /\ IF l.f = fence[l.r] \/ Break = "NoFence"
          THEN /\ result' = [result EXCEPT ![l.r] = l.f]
@@ -847,11 +875,11 @@ Read(l) ==
 \* granted again. Under RegrantEarly a host only late is taken as lost.
 Requeue(r) ==
     /\ rq[r] = "sent"
-    /\ ~Own(r)
     /\ waits[r]
     /\ \E l \in Current(r) :
-        \/ l.lost
-        \/ Break = "RegrantEarly" /\ hs[l.h] = "live" /\ age[l.h] = 1
+        /\ ~l.own \/ Break = "OwnAskedAgain"
+        /\ \/ l.lost
+           \/ Break = "RegrantEarly" /\ hs[l.h] = "live" /\ age[l.h] = 1
     /\ rq' = [rq EXCEPT ![r] = "queued"]
     /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, waits, fence, result, next, leases, hs, age, meas, veto, away, tried>>
 
@@ -875,7 +903,7 @@ Leave(r) ==
 \* `how` "end" also marks to end every lease on the host not yet released (every one `leases`
 \* holds); "keep" changes no lease.
 Hold(h, how) ==
-    /\ (OneRun /\ h = "a") \/ (Shape = "turns" /\ h = "a" /\ how = "keep") \/ (FasterShape /\ h = FastHost /\ how = "keep" /\ ~veto[h] /\ quiet[h] = "no")
+    /\ (OneRun /\ ~ElsewhereShape /\ h = "a") \/ (Shape = "turns" /\ h = "a" /\ how = "keep") \/ (FasterShape /\ h = FastHost /\ how = "keep" /\ ~veto[h] /\ quiet[h] = "no")
     /\ held[h] = "no"
     /\ held' = [held EXCEPT ![h] = how]
     /\ seen' = [seen EXCEPT ![h] = TRUE]
@@ -968,7 +996,7 @@ MemberNext ==
 Expect(r) ==
     /\ r \in WithHistory /\ rq[r] = "queued"
     /\ worth' = [worth EXCEPT ![r] = ~@]
-    /\ UNCHANGED <<past, idle, ord, quiet>>
+    /\ UNCHANGED <<past, idle, ord, link, quiet>>
     /\ UNCHANGED <<wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto,
                    away, tried, held, seen, said>>
 
@@ -977,7 +1005,7 @@ PastBound(r) ==
     /\ r \in WithHistory \/ (TurnShape /\ Whole[r])
     /\ rq[r] = "queued" /\ ~past[r]
     /\ past' = [past EXCEPT ![r] = TRUE]
-    /\ UNCHANGED <<worth, idle, ord, quiet>>
+    /\ UNCHANGED <<worth, idle, ord, link, quiet>>
     /\ UNCHANGED <<wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto,
                    away, tried, held, seen, said>>
 
@@ -1000,7 +1028,7 @@ IdleLong(h) ==
     /\ TurnShape /\ hs[h] = "live" /\ On(h) = {} /\ ~idle[h]
     /\ meas[h] = CoresOf[h] - Load(h)
     /\ idle' = [idle EXCEPT ![h] = TRUE]
-    /\ UNCHANGED <<worth, past, ord, quiet>>
+    /\ UNCHANGED <<worth, past, ord, link, quiet>>
     /\ UNCHANGED <<wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto,
                    away, tried, held, seen, said>>
 
@@ -1115,7 +1143,16 @@ WsNext ==
     \/ GrantNamed \/ RefuseNamed
     \/ WsPressure
 
+\* The link to the wrapper's own host is cut, or is back (F-891). The host's beat does not use it.
+LinkTurns ==
+    /\ ElsewhereShape
+    /\ link' = ~link
+    /\ UNCHANGED <<worth, past, idle, ord, quiet>>
+    /\ UNCHANGED <<wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto, away,
+                   tried, held, seen, said>>
+
 Next ==
+    \/ LinkTurns
     \/ \E r \in Runs : Ask(r) \/ Requeue(r) \/ Deadline(r) \/ Leave(r) \/ Tell(r)
     \/ \E r \in Runs, h \in Hosts : Grant(r, h)
     \/ \E h \in Hosts : Register(h) \/ Beat(h) \/ Late(h) \/ Expire(h) \/ Gone(h)
@@ -1173,6 +1210,7 @@ TypeOK ==
     /\ worth \in [Runs -> BOOLEAN]
     /\ past \in [Runs -> BOOLEAN]
     /\ idle \in [Hosts -> BOOLEAN]
+    /\ link \in BOOLEAN
     /\ Len(ord) <= Cardinality(Hosts) /\ \A i \in 1..Len(ord) : ord[i] \in Hosts
 
 \* A result written is the run's current grant's: a lost host's late result never overwrites
@@ -1239,6 +1277,9 @@ NoDoubleGrant ==
     \A r \in Runs :
         Cardinality({l \in leases : l.r = r /\ ~l.lost}) + (IF r \in wsp THEN 1 ELSE 0) <= 1
 
+\* A wrapper holds its run's lease exactly on its own host: on any other host a job does (F-891).
+OwnIsHome == \A l \in leases : l.own <=> l.h = Home(l.r)
+
 \* The leases a step adds as granted: a grant's, a fence no lease had before (a hold's mark
 \* changes a lease, and adds none).
 New == {l \in leases' : l.st = "granted" /\ ~\E m \in leases : m.f = l.f}
@@ -1251,6 +1292,13 @@ FasterIsWaitedFor == [][\A l \in New : ~MayWait(l.r, l.h)]_vars
 
 \* No grant goes to a host that is not registered or has expired.
 NoGrantToExpired == [][\A l \in New : hs[l.h] = "live"]_vars
+
+\* A run's own host is granted only while its wrapper can be told (F-891).
+OwnNeedsLink == [][\A l \in New : l.h = Home(l.r) => link]_vars
+
+\* A run whose own host was granted is asked for no more while that lease stands: its command may
+\* run there, whatever the host's silence (F-891).
+OwnIsLast == [][\A l \in leases : l.own => rq'[l.r] # "queued" \/ l \notin leases']_vars
 
 \* No grant goes to a host its last beat vetoed.
 NoGrantUnderVeto == [][\A l \in New : ~veto[l.h]]_vars

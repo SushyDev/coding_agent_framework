@@ -417,7 +417,9 @@ defmodule CodingAgentFramework.Jobs do
   job. An unknown answer with no `:sending` told before it sent nothing and never will. `:local` (F-619): for a pool lease, the holder `{kind, key}` its
   caller holds a run on the workstation by. The pool may then grant the workstation, under
   that holder: nothing is placed or sent, the row ends `refused` with reason `local` (it took
-  the run's fence), and the call answers `{:ok, %{local: lease}}`, for its caller to run.
+  the run's fence), and the call answers `{:ok, %{local: lease}}`, for its caller to run. A caller
+  on a pool host names that host too (F-891), `%{host: name, holder: {"host_run", key}}`: the same
+  holds for a grant there, and on any other host the job runs as ever.
 
   `:beside` (F-611, F-615, `model/tla/Beside.tla`): absolute paths of sibling checkouts on
   this machine, which a build in the copy reads beside its own top level. The job's copy is a
@@ -1208,7 +1210,7 @@ defmodule CodingAgentFramework.Jobs do
            # A run that picks a numbered copy waits for none (F-923).
            copy: if(numbered, do: nil, else: copy_key(where)),
            alone: Keyword.get(opts, :alone, false) == true and not numbered,
-           # F-619: the holder a grant on the workstation is written with, its caller's own.
+           # F-619, F-891: the holder a grant on the caller's own host is written with, its own.
            local: Keyword.get(opts, :local),
            # F-653: its run's place key: a wait that ends keeps its place under it, which the
            # next job's request under the key takes, as a local run's ask again does.
@@ -1284,12 +1286,19 @@ defmodule CodingAgentFramework.Jobs do
     end
   end
 
-  # F-619, `Pool.tla`'s `GrantWs`: a pool grant on the workstation is held by the caller's own
+  # F-619, `Pool.tla`'s `GrantWs`, and F-891, its `OwnIsHome`: a grant on the caller's host is held by its own
   # holder (`:local`), not this row, and its caller runs it there itself. Nothing is placed or
   # sent: the row ends `refused` `local`, and the lease goes back to the caller. It is the run's
   # job from then on, as one sent is (`sent?/1`), so the same step writes it (F-913).
-  defp not_local(jobs, id, %{where: :pool, local: local}, %{holder: local} = lease)
-       when local != nil do
+  defp not_local(jobs, id, %{where: :pool, local: %{holder: holder}}, %{holder: holder} = lease),
+    do: its_own(jobs, id, lease)
+
+  defp not_local(jobs, id, %{where: :pool, local: {_, _} = holder}, %{holder: holder} = lease),
+    do: its_own(jobs, id, lease)
+
+  defp not_local(_jobs, _id, _ask, _lease), do: :ok
+
+  defp its_own(jobs, id, lease) do
     fields = %{state: "refused", reason: "local", retry_at: nil}
 
     case call(jobs, {:advance, id, "asked", fields}) do
@@ -1297,8 +1306,6 @@ defmodule CodingAgentFramework.Jobs do
       other -> unsent(&put(jobs, id, &1), other)
     end
   end
-
-  defp not_local(_jobs, _id, _ask, _lease), do: :ok
 
   # F-370's new-1: a pool lease is released `host_lost` once its host has been expired for the
   # pool's `lost`; a job that could still run past that would run unleased.

@@ -3510,14 +3510,14 @@ any reply does (new-4).
     its ask and at each pass of the queue while it waits, `{:refused, {:no_member, reasons}}`,
     and its row's `reason` holds the same. `reasons` names each member with why it cannot take
     the run, from the one filter the ranking uses (`Pool.Place.why_not/2`): `{:lacks, what}`,
-    `{:held, why}`, `{:quiet, until_ms}`, `:no_beat`, `:busy` (a lease of the run's copy is
+    `{:held, why}`, `{:quiet, until_ms}`, `:no_beat`, `:no_link` (F-891, below), `:busy` (a lease of the run's copy is
     there), `{:vetoed, veto}` (a revision veto), `{:pressure, veto}` or `:full`. A pool with no
     member refuses `{:no_member, []}`. The deadline is the caller's `wait` or the class's
     `max_wait`, whichever ends first. **The rule** (`Pool.Place.final?/2`): with a deadline, a
     member cannot take the run in time when it lacks a need, has a revision veto, is held, or
     is in a window that opens after the deadline. Without one, only what no time clears counts:
     a lack or a revision veto, since a hold ends by a person and a window by time. A member only
-    full, busy, under pressure, quiet until before the deadline, or with no fresh beat keeps the
+    full, busy, under pressure, quiet until before the deadline, or with no fresh beat or no link keeps the
     request waiting: a missing beat is transient, and the next beat, the app's start or a
     `Scheduler` restart brings it back, so a run whose host was found away still waits for its
     next beat (F-394). The queued answer's `members` lists every reason
@@ -3601,6 +3601,17 @@ any reply does (new-4).
     is synced, copied or forwarded, and no ssh is made. The operator's hold of the workstation
     keeps every pool grant off it, as a hold keeps one off a remote member (F-624,
     `RemotePlace.tla`'s `PoolGrantWs`).
+  - **A wrapper on a pool host** (F-891, `Pool.tla`'s shape "elsewhere", `OwnIsHome`,
+    `OwnNeedsLink`, `OwnIsLast`). A run whose wrapper is on another host asks the pool once too,
+    never once for each place. Its request names that host and the wrapper's holder there
+    (`local: %{host: name, holder: {"host_run", key}}`). The pool ranks the host as any member. A
+    grant there is written with that holder: `Jobs.run/6` answers `{:ok, %{local: lease}}`, and
+    the wrapper runs the command itself. Its lease outlives every silence of its host, as the
+    command has no timeout, and the run is never asked for again. A grant on any other host is a
+    job's. The wrapper hears of its grant over the link to its host, which is not what its beat
+    comes by. So the pool's `links:` names the hosts whose link is up, and without its link the
+    own host is passed over, `:no_link`, while another host may take the run. A link that is cut
+    after the grant changes nothing. The workstation is never granted to such a wrapper.
   - **A whole run on the workstation** (F-959, `Pool.tla`'s shape "wswhole", `WsWholeAlone`,
     `WsIsLast`). It takes every slot, not one, those kept for landings (F-672) and for short
     runs (F-438) too. So it starts only while no lease holds a slot, a pool run's, a build's or a
