@@ -963,6 +963,22 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     assert out =~ "caf-run: started on b (job run-toolu_f_turn-2)\n"
   end
 
+  # F-1000, `Copy.tla`'s `sideExit`: the sync's reset ended on the host with its own status (the
+  # tree's folder is a file there), so its host side has exited and holds no lock. The turn
+  # goes back with the job's end: the run's next job runs at once, never `turn_held`.
+  test "F-1000: a sync whose host side ended with its own status gives the turn back", c do
+    group = Path.join([c.dir, "b", "copies", "p", "+copy-1"])
+    File.mkdir_p!(group)
+    File.write!(Path.join(group, "app_alpha"), "")
+    stated(c, "toolu_f_known", "sync", "sync:git_reset", "app_alpha")
+    File.rm!(Path.join(group, "app_alpha"))
+
+    assert {:ok, "+copy-1"} = has_copy(c, "run-toolu_f_known2", "+copy-1")
+    assert {:ok, %{status: 0, output: out}} = wrapped(c, "toolu_f_known2", ": suite")
+    assert out =~ "caf-run: started on b (job run-toolu_f_known2-1)\n"
+    refute out =~ "turn_held"
+  end
+
   test "StatedEnd: a sync that fails on the granted host says its stage and tail", c do
     # The own tree's folder is a file on b, so the reset there cannot make it.
     group = Path.join([c.dir, "b", "copies", "p", "+copy-1"])

@@ -208,6 +208,12 @@
 (* start, once their rows are settled, Jobs and Services give back such a  *)
 (* turn of their own rows (GiveBackKept). A turn whose row is live or      *)
 (* owed, or a cut sync's, is left (Break_Copy_GiveBackLive).               *)
+(*                                                                         *)
+(* A host side's own exit (F-1000): a sync step whose answer carries its   *)
+(* host side's own status, a git step's or the lock's give-up, says that   *)
+(* side has exited, so the turn goes back at once (sideExit, LockSettled). *)
+(* A drop's ssh status (255) says nothing of the side, nor does a status   *)
+(* that never came: the turn waits for until (Break_Copy_ExitOn255).       *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
@@ -274,7 +280,8 @@ Breaks == {
     "ForwardUntilCall",     \* a job's forward ends only when its call reads the job's end
     "HolderUnwatched",      \* the end of the turn holder's process leaves the turn as it is
     "StartingBeforeRow",    \* the turn reads starting while the job's row still reads synced
-    "GiveBackLive"          \* a start gives back a turn whose holder's row is live or owed
+    "GiveBackLive",         \* a start gives back a turn whose holder's row is live or owed
+    "ExitOn255"             \* ssh's 255 of a cut sync step is read as its host side's own exit
 }
 
 ASSUME Break \in Breaks
@@ -407,11 +414,14 @@ VARIABLES
     early,
     \* From a start of the framework until its parts gave back the turns they
     \* keep for rows that owe nothing (F-760).
-    boot
+    boot,
+    \* F-1000: the runs whose sync's host side exited by its own status, read
+    \* from the step's answer. A status that never came sets nothing.
+    sideExit
 
 jfvars == <<jf, bare>>
 
-hvars == <<callerEnds, callerGone, early, boot>>
+hvars == <<callerEnds, callerGone, early, boot, sideExit>>
 
 fclaimVars == <<fclaims, facting, fdone, reopened, twice, fcut>>
 
@@ -466,6 +476,7 @@ TypeOK ==
     /\ badHead \subseteq Runs
     /\ jf \in [Jobs -> {"none", "opening", "up", "failed", "ended"}] /\ bare \subseteq Jobs
     /\ callerEnds \in Nat /\ callerGone \subseteq Runs /\ early \subseteq Runs
+    /\ sideExit \subseteq Runs
     /\ boot \in BOOLEAN
 
 Init ==
@@ -508,6 +519,7 @@ Init ==
     /\ known = NoHead /\ cobjs = {} /\ chead = NoHead /\ badHead = {}
     /\ jf = [j \in Jobs |-> "none"] /\ bare = {}
     /\ callerEnds = 0 /\ callerGone = {} /\ early = {} /\ boot = FALSE
+    /\ sideExit = {}
 
 Link == up /\ fw = "up"
 
@@ -532,10 +544,12 @@ JobGone(j) ==
 \* The turn goes back once the run's start is settled.
 Release(r) == turn' = IF turn = r THEN None ELSE turn
 
-\* A cut sync's host side can no longer take the lock: it holds it, has
-\* exited, or its lock deadline has passed (HostGivesUp). The framework knows
-\* the last by the time; the spec reads `hs` for it.
-LockSettled(r) == hs[r] # "waiting" \/ Break = "CutBeforeDeadline"
+\* A cut sync's host side can no longer take the lock. The framework knows
+\* it at once when the step's answer carried the side's own exit (`sideExit`,
+\* F-1000), and else by the time: once `until` passed, the side holds the
+\* lock, has exited, or its lock deadline has passed. The spec reads `hs` for
+\* the time, since time here is flags that pass at any step.
+LockSettled(r) == r \in sideExit \/ hs[r] # "waiting" \/ Break = "CutBeforeDeadline"
 
 \* A cut sync gives the turn back now, or once its host side cannot lock (TurnBack).
 ReleaseCut(r) == IF LockSettled(r) THEN Release(r) ELSE UNCHANGED turn
@@ -671,6 +685,7 @@ SyncBegins(r) ==
     /\ UNCHANGED <<whead, known, cobjs, chead, badHead>>
     /\ callerGone' = callerGone \ {r}
     /\ early' = early \ {r}
+    /\ sideExit' = sideExit \ {r}
     /\ UNCHANGED <<callerEnds, boot>>
 
 \* Under SkipSync, a copy whole from an earlier sync is taken as in step.
@@ -729,6 +744,9 @@ GitDoes(r) ==
 \* The host's git refuses the step (missing, too old, or a reset of a commit
 \* the copy lacks) and its host side exits non-zero: the sync is cut, and the
 \* run refused (SyncCut). Under GitFallback, the sync goes on to the files.
+\* The side's own status comes back with the step's answer while its command
+\* is live (F-1000): the framework knows the side has exited (`sideExit`).
+\* After a drop it never comes, and the framework knows nothing.
 GitRefuses(r) ==
     /\ hs[r] = "writing" /\ ph[r] \in {"push", "reset"}
     /\ GitOld \/ (ph[r] = "reset" /\ scommit[r] \notin cobjs)
@@ -736,15 +754,17 @@ GitRefuses(r) ==
     /\ IF Break = "GitFallback" /\ cmd[r] = "busy"
        THEN /\ hs' = [hs EXCEPT ![r] = "waiting"]
             /\ ph' = [ph EXCEPT ![r] = "rsync"]
-            /\ UNCHANGED cmd
+            /\ UNCHANGED <<cmd, sideExit>>
        ELSE /\ hs' = [hs EXCEPT ![r] = None]
             /\ cmd' = [cmd EXCEPT ![r] = IF cmd[r] = "busy" THEN "cut" ELSE cmd[r]]
+            /\ sideExit' = IF cmd[r] = "busy" THEN sideExit \cup {r} ELSE sideExit
             /\ UNCHANGED ph
     /\ UNCHANGED <<row, rcode, turn, owner, keep, alive, call, rd, fetchLeft, skipped, stale,
                    up, fw, inflight, held, grp, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED <<whead, scommit, known, cobjs, chead, badHead, hvars>>
+    /\ UNCHANGED <<whead, scommit, known, cobjs, chead, badHead, callerEnds, callerGone, early,
+                   boot>>
 
 \* The push or the reset answered 0: its host side exits, freeing the lock,
 \* and the next command is sent, whose host side waits for the lock again.
@@ -786,16 +806,19 @@ Stage ==
     /\ UNCHANGED <<scommit, ph, known, cobjs, chead, badHead, hvars>>
 
 \* The lock's deadline passes while another sync's host side holds it: the
-\* host's side exits non-zero, and the local rsync with it.
+\* host's side exits non-zero, and the local rsync with it. Its status says
+\* the lock was not taken (`caf-copies: lock not taken`), so the framework
+\* knows the side has exited.
 HostGivesUp(r) ==
     /\ hs[r] = "waiting" /\ lock \notin {None, r} /\ cmd[r] = "busy"
     /\ hs' = [hs EXCEPT ![r] = None]
     /\ cmd' = [cmd EXCEPT ![r] = "cut"]
+    /\ sideExit' = sideExit \cup {r}
     /\ UNCHANGED <<row, rcode, turn, owner, keep, alive, call, rd, fetchLeft, skipped, stale, up,
                    fw, inflight, held, grp, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED <<gvars, hvars>>
+    /\ UNCHANGED <<gvars, callerEnds, callerGone, early, boot>>
 
 \* A host side whose local side ended (a drop, a restart, or its own give-up)
 \* notices and exits, and the lock goes with it.
@@ -1181,7 +1204,7 @@ CallerEnds(r) ==
     /\ call' = [call EXCEPT ![r] = None]
     /\ cmd' = [cmd EXCEPT ![r] = IF cmd[r] = "busy" THEN None ELSE cmd[r]]
     /\ callerGone' = IF Break = "HolderUnwatched" THEN callerGone \cup {r} ELSE callerGone
-    /\ UNCHANGED <<early, boot>>
+    /\ UNCHANGED <<early, boot, sideExit>>
     /\ UNCHANGED <<row, rcode, turn, owner, keep, alive, rd, fetchLeft, skipped, stale, up, fw,
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
@@ -1200,7 +1223,7 @@ MarkEarly(r) ==
     /\ UNCHANGED <<row, rcode, turn, owner, keep, alive, call, cmd, rd, fetchLeft, skipped, stale,
                    up, fw, inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
-    /\ UNCHANGED <<fvars, gvars, callerEnds, callerGone, boot>>
+    /\ UNCHANGED <<fvars, gvars, callerEnds, callerGone, boot, sideExit>>
 
 \* The call's deadline with the connection down: unknown{dropped}, or the end
 \* already read with its fetch unknown. A job's call waits for its timeout; one
@@ -1546,11 +1569,16 @@ Drop ==
     /\ up' = FALSE
     /\ cmd' = [r \in Runs |-> IF cmd[r] = "busy" THEN "cut" ELSE cmd[r]]
     /\ drops' = drops + 1
+    \* Under ExitOn255, ssh's own status 255 of a cut sync step is read as its
+    \* host side's exit (F-1000).
+    /\ sideExit' = IF Break = "ExitOn255"
+                   THEN sideExit \cup {r \in Runs : cmd[r] = "busy" /\ hs[r] # None}
+                   ELSE sideExit
     /\ UNCHANGED <<row, rcode, turn, owner, keep, alive, call, rd, fetchLeft, skipped, stale, fw,
                    inflight, held, grp, hs, lock, file, past, whole, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED <<gvars, hvars>>
+    /\ UNCHANGED <<gvars, callerEnds, callerGone, early, boot>>
 
 Reconnect ==
     /\ fw = "up" /\ ~up
@@ -1590,7 +1618,7 @@ FrameworkDies ==
     \* Copies' start settles every turn row (HolderUnwatched's included).
     /\ callerGone' = {}
     \* ... but keeps a turn marked starting for its row's settle.
-    /\ UNCHANGED <<callerEnds, early, boot>>
+    /\ UNCHANGED <<callerEnds, early, boot, sideExit>>
 
 FrameworkStarts ==
     /\ fw = "down"
@@ -1600,7 +1628,7 @@ FrameworkStarts ==
                    up, inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED <<gvars, callerEnds, callerGone, early>>
+    /\ UNCHANGED <<gvars, callerEnds, callerGone, early, sideExit>>
 
 \* F-760: once the framework is up again and its rows are settled (Jobs' start
 \* writes a row that never started interrupted), Jobs and Services give back
@@ -1621,7 +1649,7 @@ GiveBackKept ==
     /\ UNCHANGED <<row, rcode, owner, keep, alive, call, cmd, rd, fetchLeft, skipped, stale,
                    up, fw, inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
-    /\ UNCHANGED <<fvars, gvars, callerEnds, callerGone>>
+    /\ UNCHANGED <<fvars, gvars, callerEnds, callerGone, sideExit>>
 
 ----------------------------------------------------------------------------
 
