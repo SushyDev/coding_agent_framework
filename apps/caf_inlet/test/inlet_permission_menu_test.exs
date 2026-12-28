@@ -2,7 +2,9 @@ defmodule CodingAgentFramework.InletPermissionMenuTest.Pane do
   @moduledoc """
   A `Tmux` of one pane, `alpha`, that draws a permission menu from its own state: the marker
   where the keys sent moved it, and the idle screen once an Enter is taken. With `drop` Enters
-  to drop, it drops that many, as a program that missed them would. It tells the test each write.
+  to drop, it drops that many, as a program that missed them would. With `next: {key, screens}`
+  it draws another menu, its marker on the first option, once `key` was taken. It tells the test
+  each write.
   """
   @behaviour CodingAgentFramework.Tmux
 
@@ -33,7 +35,7 @@ defmodule CodingAgentFramework.InletPermissionMenuTest.Pane do
   @impl true
   def write(s, _pane, _session, {:keys, keys} = input) do
     send(s.test, {:write, input})
-    Agent.update(s.state, fn state -> Enum.reduce(keys, state, &key/2) end)
+    Agent.update(s.state, fn state -> Enum.reduce(keys, state, &next(&1, key(&1, &2))) end)
     {:ok, :sent}
   end
 
@@ -52,6 +54,11 @@ defmodule CodingAgentFramework.InletPermissionMenuTest.Pane do
   defp key("Up", s), do: %{s | marker: max(s.marker - 1, 1)}
   defp key("Enter", %{drop: n} = s) when n > 0, do: %{s | drop: n - 1}
   defp key("Enter", s), do: %{s | answered: s.marker}
+
+  defp next(key, %{next: {key, screens}} = s),
+    do: %{s | screens: screens, marker: 1, answered: nil, next: nil}
+
+  defp next(_key, s), do: s
 end
 
 defmodule CodingAgentFramework.InletPermissionMenuTest do
@@ -68,6 +75,9 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
 
   @release "2.1.322"
   @options ["Yes", "Yes, and don't ask again for Bash commands in /work/repo", "No"]
+  # The fixture's command, and the next call's.
+  @command "touch capture-screen.txt"
+  @another "rm -r notes"
 
   setup do
     screens = for(n <- 1..3, do: made(n)) |> List.to_tuple()
@@ -75,12 +85,11 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
 
     {:ok, state} =
       Agent.start_link(fn ->
-        %{marker: 1, answered: nil, drop: 0, screens: screens, idle: idle}
+        %{marker: 1, answered: nil, drop: 0, next: nil, screens: screens, idle: idle}
       end)
 
     inlet = start_supervised!({Inlet, tmux: %Pane{state: state, test: self()}, see: 1_000})
-    {:ok, %{title: title}} = Screen.read(made(1), @release)
-    {:ok, state: state, inlet: inlet, menu: {:menu, title, @options}}
+    {:ok, state: state, inlet: inlet, menu: menu(made(1))}
   end
 
   test "the second option is pressed: the marker moved to it, read back, then Enter", ctx do
@@ -107,13 +116,68 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
     assert Agent.get(ctx.state, & &1.answered) == 1
   end
 
+  # F-997, `Menu.tla`'s Check: two calls' menus share their title and options, and only the
+  # detail names the call. The first was answered at the viewer, and the second is drawn in its
+  # place: an answer to the first types nothing on it.
+  test "a press for one call's menu types nothing on the next call's", ctx do
+    Agent.update(ctx.state, &%{&1 | screens: another()})
+
+    for label <- @options ++ [:esc] do
+      assert {:refused, {:screen, %{kind: :menu, detail: detail}}} =
+               Inlet.choose(ctx.inlet, "alpha", ctx.menu, label, press(ctx.inlet))
+
+      assert Enum.any?(detail, &(&1 =~ @another))
+    end
+
+    refute_received {:write, _}
+  end
+
+  # `Menu.tla`'s Back: the second menu is drawn between the marker's keys and the Enter.
+  test "a menu drawn after the marker moved gets no Enter", ctx do
+    Agent.update(ctx.state, &%{&1 | next: {"Down", another(2)}})
+    yes_always = Enum.at(@options, 1)
+
+    assert {:unknown, {:not_selected, {:ok, %{selected: ^yes_always}}}} =
+             Inlet.choose(ctx.inlet, "alpha", ctx.menu, yes_always, press(ctx.inlet))
+
+    assert_received {:write, {:keys, ["Down"]}}
+    refute_received {:write, _}
+  end
+
+  test "a menu whose Enter draws the next call's has left", ctx do
+    Agent.update(ctx.state, &%{&1 | next: {"Enter", another()}})
+    assert {:ok, :sent} = Inlet.choose(ctx.inlet, "alpha", ctx.menu, "Yes", press(ctx.inlet))
+    assert_received {:write, {:keys, ["Enter"]}}
+    refute_received {:write, _}
+  end
+
+  # A row written before the detail was kept names a menu with none: nothing is pressed blindly.
+  test "a menu named with no detail is refused", ctx do
+    menu = put_elem(ctx.menu, 2, nil)
+
+    assert {:refused, {:screen, %{kind: :menu}}} =
+             Inlet.choose(ctx.inlet, "alpha", menu, "Yes", press(ctx.inlet))
+
+    refute_received {:write, _}
+  end
+
+  # The next call's menu, its marker drawn on option `first` until a key moves it.
+  defp another(first \\ 1) do
+    for(n <- [first, 2, 3], do: made(n, @another)) |> List.to_tuple()
+  end
+
+  defp menu(screen) do
+    {:ok, %{title: title, detail: detail, options: options}} = Screen.read(screen, @release)
+    {:menu, title, detail, options}
+  end
+
   defp press(inlet) do
     {:ok, bound} = Inlet.press_bound(inlet)
     [release: @release, timeout: Inlet.press_timeout(bound)]
   end
 
   # The fixture's options and footer replaced, the box's named rule under them.
-  defp made(marker) do
+  defp made(marker, command \\ @command) do
     footer = if marker == 2, do: "Esc to cancel", else: "Esc to cancel · Tab to amend"
 
     [head, _] =
@@ -122,6 +186,8 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
     drawn =
       for {option, n} <- Enum.with_index(@options, 1),
           do: " #{if n == marker, do: "❯", else: " "} #{n}. #{option}"
+
+    head = String.replace(head, @command, command)
 
     named = fixture("permission-read-outside.txt") |> String.trim_trailing() |> String.split("\n")
     Enum.join([head | drawn] ++ [" " <> footer, List.last(named)], "\n")

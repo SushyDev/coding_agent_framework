@@ -802,6 +802,43 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     assert prior == first.id
   end
 
+  # F-997: the detail tells menus apart, and a countdown's clock in it is drawn again every
+  # second (F-664). It is left out of the row's menu, so the menu keeps its `at` while it counts
+  # and its answer is pressed. The marker, moved at the viewer, shows that the row was read again.
+  test "a menu that counts down stays one menu, and is answered", ctx do
+    %{sessions: sessions, at: at, pane: pane} = running_menu(ctx, nil, countdown: 120)
+    [_, two, _] = ScreenStandIn.menu()
+    clock = ~r/block this request in (\d:\d\d)/
+    {:ok, %{text: text}} = Tmux.capture(ctx.server, pane, "alpha")
+    [_, first] = Regex.run(clock, text)
+
+    {:ok, _} =
+      await(fn ->
+        with {:ok, %{text: text}} <- Tmux.capture(ctx.server, pane, "alpha"),
+             [_, now] when now != first <- Regex.run(clock, text),
+             do: {:ok, now}
+      end)
+
+    Agent.update(ctx.clock, &(&1 + 1_000))
+    assert {:ok, :sent} = Tmux.write(ctx.server, pane, "alpha", {:keys, ["Down"]})
+
+    {:ok, field} =
+      await(fn ->
+        case Agents.menu(Agents.get(ctx.agents, "alpha")) do
+          %{"selected" => ^two} = menu -> {:ok, menu}
+          menu -> menu
+        end
+      end)
+
+    assert %{"at" => ^at, "detail" => [_, still]} = field
+    assert still =~ "block this request in …, to avoid"
+
+    assert {:ok, :sent} =
+             Sessions.answer_menu(sessions, "alpha", at, two, by: "sam", press: @press)
+
+    assert ScreenStandIn.menu_answers(ctx.dir) == [two]
+  end
+
   # F-681: the same unknown, but the pane then shows another menu: nothing is pressed again.
   test "a menu unknown before its Enter is not answered again over another menu", ctx do
     %{sessions: sessions, acts: acts, at: at, pane: pane} = running_menu(ctx, true)
@@ -867,14 +904,14 @@ defmodule CodingAgentFramework.SessionsDialogTest do
   end
 
   # A running row on the stand-in's menu, `menu_garbles:` as given, and its menu's read.
-  defp running_menu(ctx, garbles) do
+  defp running_menu(ctx, garbles, opts \\ []) do
     acts =
       start_supervised!(
         {Acts, db: Path.join(ctx.dir, "acts.db"), start_id: "t", host: "test", instance: "a"}
       )
 
-    claude =
-      ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), menu: true, menu_garbles: garbles)
+    opts = [menu: true, menu_garbles: garbles] ++ opts
+    claude = ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), opts)
 
     sessions = sessions(ctx, acts: acts)
     launch = Keyword.put(ctx.launch, :claude, claude)

@@ -267,8 +267,11 @@ defmodule CodingAgentFramework.Inlet do
   unknown press is never made again by the caller: its keys may still land.
 
   A menu no rule names (`Screen`'s kind `:menu`, F-198, `model/tla/Menu.tla`) is named
-  `{:menu, title, options}`: the pane must show a menu with that title and those options, and
-  the option is read back, the marker on it, before Enter. `label` `:esc` presses Escape in
+  `{:menu, title, detail, options}`: the pane must show a menu with that title, those lines under
+  it and those options, and it is read back, the marker on the option, before Enter. The detail
+  names the call a permission menu is about: two calls' menus often share the rest (F-997). It
+  is compared with a countdown's clock left out (`Screen.still/2`); `nil`, a menu read before
+  its detail was kept, is no menu shown. `label` `:esc` presses Escape in
   place of a choice, checked the same way: the pane shows that dialog and settles, Escape goes as its own
   command, and the dialog leaves; unknown `{:escape, reason}` or `{:still_shown, reading}`.
 
@@ -281,7 +284,7 @@ defmodule CodingAgentFramework.Inlet do
   @spec choose(
           GenServer.server(),
           String.t(),
-          atom | {:menu, String.t(), [String.t()]},
+          atom | {:menu, String.t(), [String.t()] | nil, [String.t()]},
           String.t() | :esc,
           keyword
         ) :: outcome
@@ -558,7 +561,8 @@ defmodule CodingAgentFramework.Inlet do
 
   @doc """
   Reads `session`'s screen as `release` draws it (`Screen.read/2`), for a caller that writes
-  nothing: `Sessions` reads a starting session's pane for a dialog. Answers `{:ok, screen}`,
+  nothing: `Sessions` reads a starting session's pane for a dialog. A countdown's clock in a
+  dialog reads `…` (`Screen.still/2`), so one dialog reads the same each time. Answers `{:ok, screen}`,
   `{:unknown, {:unrecognized, release}}`, or a refusal (`:no_release`, `{:unknown_release,
   release}`, `Tmux`'s). Option `timeout:`.
 
@@ -898,8 +902,9 @@ defmodule CodingAgentFramework.Inlet do
   defp act({:look, session, release}, _see, tmux) do
     with :ok <- if(is_binary(release), do: :ok, else: {:refused, :no_release}),
          {:ok, pane} <- pane(tmux, session),
-         {:ok, %{text: screen}} <- Tmux.capture(tmux, pane, session) do
-      Screen.read(screen, release)
+         {:ok, %{text: screen}} <- Tmux.capture(tmux, pane, session),
+         {:ok, reading} <- Screen.read(screen, release) do
+      Screen.still(reading, release)
     end
   end
 
@@ -953,7 +958,7 @@ defmodule CodingAgentFramework.Inlet do
 
     gone? =
       case reading do
-        {:ok, screen} -> not shows?(screen, kind)
+        {:ok, screen} -> not shows?(screen, kind, release)
         {:refused, why} when why in [:no_pane, :no_server] -> true
         _ -> false
       end
@@ -1048,20 +1053,26 @@ defmodule CodingAgentFramework.Inlet do
   defp dialog(tmux, pane, session, release, kind) do
     with {:ok, %{text: screen}} <- Tmux.capture(tmux, pane, session) do
       case Screen.read(screen, release) do
-        {:ok, reading} -> if shows?(reading, kind), do: {:ok, reading}, else: refused(reading)
-        {:unknown, {:unrecognized, _}} -> {:refused, {:screen, :unrecognized}}
-        {:refused, _} = refused -> refused
+        {:ok, screen} ->
+          if shows?(screen, kind, release), do: {:ok, screen}, else: refused(screen)
+
+        {:unknown, {:unrecognized, _}} ->
+          {:refused, {:screen, :unrecognized}}
+
+        {:refused, _} = refused ->
+          refused
       end
     end
   end
 
-  # Whether a reading is the dialog named: a kind a rule names, or a menu by its title and
-  # options (`{:menu, title, options}`).
-  defp shows?(%{state: :dialog, kind: :menu} = s, {:menu, title, options}),
-    do: s.title == title and s.options == options
+  # Whether a reading is the dialog named: a kind a rule names, or a menu by its title, detail
+  # and options (`Menu.tla`'s Shows, F-997).
+  defp shows?(%{state: :dialog, kind: :menu} = s, {:menu, title, detail, options}, release)
+       when is_list(detail),
+       do: same?(s, %{s | title: title, detail: detail, options: options}, release)
 
-  defp shows?(%{state: :dialog, kind: kind}, kind) when is_atom(kind), do: true
-  defp shows?(_screen, _kind), do: false
+  defp shows?(%{state: :dialog, kind: kind}, kind, _release) when is_atom(kind), do: true
+  defp shows?(_screen, _kind, _release), do: false
 
   defp refused(reading), do: {:refused, {:screen, reading}}
 
@@ -1081,7 +1092,7 @@ defmodule CodingAgentFramework.Inlet do
            do: Screen.read(screen, release)
 
     cond do
-      match?({:ok, %{selected: ^label}}, reading) and shows?(elem(reading, 1), kind) ->
+      match?({:ok, %{selected: ^label}}, reading) and shows?(elem(reading, 1), kind, release) ->
         :selected
 
       now() >= deadline ->

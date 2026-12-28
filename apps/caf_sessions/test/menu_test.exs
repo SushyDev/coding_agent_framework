@@ -17,7 +17,7 @@ defmodule CodingAgentFramework.Sessions.MenuTest do
     selected: "Yes"
   }
 
-  test "a read keeps one menu by its title and options, and its key with it" do
+  test "a read keeps one menu by its title, detail and options, and its key with it" do
     {:write, field} = Menu.seen(nil, @screen, 7, 100)
     assert %{"start" => 7, "at" => 100, "selected" => "Yes"} = field
 
@@ -28,6 +28,15 @@ defmodule CodingAgentFramework.Sessions.MenuTest do
     # Another menu is another prompt.
     assert {:write, %{"at" => 300, "title" => "Another?"}} =
              Menu.seen(field, %{@screen | title: "Another?"}, 7, 300)
+
+    # The same title and options over other lines is another call's menu (F-997).
+    next = %{@screen | detail: ["rm -r notes"]}
+    assert {:write, %{"at" => 300, "detail" => ["rm -r notes"]}} = Menu.seen(field, next, 7, 300)
+
+    # A field written before its detail was kept is no menu shown, even one with no lines.
+    old = Map.delete(field, "detail")
+    assert {:write, %{"at" => 300}} = Menu.seen(old, @screen, 7, 300)
+    assert {:write, %{"at" => 300}} = Menu.seen(old, %{@screen | detail: []}, 7, 300)
 
     # A screen with no menu takes it away; with none on the row there is nothing to write.
     assert Menu.seen(field, %{state: :idle, box: :empty}, 7, 400) == {:write, nil}
@@ -49,6 +58,16 @@ defmodule CodingAgentFramework.Sessions.MenuTest do
     unknown = Menu.mark(pressing, "unknown", %{})
     assert Menu.seen(unknown, @screen, 7, 300) == :same
     assert Menu.status(unknown) == "unknown"
+  end
+
+  test "an unknown answer is not given again over another call's menu" do
+    {:write, field} = Menu.seen(nil, @screen, 7, 100)
+    unknown = Menu.mark(field, "unknown", %{"act" => 3, "keys" => "marker"})
+    assert Menu.again(unknown, @screen) == {:ok, 3}
+    next = %{@screen | detail: ["rm -r notes"]}
+    assert Menu.again(unknown, next) == {:refused, {:shown, next}}
+    old = Map.delete(unknown, "detail")
+    assert {:refused, {:shown, _}} = Menu.again(old, %{@screen | detail: []})
   end
 
   test "a refusal takes the mark back; a restart makes a press under way unknown" do

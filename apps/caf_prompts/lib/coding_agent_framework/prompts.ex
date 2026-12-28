@@ -1880,6 +1880,9 @@ defmodule CodingAgentFramework.Prompts do
     end
   end
 
+  defp menu_text(%{title: title} = d), do: [Enum.join([title | d[:detail] || []], " ")]
+  defp menu_text(_dialog), do: []
+
   # A start's menu is keyed by its read (F-206), so each menu of one start is its own prompt.
   defp dialogs(rows) do
     for %{} = row <- rows, d = Agents.dialog(row), status = dialog_status(d.answers[d.kind]) do
@@ -1890,8 +1893,9 @@ defmodule CodingAgentFramework.Prompts do
         kind: "dialog",
         status: status,
         subagent: nil,
-        # A start's menu names its title (F-203); the imports dialog its paths.
-        text: Enum.join(["#{d.kind} dialog" | List.wrap(d[:title]) ++ d.paths], ": "),
+        # A start's menu names its title (F-203) and the lines under it, which may be all that
+        # tells it from the next (F-997); the imports dialog its paths.
+        text: Enum.join(["#{d.kind} dialog" | menu_text(d) ++ d.paths], ": "),
         options: d.options,
         opened_at: row.updated_at,
         deadline: nil

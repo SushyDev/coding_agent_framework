@@ -54,7 +54,10 @@
 (*                                                                         *)
 (* Left abstract: time; what a menu asks and what its options do (a label  *)
 (* is a label); the rest of the screen. A menu's identity is its content   *)
-(* (`Menus`: the code's title, detail and options), so the same menu shown *)
+(* (`Menus`: the code's title, detail and options): two calls' menus often *)
+(* share a title and options, and only the detail names the call (F-997;   *)
+(* under NoDetail they are one menu to every read, under NoDetailBack to   *)
+(* the read before Enter). So the same menu shown                          *)
 (* again before a read is one menu to the row, as the code reads it. A     *)
 (* person at the viewer may move the marker or answer the menu at any      *)
 (* step, and a key of the framework's may land on the marker or not.       *)
@@ -92,6 +95,8 @@ Breaks == {
                     \* whose keys only moved the marker is
     "KeepGone",     \* the row's menu stays after a read finds the menu gone
     "KeepClaim",    \* a press refused before any key went keeps its claim, as before F-664
+    "NoDetail",     \* a menu is told from another without its detail, in every read (F-997)
+    "NoDetailBack", \* the read before Enter tells the menu without its detail
     "NoPressDeadline", \* Sessions takes a press read past its caller's deadline (before F-828)
     "NoClaimDeadline", \* Acts takes an answer's claim read past its caller's deadline
     "NoSweep"       \* a claim whose answer and read-back were both lost stays open
@@ -148,7 +153,11 @@ vars == <<screen, draws, row, up, restarts, call, task, results, claims, sent, l
 
 Draws == 1..MaxDraws
 Tries == 0..MaxTries
-Shows(m) == screen.m # "none" /\ screen.m = m
+\* Whether two menus read as one: by all their content, the detail among it. Under NoDetail the
+\* menus differ in the detail alone, and it is not compared.
+Same(m, o) == m = o \/ (Break = "NoDetail" /\ m # "none" /\ o # "none")
+Shows(m) == screen.m # "none" /\ Same(screen.m, m)
+ShowsBack(m) == Shows(m) \/ (Break = "NoDetailBack" /\ screen.m # "none")
 Key == <<row.at, row.try>>
 
 Result(t, mark, keys) == {[m |-> t.m, mark |-> mark, keys |-> keys, at |-> t.at, n |-> t.n]}
@@ -205,7 +214,7 @@ ViewerAnswer ==
 Read ==
     /\ up /\ row.mark # "pressing"
     /\ IF screen.m # "none"
-       THEN /\ row.m # screen.m \/ row.mark = "sent"
+       THEN /\ ~Same(row.m, screen.m) \/ row.mark = "sent"
             /\ row' = [None EXCEPT !.m = screen.m, !.at = screen.n]
        ELSE /\ row # None /\ Break # "KeepGone"
             /\ row' = None
@@ -295,8 +304,9 @@ Check(t) ==
 Back(t) ==
     /\ up /\ t \in task /\ t.step = "back"
     /\ task' = {}
-    /\ IF (Shows(t.m) /\ screen.sel = t.label) \/ (Break = "NoReadBack" /\ screen.m # "none")
-       THEN /\ wrongs' = IF screen.sel # t.label THEN wrongs \cup {screen.n} ELSE wrongs
+    /\ IF (ShowsBack(t.m) /\ screen.sel = t.label) \/ (Break = "NoReadBack" /\ screen.m # "none")
+       THEN /\ wrongs' = IF screen.sel # t.label \/ screen.m # t.m THEN wrongs \cup {screen.n}
+                         ELSE wrongs
             /\ Ends(t, screen.sel)
        ELSE /\ results' = Result(t, "unknown", "marker")
             /\ UNCHANGED <<screen, sent, confirmed, wrongs>>
