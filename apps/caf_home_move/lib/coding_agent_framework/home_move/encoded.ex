@@ -144,6 +144,7 @@ defmodule CodingAgentFramework.HomeMove.Encoded do
     "link_removed" => [],
     "link_replaced" => [],
     "messages" => [],
+    "quiet_lifts" => [],
     "run_history" => [],
     "runs" => :all,
     "services" => ["worktree", "source"]
