@@ -152,6 +152,16 @@ defmodule CodingAgentFramework.ScreenMenuHintsTest do
       assert Enum.any?(menu.detail, &(&1 =~ "exec </dev/null; A=b ./serve"))
     end
 
+    # No recording had this menu with a count (F-1011), so the count is put into the capture.
+    test "a count at its title's right is read apart from the title" do
+      no = fixture("2.1.354", "unnumbered-marker-1")
+      title = "Create file · from the helper-fg agent"
+      assert {:ok, %{title: ^title} = menu} = Screen.read(no, "2.1.354")
+
+      made = String.replace(no, ~r/#{title} *$/m, title <> String.duplicate(" ", 60) <> "1 of 2")
+      assert Screen.read(made, "2.1.354") == {:ok, Map.put(menu, :count, "1 of 2")}
+    end
+
     test "it is read under a permission menu's hints alone" do
       no = fixture("2.1.354", "unnumbered-marker-1")
       lines = no |> String.trim_trailing() |> String.split("\n")
