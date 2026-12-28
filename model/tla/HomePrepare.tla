@@ -67,6 +67,14 @@
 (* names a project folder, one added after T0 included, and no scan of     *)
 (* the kept files is needed.                                               *)
 (*                                                                         *)
+(* The last rewrite (`Finish`) takes the names this run read under its     *)
+(* hold (`hnames`), not names read again: the stop's check reads them      *)
+(* once and the rewrite reuses them. No act runs under the hold, and a     *)
+(* run that does not hold again refuses names that differ from the         *)
+(* record's, so they are the names now (`HoldNames`). A folder a person    *)
+(* makes outside the move under the hold is not an act here: the code      *)
+(* lists the project folders again after its renames for that.            *)
+(*                                                                         *)
 (* Assumptions this spec does not model; the code checks each at run time  *)
 (* or names it:                                                            *)
 (*   - A rename sets the renamed inode's ctime (Linux's ext4, btrfs, xfs   *)
@@ -121,6 +129,7 @@
 (*   HeldOnce       a tree held whole once is not held again               *)
 (*   PlacedNotCompared  a folder in place is not compared with its old one *)
 (*   NamesNotCompared   a run that does not hold reads no names            *)
+(*   RewriteWithPrepareNames  the last rewrite takes the prepare's names   *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -133,7 +142,7 @@ CONSTANTS
 Breaks == {"none", "ByPath", "SeenAtListing", "DoneAtClone", "NoDigest", "FolderAtFirst",
            "NoRemovals", "EarlyDatabase", "Resume", "OldName", "OldNames", "AddedOnly",
            "ChangedOnly", "OwnPrefix", "RecordAtEnd", "HeldOnce", "PlacedNotCompared",
-           "NamesNotCompared"}
+           "NamesNotCompared", "RewriteWithPrepareNames"}
 
 ASSUME Break \in Breaks
 ASSUME MaxActs \in Nat
@@ -610,8 +619,12 @@ Place(d) ==
 \* The source path whose file goes to `q` in the new tree.
 Source(q) == CHOOSE p \in Paths : New(p) = q
 
-\* The rewrite, with the names now, of each file in place that is not kept as done; and the
-\* database, cloned under the hold.
+\* The names the last rewrite takes: those read under the hold. "RewriteWithPrepareNames"
+\* takes the prepare's, read at T0.
+Rewritten == IF Break = "RewriteWithPrepareNames" /\ rnames # Unread THEN rnames ELSE hnames
+
+\* The rewrite, with the names read under the hold, of each file in place that is not kept as
+\* done; and the database, cloned under the hold.
 Finish ==
     /\ phase = "hold"
     /\ hstep = "place"
@@ -619,7 +632,7 @@ Finish ==
     /\ phase' = "done"
     /\ early' = [q \in EarlyPaths |->
                     IF q \in NewPaths /\ early[q].there /\ stage[Source(q)] # "done"
-                    THEN [early[q] EXCEPT !.old = FALSE, !.nm = names]
+                    THEN [early[q] EXCEPT !.old = FALSE, !.nm = Rewritten]
                     ELSE early[q]]
     /\ edb' = IF Break = "EarlyDatabase" /\ edb.there
               THEN edb
@@ -669,6 +682,10 @@ NamesWhole ==
     phase = "done" =>
         \A q \in EarlyPaths :
             early[q].there => \A k \in Refs(early[q].ino) : early[q].nm[k] = names[k]
+
+\* Once a run places, the names read under the hold are the names now: no act runs under it,
+\* and a run that did not hold again compared them.
+HoldNames == phase = "hold" /\ hstep = "place" => hnames = names
 
 \* A run refuses a stale old place only once a folder of it is in place: before that, every
 \* run holds the tree again.
