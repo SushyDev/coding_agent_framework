@@ -85,7 +85,8 @@ defmodule CodingAgentFramework.MCP.AgentView do
     tool: 40,
     dialog: 60,
     retrying: 60,
-    held: 120
+    held: 120,
+    host: 64
   }
 
   @doc "The tree `Tracker.agents/2` answered, as an agent reads it at `now` (ms)."
@@ -231,7 +232,10 @@ defmodule CodingAgentFramework.MCP.AgentView do
       flag("move", a[:move] && phase(a.move.phase)),
       flag("move_waits_on", move_waits(a[:move])),
       flag("tool", cut(tool, :tool)),
-      flag("last", ago(a[:last_event_at], now))
+      flag("last", ago(a[:last_event_at], now)),
+      # F-891: on another host, and since when it only waits for its end.
+      flag("host", a[:host_state] && cut(a[:host], :host)),
+      flag("finished", a[:finished] && (ago(a.finished.since, now) || "?"))
     ]
     |> Enum.reject(&is_nil/1)
     |> Enum.join(" ")

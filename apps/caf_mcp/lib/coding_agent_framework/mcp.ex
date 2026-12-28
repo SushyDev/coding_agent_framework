@@ -729,7 +729,7 @@ defmodule CodingAgentFramework.MCP do
       name: "agents",
       description:
         "The tree, one line per agent in name order: name kind state parent= project= account=, then only when set: " <>
-          "waits_on= (how many requests it waits on), held_waits= (how many waits the framework holds for it), dialog= (its startup dialog's id), tool= (the call it runs, with its age), last= (age of its last act). " <>
+          "waits_on= (how many requests it waits on), held_waits= (how many waits the framework holds for it), dialog= (its startup dialog's id), tool= (the call it runs, with its age), last= (age of its last act); host= (it is on another host); finished= (how long since its report there, with nothing on its way: end it). " <>
           "A state followed by \"· message waiting <age>: <why>\" is held, such as by a usage limit. " <>
           "Filters: name (exact; a name ending in * is always a prefix), parent (one agent's children), project, state. " <>
           "limit is at most 100 lines, and 25 when not set; a page also ends at 20,000 bytes, and a long value ends in …; next, when more are left, is the name to pass as after for the next page, and left how many are left. " <>
@@ -800,6 +800,7 @@ defmodule CodingAgentFramework.MCP do
           "events: true adds its event log's end, raw: true its transcript's last bytes. " <>
           "host and host_state: it is on another host, whose reason stands in place of what can't be read; " <>
           "unheard: that host is not connected, and last is its last known state. " <>
+          "finished: since when it only waits for your end; brief and word: what it, and its resume, began with. " <>
           "Or ask: an ask id of yours, without agent: its stored answer, the one to act on: " <>
           "each question's labels and text, who answered, when, and the uuid its marker names.",
       inputSchema: %{
@@ -1391,6 +1392,10 @@ defmodule CodingAgentFramework.MCP do
   what `interrupt` does for one, `%{ask: ask, last: last}`: `ask` is a function of the host, the agent and the
   caller, whose right was checked, and `last` one of the host and the agent, whose answer `look` shows. Both answer
   as `CodingAgentFramework.HostInterrupts`, and `text/1` has the words.
+  `:host_ends` (optional, F-891) is what
+  `end`, `agents` and `look` need of such an agent, a map of functions: `by:` of its name (as
+  `CodingAgentFramework.Delegates.HostEnds.by/4`), `finished:` (no argument) and `told:` of its host and name.
+  Without it an `end` is refused `{:on_host, host}` too.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -1772,9 +1777,9 @@ defmodule CodingAgentFramework.MCP do
          do: act(ctx, agent, id, tool, args)
   end
 
-  # F-891: no tool reaches an agent on another host yet, but for the answer to its request, its interrupt, and
-  # the two that read it over the link. All others are refused here, so a new tool with an `agent` is too. It hides nothing
-  # from a stranger: every agent may read the whole tree. The act then goes on with the same reading. An app's
+  # F-891: no tool reaches an agent on another host yet, but for the answer to its request, its interrupt, its
+  # end, and the two that read it over the link. All others are refused here, so a new tool with an `agent` is too.
+  # It hides nothing from a stranger: every agent may read the whole tree. The act then goes on with the same reading. An app's
   # tool has its own words for its arguments.
   defp of_this_host(ctx, "answer", %{"request" => "permission:host:" <> _}), do: {:ok, ctx}
 
@@ -1786,6 +1791,7 @@ defmodule CodingAgentFramework.MCP do
       nil -> {:ok, ctx}
       host when tool in @host_reads and ctx.host_reads != nil -> read_from(ctx, host)
       _host when tool == "interrupt" and ctx.host_interrupts != nil -> {:ok, ctx}
+      _host when tool == "end" and ctx.host_ends != nil -> {:ok, ctx}
       host -> {:refused, {:on_host, host}}
     end
   end
@@ -2566,7 +2572,11 @@ defmodule CodingAgentFramework.MCP do
          # A page reads the ended agents too, so it can count those it leaves out (F-587).
          read_all = filter.all or not (filter.full or filter.detail),
          {:ok, tree} <- mod.agents(server, timeout: ctx.step, all: read_all) do
-      tree = %{tree | agents: with_held(with_dialogs(ctx, tree.agents), mailbox_held(ctx))}
+      tree = %{
+        tree
+        | agents: with_finished(ctx, with_held(with_dialogs(ctx, tree.agents), mailbox_held(ctx)))
+      }
+
       now = System.os_time(:millisecond)
 
       cond do
@@ -3073,6 +3083,7 @@ defmodule CodingAgentFramework.MCP do
     known =
       %{host: host, state: a.state, requests: requests_there(ctx, a.name)}
       |> Map.merge(host_state_of(a))
+      |> Map.merge(ends_there(ctx, host, a))
       |> Map.merge(held_of(mailbox_held(ctx), a.name))
       |> Map.merge(pending(ctx, a))
       |> Map.merge(last_interrupt(ctx, host, a.name))
@@ -3092,6 +3103,26 @@ defmodule CodingAgentFramework.MCP do
     case ctx.host_interrupts.last.(host, agent) do
       nil -> %{}
       answer -> %{interrupt: %{outcome: answer, text: text(answer)}}
+    end
+  end
+
+  # What its first message was, and since when it is finished: the parent's to end.
+  defp ends_there(%{host_ends: nil}, _host, _a), do: %{}
+
+  defp ends_there(ctx, host, a) do
+    [a] = with_finished(ctx, [a])
+    Map.merge(ctx.host_ends.told.(host, a.name) || %{}, Map.take(a, [:finished]))
+  end
+
+  # A delegate on another host whose report was told, with nothing on its way, still holds its seat.
+  defp with_finished(%{host_ends: nil}, agents), do: agents
+
+  defp with_finished(ctx, agents) do
+    done = Map.new(ctx.host_ends.finished.(), &{&1.agent, Map.take(&1, [:since, :ending])})
+
+    for a <- agents do
+      finished = a[:host_state] && done[a.name]
+      if finished, do: Map.put(a, :finished, finished), else: a
     end
   end
 
@@ -4014,7 +4045,14 @@ defmodule CodingAgentFramework.MCP do
   # for the operator's resume, answer and interrupt of a main session. Its end is not a fix:
   # `act/5`'s `end` sends a main session's to `Mains`.
   # Only a resume of a main session reads `model` (F-915): a delegate keeps its start's.
+  # The end of one on another host is of this store and its link (F-891). No other fix comes here for such a one.
   defp fixer(ctx, agent, tool, model) do
+    if tool == "end" and Grants.on_host(ctx.grants, agent) != nil,
+      do: {:ok, ctx.host_ends.by.(agent)},
+      else: fixer_here(ctx, agent, tool, model)
+  end
+
+  defp fixer_here(ctx, agent, tool, model) do
     case as_parent(ctx, agent) do
       {:ok, _parent} when tool == "resume" and model != nil ->
         {:refused, {:model_of_a_delegate, agent}}
@@ -4214,6 +4252,7 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.put(ctx, :widget_rules, Keyword.get(opts, :widget_rules))
       ctx = Map.put(ctx, :host_reads, Keyword.get(opts, :host_reads))
       ctx = Map.put(ctx, :host_interrupts, Keyword.get(opts, :host_interrupts))
+      ctx = Map.put(ctx, :host_ends, Keyword.get(opts, :host_ends))
       ctx = Map.put(ctx, :release, Keyword.get(opts, :release, fn _ -> nil end))
       ctx = Map.merge(ctx, %{app_tools: app, app: Map.new(app, &{&1.name, &1})})
       # An act asks this process for the calls open now (F-781d).

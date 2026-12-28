@@ -1143,6 +1143,30 @@ defmodule CodingAgentFramework.NodeTest do
     assert {:ok, %{host_state: %{last: "idle", since: nil}}} = there.("unheard")
   end
 
+  test "an agent on a node is ended by the tool of the instance, and its node tells the end",
+       ctx do
+    %{c: c, parts: parts} = world = linked(ctx)
+    ordered(ctx, world)
+    # A start through the instance writes it. The tool is not asked for one yet.
+    id = seat(c, "d1")
+    {:ok, db} = HostSeats.open(Path.join(c.home, "caf.db"))
+    running = fn -> Sessions.Hosts.agent(db, "mac", "d1") end
+    {:ok, _} = await(fn -> {:ok, running.()} end, &(&1.status == "running"))
+    ask = fn -> MCP.operate(parts.mcp, "end", %{"agent" => "d1", "force" => true}) end
+    assert {:ok, %{done: %{end: :ordered, host: "mac"}, settled: {:ok, :verified}}} = ask.()
+
+    {:ok, _} =
+      await(fn -> {:ok, HostSeats.get(db, id)} end, &(&1.state == "over"), scaled(20_000))
+
+    assert %{gone: true} = running.()
+
+    assert {:ok, %{agents: [line]}} =
+             MCP.operate(parts.mcp, "agents", %{"name" => "d1", "all" => true})
+
+    assert line =~ "d1 delegate ended"
+    assert ask.() == {:ok, :already_stopped}
+  end
+
   # F-891, unit 11.
   test "an instance reads the hosts' starts only once there were any, also with no host left",
        ctx do

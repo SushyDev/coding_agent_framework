@@ -1141,6 +1141,21 @@ Two old tests ended at 5,000 ms in a full run (`node_test` of `caf_sessions`, `l
 the factor was 1: the load was read as 16 to 22 on 24 cores when the VM began, and rose after. No bound of the product
 ran out.
 
+## 7f, fifteenth commit. What shows and ends an agent on a host
+
+- `end` reaches such an agent. `Delegates.HostEnds` is a module with no process: its state, the check and the order,
+  for `Acts.fix/6`. So the claim, the rights and the outcome's message are those of an end here.
+- An end that came to nothing leaves its claim behind: the state has `doubted`, so the next end is a new claim.
+- The order is `now`, for a parent too. `after_messages` waits for the agent's commands, so it never ends one whose
+  command hangs (new-11). The check has seen no turn and no open message. A message stored after it may not be taken,
+  as `design.md` says of an own end.
+- `agents` and `look` show `HostIdle.finished/1`. `look` has the brief and the resume's word (`HostEnds.told/3`).
+- No tool waits for an agent's end. The waits of the framework read `ended_names/3`.
+- `interrupt`, `resume` and `answer` of a delegate there are still refused `{:on_host, host}`.
+
+One test makes its start through `HostSeats` and not through the tool: `node_test`, "an agent on a node is ended by the
+tool of the instance". It runs a real instance and a real node.
+
 ## What was checked
 
 `bin/check-model LinkReturn`: 5 of 5. `LinkReturn_Twice` has 138,896 states and takes 2 seconds. Of its breaks,
