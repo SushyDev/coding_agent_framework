@@ -8426,7 +8426,7 @@ section.
   written only when the app gives `Intake` a callback for them, and are not stored as they come:
   they carry every tool input and output, and `Transcripts` reads those. A `PreToolUse`'s row has
   `menu_hash` from the post on (F-1011, `Intake.MenuHash`): a SHA-256 of the tool's name and of
-  what recordings show that its permission menu draws, after the version of that rule (`1:`). It
+  what recordings show that its permission menu draws, after the version of that rule (`2:`). It
   tells whether two calls may draw equal menus, also for a call that is passed, whose input is not
   kept. A tool with no recording, each MCP tool included, counts by its name alone, so two of its
   calls are equal. A decision that gives the call another input writes that input's hash with it.

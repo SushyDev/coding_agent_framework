@@ -90,6 +90,15 @@ defmodule CodingAgentFramework.Sessions.CallsTest do
     assert {:ok, true} = Calls.another(ctx.path, @session, {first, first})
   end
 
+  # A menu draws nothing of either command, so a person sees the same menu.
+  test "an empty command is equal to one that is not drawn", ctx do
+    first = post(ctx, "a", "")
+    post(ctx, "b", "ls")
+    assert {:ok, false} = Calls.another(ctx.path, @session, {first, first})
+    post(ctx, "c", String.duplicate("x", 5_002))
+    assert {:ok, true} = Calls.another(ctx.path, @session, {first, first})
+  end
+
   test "what is not known counts: a call with no input yet, and no call before it", ctx do
     first = post(ctx, "a", "ls")
     post(ctx, "b", nil)

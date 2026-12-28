@@ -102,7 +102,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     refute Enum.any?(rows, &is_map_key(&1, :menu_hash))
 
     assert [one, two, one, one, nil, nil] = hashes(ctx.db)
-    assert "1:" <> _ = one
+    assert "2:" <> _ = one
     assert two != one
   end
 
@@ -141,7 +141,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
       assert Intake.Table.move(db, n, "held", "deciding", decision, 2, menu_hash: hash)
     end
 
-    assert ["1:given", "1:" <> _ = posted, "1:given", posted] = hashes(ctx.db)
+    assert ["1:given", "2:" <> _ = posted, "1:given", posted] = hashes(ctx.db)
 
     # The plug ended before it said that the answer was written; then `Intake` starts again.
     for n <- [1, 2], do: assert(Intake.Table.move(db, n, "deciding", "unknown", nil, 3))
