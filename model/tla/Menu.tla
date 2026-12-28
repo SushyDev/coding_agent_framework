@@ -149,7 +149,8 @@ Breaks == {
     "EveryCall",    \* any call posted since is taken for the sign, a subagent's among them
     "KeepRefused",  \* a card refused for the sign stays open until the next read
     "NoRepeat",     \* a read that meets a call that counts against its card opens it all the same
-    "FirstPane"     \* the read once more reads the calls alone, and keeps the pane of the first
+    "FirstPane",    \* the read once more reads the calls alone, and keeps the pane of the first
+    "Loop"          \* the pane is read again for as long as a read meets such a call
 }
 
 ASSUME Break \in Breaks /\ MaxAsks \in Nat /\ Races \in BOOLEAN
@@ -161,6 +162,8 @@ Steps == {"read", "claim", "resolve", "press"}
 
 \* Two options, for the configurations: one move of the marker, and Esc.
 AB == <<"a", "b">>
+\* One option, for the configuration with three equal menus.
+A == <<"a">>
 
 Ls == {Labels[i] : i \in 1..Len(Labels)}
 First == Labels[1]
@@ -208,8 +211,8 @@ VARIABLES
     ran,       \* m -> the numbers of its calls that ran once their menu was answered; one denied
                \* never runs
     look,      \* the read of the pane under way: {} or {[p (posts, read first), r (ran, read
-               \* first), o (other), s (the pane, read next), seen (whether it was), two (whether
-               \* it is the read once more)]}
+               \* first), o (other), s (the pane, read next), seen (whether it was), nth (1, or 2
+               \* for the read once more)]}
     again,     \* ghost: draws that stood while a press was refused for the sign: n -> times
     strays,    \* ghost: draws an Enter or Escape went on that the card was not read from
     lies       \* ghost: draws whose press was answered against what the pane had shown
@@ -334,7 +337,7 @@ ViewerAnswer ==
 Look ==
     /\ Races /\ up /\ row.mark # "pressing" /\ look = {}
     /\ look' = {[p |-> posts, r |-> ran, o |-> Break = "EveryCall" /\ other, s |-> NoMenu,
-                 seen |-> FALSE, two |-> FALSE]}
+                 seen |-> FALSE, nth |-> 1]}
     /\ UNCHANGED <<screen, draws, row, up, restarts, call, task, results, claims, sent, late,
                    confirmed, wrongs, posts, wait, other, ran, again, strays, lies, pvars>>
 
@@ -357,25 +360,25 @@ Seen(l) ==
                       \/ Break \notin {"NoSign", "NoSignSeen"} /\ Past(row, p[s.m])
                       \/ l.o # row.o
               THEN [None EXCEPT !.m = s.m, !.c = s.c, !.at = s.n, !.place = p[s.m],
-                                 !.asked = Asked(l, s.m), !.o = l.o, !.met = l.two /\ Meets(l)]
+                                 !.asked = Asked(l, s.m), !.o = l.o, !.met = l.nth = 2 /\ Meets(l)]
               ELSE row
 
 \* The first read met a call that counts against its card: nothing of it is kept, and the calls and
 \* the pane are read once more. The calls read last here and first there are one step: one posted
 \* between the two is as one posted before both. Under FirstPane the first read's pane is kept.
 Twice(l) ==
-    /\ look' = {[p |-> posts, r |-> ran, o |-> Break = "EveryCall" /\ other, two |-> TRUE,
+    /\ look' = {[p |-> posts, r |-> ran, o |-> Break = "EveryCall" /\ other, nth |-> l.nth + 1,
                  s |-> IF Break = "FirstPane" THEN l.s ELSE NoMenu, seen |-> Break = "FirstPane"]}
     /\ UNCHANGED row
 
 Read ==
     /\ up
     /\ \/ \E l \in look : /\ l.seen
-                          /\ IF Meets(l) /\ ~l.two /\ Break # "NoRepeat"
+                          /\ IF Meets(l) /\ (l.nth = 1 \/ Break = "Loop") /\ Break # "NoRepeat"
                              THEN Twice(l)
                              ELSE Seen(l) /\ look' = {}
        \/ /\ ~Races /\ row.mark # "pressing"
-          /\ Seen([p |-> posts, r |-> ran, o |-> FALSE, s |-> screen, two |-> FALSE])
+          /\ Seen([p |-> posts, r |-> ran, o |-> FALSE, s |-> screen, nth |-> 1])
           /\ look' = {}
     /\ UNCHANGED <<screen, draws, up, restarts, call, task, results, claims, sent, late,
                    confirmed, wrongs, posts, wait, other, ran, again, strays, lies, pvars>>
@@ -709,7 +712,11 @@ ToldTrue == lies = {}
 \* its card met a call that counts against it (EveryCall, KeepRefused).
 RefusedOnce == \A n \in Draws : again[n] <= 1
 
-\* F-1011: and never when one of the two met none (NoRepeat).
+\* F-1011: a card opens after two reads at most, whatever they met (Loop).
+TwoReads == \A l \in look : l.nth <= 2
+
+\* F-1011: a press on the menu that stands is never refused when one of the two reads met no such
+\* call (NoRepeat).
 RefusedMet ==
     \A t \in task : t.step = "check" /\ screen.n = t.at[1] /\ ~Stands(t) => t.met
 

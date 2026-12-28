@@ -9624,9 +9624,11 @@ on the menu that stands is refused for the sign once at most). A call posted bet
 of the calls, after an equal one that never ran, would count against the card, though the menu may
 be its own. Such a read opens no card: the calls and the pane are read once more, at once, and the
 card has the second read's pane and calls (`Break_Menu_FirstPane` keeps the first pane, and fails
-`OnRead`). There is one repeat at most, so there is always a card. `RefusedMet`: a press on the menu
-that stands is refused only when both reads met such a call (`Break_Menu_NoRepeat`). Liveness: `FreshCard` (the row
-comes to hold the menu that stands). `Menu_Equal` checks them with two menus,
+`OnRead`). `TwoReads`: a card opens after two reads at most, whatever they met (`Break_Menu_Loop`).
+`RefusedMet`: a press on the menu that stands is refused only when both reads met such a call
+(`Break_Menu_NoRepeat`). Liveness: `FreshCard` (the row comes to hold the menu that stands).
+`Menu_Equal` checks them with two menus, `Menu_EqualTwice` the invariants with three, one option and
+no subagent, which it takes for both reads to meet such a call,
 `slow/Menu_EqualAgain` with an answer given again, `slow/Menu_EqualRestart` with a restart, and
 `slow/Menu_EqualThree` with three menus. The code of the sign is F-1011's next unit; until then the
 code does not hold `OnRead`, `ToldTrue` and `FreshCard` for equal calls one after another.
