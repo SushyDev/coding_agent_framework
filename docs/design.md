@@ -2645,7 +2645,7 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 | `registry:<host>:<account>` | `Registry` | `Sessions`, `Mover` (a move's stop is asked again only on this cue and the stream's) |
 | `stream:<host>` | `Stream` | `Sessions`, `Delegates`, `Mailbox`, `Mover`, `Usage` (a headless session's windows and limit), `Limits` (a headless agent's limit), a node's `Sessions.Node` and `Prompts.Node` (F-891) |
 | `logins:<host>` | `Logins`; for another host, the link's transaction (F-891) | `Prompts` (a `login` prompt opened or closed), `Mailbox` (a mark cleared: rows held at a logged-out screen go in, F-582), a node's `Logins.Facts` (a login that changed is told to the instance, F-891) |
-| `links` | the instance's links to other hosts (`HostLinks`, F-891) | `StuckLinks` (F-925, F-958); an app reads `host_links/1` again |
+| `links` | the instance's links to other hosts (`HostLinks`, F-891) | `StuckLinks` (F-925, F-958); `Scheduler`, which may grant a run its own host again; an app reads `host_links/1` again |
 | `host_agents:<host>` (no `ids` once `Delegates` or the host's `Link` starts) | the link's transaction, for an agent on another host; `HostSeats.Moves`; `Delegates`, for a start there or a name that starts here again (F-891) | the `Tracker` alone reads the `ids`; `Mailbox`, `MCP.HostCaller`, `Prompts` (a give-up closes the agent's request) |
 | `host_prompts:<host>` | the link's transaction, when an agent there asks a person, its request is over, or an answer's outcome came (F-891) | `Prompts` |
 | `host_calls:<host>` | the link's transaction, when a call of an agent there came or its answer is over (F-891) | `MCP.HostCaller` |
@@ -6378,13 +6378,13 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   it. The node looks at the process every 2 s, and tells `run_over` once it is gone. The end of the
   connection says nothing, as it ends when the command begins. With the link down the run waits, says so,
   and is refused `caller_gone` at its own wait's end. An agent runs only heavy commands there, on its own
-  host. `--host`, `--pool` and any other class are refused `not_on_this_host`, with the name.
+  host or where the pool sends them (below). `--host`, `--pool` and any other class are refused `not_on_this_host`, with the name.
 - **The log of a run on another host** (F-891, `HostLog.tla`, `Runs.RunLog`, `Runs.LogLines`). The instance appends it
   to a file on the agent's host, over ssh, and the node gives it to the wrapper. The file's length is the offset of the
   next append. The end comes after the last byte, or says what is missing. A cut connection, a restart of either side and
   a link that is down end nothing: the wrapper asks again with the count of the lines it printed. On the instance
-  `Runs.Elsewhere` asks the pool for the run and copies its log, for a `Runs.HostAsker` that has `away:`. The app's tree
-  does not give it yet, so there a run still goes to its agent's host alone.
+  `Runs.Elsewhere` asks the pool for the run and copies its log. A command goes there when its entry in the app's list
+  has `pool: true`; any other stays on its agent's host.
 - **The tree of a run that goes to another host** (F-891, `RunTree.tla`, `Runs.RunTree`). The agent's host writes the
   worktree into a commit, and the instance fetches it. **What git does not ignore goes to the other host with a run**, a
   stray `.env` too, as `Copies` sends it. The commit lies in a bare repository of the run's own, a folder under
