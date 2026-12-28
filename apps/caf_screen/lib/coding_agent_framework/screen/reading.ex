@@ -54,7 +54,12 @@ defmodule CodingAgentFramework.Screen.Reading do
       that draws no numbers (F-996). Its `notice` is the dialog with keys and no options drawn
       (F-1007): its `title` and its last line (`footer`), both whole, and the `option` that
       stands for its Enter. Its `bare` is the last option of the numbered menu that draws no
-      last line of keys;
+      last line of keys. Its `withheld` is how the release says that a menu does not show all of
+      the call's text (F-1014): `none`, what starts each sentence it draws in place of a text;
+      `part`, what ends a line it cut, matched with no white space and only under one of the
+      `titles`; and `hints`, each
+      hint of a menu with a line cut, on a release that draws one; and `maybe`, the title of the
+      menu that ends a cut text in `…` and says nothing;
     * `countdown`: a clock a dialog's detail line counts down on, drawn again every second
       (F-664): its first capture is what comes before the clock, its second the clock.
       `Screen.still/2` leaves the clock out, so a settle does not count its draw as a change;
@@ -147,6 +152,13 @@ defmodule CodingAgentFramework.Screen.Reading do
             optional(:unnumbered) => [String.t()],
             optional(:notice) => %{title: String.t(), footer: String.t(), option: String.t()},
             optional(:bare) => String.t(),
+            optional(:withheld) => %{
+              required(:maybe) => String.t(),
+              required(:none) => [String.t()],
+              required(:part) => Regex.t(),
+              required(:titles) => [String.t()],
+              optional(:hints) => [String.t()]
+            },
             optional(:ask) => %{
               required(:header) => Regex.t(),
               required(:free_text) => String.t(),

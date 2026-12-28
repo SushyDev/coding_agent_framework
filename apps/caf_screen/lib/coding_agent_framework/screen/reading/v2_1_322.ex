@@ -68,6 +68,19 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
     cancel: "Esc to cancel"
   }
 
+  # F-1014's recordings: a text with one line too long to draw has a sentence in its place, and
+  # a Write's or an Edit's line over 2,000 characters ends in how many more it has.
+  @withheld %{
+    none: [
+      "(value cannot be shown in full",
+      "Proposed content cannot be shown in full",
+      "Proposed edit cannot be shown in full"
+    ],
+    part: ~r/…\[\+\d+chars\]\z/u,
+    titles: ["Create file", "Edit file", "Overwrite file"],
+    maybe: "Fetch"
+  }
+
   @impl true
   def reading do
     %{
@@ -158,6 +171,7 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
         },
         # WebFetch's menu draws no last line of keys (F-1007's capture).
         bare: "No, and tell Claude what to do differently (esc)",
+        withheld: @withheld,
         ask: %{header: ~r/\A *☐ [^☐☒✔←→]+\z/u, free_text: "Type something."}
       },
       # Not captured (F-664): the CLI's own text, which its auto mode confirm draws once its

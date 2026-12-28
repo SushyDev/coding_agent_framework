@@ -116,4 +116,51 @@ defmodule CodingAgentFramework.Sessions.MenuTest do
     assert Menu.check(field, 100, "Maybe") == {:refused, {:no_option, "Maybe"}}
     assert Menu.check(nil, 100, "Yes") == {:refused, :settled}
   end
+
+  # F-1014: Claude Code says itself that the menu does not show all.
+  for {how, says} <- [
+        all: "Claude Code shows none of this text",
+        part: "Claude Code shows only the first part of this text"
+      ] do
+    test "a menu that shows #{how} withheld takes its No and esc, and says why no Yes" do
+      labels = ["Yes", "Yes, and switch to accept edits", "No"]
+      screen = %{@screen | options: labels} |> Map.put(:withheld, unquote(how))
+      {:write, field} = Menu.seen(nil, screen, 7, 100)
+
+      assert Menu.choices(field) == ["No", "esc"]
+      assert Menu.text(field) =~ unquote(says)
+      assert Menu.text(field) =~ "no Yes is taken here"
+      assert Menu.check(field, 100, "No") == :ok
+      assert Menu.check(field, 100, "esc") == :ok
+      assert Menu.check(field, 100, "Maybe") == {:refused, {:no_option, "Maybe"}}
+
+      # An answer again of an unknown one takes no Yes either.
+      unknown = Menu.mark(field, "unknown", %{"label" => "No", "act" => 1, "keys" => "marker"})
+
+      for held <- [field, unknown], yes <- Enum.take(labels, 2) do
+        assert {:refused, {:withheld, words}} = Menu.check(held, 100, yes)
+        assert words =~ unquote(says)
+        assert Menu.refuses(held)[yes] == words
+      end
+    end
+  end
+
+  test "a menu whose text may go on says so, and takes every option" do
+    {:write, field} = Menu.seen(nil, Map.put(@screen, :withheld, :maybe), 7, 100)
+    assert Menu.text(field) =~ "The end of this text may not be shown."
+    assert Menu.choices(field) == @screen.options ++ ["esc"]
+    assert Menu.check(field, 100, "Yes") == :ok
+    assert Menu.refuses(field) == %{}
+  end
+
+  test "a menu's row written before withheld was read gets it at the next read, and keeps it" do
+    {:write, old} = Menu.seen(nil, @screen, 7, 100)
+    screen = Map.put(@screen, :withheld, :part)
+
+    assert {:write, %{"at" => 100, "withheld" => "part"} = field} =
+             Menu.seen(old, screen, 7, 200)
+
+    assert Menu.seen(field, screen, 7, 300) == :same
+    assert Menu.seen(field, @screen, 7, 300) == :same
+  end
 end

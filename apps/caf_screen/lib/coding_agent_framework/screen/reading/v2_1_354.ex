@@ -51,12 +51,16 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
   alias CodingAgentFramework.Screen.Reading.V2_1_322
 
   # As on 2.1.322, in lower case and drawn in another order: the cancel last (F-993's recording).
+  # Drawn first in a Write's and an Edit's menu whose text has a line cut (F-1014).
+  @withheld_hints ["One-time Yes only: not all shown", "One-time Yes only: places not shown"]
+
   @permission_hints %{
     known: [
       "tab to amend",
       "ctrl+x ctrl+k twice to stop background agents",
       "ctrl+x ctrl+k again to stop background agents",
       "esc to cancel"
+      | @withheld_hints
     ],
     cancel: "esc to cancel"
   }
@@ -89,6 +93,8 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
             "enter to stay in auto mode · shift+tab to leave for accept edits mode and stop · esc to cancel",
           option: "Stay in auto mode"
         },
+        # The sentences are 2.1.322's, and the hints are this release's own (F-1014's recordings).
+        withheld: Map.put(old.menu.withheld, :hints, @withheld_hints),
         # One question has one header; a form of several is not read, as on 2.1.322.
         ask: %{
           header: ~r/\A *Ask · [^·☐☒✔←→]+\z/u,

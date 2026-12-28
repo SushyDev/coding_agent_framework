@@ -14,7 +14,9 @@ defmodule CodingAgentFramework.Sessions.Menu do
   under way, then `sent` or `unknown`. An unknown press whose Enter never went keeps `keys:
   "marker"`, and may be answered again while the pane shows that menu with the marker on its
   first option (F-681, `again/2`); its press, while under way, keeps the unknown answer it
-  follows in `after`. A menu is one menu by its title, detail, options and count, as read:
+  follows in `after`. `withheld` is there when Claude Code says that it does not show all of the
+  call's text (F-1014): `all` when it shows none of it, `part` when it cut a line. Such a menu
+  takes no Yes (`choices/1`, `check/3`). `maybe` is a text that may go on: it takes every option. A menu is one menu by its title, detail, options and count, as read:
   a permission menu's detail alone may name its call (F-997), and the count alone tells equal
   calls that run side by side apart (F-1011). A resized pane wraps the detail
   anew, so its menu is a new one. A field with no `detail` is no menu shown. No key goes after
@@ -33,6 +35,10 @@ defmodule CodingAgentFramework.Sessions.Menu do
       iex> Menu.check(field, 99, "No")
       {:refused, :settled}
   """
+
+  # What follows on a card whose text is withheld (F-1014).
+  @no_yes "so no Yes is taken here: nobody can read all that it would allow. " <>
+            "Answer No or esc here, or answer at the agent's terminal."
 
   @doc "The field the row's `menu` column holds, or nil."
   @spec of(map | nil) :: map | nil
@@ -60,8 +66,8 @@ defmodule CodingAgentFramework.Sessions.Menu do
       field == nil or field["mark"] == "sent" or not same?(field, screen) ->
         {:write, fresh(screen, start, now)}
 
-      field["selected"] != screen.selected ->
-        {:write, Map.put(field, "selected", screen.selected)}
+      field["selected"] != screen.selected or unmarked?(field, screen) ->
+        {:write, field |> Map.put("selected", screen.selected) |> Map.merge(withheld(screen))}
 
       true ->
         :same
@@ -70,6 +76,13 @@ defmodule CodingAgentFramework.Sessions.Menu do
 
   def seen(nil, _screen, _start, _now), do: :same
   def seen(_field, _screen, _start, _now), do: {:write, nil}
+
+  # A field written before `withheld` was read has none (F-1014). It stays once read, since a
+  # release may draw its hint only with the marker on some options.
+  defp unmarked?(field, screen), do: Map.merge(field, withheld(screen)) != field
+
+  defp withheld(%{withheld: how}), do: %{"withheld" => Atom.to_string(how)}
+  defp withheld(_screen), do: %{}
 
   defp same?(field, screen) do
     field["title"] == screen.title and field["options"] == screen.options and
@@ -86,22 +99,71 @@ defmodule CodingAgentFramework.Sessions.Menu do
       "options" => screen.options,
       "selected" => screen.selected
     }
+    |> Map.merge(withheld(screen))
   end
 
-  @doc "What an answer may be: one of the options' labels, or `esc` (Escape)."
+  @doc """
+  What an answer may be: one of the options' labels, or `esc` (Escape). A menu whose text Claude
+  Code withholds takes only its No and `esc`: nobody allows what they can't read (F-1014).
+
+      iex> field = %{"options" => ["Yes", "Yes, and don't ask again", "No"], "withheld" => "all"}
+      iex> CodingAgentFramework.Sessions.Menu.choices(field)
+      ["No", "esc"]
+  """
   @spec choices(map) :: [String.t()]
+  def choices(%{"withheld" => how} = field) when how in ["all", "part"],
+    do: Enum.filter(field["options"], &(&1 == "No" or String.starts_with?(&1, "No,"))) ++ ["esc"]
+
   def choices(field), do: field["options"] ++ ["esc"]
+
+  @doc """
+  Why `choice`, an option of the menu, is not taken: `{:withheld, words}` with the words of its
+  card, or nil when it is taken or is no option of it.
+
+      iex> field = %{"options" => ["Yes", "No"], "withheld" => "part"}
+      iex> {:withheld, "Claude Code shows only the first part" <> _} =
+      ...>   CodingAgentFramework.Sessions.Menu.not_taken(field, "Yes")
+      iex> CodingAgentFramework.Sessions.Menu.not_taken(field, "No")
+      nil
+  """
+  @spec not_taken(map, term) :: {:withheld, String.t()} | nil
+  def not_taken(%{"withheld" => how} = field, choice) do
+    if choice in field["options"] and choice not in choices(field), do: {:withheld, words(how)}
+  end
+
+  def not_taken(_field, _choice), do: nil
+
+  @doc """
+  The options of the menu that no answer may be, each with the words that say why (F-1014); empty
+  for a menu that shows all.
+
+      iex> field = %{"options" => ["Yes", "No"], "withheld" => "all"}
+      iex> field |> CodingAgentFramework.Sessions.Menu.refuses() |> Map.keys()
+      ["Yes"]
+  """
+  @spec refuses(map) :: %{String.t() => String.t()}
+  def refuses(field) do
+    for label <- field["options"],
+        {:withheld, why} <- [not_taken(field, label)],
+        into: %{},
+        do: {label, why}
+  end
+
+  defp words("all"), do: "Claude Code shows none of this text, #{@no_yes}"
+  defp words("maybe"), do: "The end of this text may not be shown."
+  defp words("part"), do: "Claude Code shows only the first part of this text, #{@no_yes}"
 
   @doc """
   Whether `choice` may answer the menu read at `at` now: the field is that read's, unmarked,
   and the choice one it offers. `:again` for one it offers on a field marked `unknown`, which
   `again/2` checks against the pane read now. Refusals: `:settled` (no menu now, or another),
-  `{:answered, mark}`, `{:no_option, choice}`.
+  `{:withheld, words}` (`not_taken/2`), `{:answered, mark}`, `{:no_option, choice}`.
   """
   @spec check(map | nil, integer, term) :: :ok | :again | {:refused, term}
   def check(field, at, choice) do
     cond do
       field == nil or field["at"] != at -> {:refused, :settled}
+      why = not_taken(field, choice) -> {:refused, why}
       field["mark"] == "unknown" and choice in choices(field) -> :again
       field["mark"] != nil -> {:refused, {:answered, field["mark"]}}
       choice not in choices(field) -> {:refused, {:no_option, choice}}
@@ -219,11 +281,17 @@ defmodule CodingAgentFramework.Sessions.Menu do
       iex> field = %{field | "title" => "Bash command · from the x agent"}
       iex> CodingAgentFramework.Sessions.Menu.text(field)
       "Bash command · from the x agent"
+
+  One whose text is withheld says so, and why it takes no Yes (F-1014).
   """
   @spec text(map) :: String.t()
   def text(field) do
     count = if field["count"], do: ["(#{field["count"]})"], else: []
-    Enum.join([field["title"] | count] ++ (field["detail"] || []) ++ refusing(field), " ")
+
+    Enum.join(
+      [field["title"] | count] ++ (field["detail"] || []) ++ refusing(field) ++ withholding(field),
+      " "
+    )
   end
 
   defp refusing(%{"options" => ["Stay in auto mode"]}),
@@ -236,4 +304,7 @@ defmodule CodingAgentFramework.Sessions.Menu do
   end
 
   defp refusing(_field), do: []
+
+  defp withholding(%{"withheld" => how}), do: [words(how)]
+  defp withholding(_field), do: []
 end

@@ -49,6 +49,8 @@ defmodule CodingAgentFramework.ScreenStandIn do
     each time (F-664): 2.1.322's auto mode confirm draws the line so, once its classifier
     blocked three actions in a row. Modeled on the CLI's own text, not captured; the stand-in
     does nothing when the count ends;
+  - written with `permission: :withheld`, it does as with `permission: true`, below, but the menu
+    has the sentence Claude Code draws in place of a command it can't show in full (F-1014);
   - written with `permission: true`, it draws Claude Code's permission menu for a hook's
     `ask` (F-994), the release's `permission-menu-hook-marker` captures at the stand-in's width,
     in the box's place, its marker on "Yes", and with `--name` the box's named rule under it. It
@@ -377,7 +379,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
     end
 
     ask!(screens, release)
-    permission!(screens, release)
+    permission!(screens, release, opts[:permission])
     dialog!(screens, release, "trust", " ", "No, exit", "Yes, I trust this folder")
 
     if captured?.("add-dir-dialog.txt"),
@@ -664,8 +666,10 @@ defmodule CodingAgentFramework.ScreenStandIn do
 
   # The permission menu of a hook's `ask` (F-994), the marker on Yes and on No, its rules at the stand-in's
   # width, so the pane wraps none of them.
-  defp permission!(screens, release) do
+  defp permission!(screens, release, how) do
     w = width(screens)
+    withheld = " (value cannot be shown in full — approval withheld; one-time options only)"
+    command = if how == :withheld, do: withheld, else: " touch ran"
 
     for n <- 1..2 do
       shown =
@@ -674,6 +678,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
         |> String.trim_trailing("\n")
         |> String.replace(~r/^─+$/mu, String.duplicate("─", w))
         |> String.replace(~r/^╌+$/mu, String.duplicate("╌", w))
+        |> String.replace(~r/^ touch ran$/mu, command)
 
       File.write!(Path.join(screens, "permission-#{n}"), shown)
     end
