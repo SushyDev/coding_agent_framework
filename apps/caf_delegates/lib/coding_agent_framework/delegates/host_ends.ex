@@ -119,6 +119,8 @@ defmodule CodingAgentFramework.Delegates.HostEnds do
       {:ok, {:on_its_way, "mac"}}
       iex> HostEnds.check({:end, :force}, %{idle | lost: true})
       {:refused, {:store_lost, "mac"}}
+      iex> HostEnds.check({:end, :force}, %{idle | state: "given_up"})
+      {:refused, {:given_up, "mac"}}
       iex> HostEnds.check(:end, %{idle | state: "over"})
       {:ok, :already_stopped}
   """

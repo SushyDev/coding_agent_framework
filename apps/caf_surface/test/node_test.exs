@@ -1932,6 +1932,42 @@ defmodule CodingAgentFramework.NodeTest do
     assert {:ok, %{unheard: %{since: ^since}}} = asked.("stale")
   end
 
+  test "a link moves the seat of an agent: its end told, one passed over, and a store that is lost",
+       ctx do
+    path = Path.join(ctx.dir, "caf.db")
+
+    for part <- [Logins.Table, MCP.HostCalls, Prompts.Hosts, Runs.HostRuns],
+        do: {:ok, _} = part.open(path)
+
+    {:ok, db} = HostSeats.open(path)
+
+    [one, two, three] =
+      for {agent, n} <- [{"d1", 1}, {"d2", 2}, {"d3", 3}] do
+        id = seat(%{home: ctx.dir}, agent)
+        :ok = Sessions.Hosts.fence(db, "mac", agent, 1)
+        stop = %{agent: agent, kind: "end", fence: 1, body: %{"how" => "now"}}
+        [order] = Sessions.Hosts.orders(db, "mac", [stop])
+
+        done = %{
+          n: n,
+          agent: agent,
+          kind: "done",
+          fence: 1,
+          body: %{},
+          order: Map.put(order, :n, n)
+        }
+
+        %{id: id, done: done}
+      end
+
+    assert {:ok, [], [_]} = HostLinks.apply_fact(db, "ws", "mac", one.done)
+    assert {:ok, [], _, _} = HostLinks.passed(db, "mac", two.done)
+    assert {:ok, _, _} = HostLinks.lost(db, "mac", [])
+    assert %{state: "over", lost: false} = HostSeats.get(db, one.id)
+    assert %{state: "ordered", doubt: ~s(["passed","end"])} = HostSeats.get(db, two.id)
+    assert %{state: "ordered", lost: true, doubt: nil} = HostSeats.get(db, three.id)
+  end
+
   # F-891, unit 10.
   test "a run of an agent on a host goes to the table of the runs, and a removal ends it", ctx do
     path = Path.join(ctx.dir, "runs.db")

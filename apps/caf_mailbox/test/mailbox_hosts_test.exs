@@ -419,6 +419,10 @@ defmodule CodingAgentFramework.MailboxHostsTest do
              Mailbox.reply(mailbox, id)
 
     assert text =~ "not delivered: message #{id} to d1: its session ended (exit 0)"
+
+    # One that was read after all waits for its reply.
+    Table.update(ctx.table, id, status: "delivered")
+    assert Mailbox.reply(mailbox, id) == {:refused, :no_answer}
   end
 
   test "a refusal of a run that lives on has the deliver bound", ctx do

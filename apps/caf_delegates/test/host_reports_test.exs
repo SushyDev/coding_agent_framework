@@ -25,6 +25,7 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
   alias CodingAgentFramework.HostSeats.Removals
   alias CodingAgentFramework.Mailbox.Table
 
+  doctest HostEnds
   doctest Rules
 
   @brief "Fix the login page.\nThen report."
