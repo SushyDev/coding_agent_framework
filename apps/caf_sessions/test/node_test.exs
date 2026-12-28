@@ -1369,18 +1369,21 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     {claude, gate} = gated(ctx, dies)
     node = start_node(ctx, launch: launches(ctx, claude))
     order(ctx, 1, "start", start(lost))
-    # It dies only once its message is marked, else there is none to pass over.
-    cues_until(ctx, node, fn -> outcome(ctx, lost) == :writing end)
+
+    # It dies only once its message is marked, else there is none to pass over, and once the line is in
+    # its pipe: a claim that opens the pipe of a dead program waits its whole 5 s, and `Sessions` with it.
+    cues_until(ctx, node, fn ->
+      outcome(ctx, lost) == :writing and
+        not is_map_key(fold(ctx, row(ctx).session_id).lines, lost)
+    end)
+
     stop_supervised!(Sessions.Node)
     File.write!(gate, "")
     Agent.update(ctx.clock, &(&1 + 60_000))
     # `Cues` hands `Sessions` the stream's cue in an app; it finds the program gone.
     cue = fn -> Sessions.cue(ctx.sessions, %{topic: "stream:test"}) end
     read = fn -> {:ok, {row(ctx).status, outcome(ctx, lost)}} end
-
-    # Some runs settle only after 5 s, whatever the load (F-1019), so the wait is longer than that.
-    done? = &(&1 == {"stopped", :undelivered})
-    {:ok, _} = await_cued(ctx.sessions, cue, read, done?, scaled(15_000))
+    {:ok, _} = await_cued(ctx.sessions, cue, read, &(&1 == {"stopped", :undelivered}))
     {lost, row(ctx).session_id}
   end
 
