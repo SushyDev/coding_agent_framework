@@ -1186,7 +1186,10 @@ defmodule CodingAgentFramework.NodeTest do
     # Its bounds are those of an agent here, and it finds the link that its orders go by.
     assert %{end_bound: 1_234_000, open_bound: open} = given
     assert open == Delegates.bounds().open_bound
-    assert {is_pid(given.link.("mac")), given.link.("none")} == {true, nil}
+    # `Link.Hosts` answers before its hosts have started, so the first ask may find no link yet.
+    link = fn -> if pid = given.link.("mac"), do: {:ok, pid} end
+    assert {:ok, pid} = await(link)
+    assert {is_pid(pid), given.link.("none")} == {true, nil}
     Delegates.HostReports.look(parts.host_reports)
 
     texts = fn to ->
