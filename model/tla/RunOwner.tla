@@ -12,7 +12,7 @@
 (* at a run's first ask, the owner on the run's row (`Runs.Follow`), and   *)
 (* `Own.prove/3` of a run. KillOwn.tla holds a pid's proof and its signal. *)
 (* An agent's scope here is its own unit or the unit of a run of its       *)
-(* (RunWeight.tla), whose name holds the agent's.                           *)
+(* (RunWeight.tla), whose name holds the agent's.                          *)
 (*                                                                         *)
 (* A process is a number, its start time, used once. The wrapper is        *)
 (* process 1; process 2 may take its pid once it has ended. The scope,     *)
