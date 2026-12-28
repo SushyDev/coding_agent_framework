@@ -12,6 +12,10 @@ defmodule CodingAgentFramework.HomeMoveHoldTest do
 
   import CodingAgentFramework.TestHost, only: [program!: 1, disk_dir: 0, user: 0]
 
+  # Times long past: of what was there before the prepare, and of what a test changed after it.
+  @pinned 946_684_800
+  @changed 1_000_000_000
+
   setup do
     root = disk_dir()
     {gid, 0} = System.cmd(program!(:id), ["-g"])
@@ -65,15 +69,22 @@ defmodule CodingAgentFramework.HomeMoveHoldTest do
 
   # Every entry of the old places at one time long past, so that a time kept is told from one
   # set now, whatever second each home was made in.
-  defp pinned(side) do
+  defp pinned(side), do: aged(side, @pinned, fn _time -> true end)
+
+  # What a test changed after the prepare, at another time long past: a rewrite in the same second
+  # as the change would look like a time kept. All else keeps its ctime, by which the hold knows it.
+  defp changed(side), do: aged(side, @changed, &(&1 != @pinned))
+
+  defp aged(side, to, which) do
     for {old, _} <- [side.move.home | side.move.trees],
         path <-
           Enum.sort_by(
             [old | Path.wildcard(Path.join(old, "**"), match_dot: true)],
             &(-byte_size(&1))
           ),
-        not match?({:ok, %{type: :symlink}}, File.lstat(path)),
-        do: File.touch!(path, 946_684_800)
+        {:ok, stat} = File.lstat(path, time: :posix),
+        stat.type != :symlink and which.(stat.mtime),
+        do: File.touch!(path, to)
   end
 
   defp folder(account, path), do: Path.join([account, "projects", Files.encode(path)])
@@ -175,9 +186,11 @@ defmodule CodingAgentFramework.HomeMoveHoldTest do
   # `a` prepared, then `change` made to both, then both moved through the rewrite: `a` by its
   # hold, `b` as today.
   defp moved(c, change) do
+    Enum.each([c.a, c.b], &pinned/1)
     assert {:ok, [{_, {:prepared, _}}, {_, {:prepared, _}}]} = Prepare.run(c.a.move)
     change.(c.a)
     change.(c.b)
+    Enum.each([c.a, c.b], &changed/1)
     {at, bt} = {times(c.a), times(c.b)}
     assert {:ok, held} = HomeMove.run(c.a.move, until: "rewrite")
     assert {:ok, _} = HomeMove.run(c.b.move, until: "rewrite")
@@ -198,6 +211,12 @@ defmodule CodingAgentFramework.HomeMoveHoldTest do
   end
 
   defp ino(path), do: File.lstat!(path).inode
+
+  # Erlang's chmod sets the time to now. A mode that is set for the test alone changes no time.
+  defp mode(path, mode) do
+    File.chmod!(path, mode)
+    File.touch!(path, @pinned)
+  end
 
   test "F-912: a prepared move gives today's trees, and keeps what did not change", c do
     early = Path.join(Prepare.early(c.a.new), "tree")
@@ -295,12 +314,12 @@ defmodule CodingAgentFramework.HomeMoveHoldTest do
     moved(c, fn side ->
       if side == c.a do
         streams = Path.join(side.old, "streams")
-        File.chmod!(streams, 0o555)
+        mode(streams, 0o555)
         assert {:unknown, {"move 0", _}} = HomeMove.run(side.move, until: "move 0")
         assert File.exists?(Path.join(side.new, "see.txt"))
         refute File.exists?(Path.join(side.new, "streams"))
-        File.chmod!(streams, 0o755)
-        File.chmod!(Path.join(Prepare.early(side.new), "tree/streams"), 0o755)
+        mode(streams, 0o755)
+        mode(Path.join(Prepare.early(side.new), "tree/streams"), 0o755)
       end
     end)
   end
@@ -408,11 +427,11 @@ defmodule CodingAgentFramework.HomeMoveHoldTest do
   # its mode is 0555, so the run stops there, `notes.txt` and `see.txt` in.
   defp cut(side) do
     streams = Path.join(side.old, "streams")
-    File.chmod!(streams, 0o555)
+    mode(streams, 0o555)
     assert {:unknown, {"move 0", _}} = HomeMove.run(side.move, until: "move 0")
     assert File.exists?(Path.join(side.new, "notes.txt"))
-    File.chmod!(streams, 0o755)
-    File.chmod!(Path.join(Prepare.early(side.new), "tree/streams"), 0o755)
+    mode(streams, 0o755)
+    mode(Path.join(Prepare.early(side.new), "tree/streams"), 0o755)
   end
 
   # The way on after a refusal of a half-placed move, as the refusals' docs give it: each new
@@ -642,6 +661,7 @@ defmodule CodingAgentFramework.HomeMoveHoldTest do
       outside = Path.join(side.root, "outside/in")
       File.mkdir_p!(outside)
       File.write!(Path.join(outside, "old.txt"), "made before T0 in #{side.old}\n")
+      for at <- ["old.txt", "."], do: File.touch!(Path.join(outside, at), @pinned)
       File.mkdir_p!(Path.join(side.old, "d"))
       File.write!(Path.join(side.old, "d/f.txt"), "in d\n")
       File.write!(Path.join(side.old, "mode.txt"), "a mode\n")
