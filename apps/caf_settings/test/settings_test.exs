@@ -363,13 +363,14 @@ defmodule CodingAgentFramework.SettingsTest do
     answer(ctx, "m1", &is_list/1)
     {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
     files = [user(ctx) | Path.wildcard(Path.join(dir, "framework/*.json"))]
-    before = {Enum.map(files, &File.stat!/1), Table.answers(ctx.at), LiveKeys.read(at_work(ctx))}
+    # A read moves the read time, so that one says nothing about a write.
+    stats = fn -> Enum.map(files, &%{File.stat!(&1) | atime: nil}) end
+    before = {stats.(), Table.answers(ctx.at), LiveKeys.read(at_work(ctx))}
 
     post!(ctx, part, "m1", "Stop")
     settled(part)
 
-    assert {Enum.map(files, &File.stat!/1), Table.answers(ctx.at), LiveKeys.read(at_work(ctx))} ==
-             before
+    assert {stats.(), Table.answers(ctx.at), LiveKeys.read(at_work(ctx))} == before
   end
 
   defp at_work(ctx), do: Map.put(ctx.at, :account, "work")

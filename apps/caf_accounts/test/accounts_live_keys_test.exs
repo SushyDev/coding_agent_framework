@@ -100,9 +100,11 @@ defmodule CodingAgentFramework.AccountsLiveKeysTest do
     assert is_integer(row(ctx).written_at)
 
     # A start that changes nothing writes nothing: every write makes each session post.
-    before = {row(ctx), File.stat!(ctx.user, time: :posix)}
+    # The read time says nothing about a write: the start and this test read the file.
+    state = fn -> {row(ctx), %{File.stat!(ctx.user, time: :posix) | atime: nil}} end
+    before = state.()
     assert {:ok, _} = prepare(ctx, settings)
-    assert {row(ctx), File.stat!(ctx.user, time: :posix)} == before
+    assert state.() == before
     refute Map.has_key?(launch(ctx, :parent), @key)
   end
 
