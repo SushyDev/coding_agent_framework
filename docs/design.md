@@ -6849,11 +6849,12 @@ by side Claude Code draws a count at the right end of the title's line ("1 of 3"
 the menu's `count`, apart from the title, since the spaces before it change with the pane's width
 (F-1011). So a permission dialog no
 reading names (a read outside the working directories, F-228) reaches a person as a menu, not an
-unread screen that leaves the agent idle. One permission menu has no numbers (F-996): 2.1.354's
-for a call auto mode can't check, "No" first, then "Yes". No `PermissionRequest` came with the one captured. It is read under
+unread screen that leaves the agent idle. One permission menu has no numbers (F-996): that
+for a call auto mode can't check, "No" first, then "Yes", with no `PermissionRequest`. It is read under
 a permission menu's footer alone, and only with exactly those labels in that order, the marker
 on one and no other line at their indent above them. It is a menu as any other, so only a person
-answers it. 2.1.322's was not captured and stays unrecognized. Claude Code's own question (`AskUserQuestion`,
+answers it. On the main agent's own call, No and Esc also end the turn, with no `Stop` hook; on a
+subagent's they refuse the call only. 2.1.322 denies a subagent's call with no menu. Claude Code's own question (`AskUserQuestion`,
 F-230) is one too, by its footer "Enter to select · ↑/↓ to navigate · Esc to cancel": under
 its rule a header (`☐ <header>`), the question, its numbered options each with a description
 line, a rule inside the dialog and "Chat about this" after it. The inbox shows the question and
