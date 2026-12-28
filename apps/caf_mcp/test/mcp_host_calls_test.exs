@@ -578,4 +578,32 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
     settle(c, order, "refused")
     assert {_, ~s(Outcome of your unknown call ) <> _} = mailed()
   end
+
+  test "a call is open until its outcome is told, or is owed as a message no more", c do
+    open = fn agent, fence -> HostCalls.open(c.db, "mac", agent, fence) end
+
+    set = fn state, early ->
+      sql = "UPDATE host_calls SET state = ?1, early = ?2"
+      Store.query(c.db, sql, [state, early])
+    end
+
+    sql =
+      "INSERT INTO host_calls (host, agent, call, fence, tool, args, state, at) " <>
+        "VALUES ('mac', 'app-fix', 'c1', 2, 'kb_put', '{}', 'owed', 1)"
+
+    Store.query(c.db, sql, [])
+    assert open.("app-fix", 2) == ["c1"]
+    assert open.("app-fix", 3) == []
+    assert open.("other", 2) == []
+
+    for {state, early, ids} <- [
+          {"answered", 0, ["c1"]},
+          {"answered", 1, []},
+          {"mail", 0, ["c1"]},
+          {"told", 0, []}
+        ] do
+      set.(state, early)
+      assert open.("app-fix", 2) == ids
+    end
+  end
 end

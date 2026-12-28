@@ -982,17 +982,21 @@ defmodule CodingAgentFramework.Mailbox do
   are the uuids by which a turn may carry it: its own, and that of the row it rode in on. `later`
   says whether it was stored after the row of `after:` too, a uuid (`uuid` itself by default).
   `Delegates` reads by it whether the end of a run, a job or a held wait is in a turn yet.
+  With `since:` (wall-clock ms) and `uuid` nil, they are those stored from then on: the brief of an agent on
+  another host is no row here (F-891).
 
       Mailbox.notices(mailbox, "app-fix", brief_uuid)
       #=> {:ok, [%{key: "run:run-7:ended", status: "delivered", marks: ["6f0c…"], later: true}]}
   """
-  @spec notices(GenServer.server(), String.t(), String.t(), keyword) ::
+  @spec notices(GenServer.server(), String.t(), String.t() | nil, keyword) ::
           {:ok,
            [%{key: String.t() | nil, status: String.t(), marks: [String.t()], later: boolean}]}
           | {:refused, term}
           | {:unknown, term}
-  def notices(mailbox, to, uuid, opts \\ []),
-    do: call(mailbox, {:notices, to, uuid, Keyword.get(opts, :after, uuid)}, opts)
+  def notices(mailbox, to, uuid, opts \\ []) do
+    from = if since = opts[:since], do: {:since, since}, else: uuid
+    call(mailbox, {:notices, to, from, Keyword.get(opts, :after, uuid)}, opts)
+  end
 
   @doc """
   Settles the word delegate `name` owes its parent for the message stored under `uuid` (F-938,
@@ -2067,7 +2071,7 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   defp handle_request({:notices, to, uuid, later}, _from, s) do
-    from = with(%{id: id} <- Table.by_uuid(s.db, later), do: id)
+    from = with(%{id: id} <- later && Table.by_uuid(s.db, later), do: id)
 
     rows =
       for m <- Table.notices(s.db, to, uuid) do

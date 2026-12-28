@@ -685,6 +685,20 @@ defmodule CodingAgentFramework.Sessions.Hosts do
     do: Store.select(db, "host_messages", @message, "message = ?1 ORDER BY at, host", [message])
 
   @doc """
+  The messages to `agent` on `host` that went in before the message `than` was last ordered or got a word: with
+  the first message of a resume, those that an earlier run took. Each order and each word has a number of its own,
+  so no clock is compared.
+  """
+  @spec went_in_before(Store.db(), String.t(), String.t(), String.t()) :: [String.t()]
+  def went_in_before(db, host, agent, than) do
+    sql =
+      "SELECT message FROM host_messages WHERE #{@here} AND word IN ('done', 'late') AND " <>
+        "n < (SELECT n FROM host_messages WHERE host = ?1 AND message = ?3)"
+
+    for [message] <- Store.query(db, sql, [host, agent, than]), do: message
+  end
+
+  @doc """
   The highest number of an order or a word on any host (`HostMail.tla`, rule 10), 0 with none.
   """
   @spec last_word(Store.db()) :: non_neg_integer

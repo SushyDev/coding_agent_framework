@@ -280,6 +280,14 @@ defmodule CodingAgentFramework.MailboxTest do
 
     assert first in marks
     assert Mailbox.notices(m, "d1", "no-such-row") == {:ok, []}
+
+    # From a time on, for one whose brief is no row here (F-891).
+    %{created_at: at} = Table.get(ctx.mtable, one)
+
+    assert {:ok, [_, %{key: "run:d:ended", later: true}]} =
+             Mailbox.notices(m, "d1", nil, since: at)
+
+    assert Mailbox.notices(m, "d1", nil, since: at + 3_600_000) == {:ok, []}
   end
 
   # F-305: the key is per sender and recipient. One key from two senders to one recipient is

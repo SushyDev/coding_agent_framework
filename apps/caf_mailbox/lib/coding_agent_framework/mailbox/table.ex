@@ -548,8 +548,14 @@ defmodule CodingAgentFramework.Mailbox.Table do
   @doc """
   The framework's rows to `to` stored after the row `uuid` names, oldest first (F-960), of any
   kind: a held wait's end is a `msg`, a run's a `notice`. None when no row has that uuid.
+  With `{:since, ms}` they are those stored from that time on.
   """
-  @spec notices(db, String.t(), String.t()) :: [map]
+  @spec notices(db, String.t(), String.t() | {:since, integer}) :: [map]
+  def notices(db, to, {:since, at}) do
+    where = "from_agent = 'framework' AND to_agent = ?1 AND created_at >= ?2 ORDER BY id"
+    select(db, where, [to, at])
+  end
+
   def notices(db, to, uuid) do
     where =
       "from_agent = 'framework' AND to_agent = ?1 AND " <>
