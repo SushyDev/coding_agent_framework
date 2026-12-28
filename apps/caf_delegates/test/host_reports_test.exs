@@ -8,7 +8,17 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
   import CodingAgentFramework.TestHost, only: [scaled: 1]
   import ExUnit.CaptureLog
 
-  alias CodingAgentFramework.{Grants, HostSeats, Link, Mailbox, SessionsSetup, Store, Stream}
+  alias CodingAgentFramework.{
+    Acts,
+    Grants,
+    HostSeats,
+    Link,
+    Mailbox,
+    SessionsSetup,
+    Store,
+    Stream
+  }
+
   alias CodingAgentFramework.Delegates.{HostIdle, HostReports, OnHost}
   alias CodingAgentFramework.Delegates.HostReports.Rules
   alias CodingAgentFramework.HostGit.Starts
@@ -45,6 +55,8 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
     # Nothing is open but what a test says.
     none = [runs: open([]), run_ends: fn _, _ -> {:ok, []} end, calls: fn _, _, _, _ -> [] end]
     given = %{path: path, mailbox: mailbox, timeout: scaled(5_000), open_bound: 14_400_000}
+    acts = start_supervised!({Acts, db: path, start_id: "s1", host: "ws", instance: "a"})
+    given = Map.put(given, :acts, acts)
     # No host has a link but where a test starts one.
     given = Map.merge(given, %{end_bound: 600_000, link: fn _ -> nil end})
     given = Map.merge(given, Map.new(none))

@@ -318,8 +318,12 @@ defmodule CodingAgentFramework.HostReads do
 
   defp refusal(_map, host), do: {:unknown, {:read_failed, host}}
 
-  # What the instance counts itself (`Link.Heard`), so a host that is off costs no wait.
-  defp silent(host, part) do
+  @doc """
+  Why the link of `host` carries nothing now: `host_off`, `host_cut` or `host_removed` of the table above. The
+  instance counts it itself (`CodingAgentFramework.Link.Heard`), so a host that is off costs no wait.
+  """
+  @spec silent(String.t(), part) :: {:refused, tuple}
+  def silent(host, part) do
     with {:ok, heard} <- part.(:heard), {:ok, now} <- Link.Heard.read(heard) do
       case now do
         %{state: :removed} -> {:refused, {:host_removed, host}}

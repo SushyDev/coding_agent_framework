@@ -123,6 +123,7 @@ defmodule CodingAgentFramework do
     Cues,
     DepsBump,
     HostAgentsSource,
+    HostInterrupts,
     HostReads,
     HostRules,
     Intake,
@@ -2949,6 +2950,29 @@ defmodule CodingAgentFramework do
     end
   end
 
+  # What `interrupt` does for an agent on another host, and what `look` shows of it (`MCP`'s `host_interrupts:`).
+  defp host_interrupts(c, acts) do
+    path = home_db(c)
+
+    ask = fn host, agent, caller ->
+      with {:ok, links} <- tree_part(c.instance, :links), {:ok, cues} <- cues(c.instance) do
+        part = &Link.Hosts.part(links, host, &1)
+
+        at = %{
+          path: path,
+          acts: acts,
+          cues: cues,
+          part: part,
+          within: HostSeats.Interrupts.within()
+        }
+
+        HostInterrupts.ask(at, host, agent, caller)
+      end
+    end
+
+    %{ask: ask, last: &HostInterrupts.last(path, &1, &2)}
+  end
+
   defp host_words(json), do: HostReads.words(json, System.os_time(:millisecond))
 
   # What this host adds to a start that the instance decided. The login is the account's own copy
@@ -3865,6 +3889,7 @@ defmodule CodingAgentFramework do
               extensions: extensions,
               widget_rules: c.widget_rules,
               host_reads: &host_reads(c, &1, &2, &3),
+              host_interrupts: host_interrupts(c, pid.(:acts)),
               merge: merge,
               merged: &wake_follows(c, pid, &1),
               deps_bump: deps_bumper(c, p, pid),
@@ -4012,6 +4037,7 @@ defmodule CodingAgentFramework do
       Delegates.HostReports,
       path: w.db,
       mailbox: pid.(:mailbox),
+      acts: pid.(:acts),
       every: 30_000,
       timeout: 5_000,
       runs: &Runs.Open.agent(open_runs(c, pid), &1, timeout: &2),

@@ -81,6 +81,8 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   alias CodingAgentFramework.Sessions.Orders
   alias CodingAgentFramework.Store
 
+  require Logger
+
   @state ~w(status reason session account model started_at ended_at)a
   @agent [:host, :agent, :fence] ++
            @state ++
@@ -183,7 +185,7 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   - `{:hand_taken, message, hand}`: an order for that hand, or a later one, was written before.
   - `{:went_in, message, host}`: the word on that message is `late` or `done`, on this host or
     another. The caller's look at the word may be older than the fact that said so.
-  - `{:old_fence, now}`: a start or a message under an older fence. The node may still run the agent
+  - `{:old_fence, now}`: a start, a message or an interrupt under an older fence. The node may still run the agent
     that was given up, and would take it. An end under one goes out.
   - `{:not_ordered, agent, fence}`: no start was ordered for that agent and fence.
   """
@@ -235,9 +237,14 @@ defmodule CodingAgentFramework.Sessions.Hosts do
 
   defp under(db, host, %{kind: kind, fence: fence} = order) do
     case known(db, host, order) do
-      {:ok, %{fence: now}} when kind in @messages and now > fence -> {:refused, {:old_fence, now}}
-      {:ok, _} -> :ok
-      refused -> refused
+      {:ok, %{fence: now}} when kind in ["interrupt" | @messages] and now > fence ->
+        {:refused, {:old_fence, now}}
+
+      {:ok, _} ->
+        :ok
+
+      refused ->
+        refused
     end
   end
 
@@ -391,6 +398,17 @@ defmodule CodingAgentFramework.Sessions.Hosts do
     # The give-up came first, so it did not find this message in.
     if outcome == "done" and given_up?(agent(db, host, order.agent), order),
       do: run_over(db, host, order.agent, "given_up", message: message(order))
+  end
+
+  # It changes no row: the link's order keeps it, and `HostSeats.Interrupts` reads it there. A word that comes
+  # after the give-up freed the claim is only here (`HostInterrupt.tla`, rule 8).
+  defp settle(db, host, %{kind: "interrupt"} = order, outcome, body) do
+    after_it = if given_up?(agent(db, host, order.agent), order), do: ", after its give-up"
+    said = body["interrupted"] || "#{outcome}, #{body["reason"]}"
+
+    Logger.info(
+      "the interrupt of #{order.agent} on #{host}, order #{order.n}: #{said}#{after_it}"
+    )
   end
 
   # `HostReply.tla`, rule 4. With no run shown, nothing that comes later ends this message's run.
@@ -608,6 +626,22 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   def turn_open?(db, host, agent) do
     sql = "SELECT 1 FROM host_messages WHERE #{@here} AND #{@no_turn} LIMIT 1"
     Store.query(db, sql, [host, agent]) != []
+  end
+
+  @doc """
+  The message that began the turn of the agent on `host` that is open (`turn_open?/3`), the newest one of several,
+  or nil. A message that went in with another names that one.
+  """
+  @spec open_turn(Store.db(), String.t(), String.t()) :: String.t() | nil
+  def open_turn(db, host, agent) do
+    sql =
+      "SELECT COALESCE(carrier, message) FROM host_messages WHERE #{@here} AND #{@no_turn} " <>
+        "ORDER BY n DESC LIMIT 1"
+
+    case Store.query(db, sql, [host, agent]) do
+      [[message]] -> message
+      [] -> nil
+    end
   end
 
   @doc "The rows of the agents on `host`, by name."

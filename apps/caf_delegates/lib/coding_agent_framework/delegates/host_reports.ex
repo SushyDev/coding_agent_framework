@@ -32,15 +32,19 @@ defmodule CodingAgentFramework.Delegates.HostReports do
   **A finished agent ends by itself** (`HostIdle`), `end_bound:` ms after it came to rest. Its order goes out by
   `link:`, a function of a host that answers its `CodingAgentFramework.Link` or nil, and only while that has a
   connection to a node that knows own ends.
+
+  **An interrupt that nobody waits for any more** gets its outcome here too (`HostSeats.Interrupts.due/3`): its call
+  answered `late`, or was cut. `acts:` is the `CodingAgentFramework.Acts` that has the calls' rows.
   """
   use GenServer
 
   require Logger
 
-  alias CodingAgentFramework.{HostSeats, Link, Mailbox, Store}
+  alias CodingAgentFramework.{Acts, HostSeats, Link, Mailbox, Store}
   alias CodingAgentFramework.Delegates.HostIdle
   alias CodingAgentFramework.Delegates.HostReports.Rules
   alias CodingAgentFramework.Delegates.Turn
+  alias CodingAgentFramework.HostSeats.Interrupts
   alias CodingAgentFramework.Mailbox.Transport
   alias CodingAgentFramework.Sessions.Hosts
 
@@ -49,7 +53,7 @@ defmodule CodingAgentFramework.Delegates.HostReports do
     since INTEGER, report INTEGER, stopped INTEGER NOT NULL, told TEXT, at INTEGER NOT NULL);
   """
   @columns ~w(cursor held since report stopped told)a
-  @given ~w(path mailbox timeout runs run_ends calls open_bound end_bound link)a
+  @given ~w(path mailbox acts timeout runs run_ends calls open_bound end_bound link)a
   # The turns read at once.
   @turns 50
 
@@ -138,8 +142,9 @@ defmodule CodingAgentFramework.Delegates.HostReports do
       case open(given.path) do
         {:ok, db} ->
           s = Map.put(given, :db, db)
-          for id <- owed(db), do: apart(id, fn -> start(s, id) end)
-          for id <- HostIdle.looked(db), do: apart(id, fn -> rests(s, id) end)
+          for id <- owed(db), do: apart("start #{id}", fn -> start(s, id) end)
+          for id <- HostIdle.looked(db), do: apart("start #{id}", fn -> rests(s, id) end)
+          for act <- asked(s), do: apart("interrupt #{act.id}", fn -> told(s, act) end)
 
         {_, why} ->
           later("the store", why)
@@ -155,16 +160,16 @@ defmodule CodingAgentFramework.Delegates.HostReports do
     busy in Store.Busy -> later(what, Exception.message(busy))
   end
 
-  # One start, whatever is in its rows: a raise ends none of the starts behind it. The message of an exception
+  # One start or act, whatever is in its rows: a raise ends none of those behind it. The message of an exception
   # and the arguments of a call may hold what the agent wrote, so neither is logged.
-  defp apart(id, fun) do
-    not_now("start #{id}", fun)
+  defp apart(which, fun) do
+    not_now(which, fun)
   catch
     kind, why ->
       what = if is_exception(why), do: inspect(why.__struct__), else: to_string(kind)
 
       Logger.error(
-        "host reports: start #{id} raised #{what}, and is tried again: #{at(__STACKTRACE__)}"
+        "host reports: #{which} raised #{what}, and is tried again: #{at(__STACKTRACE__)}"
       )
 
       :later
@@ -180,6 +185,36 @@ defmodule CodingAgentFramework.Delegates.HostReports do
   defp later(what, why) do
     Logger.warning("host reports: #{what}: not now, and tried again: #{inspect(why)}")
     :later
+  end
+
+  # The open interrupts of agents on other hosts. One of an agent here has no host in its detail. A row that is
+  # still `claimed` is its call's until the bound is over.
+  defp asked(s) do
+    open = [act: "interrupt", status: ["claimed", "acted"]]
+    now = System.os_time(:millisecond)
+
+    case Acts.rows(s.acts, open, timeout: s.timeout) do
+      {:ok, rows} ->
+        for %{detail: text} = row when is_binary(text) <- rows,
+            {:ok, %{"host" => _, "until" => until} = asked} <- [JSON.decode(text)],
+            row.status == "acted" or now > until,
+            do: %{id: row.id, agent: row.target, asked: asked}
+
+      {_, why} ->
+        later("the interrupts", why)
+        []
+    end
+  end
+
+  defp told(s, act) do
+    with answer when answer != nil <- Interrupts.due(s.db, act.agent, act.asked) do
+      case Acts.answered(s.acts, act.id, answer, timeout: s.timeout) do
+        {:ok, _} -> :ok
+        # Its call was still there.
+        {:refused, {:not_open, _}} -> :ok
+        {_, why} -> later("interrupt #{act.id}", why)
+      end
+    end
   end
 
   # The starts with nothing told yet, and those with a turn that was not read, also of one that is over.
