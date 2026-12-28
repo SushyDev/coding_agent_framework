@@ -8,6 +8,7 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
   @moduletag :capture_log
 
   import CodingAgentFramework.TestHost
+  import ExUnit.CaptureLog
 
   alias CodingAgentFramework.{Copies, Host, Hosts, Jobs, Runs, Scheduler, Store, TestSshd}
   alias CodingAgentFramework.Runs.{Follow, HostAsker, HostRuns, RunLog, RunTree}
@@ -320,6 +321,24 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
     :ok = RunLog.remove(c.logs, "r1")
     go(c)
     assert %{"gap" => "cut", "size" => 0} = ended("r1")
+  end
+
+  test "a host that refuses the log ends the run with a word of the gap, and why is logged once",
+       c do
+    {:ok, log} = c.asker[:away].log.("mac")
+    {_, log} = pop_in(log.programs.paths[:cat])
+    away = %{c.asker[:away] | log: fn "mac" -> {:ok, log} end}
+
+    said =
+      capture_log(fn ->
+        ask(c, "refuses", "cat a.txt")
+        start_supervised!({HostAsker, Keyword.put(c.asker, :away, away)}, id: :asker)
+        assert %{"gap" => "cut", "size" => 0} = ended("refuses")
+      end)
+
+    assert [line] = for(l <- String.split(said, "\n"), l =~ "the log of run refuses", do: l)
+    assert line =~ "mac refuses"
+    assert line =~ "{:no_program, [:cat]}"
   end
 
   # Rule 8, with JobGoes.

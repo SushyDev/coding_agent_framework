@@ -12,6 +12,7 @@ defmodule CodingAgentFramework.Runs.Elsewhere do
      what the job's log has beyond the length of the file on the agent's host (`RunLog`).
   4. **The end** goes to the node once the whole log is there. When the rest can't come for `late:` ms after the
      end, it says that some is missing. While the link is down that time does not run: the end could not come either.
+     The first refusal of the agent's host to take the log is logged here, as the end does not say why.
 
   A cut link, an append with no answer and a restart of the instance are one case: the length is read again. The job
   runs on meanwhile. **Once the instance stored that the wrapper is gone**, its job is ended, by the cancel that
@@ -24,6 +25,8 @@ defmodule CodingAgentFramework.Runs.Elsewhere do
   `linked?:`, whether the link to a host is up; and optionally `each:`, 1,000 ms, and `late:`, 10 minutes. Each of the
   first four may answer a refusal or `{:unknown, why}` instead: it is then asked again.
   """
+
+  require Logger
 
   alias CodingAgentFramework.Jobs
   alias CodingAgentFramework.Runs.{Follow, HostRuns, Remote, RunFolder, RunLog, RunTree}
@@ -182,7 +185,8 @@ defmodule CodingAgentFramework.Runs.Elsewhere do
   def follow(at) do
     # `length`: of the file, or nil when it must be read. `copied`: what the last look at the log found.
     # `since`: when the first of the looks that failed in a row was, once the run has its end.
-    more = %{job: at.row.job, length: nil, copied: nil, since: nil}
+    # `refused?`: whether a refusal is logged. Each look may meet it again.
+    more = %{job: at.row.job, length: nil, copied: nil, since: nil, refused?: false}
     at |> Map.put_new(:stream, nil) |> Map.merge(more) |> look()
   end
 
@@ -282,12 +286,12 @@ defmodule CodingAgentFramework.Runs.Elsewhere do
   # One piece. An append begins only after the answer of the one before, so a slow link makes larger pieces.
   defp copy(at) do
     with {:ok, log} <- file(at),
-         {:ok, length} <- length_of(at, log),
+         {:length, {:ok, length}} <- {:length, length_of(at, log)},
          {:log, {:ok, %{text: text}}} <-
            {:log, Jobs.log(jobs(at), at.job, length, timeout: @append[:timeout], max: @piece)} do
       put(%{at | length: length}, log, text)
     else
-      {:refused, :gone} -> %{at | length: 0, copied: :gone}
+      {:length, no} -> not_put(at, no)
       {:log, _} -> %{at | copied: :unread}
       _ -> %{at | length: nil, copied: :cut}
     end
@@ -310,10 +314,19 @@ defmodule CodingAgentFramework.Runs.Elsewhere do
     case RunLog.append(log, at.row.run, at.job, at.length, text, @append) do
       {:ok, length} -> %{at | length: length, copied: :more}
       {:refused, {:length, length}} -> %{at | length: length, copied: :more}
-      {:refused, :gone} -> %{at | length: 0, copied: :gone}
-      _ -> %{at | length: nil, copied: :cut}
+      no -> not_put(at, no)
     end
   end
+
+  defp not_put(at, {:refused, :gone}), do: %{at | length: 0, copied: :gone}
+
+  # `:busy`: another step of the run has the lock, and the next look may get it.
+  defp not_put(%{refused?: false} = at, {:refused, why}) when why != :busy do
+    Logger.warning("Runs: #{at.row.host} refuses the log of run #{at.row.run}: #{inspect(why)}")
+    %{at | length: nil, copied: :cut, refused?: true}
+  end
+
+  defp not_put(at, _), do: %{at | length: nil, copied: :cut}
 
   # How long the rest of an ended run's log fails to come, while its end could.
   defp failing(%{copied: copied} = at, seen) do
