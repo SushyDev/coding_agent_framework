@@ -1014,16 +1014,13 @@ defmodule CodingAgentFramework.Screen do
   end
 
   # A dialog is drawn under its rule, with its footer last and its options just above it. A
-  # kind names its rule's character when it is not `─` (the usage limit's menu, `▔`).
-  # A kind may name its `cancel` line too, read only whole: the footer drawn while an option other
-  # than Yes or No is marked (F-993).
+  # kind names its rule's character when it is not `─` (the usage limit's menu, `▔`). Its footer
+  # is read by its start, or, for a kind that names `hints`, by its hints (F-993).
   defp dialog(lines, reading) do
     Enum.find_value(reading.dialogs, :error, fn kind ->
       with {:ok, _, region} <- split_at_last_rule(lines, &dialog_rule?(&1, kind)) do
         footer = region |> List.last("") |> String.trim_leading()
-
-        (String.starts_with?(footer, kind.footer) or String.trim(footer) == kind[:cancel]) &&
-          options(Enum.drop(region, -1), kind)
+        dialog_footer?(footer, kind) && options(Enum.drop(region, -1), kind)
       else
         :error -> nil
       end
@@ -1058,12 +1055,33 @@ defmodule CodingAgentFramework.Screen do
     end
   end
 
-  # A footer by its start, or the release's bare `cancel` line whole: Claude Code draws a permission
-  # menu's "Tab to amend" only while Yes or No is marked, and the cancel alone otherwise (F-993).
-  # Read by its start, the cancel would take any line that begins with it.
+  defp dialog_footer?(footer, %{hints: hints}), do: hints?(footer, hints)
+  defp dialog_footer?(footer, kind), do: String.starts_with?(footer, kind.footer)
+
+  # A menu's footer by its start, or a permission menu's by its hints.
   defp footer?(line, menu) do
-    line = String.trim(line)
-    line == Map.get(menu, :cancel) or Enum.any?(menu.footers, &String.starts_with?(line, &1))
+    hints?(line, menu.hints) or
+      Enum.any?(menu.footers, &String.starts_with?(String.trim(line), &1))
+  end
+
+  # A permission menu's last line is its hints between ` · `, and which are drawn changes with the
+  # menu (F-993): "Tab to amend" only while the marked option takes a comment and none is being
+  # typed, the hint that stops background agents only for a call of a subagent that runs in the
+  # background. So each part must be one of the release's `known` hints, at most once, and its
+  # `cancel` one of them, whole. A pane too narrow for the line cuts one hint, which then ends in
+  # `…`: a cut part counts as the hint it starts, wherever it stands (2.1.322 cuts the last,
+  # 2.1.354 the one before the cancel). A line that only starts with the hints is no footer.
+  defp hints?(line, %{known: known, cancel: cancel}) do
+    parts = line |> String.trim() |> String.split(" · ")
+    {cut, whole} = Enum.split_with(parts, &String.ends_with?(&1, "…"))
+
+    cancel in whole and parts == Enum.uniq(parts) and Enum.all?(whole, &(&1 in known)) and
+      length(cut) <= 1 and Enum.all?(cut, &cut_of?(&1, known))
+  end
+
+  defp cut_of?(part, known) do
+    start = String.replace_suffix(part, "…", "")
+    start != "" and Enum.any?(known, &String.starts_with?(&1, start))
   end
 
   # Under a menu's footer: blank lines, then the box's own upper rule or the screen's end, or the
