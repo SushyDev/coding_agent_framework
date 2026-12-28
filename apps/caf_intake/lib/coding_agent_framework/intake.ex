@@ -145,8 +145,8 @@ defmodule CodingAgentFramework.Intake do
 
   @before_compile Hushed
 
-  alias CodingAgentFramework.Intake.{Background, Event, Once, RefusedPosts, SecretPosts, Secrets}
-  alias CodingAgentFramework.Intake.Table
+  alias CodingAgentFramework.Intake.{Background, Event, MenuHash, Once, RefusedPosts}
+  alias CodingAgentFramework.Intake.{SecretPosts, Secrets, Table}
 
   @deadline 570_000
   @tool_deadline 5_000
@@ -2100,7 +2100,7 @@ defmodule CodingAgentFramework.Intake do
         {:ok, decided_now(state, id, hold, body)}
 
       hold ->
-        opts = [actor: actor, data: hold[:data], problem: problem]
+        opts = [actor: actor, data: hold[:data], problem: problem, menu_hash: redrawn(hold, body)]
         keys = [{:row, id} | if(blocks, do: [{:blocks, hold.account, hold.session}], else: [])]
 
         case try_now(state, keys, fn -> asked(state, id, hold, body, opts, blocks) end) do
@@ -2112,6 +2112,20 @@ defmodule CodingAgentFramework.Intake do
         end
     end
   end
+
+  # The menu hash of a call whose decision gives it another input, else nil (F-1011). Claude Code
+  # asks its rules after the hook's answer, so a menu draws that input, not the posted one.
+  defp redrawn(%{kind: :tool, data: data}, body) when is_binary(data) and is_binary(body) do
+    with true <- String.contains?(body, ~s("updatedInput")),
+         {:ok, %{"hookSpecificOutput" => %{"updatedInput" => input}}} <- JSON.decode(body),
+         {:ok, %{} = call} <- JSON.decode(data) do
+      MenuHash.of(Map.put(call, "tool_input", input))
+    else
+      _ -> nil
+    end
+  end
+
+  defp redrawn(_hold, _body), do: nil
 
   # The row's move to deciding. A Stop's block writes its count with it, in one transaction, so
   # both or neither are written; the count only when the row moved. A closed hook's allow is
@@ -2261,6 +2275,7 @@ defmodule CodingAgentFramework.Intake do
 
   defp decided_late(state, id, hold, step) do
     opts = [actor: step.actor, data: hold[:data], problem: step.problem]
+    opts = [{:menu_hash, redrawn(hold, step.body)} | opts]
 
     case asked(state, id, hold, step.body, opts, step.blocks) do
       false ->

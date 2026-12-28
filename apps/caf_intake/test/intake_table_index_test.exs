@@ -200,6 +200,35 @@ defmodule CodingAgentFramework.IntakeTableIndexTest do
     )
   end
 
+  # F-1011: no row of before gets one, so its call counts as not known.
+  test "a file made before the menu hash gains the column, empty in its rows" do
+    path = Path.join(TestHost.test_dir(), "old_hash.db")
+    {:ok, old} = Store.open(path, @old_schema, [])
+
+    insert_old(old, {"k1", "PreToolUse", nil})
+
+    {:ok, db} = Table.open(path)
+    row = %{key: "k2", event: "PreToolUse", session_id: "s1", data: nil, problem: nil, hold: true}
+    assert {:new, 2} = Table.insert(db, "h", "work", Map.put(row, :menu_hash, "1:aa"), 2)
+    assert {:new, 3} = Table.insert(db, "h", "work", %{row | key: "k3"}, 3)
+
+    assert Store.query(db, "SELECT id, menu_hash FROM intake_events ORDER BY id", []) ==
+             [[1, nil], [2, "1:aa"], [3, nil]]
+  end
+
+  test "the open that adds the menu hash rewrites no mark" do
+    path = Path.join(TestHost.test_dir(), "marked.db")
+    {:ok, db} = Table.open(path)
+    insert_old(db, {"k1", "PostToolUse", ~s({"tool_use_id":"tu1","duration_ms":12})})
+    assert marks(db) == [{"k1", "tu1", 12, nil}]
+    Store.query(db, "UPDATE intake_events SET duration_ms = 13", [])
+    Store.query(db, "ALTER TABLE intake_events DROP COLUMN menu_hash", [])
+
+    {:ok, db} = Table.open(path)
+    assert Store.query(db, "SELECT menu_hash FROM intake_events", []) == [[nil]]
+    assert marks(db) == [{"k1", "tu1", 13, nil}]
+  end
+
   # Rows whose marks the rules decide: a time and none, a shell and none, bodies of other shapes.
   defp marked_rows do
     [
