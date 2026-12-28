@@ -3844,6 +3844,9 @@ defmodule CodingAgentFramework.MCP do
     start = [parent | Enum.map(~w(project branch model brief), &Map.get(args, &1))]
 
     with true <- Enum.all?(start, &is_binary/1) or {:refused, {:bad, :args}},
+         # Until an agent on a host can be seen and ended by these tools, none is started there (F-891): a start
+         # that names one must not begin here without a word.
+         false <- Map.has_key?(args, "host") and {:refused, {:bad_option, :host, :not_yet}},
          {:ok, meta} <- app_meta(ctx, caller, args),
          do:
            {:ok,

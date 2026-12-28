@@ -214,6 +214,14 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     assert JSON.decode!(agent(ctx, name).options) == options
   end
 
+  test "a start that names a host is refused by that name, and begins nowhere", ctx do
+    args = Map.put(start_args("unit/one"), "host", "mac")
+    refused = %{"refused" => ["bad_option", "host", "not_yet"]}
+    assert started(ctx, "main", args) == refused
+    assert tool(ctx, "main", "run_delegate", Map.put(args, "timeout", 60_000)) == refused
+    assert Table.rows(ctx.dtable, "test") == []
+  end
+
   # F-200: both tools take `effort`, which `Delegates` checks before any row.
   test "start_delegate and run_delegate take an effort, which Delegates checks", ctx do
     for tool <- ~w(start_delegate run_delegate) do

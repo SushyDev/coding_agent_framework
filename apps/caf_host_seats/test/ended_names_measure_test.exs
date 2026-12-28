@@ -26,7 +26,7 @@ defmodule CodingAgentFramework.HostSeats.EndedNamesMeasureTest do
 
       for {host, many} <- [{"mac", 300}, {"box", 3}], n <- 1..many do
         row = [project: "app", agent: "#{host}-#{n}", branch: "fix/#{n}", host: host, fence: 1]
-        row = row ++ [parent: "main", base: "b", state: "over", body: "{}", at: 1, since: 1]
+        row = row ++ [parent: "main", state: "over", body: "{}", at: 1, since: 1]
         Store.insert(db, "host_seats", row)
       end
     end)
