@@ -93,7 +93,8 @@ defmodule CodingAgentFramework.Runs.NodeRuns do
 
   @doc """
   Answers the fact `run` (rule 1), once, with the `commit` of the run's snapshot. nil: the run stays on this host.
-  `wait` is what is left of its wait, in ms. `[]` when it was told before, or is over.
+  `wait` is what is left of its wait, in ms. `fetch`, the paths to bring back, goes only with a commit: a run on
+  this host has its files here. `[]` when it was told before, or is over.
   """
   @spec ready(Store.db(), map, String.t() | nil) :: [map]
   def ready(db, run, commit) do
@@ -107,8 +108,15 @@ defmodule CodingAgentFramework.Runs.NodeRuns do
 
       [[fence]] ->
         names = ~w(run pid start class command place wait)a
-        body = Map.new(names, &{Atom.to_string(&1), Map.fetch!(run, &1)})
-        [%{agent: run.agent, kind: "run", fence: fence, body: Map.put(body, "commit", commit)}]
+
+        body =
+          names
+          |> Map.new(&{Atom.to_string(&1), Map.fetch!(run, &1)})
+          |> Map.put("commit", commit)
+
+        back = if commit, do: Map.get(run, :fetch, []), else: []
+        body = if back == [], do: body, else: Map.put(body, "fetch", Enum.join(back, "\n"))
+        [%{agent: run.agent, kind: "run", fence: fence, body: body}]
     end
   end
 

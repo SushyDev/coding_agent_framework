@@ -15,6 +15,7 @@ defmodule CodingAgentFramework.Runs.RunTree do
   | `lock` | Held by each step here. A step can outlive the node that began it |
   | `repo.git` | The run's objects, and `refs/caf/run`. That ref is the last write: with it the snapshot is whole |
   | `index-<n>` | A copy of the worktree's index, for one step |
+  | `back` | What each path of the run's `--fetch` was, written before the ref (`CodingAgentFramework.Runs.RunBack`) |
 
   So the worktree's repository gets no object and no ref, its index is not written, and nothing is left
   once the folder is gone. Another host fetches the commit from `repo.git/1`.
@@ -28,7 +29,7 @@ defmodule CodingAgentFramework.Runs.RunTree do
   """
 
   alias CodingAgentFramework.{Programs, Shell}
-  alias CodingAgentFramework.Runs.LockedFolder
+  alias CodingAgentFramework.Runs.{LockedFolder, RunBack}
 
   @typedoc "`dir`: the folder of all runs' trees, on this machine, which nothing else writes in."
   @type at :: %{dir: String.t(), programs: Programs.t()}
@@ -53,6 +54,8 @@ defmodule CodingAgentFramework.Runs.RunTree do
   c=$(T -c user.name=caf -c user.email=caf@localhost commit-tree --no-gpg-sign -p "$h" -m caf-run "$t") ||
     say "failed commit"
   "$r" -f -- "$i"
+  """
+  @whole ~S"""
   G update-ref "$ref" "$c" >&2 || say "failed ref"
   say "whole $c"
   """
@@ -77,18 +80,23 @@ defmodule CodingAgentFramework.Runs.RunTree do
   Options: `:timeout` (required), in ms, bounds each command. `:lock_wait`, in ms, is how long it waits for
   another step of the run, half the timeout by default; past it the answer is `{:refused, :busy}`. A
   `{:refused, {:git, step, text}}` left no whole snapshot. After an `:unknown` the same call says how it is.
+  `:fetch`, none by default, are the paths that `RunBack` may bring back.
   """
   @spec snap(at, String.t(), String.t(), keyword) ::
           {:ok, String.t()} | {:refused, term} | {:unknown, term}
   def snap(at, run, worktree, opts) do
     folder = Path.join(at.dir, run)
     index = Path.join(folder, "index-#{System.unique_integer([:positive])}")
+    # Another one after a restart too, as the agent's worktree outlives it.
+    back = ["#{System.os_time(:microsecond)}" | Keyword.get(opts, :fetch, [])]
+    script = @snap <> RunBack.record() <> @whole
 
     with :ok <- named(run),
          :ok <- LockedFolder.made(at.dir),
          :ok <- LockedFolder.made(folder),
          :ok <- copy_index(at, worktree, index, opts),
-         {:ok, "whole " <> commit} <- step(at, folder, @snap, worktree, index, opts) do
+         {:ok, "whole " <> commit} <-
+           step(at, folder, script, [worktree, index, @ref | back], opts) do
       {:ok, commit}
     else
       {:ok, "gone"} -> {:refused, :gone}
@@ -125,7 +133,7 @@ defmodule CodingAgentFramework.Runs.RunTree do
 
     with :ok <- named(run),
          {:ok, %{type: :directory}} <- File.lstat(folder),
-         {:ok, "gone"} <- step(at, folder, @remove, "", "", opts) do
+         {:ok, "gone"} <- step(at, folder, RunBack.clear() <> @remove, [folder], opts) do
       :ok
     else
       {:error, :enoent} -> :ok
@@ -190,8 +198,7 @@ defmodule CodingAgentFramework.Runs.RunTree do
     end
   end
 
-  defp step(at, folder, script, worktree, index, opts) do
-    words = [worktree, index, @ref]
-    LockedFolder.step(at.programs, folder, script, words, Path.dirname(worktree), opts)
-  end
+  # git looks for no repository above the first word, the worktree.
+  defp step(at, folder, script, [worktree | _] = words, opts),
+    do: LockedFolder.step(at.programs, folder, script, words, Path.dirname(worktree), opts)
 end

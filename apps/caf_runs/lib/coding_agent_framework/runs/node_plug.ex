@@ -39,7 +39,7 @@ defmodule CodingAgentFramework.Runs.NodePlug do
   @behaviour Plug
 
   alias CodingAgentFramework.{PhysicalPath, Runs}
-  alias CodingAgentFramework.Runs.{LogLines, NodeAsker, RunLog, RunTree}
+  alias CodingAgentFramework.Runs.{LogLines, NodeAsker, RunBack, RunLog, RunTree}
 
   # How long past the run's wait the instance's own refusal is waited for, which says more.
   @slack 2_000
@@ -67,7 +67,7 @@ defmodule CodingAgentFramework.Runs.NodePlug do
       case elsewhere(fields) || Runs.ask(fields) do
         {:ok, ask} when is_map_key(fields, "follow") -> follow(conn, opts, ask, fields)
         {:ok, %{command: nil}} -> Runs.Plug.answer(conn, "refused bad_cmd -")
-        {:ok, ask} -> lease(conn, opts, Map.put(ask, :cwd, fields["cwd"]))
+        {:ok, ask} -> fetches(conn, opts, Map.put(ask, :cwd, fields["cwd"]), fields["fetch"])
         {:refused, {:bad, field}} -> Runs.Plug.answer(conn, "refused bad_#{field} -")
         what -> Runs.Plug.answer(conn, "refused not_on_this_host - #{what}")
       end
@@ -85,6 +85,15 @@ defmodule CodingAgentFramework.Runs.NodePlug do
       fields["class"] in ~w(delegate landing light) -> "class #{fields["class"]}"
       true -> nil
     end
+  end
+
+  # Before anything runs, as on the instance's own host.
+  defp fetches(conn, opts, ask, field) do
+    paths = Runs.fetch_paths(field)
+
+    if paths != :bad and (paths == [] or RunBack.inside?(ask.cwd, paths)),
+      do: lease(conn, opts, %{ask | fetch: paths}),
+      else: Runs.Plug.answer(conn, "refused bad_fetch -")
   end
 
   defp lease(conn, opts, ask) do
@@ -114,7 +123,9 @@ defmodule CodingAgentFramework.Runs.NodePlug do
   defp asked(conn, opts, ask, w, left) do
     [pid, start] = String.split(ask.holder, " ", parts: 2)
     run = %{run: ask.id, agent: ask.agent, pid: pid, start: start, class: "heavy"}
-    run = Map.merge(run, %{command: ask.command, place: ask.place_key, wait: left})
+
+    run =
+      Map.merge(run, %{command: ask.command, place: ask.place_key, wait: left, fetch: ask.fetch})
 
     with asker when is_pid(asker) <- opts.runs.(),
          w = Map.put(w, :ref, Process.monitor(asker)),
@@ -150,7 +161,7 @@ defmodule CodingAgentFramework.Runs.NodePlug do
   end
 
   defp snapshot(trees, worktree, run, cwd) do
-    bound = [timeout: min(run.wait, @snapshot)]
+    bound = [timeout: min(run.wait, @snapshot), fetch: run.fetch]
 
     with {:folder, true} <- {:folder, same?(worktree, cwd)},
          {:ok, commit} <- RunTree.snap(trees, run.run, worktree, bound) do
