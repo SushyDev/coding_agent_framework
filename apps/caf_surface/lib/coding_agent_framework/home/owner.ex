@@ -28,13 +28,15 @@ defmodule CodingAgentFramework.Home.Owner do
       root, or is writable by its group or by others, `{:refused, {:home_parent_open, %{parent:
       path, owner: uid, mode: mode}}}`. Another user could make the home there first.
 
-  The start runs the check again once the home's lock has made the home (`check_made/1`), so a
-  home made by another user between the two is refused too.
+  The start runs the check again once the home's lock has made the home (`check_made/2`), so a
+  home made by another user between the two is refused too. That second check reads only the
+  home's status: it takes the running user from the first (F-1002). A process's user cannot
+  change while it runs, so the second check loses nothing, and a start runs `id` once.
 
   A pure module: it starts no process but the `id` run, and writes nothing.
 
       CodingAgentFramework.Home.Owner.check(config)
-      #=> :ok
+      #=> {:ok, %{name: "caf", uid: 501}}
       #=> {:refused, {:not_caf_user, %{running_as: "me", expected: "caf", home_owner: "caf"}}}
   """
 
@@ -42,15 +44,19 @@ defmodule CodingAgentFramework.Home.Owner do
 
   alias CodingAgentFramework.{Config, Host, Shell}
 
-  # One `id` reads the user database once; a workstation answers well within this.
-  @timeout 10_000
+  # One `id` reads the user database once. A Mac at a load above 100 took over 10 s (F-1002),
+  # and a start that gives up leaves the app without its framework, so it waits as long as the
+  # store's open does (`Store.start_bound/0`). Past it the start is `{:unknown, …}`, not retried.
+  # A test passes a shorter one to `check/2`; the config has no key for it.
+  @bound 30_000
 
   # The group- and other-write bits of a mode.
   @open_write 0o022
 
   @doc """
-  Answers `:ok` when the tree runs as the config's `user` and its home is owned by that user,
-  or does not exist yet under a parent only that user or root can write. Otherwise answers:
+  Answers `{:ok, %{name: name, uid: uid}}`, the user the VM runs as, when that is the config's
+  `user` and its home is owned by that user, or does not exist yet under a parent only that
+  user or root can write. Otherwise answers:
 
     * `{:refused, {:not_caf_user, facts}}`, `facts` as the module doc says;
     * `{:refused, {:home_is_link, home}}` or `{:refused, {:home_parent_open, facts}}`;
@@ -60,26 +66,44 @@ defmodule CodingAgentFramework.Home.Owner do
       in the user database has a uid but no name, and answers `{:unknown, {:id, {:no_name,
       output}}}`;
     * `{:unknown, {:home_owner, reason}}` when the home's status could not be read.
+
+  `bound` is how long the `id` run may take, `bound/0` unless given. Past it the answer is
+  `{:unknown, {:id, {:timeout, bound}}}`.
   """
-  @spec check(Config.t()) :: :ok | {:refused, term} | {:unknown, term}
-  def check(%Config{} = c), do: check(c, :maybe_new)
+  @spec check(Config.t(), pos_integer) ::
+          {:ok, %{name: String.t(), uid: non_neg_integer}} | {:refused, term} | {:unknown, term}
+  def check(%Config{} = c, bound \\ @bound) do
+    with {:ok, host, id} <- host(c),
+         {:ok, name, uid} <- whoami(host, id, bound),
+         :ok <- check(c, %{name: name, uid: uid}, :maybe_new),
+         do: {:ok, %{name: name, uid: uid}}
+  end
 
   @doc """
-  Answers as `check/1` for a home the start has just made: a home that is now missing is
-  `{:unknown, {:home_owner, :enoent}}`, not a new one.
+  Answers `:ok`, or as `check/1` does, for a home the start has just made, run by `who`, the
+  user `check/1` answered: a home that is now missing is `{:unknown, {:home_owner, :enoent}}`,
+  not a new one. It runs no `id`, but to name the owner of a home it refuses.
   """
-  @spec check_made(Config.t()) :: :ok | {:refused, term} | {:unknown, term}
-  def check_made(%Config{} = c), do: check(c, :made)
+  @spec check_made(Config.t(), %{name: String.t(), uid: non_neg_integer}) ::
+          :ok | {:refused, term} | {:unknown, term}
+  def check_made(%Config{} = c, %{name: _, uid: _} = who), do: check(c, who, :made)
 
-  defp check(c, stage) do
-    with {:ok, host, id} <- host(c),
-         {:ok, name, uid} <- whoami(host, id),
-         {:ok, owner} <- owner(c.home, stage),
+  @doc """
+  How long the start's one `id` run may take: 30 s, the store's start bound.
+
+      iex> CodingAgentFramework.Home.Owner.bound()
+      30_000
+  """
+  @spec bound() :: pos_integer
+  def bound, do: @bound
+
+  defp check(c, %{name: name, uid: uid}, stage) do
+    with {:ok, owner} <- owner(c.home, stage),
          :ok <- parent(c.home, owner, uid) do
       if name == c.user and owner in [uid, :none] do
         :ok
       else
-        facts = %{running_as: name, expected: c.user, home_owner: owner_name(host, id, owner)}
+        facts = %{running_as: name, expected: c.user, home_owner: owner_name(c, owner)}
         {:refused, {:not_caf_user, facts}}
       end
     end
@@ -95,8 +119,8 @@ defmodule CodingAgentFramework.Home.Owner do
 
   # `id` with no argument prints `uid=1000(name) gid=…`, both facts in one run. A uid with no
   # user database entry prints no name.
-  defp whoami(host, id) do
-    with {:ok, out} <- id(host, id, []) do
+  defp whoami(host, id, bound) do
+    with {:ok, out} <- id(host, id, [], bound) do
       case Regex.run(~r/\Auid=(\d+)(?:\(([^)]*)\))?/, out) do
         [_, uid, name] -> {:ok, name, String.to_integer(uid)}
         [_, _uid] -> {:unknown, {:id, {:no_name, out}}}
@@ -105,8 +129,8 @@ defmodule CodingAgentFramework.Home.Owner do
     end
   end
 
-  defp id(host, id, args) do
-    case Shell.run(host, id, args, timeout: @timeout) do
+  defp id(host, id, args, bound) do
+    case Shell.run(host, id, args, timeout: bound) do
       {:ok, %{status: 0, output: out}} -> {:ok, String.trim(out)}
       {:ok, %{status: status, output: out}} -> {:unknown, {:id, {status, out}}}
       {_, reason} -> {:unknown, {:id, reason}}
@@ -152,11 +176,13 @@ defmodule CodingAgentFramework.Home.Owner do
 
   # The owner's name for the refusal, read only once the start is refused: its uid when no user
   # has that uid, as `ls -l` shows it.
-  defp owner_name(_host, _id, :none), do: :none
+  defp owner_name(_c, :none), do: :none
 
-  defp owner_name(host, id, uid) do
-    case id(host, id, ["-un", Integer.to_string(uid)]) do
-      {:ok, name} when name != "" -> name
+  defp owner_name(c, uid) do
+    with {:ok, host, id} <- host(c),
+         {:ok, name} when name != "" <- id(host, id, ["-un", Integer.to_string(uid)], @bound) do
+      name
+    else
       _ -> uid
     end
   end
