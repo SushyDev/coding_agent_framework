@@ -151,7 +151,10 @@ defmodule CodingAgentFramework.StreamTest do
     Table.write(db, "test", [{"o1", %{d | fold: Fold.phase(fold, "u1", :spooled)}}], nil)
     dir = Stream.dir(ctx.dir, "o1")
     File.write!(Path.join([dir, "out", "u1.json"]), line)
-    File.rm!(Path.join(dir, "in.0.open"))
+    # Its socket is live before the wrapper has opened the FIFO.
+    mark = Path.join(dir, "in.0.open")
+    {:ok, :open} = await(fn -> if File.exists?(mark), do: {:ok, :open}, else: :waiting end)
+    File.rm!(mark)
 
     s = start!(ctx)
     row!(ctx, s, &(&1.messages["u1"].state == :delivered and &1.idle))
