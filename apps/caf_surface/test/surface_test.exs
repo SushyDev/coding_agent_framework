@@ -1840,6 +1840,8 @@ defmodule CodingAgentFramework.SurfaceTest do
     # A run's or a job's end is a held wait's (F-888), and a node's build waits for its job (F-891).
     "jobs" => [:scheduler, :waits, :node_build],
     "runs" => [:runs_results, :waits],
+    # A lease's end takes back the weight of its run (F-1004).
+    "scheduler" => [:runs_weights],
     # An allow once message's delivery starts its grant's window (F-691).
     "mailbox" => [:delegates, :mover, :prompts, :refusals],
     # The inbox reads every hook row's cue: a held request opens a prompt (F-179).

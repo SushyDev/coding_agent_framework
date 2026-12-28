@@ -285,6 +285,17 @@ defmodule CodingAgentFramework.Config do
         ...>   env: %{path: "/bin"}, agents: false, nice: %{default: 20})
         {:refused, {:bad, :nice}}
 
+  - `weight`: the processor weight of a run while it holds a lease (F-1004), by lease class, 101 to 10 000;
+    `heavy` is the one class it takes. `%{}` by default, which changes nothing. An agent's scope has systemd's
+    100. A granted run of a named class gets a scope of its own with its weight (`Runs.prepare/5`), and
+    `Runs.Weights` takes it back. It needs `scope: :systemd_user`, and `programs` to name `busctl`. On any other
+    host, such as a Mac, it does nothing, and the tree says so in its log at its start (`weights/1`). A node
+    does not take it: `{:bad, :weight, :node}`;
+
+        iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
+        ...>   env: %{path: "/bin"}, agents: false, weight: %{heavy: 100})
+        {:refused, {:bad, :weight}}
+
   - `pressure`: how the `Scheduler` reads the host's pressure (`Scheduler.Pressure`), as its
     `pressure:` option; nil by default, which reads stall times where the host has them
     (`/proc/pressure`) and nothing elsewhere;
@@ -825,6 +836,7 @@ defmodule CodingAgentFramework.Config do
     :secret_file,
     :tool_timeout,
     :nice,
+    :weight,
     :refused_models,
     :restarts,
     :restart_wait,
@@ -882,6 +894,7 @@ defmodule CodingAgentFramework.Config do
     lease: @lease,
     job_lease: @job_lease,
     nice: %{default: 10},
+    weight: %{},
     pressure: nil,
     tool_hooks: nil,
     usable: nil,
@@ -1185,6 +1198,16 @@ defmodule CodingAgentFramework.Config do
       not nice?(Map.get(fields, :nice, %{})) ->
         {:refused, {:bad, :nice}}
 
+      node? and is_map_key(fields, :weight) ->
+        {:refused, {:bad, :weight, :node}}
+
+      not Runs.weight?(Map.get(fields, :weight, %{})) ->
+        {:refused, {:bad, :weight}}
+
+      Map.get(fields, :weight, %{}) != %{} and Map.get(fields, :scope) == :systemd_user and
+          not is_map_key(fields.programs, :busctl) ->
+        {:refused, {:bad, :weight, {:no_program, :busctl}}}
+
       not dialogs?(Map.get(fields, :dialogs, %{})) ->
         {:refused, {:bad, :dialogs}}
 
@@ -1394,6 +1417,26 @@ defmodule CodingAgentFramework.Config do
   @spec nices(t) :: %{atom => 0..19}
   def nices(%__MODULE__{} = c),
     do: Map.new([:default | Queue.classes()], &{&1, nice(c, &1)})
+
+  @doc """
+  The processor weights of the runs that hold a lease, as `Runs` takes them (`weight:`), or that this host has
+  none: only a scope of the user's systemd has a weight.
+
+      iex> fields = [home: "/srv/caf", instance: "a", env: %{path: "/bin"}, agents: false,
+      ...>   programs: %{systemd_run: "/r", systemctl: "/c", busctl: "/b"}, weight: %{heavy: 200}]
+      iex> {:ok, c} = CodingAgentFramework.Config.new([scope: :systemd_user] ++ fields)
+      iex> CodingAgentFramework.Config.weights(c)
+      {:ok, %{heavy: 200}}
+      iex> {:ok, c} = CodingAgentFramework.Config.new(fields)
+      iex> CodingAgentFramework.Config.weights(c)
+      {:unsupported, {:scope, :none}}
+  """
+  @spec weights(t) :: {:ok, %{atom => 101..10_000}} | {:unsupported, {:scope, atom}}
+  def weights(%__MODULE__{weight: weight, scope: scope})
+      when weight == %{} or scope == :systemd_user,
+      do: {:ok, weight}
+
+  def weights(%__MODULE__{scope: scope}), do: {:unsupported, {:scope, scope}}
 
   # Each class's niceness and the default's, each 0 to 19: lowering needs no privilege, and
   # raising would.

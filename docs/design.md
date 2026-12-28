@@ -3175,7 +3175,32 @@ any reply does (new-4).
     difference, so the value is the declared one on any host, over ssh too, and the recorded
     pid stays the program's. Lowering needs no privilege; nothing is raised and nothing
     running is reniced, so a launcher already past the value keeps its own. The app's node is
-    never changed.
+    never changed. Where each agent has a scope of its own (`:systemd_user`), the kernel shares by
+    the scopes' weights first. There a niceness orders only the processes of one scope, and makes
+    no run give way to another agent.
+  - **The weight of a run that holds a lease** (F-1004, `RunWeight.tla`). The config's `weight`, such
+    as `%{heavy: 200}`, gives a granted heavy run a larger share of the processor than work that holds
+    no lease. A host that names none works as before. A weight belongs to a scope, so `caf-run` moves to
+    a scope of its own before it starts its command. It is named by the agent and the lease, and bound
+    to the agent's scope, so it never outlives it. `caf-run` asks the user's systemd once and waits at
+    most 3 s. When that fails, the run goes on where it is, with one line on its standard error. It asks
+    for nothing outside an agent's scope, and nothing when it is the only process there: that scope would
+    end with its last process, and the run with it.
+    In a scope of its own, `caf-run` stays as the command's parent (the shim). It stays too when the 3 s
+    passed, since a late call may still move it. A stop of the scope sends
+    TERM to each process in it, and a VM answers TERM with exit 0, which its reader would take as done.
+    So `caf-run` exits 143 once it had a TERM, whatever the command answered. It hands the TERM on to its
+    command, since `Own` signals one pid. Before it passes on a 0 in its own scope, it asks the user's
+    systemd one question. systemd signals the processes one by one and answers only after the last, so
+    a TERM meant for `caf-run` has come by then. No answer in 15 s is 143, with a line
+    that says the command itself ended with 0.
+    A TERM that someone sends to the command's pid alone is not seen, and its 0 stays a 0.
+    The scope and its weight go with the run's last process. `Runs.Weights` sets a scope back to 100 when
+    its lease is not held any more but a process still lives in it. It lists the raised scopes first,
+    then reads the leases, at its start, at a lease's change and every 30 s. A lease never waits for it.
+    Only a heavy run on the instance's own host has a weight. A node's config refuses it (`{:bad,
+    :weight, :node}`), and a job on another host has none. On a host with no `:systemd_user` scope, such
+    as a Mac, it does nothing, and the log says so at the start.
   - **The pressure and budget checks.** Pressure has three states, read from the host (pressure
     stall time where the host has it, a memory-pressure level where it does not): `ok`; `high`,
     which admits no new heavy run; `severe`, which admits nothing new but a person's main session,

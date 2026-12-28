@@ -39,6 +39,29 @@ defmodule CodingAgentFramework.ConfigTest do
         do: assert(Config.new([nice: bad] ++ fields) == {:refused, {:bad, :nice}})
   end
 
+  # F-1004: a weight for a run that holds a lease; none when the app names none.
+  test "a weight is a heavy run's alone, needs busctl, and a node takes none" do
+    fields = [user: "me"] ++ @fields
+    assert {:ok, c} = Config.new(fields)
+    assert Config.weights(c) == {:ok, %{}}
+
+    for bad <- [%{heavy: 100}, %{heavy: 10_001}, %{landing: 200}, %{heavy: 1.5}, 200],
+        do: assert(Config.new([weight: bad] ++ fields) == {:refused, {:bad, :weight}})
+
+    assert {:ok, c} = Config.new([weight: %{heavy: 200}] ++ fields)
+    assert Config.weights(c) == {:unsupported, {:scope, :none}}
+
+    programs = Map.merge(fields[:programs], %{systemd_run: "/r", systemctl: "/c"})
+
+    scoped =
+      Keyword.merge(fields, scope: :systemd_user, programs: programs, weight: %{heavy: 200})
+
+    assert Config.new(scoped) == {:refused, {:bad, :weight, {:no_program, :busctl}}}
+    scoped = Keyword.put(scoped, :programs, Map.put(programs, :busctl, "/b"))
+    assert {:ok, c} = Config.new(scoped)
+    assert Config.weights(c) == {:ok, %{heavy: 200}}
+  end
+
   # F-552: the lease class `builder` is `delegate`, with no alias. Each option keyed by class,
   # and a heavy entry's class, refuses the old name and names the new one.
   test "the old class builder is refused by the option that names it" do

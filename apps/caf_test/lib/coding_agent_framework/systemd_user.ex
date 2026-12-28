@@ -1,8 +1,8 @@
 defmodule CodingAgentFramework.SystemdUser do
   @moduledoc """
-  Test aids for the host's own user systemd (F-274): its `systemd-run` and `systemctl`, and
-  whether it starts a scope here. Each program is found as the example's config file finds it:
-  from `CAF_SYSTEMD_RUN` or `CAF_SYSTEMCTL` when that names an absolute path, else on the host's
+  Test aids for the host's own user systemd (F-274): its `systemd-run`, `systemctl` and
+  `busctl`, and whether it starts a scope here. Each program is found as the example's config file finds it:
+  from `CAF_SYSTEMD_RUN`, `CAF_SYSTEMCTL` or `CAF_BUSCTL` when that names an absolute path, else on the host's
   `PATH`, each on its own, since devenv brings neither and a host may keep them apart.
 
   A test VM's environment may lack `XDG_RUNTIME_DIR`, which `systemd-run --user` finds the user
@@ -16,19 +16,20 @@ defmodule CodingAgentFramework.SystemdUser do
 
   alias CodingAgentFramework.{Programs, Shell}
 
-  @enforce_keys [:run, :ctl, :runtime]
-  defstruct [:run, :ctl, :runtime]
+  @enforce_keys [:run, :ctl, :bus, :runtime]
+  defstruct [:run, :ctl, :bus, :runtime]
 
   @doc """
-  This host's `systemd-run` and `systemctl`, and the runtime directory. Answers `{:ok, systemd}`
+  This host's `systemd-run`, `systemctl` and `busctl`, and the runtime directory. Answers `{:ok, systemd}`
   or the refusal of the search.
   """
   def find do
     with :linux <- Programs.local_os(),
          {:ok, run} <- program(:systemd_run, "CAF_SYSTEMD_RUN"),
          {:ok, ctl} <- program(:systemctl, "CAF_SYSTEMCTL"),
+         {:ok, bus} <- program(:busctl, "CAF_BUSCTL"),
          {:ok, runtime} <- runtime() do
-      {:ok, %__MODULE__{run: run, ctl: ctl, runtime: runtime}}
+      {:ok, %__MODULE__{run: run, ctl: ctl, bus: bus, runtime: runtime}}
     else
       os when is_atom(os) -> {:refused, {:os, os}}
       other -> other
