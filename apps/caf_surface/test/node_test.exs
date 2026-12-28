@@ -1321,6 +1321,35 @@ defmodule CodingAgentFramework.NodeTest do
   end
 
   # F-891, unit 11.
+  test "an agent on a node reads none on a host, and both stores hold only the refusal", ctx do
+    %{node: node, c: c, parts: parts} = world = linked(ctx)
+    {path, _session} = ordered(ctx, world)
+    for agent <- ["d1", "d2"], do: seat(c, agent)
+    refused = %{"refused" => ["read_from_host", "mac"]}
+
+    for tool <- ["look", "transcript"], agent <- ["d1", "d2"] do
+      assert [json, words] = tool_texts(path, tool, %{"agent" => agent})
+      assert {tool, agent, JSON.decode!(json)} == {tool, agent, refused}
+      assert words == MCP.text({:refused, {:read_from_host, "mac"}})
+    end
+
+    # The node keeps the outcome of a call by the command, so that it can be taken up.
+    assert {409, json} = by_command(path, "look", %{"agent" => "d1"})
+    assert JSON.decode!(json) == refused
+
+    {:ok, there} = MCP.NodeCalls.open(Path.join(node.home, "node.db"))
+    kept = "SELECT outcome FROM node_calls WHERE outcome IS NOT NULL"
+    assert [[outcome]] = Store.query(there, kept, [])
+    assert JSON.decode!(outcome) == refused
+
+    assert [_, _, _, _, _] = calls = MCP.calls(parts.mcp)
+    {:ok, here} = MCP.HostCalls.open(Path.join(c.home, "caf.db"))
+    theirs = Store.query(here, "SELECT outcome FROM host_calls WHERE outcome IS NOT NULL", [])
+
+    for outcome <- Enum.map(calls, & &1.outcome) ++ List.flatten(theirs),
+        do: assert(JSON.decode!(outcome) == refused)
+  end
+
   test "look and transcript of an agent on a node read it there, and look answers without its host",
        ctx do
     %{node: node, tree: tree, c: c, parts: parts} = world = linked(ctx)
@@ -1452,7 +1481,7 @@ defmodule CodingAgentFramework.NodeTest do
     ask = %{
       project: "app",
       agent: agent,
-      branch: "fix/a",
+      branch: "fix/#{agent}",
       host: "mac",
       base: String.duplicate("a", 40)
     }
@@ -1477,19 +1506,33 @@ defmodule CodingAgentFramework.NodeTest do
 
   # Posts a call as the agent's Claude Code does, by the config that its start was given.
   defp tool_texts(path, tool, args) do
-    %{"mcpServers" => %{"caf" => server}} = path |> File.read!() |> JSON.decode!()
-    headers = for {k, v} <- server["headers"], do: {to_charlist(k), to_charlist(v)}
     params = %{"name" => tool, "arguments" => args}
-    body = JSON.encode!(%{jsonrpc: "2.0", id: 1, method: "tools/call", params: params})
-    Mix.ensure_application!(:inets)
-    {:ok, _} = Application.ensure_all_started(:inets)
-    request = {to_charlist(server["url"]), headers, ~c"application/json", body}
-    options = [timeout: scaled(20_000)]
-    {:ok, {{_, 200, _}, _, answer}} = :httpc.request(:post, request, options, [])
+    body = %{jsonrpc: "2.0", id: 1, method: "tools/call", params: params}
+    {200, answer} = post(path, & &1, body)
     # A tool that changes the list is answered as a stream, whose last message is the result.
-    [line] = answer |> to_string() |> String.split("\n") |> Enum.filter(&(&1 =~ ~s("result")))
+    [line] = answer |> String.split("\n") |> Enum.filter(&(&1 =~ ~s("result")))
     answer = line |> String.replace_prefix("data: ", "") |> JSON.decode!()
     for item <- answer["result"]["content"], do: item["text"]
+  end
+
+  # The same call by the node's command.
+  defp by_command(path, tool, args) do
+    ask = "/call/#{tool}?id=#{MCP.NodeCaller.new_id()}&wait=20000"
+    post(path, &String.replace_suffix(&1, "/mcp", ask), args)
+  end
+
+  defp post(path, url, body) do
+    %{"mcpServers" => %{"caf" => server}} = path |> File.read!() |> JSON.decode!()
+    headers = for {k, v} <- server["headers"], do: {to_charlist(k), to_charlist(v)}
+    Mix.ensure_application!(:inets)
+    {:ok, _} = Application.ensure_all_started(:inets)
+    url = to_charlist(url.(server["url"]))
+    request = {url, headers, ~c"application/json", JSON.encode!(body)}
+
+    {:ok, {{_, status, _}, _, answer}} =
+      :httpc.request(:post, request, [timeout: scaled(20_000)], [])
+
+    {status, to_string(answer)}
   end
 
   # The one symptom of the link, once the `Watch` has it with this status.

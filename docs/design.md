@@ -2457,8 +2457,9 @@ time since when, and `HostReads.text/2` has the words for a person. A host with 
 same way (`HostReads.all/4`): its entries, and at most 16 KiB of its transcript's bytes or of the end of
 its event log. All that one `look` asks is of one run and has 5 s together. A `look` of an agent whose
 host is off has its state, its requests and its messages from the instance's store, and the reason in
-place of the rest. The call log keeps that a host was read, and not what. A call that is asked again by
-its id gets `not_kept`. F-266
+place of the rest. The call log keeps that a host was read, and not what. The outcome of a call from another
+host is stored on both sides, so an agent on a host that reads one on a host, or itself, is refused
+`{:read_from_host, host}` before anything is read. F-266
 added `holds/2`, an app's panel of what holds the machine: every unreleased lease and the last
 `ended:` released ones (at most 200), each with its class, module, holder, capacity units, grant and
 release times, and for a job's lease the job's command, copy, log path (both on its host),

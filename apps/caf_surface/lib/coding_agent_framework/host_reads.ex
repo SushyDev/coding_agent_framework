@@ -396,7 +396,7 @@ defmodule CodingAgentFramework.HostReads do
 
   @doc """
   The words of `text/2` for an answer of the tools `look` and `transcript`, or nil. `json` is the answer as
-  `CodingAgentFramework.MCP.json/1` writes it, since the agent that asked may be on another host itself.
+  `CodingAgentFramework.MCP.json/1` writes it.
   A `look` has a reason in the place of each part that it could not read, and the first one is said.
 
       iex> alias CodingAgentFramework.HostReads
