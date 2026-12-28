@@ -2222,6 +2222,16 @@ invariants `NoSecondQuestion`, `OnlyAsked`, `OwnId`). The menu that our `ask` dr
 spends the grant by that input. When two identical calls are up at once, one runs and the other
 asks the person.
 
+A request with no id that no grant answers is not held, and opens no prompt of its own. The person
+still gets a card: `Screen` reads the menu, and the inbox shows it as a `dialog` ("Prompts",
+F-198). `Screen` reads this menu so only in a session started with `--name`, whose named rule is
+drawn under it; a session without a name gets no card, and the framework names every session it
+starts. That is the one card for the menu, and it goes at the first read of the pane that finds no
+menu, whoever answered. A held request could not be closed so. A person who answers No or presses
+Esc in the terminal causes no later hook, and after Yes the `PostToolUse` comes only when the
+call ends. The price is time and text: the card comes at the next read of the pane (`look:`), and
+it shows the call as drawn, not its whole input.
+
 F-1001: what the app's callback answers decides whether the repeat takes the grant
 (`AllowOnce.tla`'s `Takes`, invariant `OnlyAsAllowed`). An answer that leaves the call's input
 takes it, with an `additional_context:` or without, and the `ask` carries that note. So does a

@@ -2102,6 +2102,67 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert {:refused, :settled} = CodingAgentFramework.answer(ctx.i, dialog.id, allow, "sam")
   end
 
+  # F-994: the menu that a hook's `ask` draws has one card, the one `Screen` reads. Its `PermissionRequest`
+  # carries no `tool_use_id` and is not held, so it opens no second one. The card goes with the menu, whoever
+  # answers: a press of the card, or a key in the terminal.
+  for {release, by} <- [{"2.1.322", :card}, {"2.1.354", :card}, {"2.1.354", :terminal}] do
+    test "a permission menu on #{release} has one card, which goes when the #{by} answers", ctx do
+      claude =
+        ScreenStandIn.write!(ctx.dir, unquote(release), stand_in_idle(), permission: true)
+
+      {:ok, config} = Config.new(Keyword.put(ctx.fields, :claude, claude))
+      parts = start(config)
+      start = Map.put(args("unit/one"), "interactive", true)
+      name = started!(MCP.call(parts.mcp, "app-main", "start_delegate", start))
+
+      # A read of the inbox as it is, so a second card shows as two.
+      cards = fn wanted ->
+        await(
+          fn ->
+            {:ok, ps} = CodingAgentFramework.prompts(ctx.i, agent: name)
+            if length(ps) == wanted, do: {:ok, ps}, else: {:not_yet, ps}
+          end,
+          scaled(20_000)
+        )
+      end
+
+      {:ok, [%{id: id} = card]} = cards.(1)
+      assert %{kind: "dialog", status: "open", options: ["Yes", "No", "esc"]} = card
+      assert String.starts_with?(id, "dialog:#{name}:") and String.ends_with?(id, ":menu")
+      assert card.text =~ "touch ran"
+
+      body =
+        JSON.encode!(%{
+          "hook_event_name" => "PermissionRequest",
+          "session_id" => Table.get(ctx.sessions, "ws", name).session_id,
+          "tool_name" => "Bash",
+          "tool_input" => %{"command" => "touch ran", "description" => "Touch a file"}
+        })
+
+      posted = CodingAgentFramework.Intake.post(parts.intake, "work", body)
+      refute match?({:ok, {:held, _, _, _}}, posted)
+      assert {:ok, [%{id: ^id}]} = CodingAgentFramework.prompts(ctx.i, agent: name)
+
+      case unquote(by) do
+        :card ->
+          assert {:ok, :sent} = CodingAgentFramework.answer(ctx.i, id, "Yes", "sam")
+
+        :terminal ->
+          {:ok, server} = CodingAgentFramework.server(config)
+          {:ok, panes} = Tmux.list_panes(server)
+          pane = Enum.find_value(panes, &(&1.tag == name && &1.pane))
+          assert {:ok, :sent} = Tmux.write(server, pane, name, {:keys, ["Enter"]})
+      end
+
+      {:ok, []} = cards.(0)
+      assert ScreenStandIn.menu_answers(ctx.dir) == ["Yes"]
+
+      # Every prompt the inbox ever listed for the agent: no second card came and went.
+      assert {:ok, %{prompts: [%{id: ^id}]}} = CodingAgentFramework.answered(ctx.i, agent: name)
+      assert {:refused, :settled} = CodingAgentFramework.answer(ctx.i, id, "Yes", "sam")
+    end
+  end
+
   # The Watch on the whole tree (F-182): a symptom the healer asks about is cued on `watch`,
   # read by `symptoms/2`, and is a remedy prompt; the list is the config's, widened only by
   # the operator.
