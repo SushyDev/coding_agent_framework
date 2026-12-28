@@ -6592,6 +6592,9 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   a link that is down end nothing: the wrapper asks again with the count of the lines it printed. On the instance
   `Runs.Elsewhere` asks the pool for the run and copies its log. A command goes there when its entry in the app's list
   has `pool: true`; any other stays on its agent's host.
+- **The files that such a run brings back** (F-891, `RunBack.tla`, `Runs.RunBack`). They come to the instance first, as
+  for its own runs, then over ssh to the agent's worktree, and the end is told after that. The snapshot keeps what each
+  path was, and a path is replaced only if it is still so. Else it is a conflict and the agent's version stays.
 - **The tree of a run that goes to another host** (F-891, `RunTree.tla`, `Runs.RunTree`). The agent's host writes the
   worktree into a commit, and the instance fetches it. **What git does not ignore goes to the other host with a run**, a
   stray `.env` too, as `Copies` sends it. The commit lies in a bare repository of the run's own, a folder under

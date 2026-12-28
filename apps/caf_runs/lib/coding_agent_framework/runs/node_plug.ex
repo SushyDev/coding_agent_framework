@@ -38,8 +38,8 @@ defmodule CodingAgentFramework.Runs.NodePlug do
 
   @behaviour Plug
 
-  alias CodingAgentFramework.{PhysicalPath, Runs}
-  alias CodingAgentFramework.Runs.{LogLines, NodeAsker, RunBack, RunLog, RunTree}
+  alias CodingAgentFramework.{Copies, PhysicalPath, Runs}
+  alias CodingAgentFramework.Runs.{LogLines, NodeAsker, RunLog, RunTree}
 
   # How long past the run's wait the instance's own refusal is waited for, which says more.
   @slack 2_000
@@ -89,11 +89,10 @@ defmodule CodingAgentFramework.Runs.NodePlug do
 
   # Before anything runs, as on the instance's own host.
   defp fetches(conn, opts, ask, field) do
-    paths = Runs.fetch_paths(field)
-
-    if paths != :bad and (paths == [] or RunBack.inside?(ask.cwd, paths)),
-      do: lease(conn, opts, %{ask | fetch: paths}),
-      else: Runs.Plug.answer(conn, "refused bad_fetch -")
+    case Runs.fetch_paths(field) do
+      :bad -> Runs.Plug.answer(conn, "refused bad_fetch -")
+      paths -> lease(conn, opts, %{ask | fetch: paths})
+    end
   end
 
   defp lease(conn, opts, ask) do
@@ -147,7 +146,8 @@ defmodule CodingAgentFramework.Runs.NodePlug do
   end
 
   defp known(conn, w, asker, run, cwd) do
-    with {:snapshot, trees, worktree} <- NodeAsker.ask(asker, run) do
+    with {:snapshot, trees, worktree} <- NodeAsker.ask(asker, run),
+         :ok <- inside(worktree, run, cwd) do
       {commit, why} = snapshot(trees, worktree, run, cwd)
       run = %{run | wait: max(w.until - mono(), 1)}
 
@@ -158,6 +158,13 @@ defmodule CodingAgentFramework.Runs.NodePlug do
       {:ok, said} -> {:ok, conn, said}
       no -> no
     end
+  end
+
+  # The instance knows nothing of the run yet. A run in another folder stays on this host, and fetches nothing.
+  defp inside(worktree, run, cwd) do
+    if same?(worktree, cwd) and Copies.outside(worktree, run.fetch) != [],
+      do: {:refused, :bad_fetch},
+      else: :ok
   end
 
   defp snapshot(trees, worktree, run, cwd) do

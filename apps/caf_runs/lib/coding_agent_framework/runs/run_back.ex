@@ -15,8 +15,9 @@ defmodule CodingAgentFramework.Runs.RunBack do
   2. The step takes one path after the other. It renames the file into place only if the path is still as it was.
      Else that path is a conflict, and the agent's file stays. A path that has the run's file already is done.
 
-  Only files and links come back. A path that is a folder is refused, and so is one that a linked folder leads to.
-  A file that the run did not leave changes nothing.
+  Only files and links come back, and only to the worktree, as `CodingAgentFramework.Copies.fetch/5` has it on the
+  instance's own host. A path that is a folder is refused, and so is one that a linked folder leads out. A file that
+  the run did not leave changes nothing.
 
   Between the comparison and the rename of one file the agent can still write it, and that write is lost. The two
   are two programs of one `sh` apart.
@@ -42,11 +43,11 @@ defmodule CodingAgentFramework.Runs.RunBack do
     if [ -L "$w/$1" ]; then
       "$r" -f -- "$f/link"
       a=$(export GIT_INDEX_FILE="$f/link" GIT_OBJECT_DIRECTORY="$f/repo.git/objects"
-        "$g" -C "$w" update-index --add -- "$1" && "$g" -C "$w" ls-files -s) || say "failed state"
+        "$g" -C "$w" update-index --add -- "$1" && "$g" -C "$w" ls-files -s) || a=other
       a=${a%%"$tab"*}
     elif [ -f "$w/$1" ]; then
-      a=$("$g" -C "$w" hash-object --no-filters -- "$1") || say "failed state"
-      [ ! -x "$w/$1" ] || a="$a x"
+      a=$("$g" -C "$w" hash-object --no-filters -- "$1") || a=other
+      [ "$a" = other ] || [ ! -x "$w/$1" ] || a="$a x"
     elif [ -e "$w/$1" ]; then a=other
     else a=absent; fi
   }
@@ -101,12 +102,20 @@ defmodule CodingAgentFramework.Runs.RunBack do
   { IFS= read -r w; IFS= read -r n; } < "$f/back" || say "failed back"
   d=.caf-fetch-$n b=$w/.caf-fetch-$n/files c=
   [ -e "$w/$d/whole" ] || say again
-  linked() {
+  root=$(cd -P -- "$w" && pwd -P) || say "failed folder"
+  # The last folder on the way that is there, with its links followed.
+  inside() {
     l=$w p=$1
     while :; do
-      case $p in */*) l=$l/${p%%/*} p=${p#*/} ;; *) return 1 ;; esac
-      [ ! -L "$l" ] || return 0
+      case $p in */*) ;; *) break ;; esac
+      if [ ! -e "$l/${p%%/*}" ]; then
+        [ ! -L "$l/${p%%/*}" ] || return 1
+        break
+      fi
+      l=$l/${p%%/*} p=${p#*/}
     done
+    l=$(cd -P -- "$l" && pwd -P) || return 1
+    case $l/ in "$root"/*) ;; *) return 1 ;; esac
   }
   mount() { { read -r _; read -r _ _ _ _ _ m1; read -r _ _ _ _ _ m2; } <<E
   $("$q" -P -- "$1" "$2")
@@ -117,9 +126,10 @@ defmodule CodingAgentFramework.Runs.RunBack do
       was=${line%%"$tab"*} path=${line#*"$tab"}
       [ -e "$b/$path" ] || [ -L "$b/$path" ] || continue
       if [ -d "$b/$path" ] && [ ! -L "$b/$path" ]; then say "unfit folder"; fi
-      if linked "$path" || linked "$d/files/$path"; then say "unfit link"; fi
+      inside "$path" || say "unfit link"
       state "$path"; now=$a
       state "$d/files/$path"
+      [ "$a" != other ] || say "failed state"
       [ "$now" != "$a" ] || continue
       if [ "$now" != "$was" ] || [ "$now" = other ]; then c=1; continue; fi
       to=$w/$path
@@ -133,22 +143,6 @@ defmodule CodingAgentFramework.Runs.RunBack do
   [ -z "$c" ] || say conflict
   say done
   """
-
-  @doc """
-  Whether each of `paths` may come back to `worktree`, on this machine: no folder on its way is a link, so nothing
-  is written outside. The step asks it again before each rename.
-  """
-  @spec inside?(String.t(), [String.t()]) :: boolean
-  def inside?(worktree, paths) do
-    Enum.all?(paths, fn path ->
-      above = path |> Path.split() |> Enum.drop(-1) |> Enum.scan(&Path.join(&2, &1))
-
-      Enum.all?(
-        above,
-        &(not match?({:ok, %{type: :symlink}}, File.lstat(Path.join(worktree, &1))))
-      )
-    end)
-  end
 
   @doc """
   Brings `paths` from the folder `from` here into the worktree of `run`. `:timeout`, in ms, is required and bounds
