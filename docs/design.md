@@ -6272,6 +6272,10 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   would miss what another knew. A busy store ends none of them. While `Link` runs, it cuts the link,
   and the carrier dials again. When `Link` starts, it is *closed* and opens the store at a later
   request (`Link.Side`). So no loaded minute spends a restart.
+- **A connection has a name** (F-891, `HostIdle.tla`, `Link.connection/1`). The instance makes a random one each
+  time and says it in its hello, so both sides can tell whether an order is of the connection that they have.
+  Each hello also says what its side knows besides the version. A side of a release before this says neither,
+  and its link goes on. Nothing reads the name yet.
 - **A read over the link** (F-891, `LinkRead.tla`, `Link.Reads`). A question with one answer, on the
   open connection. Neither side stores it, and it is never sent again. So a cut after it was sent is
   `unknown`, and no older value stands in for an answer. Each side's hello names the kinds that it

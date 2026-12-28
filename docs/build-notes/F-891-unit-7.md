@@ -1011,6 +1011,12 @@ first pass. An end that only a run or a wait tells is seen at the next pass, `ev
 Each break changes one rule, and TLC fails it: `NoName`, `BehindUnread`, `StoredUnseen`, `WorkUnseen`, `HeldEnds`,
 `StaleStays`, `OldNode`, `OwnSwallows`, `LostSilent`, `SecondFault`.
 
+## 7f, ninth commit. A connection has a name
+
+For the own end, rule 4 and rule 7 of `HostIdle.tla`. No name that both sides know was there: `hello` in
+`Link.Side` is a reference of each side's own. The version of the protocol stays 1, since a side reads only the
+fields of a hello that it knows. `knows:` is given to `Link.Node` once a node carries own ends out.
+
 ## What was checked
 
 `bin/check-model LinkReturn`: 5 of 5. `LinkReturn_Twice` has 138,896 states and takes 2 seconds. Of its breaks,

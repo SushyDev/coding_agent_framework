@@ -39,7 +39,10 @@ defmodule CodingAgentFramework.Link.Node do
   @order [:n, :agent, :kind, :fence, :body, :at]
   @fact [:n, :agent, :kind, :fence, :about, :body, :at]
 
-  @doc "Starts the node's side."
+  @doc """
+  Starts the node's side. `knows:` (default `[]`) are the names of what this node can do besides the version, for
+  its hello.
+  """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: Side.start_link(__MODULE__, opts)
 
@@ -68,6 +71,16 @@ defmodule CodingAgentFramework.Link.Node do
   @spec behind(Store.db(), %{:n => pos_integer, :agent => String.t(), optional(any) => any}) ::
           [map]
   def behind(db, %{n: n, agent: agent}), do: db |> stored(n) |> Enum.filter(&(&1.agent == agent))
+
+  @doc """
+  The connection that the node has, or nil while it carries nothing: `%{name, knows}`, as `Link.connection/1`.
+  `name` is nil when the instance is of a release that names none, and `knows` is what the instance knows.
+  """
+  @spec connection(GenServer.server()) ::
+          {:ok, %{name: String.t() | nil, knows: [String.t()]} | nil}
+          | {:refused, term}
+          | {:unknown, term}
+  def connection(node), do: Side.call(node, :connection)
 
   @doc "Its state, its store's id, the instance's commit and the cursors."
   @spec status(GenServer.server()) :: {:ok, map} | {:refused, term} | {:unknown, term}

@@ -95,6 +95,16 @@ defmodule CodingAgentFramework.Link do
   def write(link, fun) when is_function(fun, 1), do: Side.call(link, {:write, fun})
 
   @doc """
+  The connection that the link has, or nil while it carries nothing: `%{name, knows}`. `name` is what the
+  instance named it, another one each time, and `knows` what the node's hello says that it knows.
+  """
+  @spec connection(GenServer.server()) ::
+          {:ok, %{name: String.t(), knows: [String.t()]} | nil}
+          | {:refused, term}
+          | {:unknown, term}
+  def connection(link), do: Side.call(link, :connection)
+
+  @doc """
   The fact the link is stuck at, or nil: `%{node, n, row, reason, at}`. `row` is the whole fact as the
   node sent it, `reason` why it was refused, and `at` when, in ms.
   """
