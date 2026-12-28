@@ -11,50 +11,65 @@ defmodule CodingAgentFramework.Runs.RunLog do
 
   - An append names its offset. At another length than that it changes nothing, so one that is repeated or
     comes late writes nothing twice. Appends to one run's logs go one after the other, under a lock.
-  - An append may be written in part, when its connection or the disk fails. The length says how far it came.
+  - An append may be written in part, when its connection fails. The length says how far it came.
+  - The bytes of an append come to a file of their own first, `in.<pid>`, with no lock. A cut link may leave that
+    step waiting for hours. It then holds up nobody, and one that ends late finds another length.
+  - They leave the instance from a file too: a pipe takes 16 KiB at once, and a call may bring a MiB.
   - Each run has a folder, because a lock and an append in `sh` both make a file that is missing, and neither
     makes a folder. So one that comes after `remove/2` leaves nothing behind.
   - A host that loses its power may keep zeros at the end of a file. Nothing here finds them.
 
-      at = %{dir: "/srv/node/run-logs", programs: programs_of_the_agents_host}
+      at = %{dir: "/srv/node/run-logs", programs: theirs, here: ours, out: "/srv/caf/run-log-out"}
       {:ok, 0} = RunLog.length(at, "toolu_1", "run-toolu_1-1", timeout: 10_000)
-      {:ok, 6} = RunLog.append(at, "toolu_1", "run-toolu_1-1", 0, "one\\ntw", timeout: 10_000)
-      {:refused, {:length, 6}} = RunLog.append(at, "toolu_1", "run-toolu_1-1", 0, "one\\ntw", timeout: 10_000)
+      {:ok, 6} = RunLog.append(at, "toolu_1", "run-toolu_1-1", 0, "one\\ntw", timeout: 60_000)
+      {:refused, {:length, 6}} = RunLog.append(at, "toolu_1", "run-toolu_1-1", 0, "one\\ntw", timeout: 60_000)
   """
 
   alias CodingAgentFramework.{Programs, Shell}
   alias CodingAgentFramework.Runs.LockedFolder
 
-  @typedoc "`dir`: the folder of all runs' logs on the host of `programs`."
-  @type at :: %{dir: String.t(), programs: Programs.t()}
+  @typedoc """
+  `dir`: the folder of all runs' logs on the host of `programs`. `here`: the programs of this machine. `out`: a
+  folder of this machine, which `append/6` makes and nothing else writes in.
+  """
+  @type at :: %{dir: String.t(), programs: Programs.t(), here: Programs.t(), out: String.t()}
 
-  # The largest input that `Shell.run/4` takes, and the largest piece that `Jobs.log/4` gives.
-  @append_max 16_384
+  # What one append holds in memory, and what a link of 25 KiB a second brings within 60 s.
+  @append_max 1_048_576
   # A run's id, and a job's. No name begins with a dot, so none is `@removed`.
   @name ~r/\A[A-Za-z0-9_-][A-Za-z0-9_.-]{0,199}\z/
   @removed ".removed"
 
   @locked ~S"""
-  k=$1 d=$2 t=$3 s=$4 x=$5; shift 5
+  k=$1 d=$2 t=$3 s=$4 x=$5 n=$6 h=$7 r=$8 i=$2/in.$$; shift 8
   [ -d "$d" ] || { printf '\ncaf-run-log gone\n'; exit 0; }
-  "$k" -E 75 -w "$t" "$d/lock" "$s" -c "$x" "$@"; c=$?
+  if [ "$n" != 0 ]; then
+    trap '"$r" -f -- "$i"' EXIT
+    "$h" -c "$n" > "$i" || {
+      if [ -d "$d" ]; then printf '\ncaf-run-log failed\n'; else printf '\ncaf-run-log gone\n'; fi
+      exit 0; }
+  fi
+  "$k" -E 75 -w "$t" "$d/lock" "$s" -c "$x" caf-run-log "$i" "$@"; c=$?
   [ "$c" = 75 ] && printf '\ncaf-run-log busy\n'
   [ -d "$d" ] || printf '\ncaf-run-log gone\n'
   exit "$c"
   """
-  # The input has no end, so `head` reads as many bytes as there are. A cut connection ends it before.
   @append ~S"""
-  l=$1 o=$2 n=$3 h=$4 w=$5
+  i=$1 l=$2 o=$3 c=$4 w=$5
   say() { printf '\ncaf-run-log %s\n' "$1"; exit 0; }
   size() { s=$("$w" -c < "$l") || say failed; s=$((s)); }
   [ -f "$l" ] || say gone
   size
   [ "$o" = - ] && say "at $s"
   [ "$o" = "$s" ] || say "other $s"
-  "$h" -c "$n" >> "$l" || say failed
+  "$c" "$i" >> "$l" || say failed
   size
   say "at $s"
   """
+
+  # The redirection is this machine's own, so `Shell.run/4` bounds it with the program. A file that is removed
+  # stays whole for one that has it open.
+  @from_file ~S(exec < "$1" || exit 1; shift; exec "$@")
 
   @doc "Makes the empty file of `job`, or leaves the one that is there. The node's, as it takes the order."
   @spec make(String.t(), String.t(), String.t()) :: :ok | {:refused, term}
@@ -75,10 +90,12 @@ defmodule CodingAgentFramework.Runs.RunLog do
   def length(at, run, job, opts), do: step(at, run, job, "-", "", opts)
 
   @doc """
-  Appends `text`, 1 to 16,384 bytes, at `offset`. Answers the file's length after it, which is less than
+  Appends `text`, 1 byte to 1 MiB, at `offset`. Answers the file's length after it, which is less than
   all of it when a part was written. `{:refused, {:length, n}}`: the file has another length, and nothing was
   written. `{:refused, {:append, why}}`: the write failed, as on a full disk, maybe after a part. After that and
-  any `:unknown`, `length/4` says where to go on. Options as `length/4`'s.
+  any `:unknown`, `length/4` says where to go on. Options as `length/4`'s. A `:timeout` of 60 s fits a full append
+  from 25 KiB a second on, with 15 s for the connection. The lock is held for a copy on the host's own disk
+  only, so a `:lock_wait` of 10 s fits on any link.
   """
   @spec append(at, String.t(), String.t(), non_neg_integer, binary, keyword) ::
           {:ok, non_neg_integer} | {:refused, term} | {:unknown, term}
@@ -88,19 +105,51 @@ defmodule CodingAgentFramework.Runs.RunLog do
 
   def append(at, run, job, offset, text, opts), do: step(at, run, job, "#{offset}", text, opts)
 
-  defp step(%{dir: dir, programs: programs}, run, job, offset, text, opts) do
+  defp step(%{dir: dir, programs: programs} = at, run, job, offset, text, opts) do
     wait = Keyword.get_lazy(opts, :lock_wait, fn -> div(Keyword.fetch!(opts, :timeout), 2) end)
     secs = :erlang.float_to_binary(wait / 1000, decimals: 3)
 
     with :ok <- good(run, job),
-         {:ok, p} <- Programs.take(programs, [:sh, :flock, :head, :wc]) do
-      lock = [p.flock, Path.join(dir, run), secs, p.sh, @append, "caf-run-log"]
-      words = [file(dir, run, job), offset, "#{byte_size(text)}", p.head, p.wc]
-      bound = [timeout: opts[:timeout]] ++ if(text == "", do: [], else: [input: text])
+         {:ok, p} <- Programs.take(programs, [:sh, :flock, :head, :wc, :cat, :rm]) do
+      lock = [
+        p.flock,
+        Path.join(dir, run),
+        secs,
+        p.sh,
+        @append,
+        "#{byte_size(text)}",
+        p.head,
+        p.rm
+      ]
 
-      programs.host
-      |> Shell.run(p.sh, ["-c", @locked, "caf-run-log"] ++ lock ++ words, bound)
-      |> answer()
+      words = [file(dir, run, job), offset, p.cat, p.wc]
+      args = ["-c", @locked, "caf-run-log"] ++ lock ++ words
+      bound = [timeout: opts[:timeout]]
+
+      if text == "",
+        do: programs.host |> Shell.run(p.sh, args, bound) |> answer(),
+        else: from_file(at, {run, job}, text, {p.sh, args}, bound)
+    end
+  end
+
+  # Removed before it is written: a program that outlived its caller may still read the old one.
+  defp from_file(%{programs: %{host: host}} = at, id, text, {sh, args}, bound) do
+    name = Base.encode16(:crypto.hash(:sha256, :erlang.term_to_binary({host.name, id})))
+    out = Path.join(at.out, name)
+
+    with {:ok, p} <- Programs.take(at.here, [:sh]),
+         {:ok, {exe, argv}} <- Shell.command(host, sh, args),
+         :ok <- LockedFolder.made(at.out),
+         _ = File.rm(out),
+         :ok <- File.write(out, text) do
+      said =
+        Shell.run(at.here.host, p.sh, ["-c", @from_file, "caf-run-log", out, exe | argv], bound)
+
+      File.rm(out)
+      answer(said)
+    else
+      {:error, why} -> {:refused, {:out, why}}
+      refused -> refused
     end
   end
 

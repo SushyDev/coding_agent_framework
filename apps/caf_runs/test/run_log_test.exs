@@ -6,6 +6,7 @@ defmodule CodingAgentFramework.Runs.RunLogTest do
 
   alias CodingAgentFramework.Runs.RunLog
 
+  @subject_most 1_048_576
   # Shorter than the lock is held, which is until the test ends it.
   @subject_wait 50
 
@@ -21,13 +22,21 @@ defmodule CodingAgentFramework.Runs.RunLogTest do
     %{
       dir: dir,
       logs: logs,
-      at: %{dir: logs, programs: programs()},
+      at: %{dir: logs, programs: programs(), here: programs(), out: Path.join(dir, "out")},
       opts: [timeout: scaled(10_000)],
       log: Path.join([logs, @run, @job <> ".log"])
     }
   end
 
   defp append(c, offset, text), do: RunLog.append(c.at, @run, @job, offset, text, c.opts)
+  # `at` with a stand-in for the `head` of the agent's host.
+  defp head(c, script) do
+    path = Path.join(c.dir, "head")
+    File.write!(path, "#!#{program!(:sh)}\n#{script}\n")
+    File.chmod!(path, 0o755)
+    put_in(c.at.programs.paths[:head], path).at
+  end
+
   defp size(c), do: RunLog.length(c.at, @run, @job, c.opts)
 
   test "the length is the offset of the next append, whatever the bytes are", c do
@@ -55,19 +64,47 @@ defmodule CodingAgentFramework.Runs.RunLogTest do
   end
 
   test "the largest append goes whole, and one above it or an empty one is refused", c do
-    text = :binary.copy("0123456789abcde\n", 1024)
-    assert {:ok, 16_384} = append(c, 0, text)
+    text = :crypto.strong_rand_bytes(@subject_most)
+    assert {:ok, @subject_most} = append(c, 0, text)
     assert File.read!(c.log) == text
-    assert {:refused, {:bad, :text}} = append(c, 16_384, text <> "x")
-    assert {:refused, {:bad, :text}} = append(c, 16_384, "")
+    assert {:refused, {:bad, :text}} = append(c, @subject_most, text <> "x")
+    assert {:refused, {:bad, :text}} = append(c, @subject_most, "")
+    # Nothing of it is left on either side.
+    assert Enum.sort(File.ls!(Path.dirname(c.log))) == ["lock", @job <> ".log"]
+    assert File.ls!(c.at.out) == []
+  end
+
+  test "a large append that is cut in its middle goes on from the length", c do
+    text = :crypto.strong_rand_bytes(@subject_most)
+    half = div(@subject_most, 2) + 1
+    at = head(c, "exec #{program!(:head)} -c #{half}")
+
+    assert {:ok, ^half} = RunLog.append(at, @run, @job, 0, text, c.opts)
+    assert {:ok, ^half} = size(c)
+    rest = binary_part(text, half, @subject_most - half)
+    assert {:ok, @subject_most} = append(c, half, rest)
+    assert File.read!(c.log) == text
+  end
+
+  # As on a host whose link went: its `head` waits for the rest until the connection is given up.
+  test "an append that hangs holds up no other, and changes nothing when it ends late", c do
+    fifo = Path.join(c.dir, "go")
+    {_, 0} = System.cmd(program!(:mkfifo), [fifo])
+    at = head(c, "#{program!(:head)} -c 4; echo on > '#{c.dir}/on'; read -r _ < '#{fifo}'")
+    late = Task.async(fn -> RunLog.append(at, @run, @job, 0, "one\ntwo\n", c.opts) end)
+
+    {:ok, _} =
+      await(fn -> if File.exists?("#{c.dir}/on"), do: {:ok, :on}, else: :not_yet end)
+
+    assert {:ok, 8} = append(c, 0, "one\ntwo\n")
+    File.write!(fifo, "go\n")
+    assert {:refused, {:length, 8}} = Task.await(late, scaled(10_000))
+    assert File.read!(c.log) == "one\ntwo\n"
   end
 
   test "an append whose connection is cut leaves a part, and the length says how far", c do
     # Its stand-in for `head` reads three bytes, as if the rest never came.
-    short = Path.join(c.dir, "head")
-    File.write!(short, "#!#{program!(:sh)}\nexec #{program!(:head)} -c 3\n")
-    File.chmod!(short, 0o755)
-    at = put_in(c.at.programs.paths[:head], short).at
+    at = head(c, "exec #{program!(:head)} -c 3")
 
     assert {:ok, 3} = RunLog.append(at, @run, @job, 0, "one\ntwo\n", c.opts)
     assert {:ok, 8} = append(c, 3, "\ntwo\n")
@@ -75,10 +112,7 @@ defmodule CodingAgentFramework.Runs.RunLogTest do
   end
 
   test "a write that fails is refused with what the system said", c do
-    full = Path.join(c.dir, "head")
-    File.write!(full, "#!#{program!(:sh)}\necho 'No space left on device' >&2\nexit 1\n")
-    File.chmod!(full, 0o755)
-    at = put_in(c.at.programs.paths[:head], full).at
+    at = head(c, "echo 'No space left on device' >&2; exit 1")
 
     assert {:refused, {:append, "No space left on device"}} =
              RunLog.append(at, @run, @job, 0, "one\n", c.opts)
