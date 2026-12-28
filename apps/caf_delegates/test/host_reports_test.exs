@@ -8,8 +8,8 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
   import CodingAgentFramework.TestHost, only: [scaled: 1]
   import ExUnit.CaptureLog
 
-  alias CodingAgentFramework.{Grants, HostSeats, Link, Mailbox, SessionsSetup, Store}
-  alias CodingAgentFramework.Delegates.HostReports
+  alias CodingAgentFramework.{Grants, HostSeats, Link, Mailbox, SessionsSetup, Store, Stream}
+  alias CodingAgentFramework.Delegates.{HostIdle, HostReports}
   alias CodingAgentFramework.Delegates.HostReports.Rules
   alias CodingAgentFramework.HostGit.Starts
   alias CodingAgentFramework.HostSeats.Removals
@@ -45,6 +45,8 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
     # Nothing is open but what a test says.
     none = [runs: open([]), run_ends: fn _, _ -> {:ok, []} end, calls: fn _, _, _, _ -> [] end]
     given = %{path: path, mailbox: mailbox, timeout: scaled(5_000), open_bound: 14_400_000}
+    # No host has a link but where a test starts one.
+    given = Map.merge(given, %{end_bound: 600_000, link: fn _ -> nil end})
     given = Map.merge(given, Map.new(none))
     {:ok, db: db, table: table, given: given}
   end
@@ -772,5 +774,286 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
       pass(ctx)
       assert [%{reply_to: "brief", text: "Report 1."}] = told(ctx)
     end)
+  end
+
+  describe "a finished agent ends by itself (HostIdle)" do
+    @subject_bound 600_000
+
+    # The instance's own link, with this process as its carrier and as the node.
+    defp linked(ctx, knows \\ ["own_end"]) do
+      nothing = fn _, _ -> {:ok, [], []} end
+      passed = fn _, _ -> {:ok, [], [], %{}} end
+
+      opts = [host: "mac", path: ctx.given.path, commit: "c1", notify: fn _ -> :ok end]
+      opts = opts ++ [apply: nothing, lost: nothing, passed: passed]
+      link = start_supervised!(%{id: :link, start: {Link, :start_link, [opts]}})
+      ctx = put_in(ctx.given.link, fn "mac" -> link end)
+      {Map.put(ctx, :link, link), greet(link, knows)}
+    end
+
+    defp greet(link, knows \\ ["own_end"]) do
+      :ok = Link.connect(link, self())
+      said = %{v: Link.Wire.version(), commit: "c1", node: "n1", era: 0, reads: [], knows: knows}
+      hello = Map.merge(said, %{stored: 0, written: 0, dropped: 0})
+      send(link, {:link_in, self(), JSON.encode!(%{hello: hello})})
+      {:ok, %{name: name}} = Link.connection(link)
+      name
+    end
+
+    defp finished(ctx) do
+      id = runs(ctx)
+      turn(ctx, 1, ["brief"])
+      pass(ctx)
+      assert [%{reply_to: "brief"}] = told(ctx)
+      id
+    end
+
+    # The bound is over for what is at rest now.
+    defp later(ctx, ms \\ @subject_bound),
+      do: Store.query(ctx.db, "UPDATE host_idle SET since = since - ?1", [ms])
+
+    defp since(ctx, id) do
+      case Store.select(ctx.db, "host_idle", [:since], "id = ?1", [id]) do
+        [%{since: since}] -> since
+        [] -> nil
+      end
+    end
+
+    # What the instance ordered over the link.
+    defp ends(ctx) do
+      {:ok, orders} = Link.open_orders(ctx.link)
+      sql = "SELECT body FROM link_orders WHERE kind = 'end' ORDER BY n"
+      bodies = for [body] <- Store.query(ctx.db, sql, []), do: JSON.decode!(body)
+      assert length(orders) == length(bodies)
+      bodies
+    end
+
+    defp stale(ctx) do
+      order = %{agent: "a", kind: "end", fence: 1, body: %{"how" => "own"}}
+      fact(ctx, "refused", %{"reason" => "stale"}, order)
+    end
+
+    defp message(ctx) do
+      {:ok, {:queued, id}} = Mailbox.notify(ctx.given.mailbox, "a", "One more.", key: "more")
+      Table.get(ctx.table, id)
+    end
+
+    test "once it was at rest for the bound, one end goes out with the connection's name", ctx do
+      {ctx, name} = linked(ctx)
+      id = finished(ctx)
+      later(ctx, @subject_bound - 60_000)
+      pass(ctx)
+      assert ends(ctx) == []
+
+      later(ctx, 60_000)
+      log = capture_log(fn -> pass(ctx) end)
+      assert ends(ctx) == [%{"how" => "own", "connection" => name}]
+      refute log =~ name
+      # The seat counts until the node tells the end.
+      assert %{state: "ordered", ending: "own", seat: true} = HostSeats.get(ctx.db, id)
+
+      later(ctx)
+      pass(ctx)
+      assert [_] = ends(ctx)
+
+      fact(ctx, "done", %{}, %{agent: "a", kind: "end", fence: 1, body: %{"how" => "own"}})
+      assert %{state: "over", reason: "ended", seat: false} = HostSeats.get(ctx.db, id)
+    end
+
+    test "rule 2: a message begins the bound again when it is stored, and is open until its turn",
+         ctx do
+      {ctx, _} = linked(ctx)
+      id = finished(ctx)
+      later(ctx)
+      %{id: row, uuid: uuid} = message(ctx)
+      pass(ctx)
+      assert {ends(ctx), since(ctx, id)} == {[], nil}
+
+      # Delivered, and no turn names it yet.
+      Table.update(ctx.table, row, status: "delivered")
+      went_in(ctx, uuid)
+      pass(ctx)
+      assert since(ctx, id) == nil
+
+      turn(ctx, 2, [uuid])
+      pass(ctx)
+      assert since(ctx, id) != nil and ends(ctx) == []
+      later(ctx)
+      pass(ctx)
+      assert [_] = ends(ctx)
+    end
+
+    test "a message that came and was answered between two passes begins it again too", ctx do
+      {ctx, _} = linked(ctx)
+      finished(ctx)
+      later(ctx)
+      uuid = Stream.uuid()
+      went_in(ctx, uuid)
+      turn(ctx, 2, [uuid])
+      pass(ctx)
+      assert ends(ctx) == []
+    end
+
+    test "rule 3, StoredUnseen: the transaction that writes the end looks once more", ctx do
+      {ctx, name} = linked(ctx)
+      id = finished(ctx)
+      later(ctx)
+      now = System.os_time(:millisecond)
+      assert {:due, key} = HostIdle.look(ctx.db, id, false, @subject_bound, now)
+      message(ctx)
+
+      assert Link.write(ctx.link, &HostIdle.order(&1, id, key, name)) == {:refused, :changed}
+      assert ends(ctx) == []
+      assert %{ending: nil} = HostSeats.get(ctx.db, id)
+    end
+
+    test "WorkUnseen: an open run, wait or call holds the bound back, and it begins again after",
+         ctx do
+      {ctx, _} = linked(ctx)
+      id = finished(ctx)
+
+      for open <- [
+            [runs: open(["run-7"])],
+            [runs: open(["wait:12"])],
+            [run_ends: fn _, _ -> {:ok, ["run-7"]} end],
+            [calls: fn _, "mac", "a", 1 -> ["c1"] end]
+          ] do
+        later(ctx)
+        pass(ctx, open)
+        assert {ends(ctx), since(ctx, id)} == {[], nil}
+        pass(ctx)
+        assert since(ctx, id) != nil and ends(ctx) == []
+      end
+    end
+
+    test "rule 3: a call that opened since the first look holds the end back", ctx do
+      {ctx, _} = linked(ctx)
+      finished(ctx)
+      later(ctx)
+      looks = :counters.new(1, [])
+
+      calls = fn _, "mac", "a", 1 ->
+        :counters.add(looks, 1, 1)
+        if :counters.get(looks, 1) == 1, do: [], else: ["c1"]
+      end
+
+      pass(ctx, calls: calls)
+      assert :counters.get(looks, 1) == 2
+      assert ends(ctx) == []
+    end
+
+    test "a clock that was set back begins the bound again", ctx do
+      {ctx, _} = linked(ctx)
+      id = finished(ctx)
+      later(ctx, -@subject_bound)
+      ahead = since(ctx, id)
+      pass(ctx)
+      assert since(ctx, id) < ahead
+    end
+
+    test "HeldEnds: a held report keeps the agent", ctx do
+      {ctx, _} = linked(ctx)
+      id = runs(ctx)
+      turn(ctx, 1, ["brief"])
+      pass(ctx, runs: open(["run-7"]))
+      assert %{held: held} = HostReports.kept(ctx.db, id)
+      assert held != nil
+      assert HostIdle.look(ctx.db, id, false, @subject_bound, 0) == :wait
+      assert since(ctx, id) == nil
+    end
+
+    test "rule 6: after `stale` the bound begins again in full, and nobody is told", ctx do
+      {ctx, _} = linked(ctx)
+      id = finished(ctx)
+      later(ctx)
+      pass(ctx)
+      before = told(ctx)
+      stale(ctx)
+      assert %{ending: nil, doubt: nil, state: "ordered"} = HostSeats.get(ctx.db, id)
+      assert HostSeats.Symptoms.read(ctx.db) == []
+
+      assert [[nil]] = Store.query(ctx.db, "SELECT end_outcome FROM host_agents", [])
+
+      # However often the link comes and goes, there is one end for each bound.
+      for _ <- 1..3 do
+        greet(ctx.link)
+        pass(ctx)
+        assert [_] = ends(ctx)
+      end
+
+      assert told(ctx) == before
+      later(ctx)
+      name = greet(ctx.link)
+      pass(ctx)
+      assert [_, %{"connection" => ^name}] = ends(ctx)
+    end
+
+    test "rules 4 and 7: none goes out with no connection, nor to a node that does not know it",
+         ctx do
+      id = finished(ctx)
+      later(ctx)
+      pass(ctx)
+      {ctx, _} = linked(ctx, [])
+      pass(ctx)
+      assert ends(ctx) == []
+      assert %{ending: nil} = HostSeats.get(ctx.db, id)
+
+      :ok = Link.connect(ctx.link, self())
+      pass(ctx)
+      assert ends(ctx) == []
+
+      # The agent was idle all the time, so the bound is over.
+      greet(ctx.link)
+      pass(ctx)
+      assert [_] = ends(ctx)
+    end
+
+    test "rule 8, OwnSwallows: an end that is asked for goes out beside an own one", ctx do
+      {ctx, _} = linked(ctx)
+      id = finished(ctx)
+      later(ctx)
+      pass(ctx)
+
+      assert [%{kind: "end", body: %{"how" => "after_messages"}}] =
+               write(ctx, &HostSeats.stop(&1, id, :after_messages))
+
+      stale(ctx)
+      assert %{ending: "after_messages", doubt: nil} = HostSeats.get(ctx.db, id)
+    end
+
+    test "rule 8: a give-up orders its end beside an own one", ctx do
+      {ctx, _} = linked(ctx)
+      id = finished(ctx)
+      later(ctx)
+      pass(ctx)
+
+      assert [%{kind: "end", body: %{"how" => "now"}}] =
+               write(ctx, &HostSeats.give_up(&1, id))
+    end
+
+    test "a process that is gone while the own end is on its way is not resumed", ctx do
+      {ctx, _} = linked(ctx)
+      id = finished(ctx)
+      later(ctx)
+      pass(ctx)
+      gone(ctx)
+      assert %{state: "over", reason: "gone"} = HostSeats.get(ctx.db, id)
+    end
+
+    test "a removal of the host closes an own end that is on its way", ctx do
+      {ctx, _} = linked(ctx)
+      id = finished(ctx)
+      later(ctx)
+      pass(ctx)
+      {:ok, closes} = Removals.shown(ctx.db, ctx.link, "mac")
+      assert [%{kind: "end", agent: "a"}] = closes.orders
+      counts = Map.new(closes, fn {kind, items} -> {kind, length(items)} end)
+      opts = [counts: counts, who: "sam", calls: fn _, _ -> [] end]
+      assert {:ok, _} = Removals.remove(ctx.link, "mac", opts)
+      assert {:ok, []} = Link.open_orders(ctx.link)
+      assert %{state: "over", seat: false} = HostSeats.get(ctx.db, id)
+      pass(ctx)
+      assert since(ctx, id) == nil
+    end
   end
 end

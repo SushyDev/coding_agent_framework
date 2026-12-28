@@ -1044,6 +1044,25 @@ A node says `own_end` in its hello (`Orders.knows/0`).
 | the look is made at all | the tests of a later connection and of a message behind it |
 | the connection goes into the transaction | the test of an own end that is carried out |
 
+## 7f, eleventh commit. The instance orders the own end
+
+`Delegates.HostIdle` says when an agent on a host is at rest, and `HostReports` looks at each finished one in its
+pass, after the reports. `host_idle` has since when. It is in the store, so unlike here (F-437) a restart of the
+app does not begin the bound again.
+
+- The calls, the runs and their ends are read first. The messages, the turns, the report and the seat are read in
+  the transaction that writes the end, once more.
+- The name of the connection is read before that transaction. It may be an old one by then, and the node refuses it.
+- `ending` in `host_seats` is `own` for it, so there is no new column. `stale` makes it nil again. It is no
+  symptom and no notice, and the agent's row in `host_agents` says nothing of it.
+- A link that comes and goes gets one own end for each `end_bound:` at most, since the bound begins again in full.
+- `stop/3` and `give_up/2` order their end beside an own one.
+- An agent whose process is gone while its own end is on its way is over, and is not resumed.
+- A removal closes the order as it closes any other. No code was needed for it.
+- `finished` agents in `agents`, with the host and since when, and the refusal at the cap come with the next part.
+
+For the wiring (7f-7): `end_bound:` is that of `Delegates`, and `link:` answers the `Link` of a host, or nil.
+
 ## What was checked
 
 `bin/check-model LinkReturn`: 5 of 5. `LinkReturn_Twice` has 138,896 states and takes 2 seconds. Of its breaks,

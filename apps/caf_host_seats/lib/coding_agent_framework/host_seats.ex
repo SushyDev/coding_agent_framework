@@ -551,11 +551,33 @@ defmodule CodingAgentFramework.HostSeats do
     end
   end
 
+  @doc """
+  A finished agent ends by itself (`model/tla/HostIdle.tla`): the order of its own end, for the connection that has
+  the name `connection`. The name is read before this transaction, so it may be an old one by now. That is safe
+  only because the node compares it, and refuses the end as `stale` in any other connection. Then no end is
+  ordered any more, and nothing shows it.
+
+  It throws `{:refused, :not_open}` when the agent does not run there for all this store knows, or another end is
+  ordered. Whether the agent is finished is the caller's to look at, in the same transaction.
+  """
+  @spec own_end(db, pos_integer, String.t()) :: [map]
+  def own_end(db, id, connection) do
+    case there!(db, id) do
+      %{state: "ordered", ending: nil, lost: false, doubt: nil} = row ->
+        set(db, id, ending: "own")
+        [send(db, row, "end", %{"how" => "own", "connection" => connection})]
+
+      _row ->
+        throw({:refused, :not_open})
+    end
+  end
+
   # The node of a lost row knows nothing of the agent, and the link ordered an end there already.
   defp ending(_db, %{lost: true}, _how), do: []
 
+  # An own end may come back `stale`, so it stands in the way of none that was asked for.
   defp ending(db, %{ending: last} = row, how)
-       when last == nil or (last == "after_messages" and how == :now) do
+       when last in [nil, "own"] or (last == "after_messages" and how == :now) do
     set(db, row.id, ending: how)
     [send(db, row, "end", %{"how" => Atom.to_string(how)})]
   end
@@ -734,6 +756,11 @@ defmodule CodingAgentFramework.HostSeats do
 
   defp told(db, row, %{kind: "refused", order: %{kind: "end"}, body: %{"reason" => "no_session"}}),
        do: ended(db, row, "ended")
+
+  # No fault, so nobody is told. The agent runs on, and one that was asked for meanwhile is still on its way.
+  defp told(db, row, %{kind: "refused", order: %{kind: "end"}, body: %{"reason" => "stale"}}) do
+    if row.ending == "own", do: set(db, row.id, ending: nil)
+  end
 
   defp told(db, %{ending: nil} = row, %{kind: "refused", order: %{kind: "start"}, body: body}) do
     case JSON.decode(body["reason"] || "") do

@@ -28,12 +28,17 @@ defmodule CodingAgentFramework.Delegates.HostReports do
     * `runs:` and `run_ends:`, functions of an agent's name and a time in ms, as `Runs.Open.agent/3` and
       `Runs.Open.ends/3` answer;
     * `calls:`, a function of this store, a host, an agent and its fence, as `MCP.HostCalls.open/4`.
+
+  **A finished agent ends by itself** (`HostIdle`), `end_bound:` ms after it came to rest. Its order goes out by
+  `link:`, a function of a host that answers its `CodingAgentFramework.Link` or nil, and only while that has a
+  connection to a node that knows own ends.
   """
   use GenServer
 
   require Logger
 
-  alias CodingAgentFramework.{HostSeats, Mailbox, Store}
+  alias CodingAgentFramework.{HostSeats, Link, Mailbox, Store}
+  alias CodingAgentFramework.Delegates.HostIdle
   alias CodingAgentFramework.Delegates.HostReports.Rules
   alias CodingAgentFramework.Delegates.Turn
   alias CodingAgentFramework.Mailbox.Transport
@@ -44,7 +49,7 @@ defmodule CodingAgentFramework.Delegates.HostReports do
     since INTEGER, report INTEGER, stopped INTEGER NOT NULL, told TEXT, at INTEGER NOT NULL);
   """
   @columns ~w(cursor held since report stopped told)a
-  @given ~w(path mailbox timeout runs run_ends calls open_bound)a
+  @given ~w(path mailbox timeout runs run_ends calls open_bound end_bound link)a
   # The turns read at once.
   @turns 50
 
@@ -57,7 +62,8 @@ defmodule CodingAgentFramework.Delegates.HostReports do
 
   @doc "Opens the instance's store with this table and those it reads."
   @spec open(String.t()) :: {:ok, Store.db()} | {:refused, term}
-  def open(path), do: with({:ok, _} <- HostSeats.open(path), do: Store.open(path, @schema))
+  def open(path),
+    do: with({:ok, _} <- HostSeats.open(path), do: Store.open(path, @schema <> HostIdle.schema()))
 
   @doc "What was told of start `id` (`t:HostReports.Rules.kept/0`)."
   @spec kept(Store.db(), pos_integer) :: Rules.kept()
@@ -127,7 +133,9 @@ defmodule CodingAgentFramework.Delegates.HostReports do
     not_now("the starts", fn ->
       case open(given.path) do
         {:ok, db} ->
-          for id <- owed(db), do: apart(Map.put(given, :db, db), id)
+          s = Map.put(given, :db, db)
+          for id <- owed(db), do: apart(id, fn -> start(s, id) end)
+          for id <- HostIdle.looked(db), do: apart(id, fn -> rests(s, id) end)
 
         {_, why} ->
           later("the store", why)
@@ -145,8 +153,8 @@ defmodule CodingAgentFramework.Delegates.HostReports do
 
   # One start, whatever is in its rows: a raise ends none of the starts behind it. The message of an exception
   # and the arguments of a call may hold what the agent wrote, so neither is logged.
-  defp apart(s, id) do
-    not_now("start #{id}", fn -> start(s, id) end)
+  defp apart(id, fun) do
+    not_now("start #{id}", fun)
   catch
     kind, why ->
       what = if is_exception(why), do: inspect(why.__struct__), else: to_string(kind)
@@ -241,20 +249,53 @@ defmodule CodingAgentFramework.Delegates.HostReports do
   # The reads of one look, in the order of the model (`HostChain.tla`'s EndsFirst): the work before the ends,
   # since an end is stored before its work is forgotten. The calls come before the runs, as a call can begin one.
   defp seen(s, row) do
-    calls = s.calls.(s.db, row.host, row.agent, row.fence)
-
-    with {:ok, %{open: open, ended: ended}} <- s.runs.(row.agent, s.timeout),
-         {:ok, told} <- s.run_ends.(row.agent, s.timeout),
+    with {:ok, work} <- work(s, row),
          {:ok, ends} <- ends(s, row) do
       word = Rules.word(row.id)["uuid"]
       earlier = Hosts.went_in_before(s.db, row.host, row.agent, word)
-      {waits, runs} = Enum.split_with(open ++ told, &String.starts_with?(&1, ["wait:", "call:"]))
-      runs = Turn.work_names(runs)
-      work = runs ++ Turn.work_names(waits ++ Enum.map(calls, &"call:#{&1}"))
-      {:ok, %{work: work, running: runs != [], ended: ended, ends: ends, earlier: earlier}}
+      {:ok, Map.merge(work, %{ends: ends, earlier: earlier})}
     else
       {_, why} -> later("the open work of #{row.agent} on #{row.host}", why)
     end
+  end
+
+  defp work(s, row) do
+    calls = s.calls.(s.db, row.host, row.agent, row.fence)
+
+    with {:ok, %{open: open, ended: ended}} <- s.runs.(row.agent, s.timeout),
+         {:ok, told} <- s.run_ends.(row.agent, s.timeout) do
+      {waits, runs} = Enum.split_with(open ++ told, &String.starts_with?(&1, ["wait:", "call:"]))
+      runs = Turn.work_names(runs)
+      work = runs ++ Turn.work_names(waits ++ Enum.map(calls, &"call:#{&1}"))
+      {:ok, %{work: work, running: runs != [], ended: ended}}
+    end
+  end
+
+  # `HostIdle.tla`: the work first, and the messages last, in the transaction that writes the end. The link has the
+  # name of its connection, and a node of an older release says no `own_end`.
+  defp rests(s, id) do
+    row = HostSeats.get(s.db, id)
+
+    with {:ok, %{work: work}} <- work(s, row),
+         {:due, key} <-
+           HostIdle.look(s.db, id, work != [], s.end_bound, System.os_time(:millisecond)),
+         link when link != nil <- s.link.(row.host),
+         {:ok, %{name: name, knows: knows}} <- Link.connection(link),
+         true <- "own_end" in knows,
+         {:ok, _} <- Link.write(link, &rest_ends(s, &1, row, key, name)) do
+      :ok
+    else
+      # Something came meanwhile, so the bound begins again.
+      {:refused, :changed} -> :ok
+      {how, why} when how in [:refused, :unknown] -> later("the end of start #{id}", why)
+      _ -> :ok
+    end
+  end
+
+  # The calls are in this store, so they are read once more here. The runs and waits are another process's.
+  defp rest_ends(s, db, row, key, name) do
+    if s.calls.(db, row.host, row.agent, row.fence) != [], do: throw({:refused, :changed})
+    HostIdle.order(db, row.id, key, name)
   end
 
   defp ends(s, row) do
