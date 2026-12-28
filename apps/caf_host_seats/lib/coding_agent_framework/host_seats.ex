@@ -1218,14 +1218,19 @@ defmodule CodingAgentFramework.HostSeats do
   end
 
   @doc """
-  The names whose agent has ended, wherever it ran: among all (`:all`), the rows of `workstation` with these ids, or
-  `{:names, names}`. An agent of this host that has not ended counts first, then the newest start on a host, unless
-  the name started here since (`here/2`), as in `edges/2`. A start that a person gave up has ended.
+  The names whose agent has ended, wherever it ran: among all (`:all`), the rows of `workstation` with these ids,
+  `{:names, names}`, or the agents that ever had a start on a host, `{:host, host}`. An agent of this host that has
+  not ended counts first, then the newest start on a host, unless the name started here since (`here/2`), as in
+  `edges/2`. A start that a person gave up has ended.
 
   Both tables are read in one statement, so an agent that goes from one to the other never reads as ended.
   `agents` must be there (`Sessions.Table.open/1`). A read that fails raises: it says nothing of any agent.
   """
-  @spec ended_names(db, String.t(), :all | [integer] | {:names, [String.t()]}) :: [String.t()]
+  @spec ended_names(
+          db,
+          String.t(),
+          :all | [integer] | {:names, [String.t()]} | {:host, String.t()}
+        ) :: [String.t()]
   def ended_names(db, workstation, of) do
     # One with max(): SQLite takes the other columns from the row that has it.
     {some, args} = among(of)
@@ -1243,6 +1248,7 @@ defmodule CodingAgentFramework.HostSeats do
 
   defp among(:all), do: {"IS NOT NULL", []}
   defp among({:names, names}), do: {"IN (SELECT value FROM json_each(?2))", [JSON.encode!(names)]}
+  defp among({:host, host}), do: {"IN (SELECT agent FROM host_seats WHERE host = ?2)", [host]}
 
   defp among(ids) do
     rows = "SELECT name FROM agents WHERE host = ?1 AND id IN (SELECT value FROM json_each(?2))"

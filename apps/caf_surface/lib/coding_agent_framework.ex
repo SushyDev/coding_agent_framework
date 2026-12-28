@@ -2160,6 +2160,7 @@ defmodule CodingAgentFramework do
       stuck_links: StuckLinks.reads(),
       host_caller: MCP.HostCaller.reads(),
       host_asker: Runs.HostAsker.reads(),
+      host_reports: Delegates.HostReports.reads(),
       interventions: Interventions.reads(),
       login_events: LoginEvents.reads(),
       login_facts: Logins.Facts.reads(),
@@ -3414,7 +3415,7 @@ defmodule CodingAgentFramework do
           sessions: pid.(:sessions),
           delegate: &Delegates.Work.delegate(w.seats, &1),
           marked: &Logins.marked(pid.(:logins), &1, timeout: 5_000),
-          hosts: mail(c, pid),
+          hosts: mail(c, w, pid),
           notify: notify}
        end},
       {:delegates,
@@ -3980,8 +3981,37 @@ defmodule CodingAgentFramework do
         {:links, links},
         {:host_caller, caller},
         {:host_asker, asker},
+        {:host_reports, &host_reports(c, w, &1)},
         {:stuck_links, stuck}
       ]
+  end
+
+  # F-891, unit 7f: the reports of the agents there, and their ends once they are finished. Both bounds are those of
+  # an agent here, and a config may set `end_bound`.
+  defp host_reports(c, w, pid) do
+    bounds =
+      Map.merge(
+        Delegates.bounds(),
+        Map.take(c.parts[:delegates] || %{}, [:end_bound])
+      )
+
+    link = fn host ->
+      with {:ok, link} <- Link.Hosts.part(pid.(:links), host, :link), do: link, else: (_ -> nil)
+    end
+
+    {
+      Delegates.HostReports,
+      path: w.db,
+      mailbox: pid.(:mailbox),
+      every: 30_000,
+      timeout: 5_000,
+      runs: &Runs.Open.agent(open_runs(c, pid), &1, timeout: &2),
+      run_ends: &Runs.Open.ends(open_runs(c, pid), &1, timeout: &2),
+      calls: &MCP.HostCalls.open/4,
+      end_bound: bounds.end_bound,
+      open_bound: bounds.open_bound,
+      link: link
+    }
   end
 
   # The bound of a find of a host's programs, for one step of a run elsewhere.
@@ -4070,7 +4100,7 @@ defmodule CodingAgentFramework do
 
   # F-929: how the mail reaches agents on other hosts, nil when no host has a node. Every agent is
   # still here.
-  defp mail(c, pid) do
+  defp mail(c, w, pid) do
     if HostLinks.hosts(c.hosts) != [] do
       write = host_order(pid)
 
@@ -4078,7 +4108,7 @@ defmodule CodingAgentFramework do
         write.(host, fn db -> Sessions.Hosts.orders(db, host, [order]) end)
       end
 
-      %{home: fn _name -> :here end, order: order}
+      %{home: &HostSeats.home(w.host_seats, &1), order: order}
     end
   end
 

@@ -15,6 +15,7 @@ defmodule CodingAgentFramework.EndsTest do
       :all -> ["app-a", "app-b"]
       [4] -> ["app-c"]
       {:names, ["app-d", "app-e"]} -> ["app-d"]
+      {:host, "mac"} -> ["app-d", "app-f"]
       _ -> []
     end
 
@@ -49,6 +50,6 @@ defmodule CodingAgentFramework.EndsTest do
     assert_receive {:act, "app-d"}
     assert_receive {:sweep, ["app-d"]}
     Ends.cue(ends, %{topic: "host_agents:mac"})
-    assert_receive {:sweep, ["app-a", "app-b"]}
+    assert_receive {:sweep, ["app-d", "app-f"]}
   end
 end

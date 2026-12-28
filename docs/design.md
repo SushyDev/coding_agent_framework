@@ -6535,12 +6535,11 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   there reads as `lost`, and an end goes out for it. Its last end is `unknown`, `store_lost`, also
   after a give-up, until a start there is done: the node knows nothing of that process, and refuses a
   start while it answers under the agent's name. No order goes out for a message that is known to
-  have gone in, nor for one under an older fence. The links call these functions, but no order goes
-  out yet: the mail can send one (F-929, "A message to an agent on another host"), and every agent is
-  still here.
+  have gone in, nor for one under an older fence. The links call these functions. The mail sends its
+  messages there (F-929, "A message to an agent on another host"), by where `HostSeats.home/2` says the agent is.
 
 - **What the parent of an agent on another host is told** (F-891, `HostReport.tla`, `Delegates.HostReports`).
-  Built and not started yet. One process reads the turns and the starts that the links stored, and stores
+  An instance with a node's host starts it; no tool starts an agent there yet. One process reads the turns and the starts that the links stored, and stores
   what follows in `Mailbox`, each under a key of its own, so a restart tells nothing twice. The report is
   the first turn of the brief, or of the word that a resume begins with. It is held while a run, a wait or a
   tool call of the agent is open, or the end of one is in no turn (`HostChain.tla`), and is told then with the
@@ -6553,7 +6552,7 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   was told of each start.
 
 - **A finished agent on another host ends by itself** (F-891, `HostIdle.tla`, `Delegates.HostIdle`), as one here
-  does. Built and not started yet. `end_bound:` runs once the report was told, no message is open and
+  does. `end_bound:`, that of `Delegates`, runs once the report was told, no message is open and
   no run, wait or call of the agent is open. It begins again when a message is stored. A held report keeps
   the agent, so its seat is taken for at most `open_bound:` and `end_bound:` together after its last turn, with
   the link up. The instance names each connection in its hello, and an own end carries that name. The node

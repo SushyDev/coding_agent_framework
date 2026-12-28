@@ -23,7 +23,15 @@ defmodule CodingAgentFramework.NodeTest do
     Logins
   }
 
-  alias CodingAgentFramework.{Accounts, Accounts.Declared, Acts, Accounts.LiveKeys, Prompts}
+  alias CodingAgentFramework.{
+    Accounts,
+    Accounts.Declared,
+    Acts,
+    Accounts.LiveKeys,
+    Delegates,
+    Prompts
+  }
+
   alias CodingAgentFramework.{Intake, LoginEvents, Sessions, Store, Stream, Tmux, Transcripts}
   alias CodingAgentFramework.{Mailbox, MCP, Runs, Scheduler, TestDbs, Tracker, Watch}
 
@@ -545,16 +553,31 @@ defmodule CodingAgentFramework.NodeTest do
   # What an instance needs beside its hosts, once one of them has a node.
   defp noded(hosts), do: [hosts: hosts, pool: %{revision: "abc"}, commit: "c1"]
 
-  test "an instance that lends a login has five parts more, and is refused a loan of none",
+  test "an instance that lends a login has six parts more, and is refused a loan of none",
        ctx do
     lend = ["work"]
     c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), noded(lending(lend)))
     parts = order(start(c))
     # A node's host is a pool host, which has a beat.
-    more = [:host_asker, :host_caller, :lender, :links, :stuck_links, {:beat, "mac"}]
+    more = [
+      :host_asker,
+      :host_caller,
+      :host_reports,
+      :lender,
+      :links,
+      :stuck_links,
+      {:beat, "mac"}
+    ]
+
     assert Enum.sort(parts -- @before_split) == more
     # Last but for what makes their calls and their detector, so their end restarts no other part.
-    assert Enum.take(parts, -4) == [:links, :host_caller, :host_asker, :stuck_links]
+    assert Enum.take(parts, -5) == [
+             :links,
+             :host_caller,
+             :host_asker,
+             :host_reports,
+             :stuck_links
+           ]
 
     fields = Map.from_struct(c)
 
@@ -1037,14 +1060,13 @@ defmodule CodingAgentFramework.NodeTest do
     assert tool_call(path, "agents", %{}) == %{"refused" => ["unknown_agent", "d1"]}
     assert [%{agent: "d1", tool: "agents", state: "answered"}] = MCP.calls(parts.mcp)
 
-    # Its edges come from the seat that a start wrote. Its mail does not go to its host yet, and nor does a
-    # tool on it.
+    # Its edges come from the seat that a start wrote. No tool on it goes to its host yet, but its mail does.
     seat(c, "d1")
     assert %{"ok" => _} = tool_call(path, "agents", %{})
     assert [json, words] = tool_texts(path, "screen", %{"agent" => "d1"})
     assert JSON.decode!(json) == %{"refused" => ["on_host", "mac"]}
     assert words == MCP.text({:refused, {:on_host, "mac"}})
-    assert Mailbox.notify(parts.mailbox, "d1", "a late end") == {:refused, {:on_host, "mac"}}
+    assert {:ok, {:queued, _}} = Mailbox.notify(parts.mailbox, "d1", "a late end")
     assert [_, _, _] = MCP.calls(parts.mcp)
 
     refute_file(node, "mcp/mcp.db")
@@ -1137,6 +1159,54 @@ defmodule CodingAgentFramework.NodeTest do
 
     seat(c, "d1")
     assert said.(start(c)) == {:refused, {:on_host, "mac"}}
+  end
+
+  test "an instance tells a parent the report of an agent on a host, and sends that agent its mail",
+       ctx do
+    more = noded(lending(["work"]))
+    more = [parts: %{delegates: %{end_bound: 1_234_000}}] ++ more
+    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), more)
+    {:ok, db} = HostSeats.open(Path.join(c.home, "caf.db"))
+    seat(c, "d1")
+    # The fence that the start's order brings.
+    :ok = Sessions.Hosts.fence(db, "mac", "d1", 1)
+
+    fact = fn kind, body ->
+      fact = %{n: 1, agent: "d1", kind: kind, fence: 1, body: body, order: nil}
+      {:ok, _, _} = Store.transaction(db, fn -> HostSeats.apply_fact(db, "ws", "mac", fact) end)
+    end
+
+    fact.("agent", %{"status" => "running", "run" => "5f:1:1", "session" => "s1"})
+    parts = CodingAgentFramework.parts(start(c))
+    {:ok, _} = CodingAgentFramework.subscribe(c.instance, ["mailbox"])
+    turn = %{"id" => "t1", "messages" => ["m1"], "turn" => 1, "report" => "It is done."}
+    turn = Map.merge(turn, %{"subtype" => "success", "is_error" => false, "cut" => false})
+    fact.("turn", turn)
+    %{given: given} = state_of(parts.host_reports)
+    # Its bounds are those of an agent here, and it finds the link that its orders go by.
+    assert %{end_bound: 1_234_000, open_bound: open} = given
+    assert open == Delegates.bounds().open_bound
+    # `Link.Hosts` answers before its hosts have started, so the first ask may find no link yet.
+    link = fn -> if pid = given.link.("mac"), do: {:ok, pid} end
+    assert {:ok, pid} = await(link)
+    assert {is_pid(pid), given.link.("none")} == {true, nil}
+    Delegates.HostReports.look(parts.host_reports)
+
+    texts = fn to ->
+      {:ok, table} = Mailbox.Table.open(Path.join(c.home, "caf.db"))
+      sql = "SELECT text FROM messages WHERE to_agent = ?1 ORDER BY id"
+      List.flatten(Store.query(table, sql, [to]))
+    end
+
+    {:ok, _} = await(fn -> if texts.("main") != [], do: {:ok, texts.("main")} end)
+    assert [report] = texts.("main")
+    assert report =~ "It is done."
+
+    assert {:ok, _} = Mailbox.notify(parts.mailbox, "d1", "One more thing.")
+    sent = fn -> Store.query(db, "SELECT kind FROM link_orders WHERE agent = 'd1'", []) end
+
+    {:ok, _} =
+      await(fn -> if ["message"] in sent.(), do: {:ok, sent.()}, else: {:not_yet, sent.()} end)
   end
 
   test "an instance knows an agent of a host as ended, and lets none start under a name there",

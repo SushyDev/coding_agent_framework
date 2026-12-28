@@ -131,6 +131,8 @@ defmodule CodingAgentFramework.MCP.HostCaller do
 
     case mod.notify(server, row.agent, text, key: Later.key(row.call), mode: :now) do
       {:unknown, _} = not_stored -> not_stored
+      # The tree has the agent on a host that its mail does not go to yet, so nothing was stored (F-891).
+      {:refused, {:on_host, _}} = not_stored -> not_stored
       # A refusal: no such agent is in the tree any more, so nobody is left to tell.
       _ -> s.write.(row.host, &HostCalls.told(&1, row))
     end

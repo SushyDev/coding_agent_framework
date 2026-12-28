@@ -303,6 +303,12 @@ defmodule CodingAgentFramework.HostSeatsTest do
     here(db, "over", "ended")
     assert "over" in ended.(:all)
 
+    # All that had a start on one host, whoever has them now.
+    {:ok, []} = stop(db, asked(db, "boxed", host: "box"))
+    assert ended.({:host, "box"}) == ["boxed"]
+    assert ended.({:host, "mac"}) == ended.(:all) -- ["boxed"]
+    assert ended.({:host, "none"}) == []
+
     # A main session declared here has no start yet, so nothing marked its name.
     here(db, "gave", "declared", kind: "main", parent: nil)
     assert ended.({:names, ["gave"]}) == []

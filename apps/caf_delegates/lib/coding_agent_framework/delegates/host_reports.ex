@@ -60,6 +60,10 @@ defmodule CodingAgentFramework.Delegates.HostReports do
   @spec look(GenServer.server()) :: :ok
   def look(server), do: GenServer.cast(server, :look)
 
+  @doc "What it reads, for `Cues`: the cues of agents on hosts."
+  @spec reads() :: %{topics: [String.t()], cue: fun}
+  def reads, do: %{topics: ~w(host_agents:*), cue: fn server, _cue -> look(server) end}
+
   @doc "Opens the instance's store with this table and those it reads."
   @spec open(String.t()) :: {:ok, Store.db()} | {:refused, term}
   def open(path),

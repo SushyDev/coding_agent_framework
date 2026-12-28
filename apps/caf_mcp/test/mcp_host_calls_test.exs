@@ -247,6 +247,23 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
     refute_received {:mail, _, _, _, _}
   end
 
+  test "NotToldUnstored: an outcome that the mail refuses for the agent's host is no told one",
+       c do
+    tell(c, fact("kb_put"))
+    acts("kb_put", {:ok, "stored"})
+    settle(c, ordered(), "refused")
+
+    capture_log(fn ->
+      {key, text} = mailed({:refused, {:on_host, "mac"}})
+      {_, state} = {idle(), state(c)}
+      assert state == "mail"
+      HostCaller.cue(caller_pid())
+      assert {^key, ^text} = mailed()
+    end)
+
+    when_state(c, "told")
+  end
+
   test "CommandNotMailed: the outcome of a call that its node keeps is never a message", c do
     for {word, id} <- [{"refused", @id}, {"unknown", @other}] do
       told = fact("kb_put", id: id)

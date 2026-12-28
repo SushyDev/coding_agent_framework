@@ -289,6 +289,10 @@ defmodule CodingAgentFramework.Delegates do
   # The word a delegate failed on a lost login goes on with, once its parent resumes it (F-582).
   @login_back "The account is logged in again. Go on with your task where it stopped."
 
+  @doc "The defaults of `end_bound:` and `open_bound:`, in ms, which its agents on other hosts have too (`HostReports`)."
+  @spec bounds() :: %{end_bound: pos_integer, open_bound: pos_integer}
+  def bounds, do: %{end_bound: @end_bound, open_bound: @open_bound}
+
   @doc """
   Starts a `Delegates`. Options: `host:` (the name of the host `sessions:` and `stream:` run
   on), `db:`, `sessions_db:` (the file `Sessions`' table is in, read through

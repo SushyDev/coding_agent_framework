@@ -1118,6 +1118,29 @@ This is the first part of the wiring. No agent starts on a host yet.
   ended early. A row written then may have lost its cue. The cue has no `ids`, so a part reads all of the host.
   `Moves.look/2` must not be called at such a cue, or a pass that always breaks would begin again at once.
 
+## 7f, fourteenth commit. What serves an agent on a host is wired
+
+The wiring comes in three units, so that no pin has a start that can't be seen or ended: what serves an agent on a
+host, what shows and ends one, and last what starts one. This is the first.
+
+- The mail asks `HostSeats.home/2` where an agent is. So a message to one on a host goes out as an order, and the
+  refusal `{:on_host, host}` is left only for an instance with no node's host in its config any more.
+- `Delegates.HostReports` runs in an instance with a node's host, after the links, so its end restarts no other part
+  but the detector of stuck links. It looks at each cue `host_agents:<host>`, and every 30 seconds. Both its bounds
+  are those of `Delegates` (`Delegates.bounds/0`).
+- `MCP.HostCaller` told an outcome as said when the mail refused it, since a refusal meant that nobody is left. It
+  now keeps the call when the refusal is `{:on_host, host}`, and tries it again.
+- `start_delegate` and `run_delegate` refuse the argument `host` as `{:bad_option, :host, :not_yet}`. Before, it was
+  passed over, and the start began here.
+- A cue of a whole host asks only for that host's ended agents (`{:host, host}`). With 3,000 ended agents here, 300 on
+  one host and 3 on another, the read of all took 2.1 ms at the median, and that of a host 0.6 ms and 0.3 ms. `Ends`
+  then acts on 300 or 3 names, not on 3,303.
+
+Two old tests ended at 5,000 ms in a full run (`node_test` of `caf_sessions`, `lost_message`, and `mover_test`,
+`file_says`). Both bounds are the test's own, the default of `TestHost.await/2`, `scaled(5_000)`. It was 5,000 since
+the factor was 1: the load was read as 16 to 22 on 24 cores when the VM began, and rose after. No bound of the product
+ran out.
+
 ## What was checked
 
 `bin/check-model LinkReturn`: 5 of 5. `LinkReturn_Twice` has 138,896 states and takes 2 seconds. Of its breaks,

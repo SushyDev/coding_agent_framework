@@ -1888,7 +1888,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     "logins" => [:prompts, :mailbox, :login_facts],
     # A run on another host takes a message, and its word settles the row (F-929).
     # A give-up takes the agent's request out of the inbox. An agent that ended there gives back what it held.
-    "host_agents" => [:ends, :host_caller, :mailbox, :prompts],
+    "host_agents" => [:ends, :host_caller, :host_reports, :mailbox, :prompts],
     # A call of an agent there came, or its answer did not reach it (F-891).
     "host_calls" => [:host_caller],
     # A run of an agent there came, or its process is gone, which frees its lease (F-891).
