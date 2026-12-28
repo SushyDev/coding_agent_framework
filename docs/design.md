@@ -3723,7 +3723,21 @@ any reply does (new-4).
     job's. The wrapper hears of its grant over the link to its host, which is not what its beat
     comes by. So the pool's `links:` names the hosts whose link is up, and without its link the
     own host is passed over, `:no_link`, while another host may take the run. A link that is cut
-    after the grant changes nothing. The workstation is never granted to such a wrapper.
+    after the grant changes nothing.
+  - **The workstation for a run of another host** (F-891, `Pool.tla`'s shape "elsewherews", `WsAsked`,
+    `WsIsAJob`, `WsIsLast`, `FreeWsTaken`). Off unless its entry in `workstation_pool` says
+    `other_hosts: true`: without it the pool passes the workstation over, `{:lacks, [:local]}`. **The
+    app decides this, and must know what it allows. The command comes from an agent on another host. It
+    runs on the workstation as the workstation's own user, and every file of that user is in its
+    reach.** Its copy is a folder of its own, which keeps the agents' files apart but is no fence. The
+    run is a job there, as on any other host, in the same numbered slots as local runs and with the
+    `PATH` of the config. It never passes a landing that waits. The workstation comes last: it takes the
+    run only when no other member can take it now, and a full member is not waited for. A copy that
+    another job holds there bars the grant, as elsewhere. A restart of the instance changes nothing
+    for the job. A restart of the machine ends it with no exit file: the run ends `ended unknown`,
+    told once, also when the link was down then, and the pool is not asked again
+    (`WsRestartIsEnd`). As on every host, only a command that the app calls safe to repeat is run
+    once more, by `Runs.Follow`.
   - **A whole run on the workstation** (F-959, `Pool.tla`'s shape "wswhole", `WsWholeAlone`,
     `WsIsLast`). It takes every slot, not one, those kept for landings (F-672) and for short
     runs (F-438) too. So it starts only while no lease holds a slot, a pool run's, a build's or a

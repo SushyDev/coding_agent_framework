@@ -940,6 +940,18 @@ defmodule CodingAgentFramework.ConfigTest do
 
     assert new(workstation_pool: %{}) == {:refused, {:bad, :workstation_pool, :no_pool_host}}
 
+    # F-891: such a run's `PATH` is this machine's own, which the config must name.
+    others = [workstation_pool: %{other_hosts: true}]
+    assert {:ok, %Config{workstation_pool: %{other_hosts: true}}} = new(pooled ++ others)
+
+    assert new(pooled ++ [workstation_pool: %{other_hosts: "yes"}]) ==
+             {:refused, {:bad, :workstation_pool, :other_hosts}}
+
+    assert new(pooled ++ others ++ [env: %{path: ""}]) ==
+             {:refused, {:bad, :workstation_pool, :no_path}}
+
+    assert new(pooled ++ others ++ [env: %{}]) == {:refused, {:bad, :env}}
+
     # F-618's fit check counts the workstation as a member: only it may cover an entry's needs
     # together, and with neither it nor any one remote host covering them the entry is refused.
     labeled = put_in(pooled, [:hosts, "host_b", :has], ["browser"])

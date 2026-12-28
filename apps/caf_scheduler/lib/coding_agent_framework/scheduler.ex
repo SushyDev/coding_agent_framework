@@ -219,11 +219,16 @@ defmodule CodingAgentFramework.Scheduler do
   **A wrapper on a pool host** (F-891, `Pool.tla`'s shape "elsewhere"). It names its own host too:
   `local: %{host: name, holder: {"host_run", key}}`. The one request may then be granted that host,
   ranked as any member, and the lease is written with that holder: the wrapper runs the command
-  itself. On any other host the lease is the request's `holder:`'s, a job's. The workstation is
-  never granted to it. A wrapper hears of its grant over the link to its host, so while the pool's
-  `links:` does not name the host, it is passed over as `:no_link`, whatever its beat. That is no
-  reason to refuse the request for good, as a link comes back. A `local:` of another shape, or one
-  that names no other host, is refused `{:bad, :local}`.
+  itself. On any other host the lease is the request's `holder:`'s, a job's. A wrapper hears of
+  its grant over the link to its host, so while the pool's `links:` does not name the host, it is
+  passed over as `:no_link`, whatever its beat. That is no reason to refuse the request for good, as
+  a link comes back. A `local:` of another shape, or one that names no other host, is refused
+  `{:bad, :local}`.
+
+  The workstation takes such a request only when its entry says `other_hosts: true` (`Pool.tla`'s
+  shape "elsewherews"), false when left out: else it is passed over as `{:lacks, [:local]}`. It is
+  a job there too, so the lease is the request's `holder:`'s. It comes last: only when no other
+  member can take the request now. A full member can't, and is not waited for (`FreeWsTaken`).
 
   **A whole run there** (F-959, `Pool.tla`'s shape "wswhole") takes every unit of each resource
   `units` names, the ones kept for landings and short runs too. So it starts only while no lease
@@ -2098,6 +2103,8 @@ defmodule CodingAgentFramework.Scheduler do
 
     with [_ | _] <- full,
          [{best, _estimate} | _] <- ranked(s, req, members, history),
+         # `Pool.tla`'s FreeWsTaken (F-891).
+         false <- best == s.host and from_other_host?(req),
          free when free != nil <- times[best] do
       beats = Map.new(beats, &{&1.host, &1})
       request = %{needs: req.needs, times: times, hosts: full}
@@ -2245,14 +2252,17 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   # F-959, `Pool.tla`'s WsIsLast: a whole run takes the workstation, however fast, only when no
-  # remote member can take it now, since every landing here waits for its end.
+  # remote member can take it now, since every landing here waits for its end. So does a run whose
+  # wrapper is on another host (F-891).
   defp ranked(s, req, members, history) do
     ranked = Place.rank(req.needs, members, history)
 
-    if match?(%{whole: true}, req.needs),
+    if match?(%{whole: true}, req.needs) or from_other_host?(req),
       do: Enum.sort_by(ranked, fn {name, _estimate} -> name == s.host end),
       else: ranked
   end
+
+  defp from_other_host?(req), do: is_map(req.local)
 
   defp on(%{host: host} = s, req, host), do: on_member(s, req)
 
@@ -2312,9 +2322,10 @@ defmodule CodingAgentFramework.Scheduler do
     end
   end
 
-  # Pool.tla's GrantWs: this host, for a request whose wrapper can run it here (`local:`),
-  # while its units fit beside every lease held here and the units the higher classes hold,
-  # and its pressure does not bar the request's class.
+  # Pool.tla's GrantWs: this host, for a request whose wrapper can run it here (`local:`), or
+  # one of another host's wrapper where the entry lets it (WsAsked), while its units fit beside
+  # every lease held here and the units the higher classes hold, and its pressure does not bar
+  # the request's class.
   defp member(%{pool: %{workstation: nil}}, _req, _leases, _own, _room, _quiet), do: []
 
   defp member(s, req, leases, own, {held, reserved}, quiet) do
@@ -2324,7 +2335,7 @@ defmodule CodingAgentFramework.Scheduler do
       Map.has_key?(quiet, s.host) ->
         [%{name: s.host, has: ws.has, out: {:quiet, quiet[s.host]}}]
 
-      not is_tuple(req.local) ->
+      not (is_tuple(req.local) or (from_other_host?(req) and ws[:other_hosts] == true)) ->
         [%{name: s.host, has: ws.has, out: {:lacks, [:local]}}]
 
       true ->
@@ -2401,7 +2412,8 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   # A grant on this host takes its member's units over the request's own, under the holder the
-  # wrapper runs it by. F-747: it is estimated as a local run is (`short_estimated/2`), so its
+  # wrapper runs it by, or its job's when the wrapper is on another host (`Pool.tla`'s WsIsAJob).
+  # F-747: it is estimated as a local run is (`short_estimated/2`), so its
   # `check` names the long runs' share only when it is long, and its row keeps the estimate.
   #
   # F-959, `Pool.tla`'s WsNeeds: a whole run takes every unit of what the member's units name, so
@@ -2422,7 +2434,9 @@ defmodule CodingAgentFramework.Scheduler do
         do: units,
         else: Reserve.check(Map.get(placed, :check, units), req.class, s.landing_reserve)
 
-    %{host: s.host, units: units, holder: req.local, check: check}
+    holder = if from_other_host?(req), do: req.holder, else: req.local
+
+    %{host: s.host, units: units, holder: holder, check: check}
     |> Map.merge(Map.take(placed, [:estimate, :short]))
   end
 
@@ -3455,9 +3469,10 @@ defmodule CodingAgentFramework.Scheduler do
   # This host as a member (F-619): what it offers a run, and the units a grant here takes.
   defp member?(nil), do: true
 
-  defp member?(%{os: os, cores: cores, mem: mem, has: has, units: units}),
+  defp member?(%{os: os, cores: cores, mem: mem, has: has, units: units} = ws),
     do:
-      os in ["linux", "darwin"] and is_integer(cores) and cores > 0 and is_integer(mem) and
+      os in ["linux", "darwin"] and is_boolean(Map.get(ws, :other_hosts, false)) and
+        is_integer(cores) and cores > 0 and is_integer(mem) and
         mem >= 0 and Place.labels?(has) and is_map(units) and map_size(units) > 0 and
         Enum.all?(units, fn {r, n} -> key?(r) and is_integer(n) and n > 0 end)
 

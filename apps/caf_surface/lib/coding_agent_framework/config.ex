@@ -121,6 +121,13 @@ defmodule CodingAgentFramework.Config do
         ...>   env: %{path: "/bin"}, agents: false, workstation_pool: %{has: ["gpu"]})
         {:refused, {:bad, :workstation_pool, :no_pool_host}}
 
+    `other_hosts: true` lets the workstation take a run that an agent on another host asked for
+    too (F-891), when no pool host can take it now; false when left out. **The app decides this,
+    as such a run is a command that the other host's agent wrote. It works on the workstation under
+    the workstation's own user, with every file of that user in reach.** It runs with the `PATH`
+    of `env`, so an empty one is `:no_path` here (one left out is `{:bad, :env}`, as for every
+    tree). Any other value than a boolean is `:other_hosts`;
+
   - `pool`: the pool hosts' beat, `Hosts.pool/1`'s map: `revision`, the flake revision each
     pool host should run, or a list of those it may run while hosts are rebuilt one after the
     other (required once a host has `pool: true`; a host that runs none of them is vetoed),
@@ -1996,8 +2003,10 @@ defmodule CodingAgentFramework.Config do
 
       %{} = ws ->
         cond do
-          Map.keys(ws) -- [:has, :quiet] != [] -> :shape
+          Map.keys(ws) -- [:has, :quiet, :other_hosts] != [] -> :shape
           not Place.labels?(Map.get(ws, :has, [])) -> :has
+          not is_boolean(Map.get(ws, :other_hosts, false)) -> :other_hosts
+          ws[:other_hosts] == true and match?(%{env: %{path: ""}}, fields) -> :no_path
           Hosts.pool_hosts(Map.get(fields, :hosts, %{})) == [] -> :no_pool_host
           true -> nil
         end

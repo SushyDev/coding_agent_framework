@@ -2461,7 +2461,8 @@ defmodule CodingAgentFramework do
       cores: System.schedulers_online(),
       mem: total_memory(),
       has: Map.get(ws, :has, []),
-      units: c.job_lease.heavy
+      units: c.job_lease.heavy,
+      other_hosts: Map.get(ws, :other_hosts, false)
     }
   end
 
