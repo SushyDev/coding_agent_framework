@@ -592,6 +592,59 @@ defmodule CodingAgentFramework.StreamTest do
     assert Stream.interrupt_turn(s, "i1", "k3", last, bound) == {:refused, :turn_ended}
   end
 
+  # The caller told `late` once its bound was over and it found no row.
+  test "an interrupt whose row came after the bound writes no line", ctx do
+    s = hold!(ctx, "i3")
+    {:ok, %{uuid: u}} = Stream.write(s, "i3", {:message, "retry"})
+    row!(ctx, s, &(&1.messages[u].state == :delivered))
+    :ok = GenServer.stop(s)
+    {:ok, db} = Table.open(ctx.db)
+    test = self()
+
+    # `Stream` calls it after each write of a row. It holds the one that marks the interrupt.
+    notify = fn _cue ->
+      with %{"i3" => %{fold: %{lines: %{"k1" => %{phase: :marked}}}}} <-
+             Table.delegates(db, "test") do
+        send(test, {:marked, self()})
+        receive(do: (:go -> :ok), after: (scaled(30_000) -> :ok))
+      end
+    end
+
+    s = start!(ctx, notify: notify)
+    pid = marked_late(s, "i3", "k1", u, 250)
+    send(pid, :go)
+
+    # Taken back in the step that marked it. `row!` would read the log first, and that takes back a line
+    # that is still marked.
+    {:ok, %{rows: [row]}} = Stream.rows(s)
+    assert row.lines == %{}
+    assert Interrupt.outcome(row, "k1") == {:refused, :not_written}
+
+    log = Path.join([ctx.dir, "streams", "i3", "events.jsonl"])
+    result = %{type: "result", result: "", user_message_uuids: [u]}
+    File.write!(log, [JSON.encode!(result), "\n"], [:append])
+    row!(ctx, s, & &1.idle)
+    {:ok, %{uuid: next}} = Stream.write(s, "i3", {:message, "go on"})
+    row!(ctx, s, &(&1.messages[next].state == :delivered))
+    assert HeadlessStandIn.taken(ctx.dir) == ["message #{u}", "message #{next}"]
+  end
+
+  # The call ends with its bound, so the bound is over when it answers. On a slow host the look itself
+  # may take longer than that: it is late, or a program of it had only the rest of the bound. Then nothing
+  # was marked, and a longer bound is tried.
+  defp marked_late(s, session, id, uuid, bound) do
+    case Stream.interrupt_turn(s, session, id, uuid, timeout: bound) do
+      {:unknown, {:timeout, run}} -> assert run <= bound
+      answer -> assert answer == {:refused, :late}
+    end
+
+    receive do
+      {:marked, pid} -> pid
+    after
+      0 -> marked_late(s, session, id, uuid, 2 * bound)
+    end
+  end
+
   # HostInterrupt.tla's TakesBack: `Stream` died between the mark and the claim, or after the claim.
   test "a line that a restart left marked is never written later, and one that went in is awaited",
        ctx do

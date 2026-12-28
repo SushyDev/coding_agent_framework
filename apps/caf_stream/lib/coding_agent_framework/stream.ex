@@ -517,9 +517,18 @@ defmodule CodingAgentFramework.Stream do
          {:ok, line} <- Line.encode(term) do
       fold = Fold.mark(fold, term, line, System.os_time(:millisecond))
       s = save(s, session, %{d | fold: fold})
-      # Whether it was written or not, the row says what came of it from here on.
-      {_reply, s} = claim(s, session, id, ends)
-      {:reply, {:ok, :asked}, s}
+
+      # The save may have waited for the store. The caller looks at the row once the bound is over, and
+      # when there was none yet, it told that nothing is written.
+      case within?(ends) do
+        :ok ->
+          # Whether it was written or not, the row says what came of it from here on.
+          {_reply, s} = claim(s, session, id, ends)
+          {:reply, {:ok, :asked}, s}
+
+        late ->
+          {:reply, late, save(s, session, &Fold.taken_back(&1, id))}
+      end
     else
       {:cut, d} -> cut(s, session, d)
       other -> {:reply, other, s}
