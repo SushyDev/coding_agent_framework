@@ -3,7 +3,8 @@ defmodule CodingAgentFramework.ScopeStandIn do
   A stand-in for a host's `systemd-run` and `systemctl` (F-1016), for a test of a scoped host that
   needs no user systemd. Its `systemd-run` writes its own options down (`options/1`), then runs the
   command. Its `systemctl` reads every unit as not loaded. While `left/1`'s file is there, it reads
-  a unit as loaded and still ending. It writes down each unit it was asked about (`reads/1`).
+  a unit as loaded and still ending. It writes down each unit it was asked about (`reads/1`). Asked for
+  weights, it prints `raised/1`'s file, and it writes down each `set-property` (`sets/1`; F-1004).
 
       programs = ScopeStandIn.programs(dir)
       File.write!(ScopeStandIn.left(dir), "")
@@ -24,6 +25,12 @@ defmodule CodingAgentFramework.ScopeStandIn do
   @doc "The file that makes every unit read as loaded and still ending."
   def left(dir), do: Path.join(dir, "scope-left")
 
+  @doc "The file with what `systemctl show --property=Id,CPUWeight` prints; with none, nothing."
+  def raised(dir), do: Path.join(dir, "scope-raised")
+
+  @doc "The words of each `systemctl set-property`, in order, each one line."
+  def sets(dir), do: lines(dir, "scope-sets")
+
   @doc "The options of each `systemd-run`, in order, each a list of words."
   def options(dir), do: for(line <- lines(dir, "scope-options"), do: String.split(line, " "))
 
@@ -33,6 +40,10 @@ defmodule CodingAgentFramework.ScopeStandIn do
   @doc "The path of the stand-in `systemctl`, written in `dir`."
   def systemctl(dir) do
     write!(dir, "systemctl", """
+    case "$*" in
+      *Id,CPUWeight*) [ ! -e "#{raised(dir)}" ] || exec #{program!(:cat)} "#{raised(dir)}"; exit 0 ;;
+      *set-property*) echo "$*" >> "#{dir}/scope-sets"; exit 0 ;;
+    esac
     for unit; do :; done
     echo "$unit" >> "#{dir}/scope-reads"
     [ -e "#{left(dir)}" ] || { echo not-found; exit 0; }

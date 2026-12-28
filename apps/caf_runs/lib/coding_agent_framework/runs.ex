@@ -433,10 +433,90 @@ defmodule CodingAgentFramework.Runs do
   over() { printf 'caf-run: waited %s s; the last reason: %s\n' "$(waited || echo '?')" "$1" >&2; }
   again=0 d= first= until= p=1 ordered= count= following= got=0 job=
   timer() { [ -n "$d" ] && kill -0 "$d" 2>/dev/null; }
+  # F-1004, `RunWeight.tla`: a run with a lease moves to a scope of its own that has its class's
+  # weight, bound to the agent's. The unit is named by the lease, so the pass finds who holds it.
+  # No failure here ends the run: it goes on where it is, and one line says so.
+  weigh() {
+    case $class in heavy) v=$weight_heavy ;; *) v= ;; esac
+    [ -n "$v" ] || return 0
+    case $1 in ''|*[!0-9]*) return 0 ;; esac
+    in_group() { g=; while IFS= read -r l; do case $l in 0::*) g=${l#0::} ;; esac; done 2>/dev/null </proc/$$/cgroup; }
+    in_group
+    b=${g##*/}
+    case $b in "$scopes"*.scope) ;; *) return 0 ;; esac
+    case $b in
+      # A run that a run starts: its scope is bound to the agent's too.
+      *.run-*) b=${b%%.run-*}.scope ;;
+      # A scope goes with its last process, and what is bound to it goes too.
+      *) o=
+         while read -r q; do [ "$q" = $$ ] || o=1; done 2>/dev/null <"/sys/fs/cgroup$g/cgroup.procs"
+         [ -n "$o" ] || {
+           echo 'caf-run: this run has no processor weight: no other process is seen in its scope' >&2
+           return 0; } ;;
+    esac
+    u=${b%.scope}.run-$1.scope x=${XDG_RUNTIME_DIR-}
+    [ -n "$x" ] || { x=${g#*/user@}; x=/run/user/${x%%.service*}; }
+    XDG_RUNTIME_DIR=$x "$busctl" --user --timeout=2 --quiet call org.freedesktop.systemd1 \
+      /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' \
+      "$u" fail 6 PIDs au 1 $$ CPUWeight t "$v" BindsTo as 1 "$b" After as 1 "$b" \
+      CollectMode s inactive-or-failed TimeoutStopUSec t 10000000 0 </dev/null >/dev/null 2>&1 3>&- & c=$!
+    # The call is answered before the move is done, so the group is what is waited for, 3 s. A call past
+    # that may still move it, so only a refused one leaves the run with no shim.
+    i=0 moved=1 why='the user systemd did not answer in 3 s'
+    while [ "$i" -lt 60 ]; do
+      in_group
+      [ "${g##*/}" != "$u" ] || return 0
+      if [ -n "$c" ] && ! kill -0 "$c" 2>/dev/null; then
+        wait "$c" || { moved= why='the user systemd made no scope for it'; break; }
+        c=
+      fi
+      "$sleep" 0.05 </dev/null 3>&-
+      i=$((i + 1))
+    done
+    [ -z "$c" ] || kill "$c" 2>/dev/null
+    printf 'caf-run: this run has no processor weight: %s\n' "$why" >&2
+  }
+  # F-1004: a stop of the run's scope signals every process in it, and its reader may be outside. A VM
+  # answers 0 to TERM, which would read as done. So the wrapper stays, and says 143 once it had the
+  # TERM. It hands the TERM on, since `Own` signals one pid. A shell runs a trap at once only in
+  # `wait`, so the command is in the background, where a shell takes its input and its INT away:
+  # both are given back.
+  shim() {
+    stopped= int= k=
+    trap 'stopped=1; [ -z "$k" ] || kill -TERM "$k" 2>/dev/null' TERM
+    trap 'int=1' INT
+    exec 4<&0
+    set -- "$1" "$sh" -c "$cmd"
+    if [ "$1" -gt 0 ]; then n=$1; shift; set -- "$nice" -n "$n" "$@"; else shift; fi
+    "$env_program" --default-signal=INT,QUIT "$@" <&4 3>&- 4<&- & k=$!
+    exec 4<&-
+    # A TERM before the pid was known.
+    [ -z "$stopped" ] || kill -TERM "$k" 2>/dev/null
+    while :; do wait "$k"; code=$?; kill -0 "$k" 2>/dev/null || break; done
+    # A signal cuts a `wait` short, with its own code. The command's is still kept.
+    wait "$k" 2>/dev/null; c=$?; [ "$c" = 127 ] || code=$c
+    k=
+    in_group
+    # systemd signals one process after another, and answers nothing in between. So once it has
+    # answered, a TERM it sent the command has come here too. A busy host gets 15 s to answer.
+    if [ "$code" = 0 ] && [ -z "$stopped" ] && [ "${g##*/}" = "$u" ]; then
+      XDG_RUNTIME_DIR=$x "$busctl" --user --timeout=15 --quiet call org.freedesktop.systemd1 \
+        /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnitByPID u $$ \
+        </dev/null >/dev/null 2>&1 || {
+        [ -n "$stopped" ] ||
+          echo 'caf-run: exit 143, but the command itself ended with 0: the user systemd did not answer whether this run was stopped' >&2
+        stopped=1; }
+    fi
+    [ -z "$stopped" ] || exit 143
+    [ "$code$int" != 1301 ] || { trap - INT; kill -INT $$; }
+    exit "$code"
+  }
   # F-312: the command starts at its class's niceness. `nice -n` adds to the wrapper's own (the
   # agent's), so it is given the difference; a wrapper already at or past it keeps its own.
   run() {
-    ! timer || kill "$d" 2>/dev/null
+    ! timer || { kill "$d"; wait "$d"; } 2>/dev/null
+    moved=
+    weigh "${1-}"
     # F-734: only a job on another host has a run timeout; here the command runs without one.
     [ -z "$t" ] ||
       echo 'caf-run: --timeout bounds a run on another host; this one runs here without it' >&2
@@ -445,8 +525,10 @@ defmodule CodingAgentFramework.Runs do
     esac
     if [ -n "$n" ]; then
       o=$("$ps" -o nice= -p $$) || { echo 'caf-run: not run: its niceness is unknown' >&2; exit 75; }
-      [ $((n - o)) -le 0 ] || exec "$nice" -n $((n - o)) "$sh" -c "$cmd" 3>&-
+      n=$((n - o))
     fi
+    [ -z "$moved" ] || shim "${n:-0}"
+    [ "${n:-0}" -le 0 ] || exec "$nice" -n "$n" "$sh" -c "$cmd" 3>&-
     exec "$sh" -c "$cmd" 3>&-
   }
   # F-302: past the no-answer bound, nothing runs unless the caller asked for it.
@@ -497,7 +579,7 @@ defmodule CodingAgentFramework.Runs do
         done
         [ -z "$s" ] || { [ -z "$f" ] && echo cut || echo "follow $n $j"; }; })
     case $last in
-      granted*) run ;;
+      granted*) run "${last#granted }" ;;
       # F-894: a light run no host takes now, or one asked to run here.
       here*)
         [ "$last" = here ] || printf 'caf-run: %s; running here\n' "${last#here }" >&2
@@ -1273,8 +1355,12 @@ defmodule CodingAgentFramework.Runs do
   0 to 19, by class (`%{heavy: 15, delegate: 10}`; other keys are not read): a granted command
   runs at its class's, under `nice -n` with the difference from the wrapper's own, which is the
   agent's; a wrapper already at or past it keeps its own. `programs` then names nice. A class
-  left out runs at the agent's niceness. Answers `:ok`, `{:refused, reason}` for a program
-  missing, a secret out of shape, a niceness out of range (`:bad_nice`), or a bound that is not
+  left out runs at the agent's niceness. Option `:weight` (F-1004): the processor weight, 101 to
+  10 000, by class, only `%{heavy: 200}`'s key so far, and none by default. A run of that class
+  that is granted a lease here, in an agent's scope, moves to a scope of its own with that weight.
+  `programs` then names busctl, and `:scopes` is how the agents' units begin (`Holder.unit/2` of
+  an empty name). `CodingAgentFramework.Runs.Weights` takes the weight back. Answers `:ok`, `{:refused, reason}` for a program
+  missing, a secret out of shape, a niceness or a weight out of range (`:bad_nice`, `:bad_weight`), or a bound that is not
   a positive integer (`:bad_unanswered`, `:bad_wait`, `:bad_remote_timeout`), or `{:unknown,
   reason}` when a write fails. Option `:say` (ms, 60 000 by default, rounded up to a second;
   `:bad_say`): how often a wrapper with no lease says between its asks why it waits (F-874). Option
@@ -1291,7 +1377,9 @@ defmodule CodingAgentFramework.Runs do
     say = Keyword.get(opts, :say, 60_000)
     nice = Map.take(Keyword.get(opts, :nice, %{}), @classes)
     lowers? = Enum.any?(nice, fn {_, n} -> n > 0 end)
+    weight = Keyword.get(opts, :weight, %{})
     needs = if lowers?, do: [:sh, :curl, :ps, :sleep, :nice], else: [:sh, :curl, :ps, :sleep]
+    needs = if weight == %{}, do: needs, else: [:busctl, :env | needs]
 
     with true <- secret =~ ~r/\A[A-Za-z0-9._~+\/=-]{1,256}\z/ or {:refused, :bad_secret},
          true <- (is_integer(unanswered) and unanswered > 0) or {:refused, :bad_unanswered},
@@ -1299,6 +1387,7 @@ defmodule CodingAgentFramework.Runs do
          true <- (is_integer(remote) and remote > 0) or {:refused, :bad_remote_timeout},
          true <- (is_integer(say) and say > 0) or {:refused, :bad_say},
          true <- Enum.all?(nice, fn {_, n} -> n in 0..19 end) or {:refused, :bad_nice},
+         true <- weight?(weight) or {:refused, :bad_weight},
          {:ok, p} <- Programs.take(programs, needs),
          :ok <- private_dir(cancels(runs)),
          :ok <- write(cfg, ~s(header = "x-caf-secret: #{secret}"\n), 0o600) do
@@ -1320,7 +1409,11 @@ defmodule CodingAgentFramework.Runs do
           slack: "#{div(@remote_slack, 1000)}",
           every: "#{div(say + 999, 1000)}",
           tell: if(Keyword.get(opts, :tell, false), do: "1", else: ""),
-          nice: Map.get(p, :nice, "")
+          nice: Map.get(p, :nice, ""),
+          busctl: Map.get(p, :busctl, ""),
+          env_program: Map.get(p, :env, ""),
+          scopes: Keyword.get(opts, :scopes, ""),
+          weight_heavy: "#{Map.get(weight, :heavy, "")}"
         ]
         |> Kernel.++(Enum.map(@classes, &{:"nice_#{&1}", "#{Map.get(nice, &1, "")}"}))
         |> Enum.map_join("", fn {k, v} -> "#{k}=#{sh_quote(v)}\n" end)
@@ -1331,6 +1424,25 @@ defmodule CodingAgentFramework.Runs do
 
       write(wrapper(runs), script, 0o700)
     end
+  end
+
+  @doc """
+  Whether `weight` is a map of processor weights that `prepare/5` takes: `heavy` alone, 101 to
+  10 000. systemd's own default is 100, so a smaller one would raise nothing.
+
+      iex> CodingAgentFramework.Runs.weight?(%{heavy: 200})
+      true
+      iex> CodingAgentFramework.Runs.weight?(%{heavy: 100})
+      false
+      iex> CodingAgentFramework.Runs.weight?(%{landing: 200})
+      false
+  """
+  @spec weight?(term) :: boolean
+  def weight?(weight) do
+    is_map(weight) and
+      Enum.all?(weight, fn {class, n} ->
+        class == :heavy and is_integer(n) and n in 101..10_000
+      end)
   end
 
   defp private_dir(dir) do

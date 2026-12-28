@@ -31,7 +31,7 @@ defmodule CodingAgentFramework do
   listener. The drain ends each run on another host's stream `follow`, the job left running as
   a restart leaves it (F-354), and the wrapper reads its run's row from the next tree, whose
   follow ends the row from the job's status file on its host (F-456). A stop so ends, in order,
-  `stuck_links`, `links`, `reconnects`, `feed_agents`, `node_build`, `handover`, `pane_watch`, `ends`, `mcp_http`, `mcp`,
+  `stuck_links`, `links`, `reconnects`, `feed_agents`, `runs_weights`, `node_build`, `handover`, `pane_watch`, `ends`, `mcp_http`, `mcp`,
   `follows`, `services`, `runs_results`, `runs_drain`, `runs_follow`, `jobs`, …, `scheduler_drain`,
   `scheduler`, …,
   `intake_drain`, `intake_http`.
@@ -385,8 +385,10 @@ defmodule CodingAgentFramework do
          {:ok, _} <- Sessions.rebuild_settings(agents, accounts, programs, waiter),
          {:ok, _} <- Sessions.remove_settings(agents, accounts),
          {:ok, runs} <- Runs.new(c.home, programs, c.heavy),
-         :ok <- Runs.prepare(runs, programs, c.ports.intake, secret, nice: Config.nices(c)),
+         wrapper = [nice: Config.nices(c), weight: weight(c), scopes: Holder.unit(holder, "")],
+         :ok <- Runs.prepare(runs, programs, c.ports.intake, secret, wrapper),
          {:ok, test_dbs} <- test_dbs(c, programs, agents) do
+      say_weight(c)
       # The supervisor keeps `w`, so it holds the check, never a secret (F-878).
       check = Intake.Secrets.checker(secrets)
       w = %{tmux: tmux, accounts: accounts, holder: holder, agents: agents, secret_check: check}
@@ -2169,6 +2171,7 @@ defmodule CodingAgentFramework do
       node_ends: Recoveries.Ends.reads(),
       backgrounds: Backgrounds.reads(),
       runs_results: Runs.Results.reads(),
+      runs_weights: Runs.Weights.reads(),
       waits: %{topics: Waits.Kinds.topics(), cue: &Waits.cue/2},
       prompts: Prompts.reads(),
       refusals: Refusals.reads(),
@@ -3899,6 +3902,7 @@ defmodule CodingAgentFramework do
       ] ++
       handover(c, w, notify) ++
       node_build(c, w) ++
+      runs_weights(c, w) ++
       lender(c, w) ++
       [
         # F-895: the one writer of the accounts' settings while the tree runs. Nothing after it
@@ -4209,6 +4213,37 @@ defmodule CodingAgentFramework do
           act: &handover_act(pid, &1)}
        end}
     ]
+  end
+
+  # Only where a run is given a weight, there is one to take back (F-1004).
+  defp runs_weights(c, w) do
+    if weight(c) == %{} do
+      []
+    else
+      [
+        {:runs_weights,
+         fn pid ->
+           {Runs.Weights, holder: w.holder, lease: &Scheduler.lease(pid.(:scheduler), &1)}
+         end}
+      ]
+    end
+  end
+
+  # The weights this host can give.
+  defp weight(c) do
+    case Config.weights(c) do
+      {:ok, weight} -> weight
+      {:unsupported, _scope} -> %{}
+    end
+  end
+
+  defp say_weight(c) do
+    with {:unsupported, {:scope, scope}} <- Config.weights(c) do
+      Logger.warning(
+        "caf: `weight` does nothing on this host: its `scope` is #{inspect(scope)}, and only " <>
+          ":systemd_user has a processor weight"
+      )
+    end
   end
 
   # F-891: the builds of a host's node, after `Jobs`, which runs them. It knows only the hosts a node

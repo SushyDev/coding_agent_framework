@@ -865,12 +865,12 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   defp ca_bundle(env),
     do: for(name <- @ca_names, absolute?(env[name]), into: %{}, do: {name, env[name]})
 
-  # `systemd-run` and `systemctl` are the host's own, never devenv's
+  # `systemd-run`, `systemctl` and `busctl` are the host's own, never devenv's
   # (`CodingAgentFramework.Host`'s `scope`), so each is taken only when the environment names
   # it. caffeinate is only ever an `awake` remote host's own (F-663), never this machine's.
   defp programs(env) do
     vars =
-      for name <- Programs.names() -- [:systemd_run, :systemctl, :caffeinate],
+      for name <- Programs.names() -- [:systemd_run, :systemctl, :busctl, :caffeinate],
           do: {name, "CAF_" <> String.upcase(to_string(name))}
 
     case for({_, var} <- vars, not absolute?(env[var]), do: var) do
@@ -880,7 +880,11 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   end
 
   defp host_program(programs, env) do
-    for {name, var} <- [systemd_run: "CAF_SYSTEMD_RUN", systemctl: "CAF_SYSTEMCTL"],
+    for {name, var} <- [
+          systemd_run: "CAF_SYSTEMD_RUN",
+          systemctl: "CAF_SYSTEMCTL",
+          busctl: "CAF_BUSCTL"
+        ],
         absolute?(env[var]),
         into: programs,
         do: {name, env[var]}

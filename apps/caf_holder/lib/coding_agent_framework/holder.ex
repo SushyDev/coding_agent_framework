@@ -224,6 +224,19 @@ defmodule CodingAgentFramework.Holder do
   @spec run_unit(t, String.t(), String.t()) :: String.t()
   def run_unit(%__MODULE__{} = h, name, lease), do: unit(h, name) <> ".run-" <> lease
 
+  @doc """
+  The pattern of the scopes of every such run of this holder's agents, for `systemctl`.
+
+      iex> host = CodingAgentFramework.Host.local("box", "/run/bin/kill")
+      iex> paths = %{dtach: "/d", sh: "/s", env: "/e", rm: "/r"}
+      iex> {:ok, programs} = CodingAgentFramework.Programs.new(host, paths)
+      iex> {:ok, holder} = CodingAgentFramework.Holder.new(programs, "/tmp/agents")
+      iex> CodingAgentFramework.Holder.run_scopes(holder)
+      "caf-73733ffdeabe-*.run-*.scope"
+  """
+  @spec run_scopes(t) :: String.t()
+  def run_scopes(%__MODULE__{} = h), do: run_unit(h, "*", "*") <> ".scope"
+
   # A name that is not a plain variable name could hold `=` and change what `env` reads.
   defp assignments(env) do
     case Enum.find(env, fn {k, v} -> not (is_binary(k) and k =~ @variable and is_binary(v)) end) do
