@@ -101,7 +101,9 @@ defmodule CodingAgentFramework.SessionsStopNowTest do
       role: "parent",
       socket: "d1",
       account: "work",
-      cwd: ctx.dir
+      cwd: ctx.dir,
+      # A look ends a start that is past its deadline, and one with none is.
+      deadline: Agent.get(ctx.clock, & &1) + 3_600_000
     }
 
     # No process is held for this row, and none is looked for.
