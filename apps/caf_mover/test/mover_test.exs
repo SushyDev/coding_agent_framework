@@ -2255,9 +2255,9 @@ defmodule CodingAgentFramework.MoverTest do
     assert [%{"kind" => "background"}] = blockers(row)
     tick(ctx, 60_000)
 
+    # Nothing holds the move now, so the agent leaves `work` at once and its file there goes: the
+    # row says that it moved, and a wait for `idle` in that file could look too late (F-1017).
     assert {:ok, :sent} = MoverSetup.type(ctx, "main", "idle")
-    assert {:ok, _} = file_says(ctx, "work", "idle")
-    tick(ctx, 1_000)
     assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
     assert {:ok, %{outcome: "verified", detail: detail}} = Acts.get(ctx.acts, ctx.act)
     assert %{"late_turns" => %{"count" => 2, "longest_ms" => longest}} = JSON.decode!(detail)

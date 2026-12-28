@@ -162,4 +162,27 @@ defmodule CodingAgentFramework.TestHostTest do
     assert linux_proc_excludes() ==
              if(File.exists?("/proc/self/stat"), do: [], else: [:linux_proc])
   end
+
+  # F-1017: another test VM took a port while nothing listened on it, between a service's stop
+  # and its next start. A process of its own stands for that VM: the kernel tells neither apart.
+  test "a port is its process's until that ends, and a listener's is never given" do
+    ip = {127, 0, 0, 1}
+    port = free_port()
+    ask = fn -> Task.await(Task.async(fn -> keep_port(port) end), scaled(5_000)) end
+    assert ask.() == :taken
+
+    # The one who keeps it can listen on it, and stop, and it stays kept.
+    assert {:ok, socket} = :gen_tcp.listen(port, ip: ip)
+    :ok = :gen_tcp.close(socket)
+    assert ask.() == :taken
+
+    {pid, ref} = spawn_monitor(fn -> exit({:port, free_port()}) end)
+    assert_receive {:DOWN, ^ref, :process, ^pid, {:port, ended}}, scaled(5_000)
+
+    # A program listens on it and never asked: the port is not given, and not kept either.
+    assert {:ok, socket} = :gen_tcp.listen(ended, ip: ip)
+    assert keep_port(ended) == :taken
+    :ok = :gen_tcp.close(socket)
+    assert keep_port(ended) == :kept
+  end
 end
