@@ -1030,7 +1030,7 @@ defmodule CodingAgentFramework.NodeTest do
   test "a tool call of an agent on a node is made by the instance, and its answer comes back",
        ctx do
     %{node: node, tree: tree, c: c, parts: parts} = world = linked(ctx)
-    {path, _session} = ordered(ctx, world)
+    {path, session} = ordered(ctx, world)
     there = CodingAgentFramework.parts(tree)
 
     # No start through the instance asked for it, so it has no place in the instance's tree.
@@ -1059,6 +1059,8 @@ defmodule CodingAgentFramework.NodeTest do
     %{"mcpServers" => %{"caf" => server}} = path |> File.read!() |> JSON.decode!()
     token = server["headers"]["x-caf-token"]
     assert MCP.who(there.mcp, token) == {:ok, "d1"}
+    # Its first turn may still run at a high load, and a stop is refused then.
+    idle(%{sid: session}, there)
     assert {:ok, _} = Sessions.stop(there.sessions, "d1", press: 60_000)
     files = [path, MCP.header(Path.join(node.home, "mcp"), "d1")]
     gone = fn -> if Enum.any?(files, &File.exists?/1), do: nil, else: {:ok, :gone} end
