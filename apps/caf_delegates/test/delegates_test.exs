@@ -2952,6 +2952,8 @@ defmodule CodingAgentFramework.DelegatesTest do
   # F-757 (`StartQueue.tla`'s Send, Reask and NotLost): a start that met a busy store goes on.
   describe "a start that meets a busy store (F-757)" do
     test "a call of Sessions answered store_busy is made again, and the start runs", ctx do
+      # Else the stand-in may have answered, and the row be `finished`, before the read below.
+      hold(ctx)
       standin = start_supervised!({__MODULE__.BusyStart, {ctx.sessions, self(), 2}})
       restart(ctx, sessions: standin)
 
