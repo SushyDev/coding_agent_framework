@@ -3197,7 +3197,7 @@ any reply does (new-4).
     A TERM that someone sends to the command's pid alone is not seen, and its 0 stays a 0.
     The scope and its weight go with the run's last process. `Runs.Weights` sets a scope back to 100 when
     its lease is not held any more but a process still lives in it. It lists the raised scopes first,
-    then reads the leases, at its start, at a lease's change and every 30 s. A lease never waits for it.
+    then reads the lease of each, at its start, at a lease's change and every 30 s. A grant never waits for it.
     Only a heavy run on the instance's own host has a weight. A node's config refuses it (`{:bad,
     :weight, :node}`), and a job on another host has none. On a host with no `:systemd_user` scope, such
     as a Mac, it does nothing, and the log says so at the start.

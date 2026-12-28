@@ -4223,7 +4223,7 @@ defmodule CodingAgentFramework do
       [
         {:runs_weights,
          fn pid ->
-           {Runs.Weights, holder: w.holder, leases: fn -> Scheduler.leases(pid.(:scheduler)) end}
+           {Runs.Weights, holder: w.holder, lease: &Scheduler.lease(pid.(:scheduler), &1)}
          end}
       ]
     end

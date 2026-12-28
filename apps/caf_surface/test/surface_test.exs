@@ -16,7 +16,7 @@ defmodule CodingAgentFramework.SurfaceTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, ClaudeCLI, Cues, HeadlessStandIn, Jobs, Mailbox, MCP}
-  alias CodingAgentFramework.{Mains, Services, ScreenStandIn, Shell}
+  alias CodingAgentFramework.{Mains, Services, ScopeStandIn, ScreenStandIn, Shell}
   alias CodingAgentFramework.{Delegates, Operator, Scheduler, Tmux, Tracker}
   alias CodingAgentFramework.Acts
 
@@ -2516,6 +2516,32 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert {:ok, %{rows: ^before}} = CodingAgentFramework.Intake.Table.rows(intake, "ws", "work")
     {:ok, db} = Scheduler.Table.open(Path.join(ctx.home, "caf.db"))
     assert Scheduler.Table.all(db) == leases
+  end
+
+  # F-1004: the part is started with the tree's own `Scheduler`, whose store has no lease 7.
+  test "a tree with a weight lowers a raised scope that has no lease", ctx do
+    File.write!(ScopeStandIn.raised(ctx.dir), "Id=caf-x-a.run-7.scope\nCPUWeight=200\n")
+    programs = Map.put(ScopeStandIn.programs(ctx.dir).paths, :busctl, "/nonexistent/busctl")
+    more = [scope: :systemd_user, programs: programs, weight: %{heavy: 200}]
+    {:ok, config} = Config.new(Keyword.merge(ctx.fields, more))
+    parts = CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, config}))
+
+    state_of(parts.runs_weights)
+    lowered = "--user set-property --runtime -- caf-x-a.run-7.scope CPUWeight=100"
+    assert lowered in ScopeStandIn.sets(ctx.dir)
+    assert {:refused, {:no_lease, 7}} = Scheduler.lease(parts.scheduler, 7)
+  end
+
+  test "a tree with a weight on a host that has none says so, and starts no part for it", ctx do
+    {:ok, config} = Config.new([weight: %{heavy: 200}] ++ ctx.fields)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        parts = CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, config}))
+        refute is_map_key(parts, :runs_weights)
+      end)
+
+    assert log =~ "caf: `weight` does nothing on this host: its `scope` is :none"
   end
 
   # F-340, F-412: a heavy command's wrapper queued on the intake's port at a stop is told

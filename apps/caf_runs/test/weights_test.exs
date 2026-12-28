@@ -7,8 +7,10 @@ defmodule CodingAgentFramework.Runs.WeightsTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
+  import ExUnit.CaptureLog
 
-  alias CodingAgentFramework.{Holder, Host, Programs, Runs, Scheduler, Shell, SystemdUser}
+  alias CodingAgentFramework.{Holder, Host, Programs, Runs, Scheduler, ScopeStandIn}
+  alias CodingAgentFramework.{Shell, SystemdUser}
   alias CodingAgentFramework.Runs.Weights
 
   @moduletag :capture_log
@@ -84,7 +86,7 @@ defmodule CodingAgentFramework.Runs.WeightsTest do
       assert show(ctx, run, "TimeoutStopUSec") == "10s"
       assert show(ctx, unit(ctx.holder), "CPUWeight") == "[not set]"
 
-      start_supervised!({Weights, holder: ctx.holder, leases: fn -> Scheduler.leases(s) end})
+      start_supervised!({Weights, holder: ctx.holder, lease: &Scheduler.lease(s, &1)})
 
       lowered = fn ->
         if show(ctx, run, "CPUWeight") == "100", do: {:ok, :lowered}, else: :raised
@@ -221,52 +223,49 @@ defmodule CodingAgentFramework.Runs.WeightsTest do
 
   describe "a pass" do
     setup %{dir: dir} do
-      File.write!(Path.join(dir, "shown"), """
-      Id=caf-x-a.run-1.scope
-      CPUWeight=200
-
-      Id=caf-x-a.run-2.scope
-      CPUWeight=200
-
-      Id=caf-x-b.run-3.scope
-      CPUWeight=100
-      """)
-
-      ctl =
-        script(dir, "ctl", """
-        case $2 in show) exec #{program!(:cat)} "#{dir}/shown" ;; esac
-        echo "$*" >> "#{dir}/set"
-        """)
-
-      own = Host.local("test", program!(:kill), scope: :systemd_user)
-      {:ok, holder} = Holder.new(programs(own, %{systemd_run: "/r", systemctl: ctl}), dir)
+      shown = for id <- [1, 2, 4, 5, 6], do: "Id=caf-x-a.run-#{id}.scope\nCPUWeight=200\n\n"
+      File.write!(ScopeStandIn.raised(dir), [shown, "Id=caf-x-b.run-3.scope\nCPUWeight=100\n"])
+      {:ok, holder} = Holder.new(ScopeStandIn.programs(dir), dir)
       {:ok, holder: holder}
     end
 
-    test "lowers each raised scope whose lease is not held, and no other", ctx do
-      rows = [granted(1, nil), granted(2, 9), granted(3, 9)]
-      weights = start_supervised!({Weights, holder: ctx.holder, leases: fn -> rows end})
-      state_of(weights)
+    test "lowers each raised scope whose lease is released or not there, and no other", ctx do
+      # Lease 3's scope is not raised, so nothing asks for it.
+      lease = fn
+        1 -> {:ok, %{outcome: "granted", released_at: nil}}
+        2 -> {:ok, %{outcome: "granted", released_at: 9}}
+        4 -> {:refused, {:no_lease, 4}}
+        5 -> {:unknown, :timeout}
+        6 -> {:refused, :no_scheduler}
+      end
 
-      assert File.read!(Path.join(ctx.dir, "set")) ==
-               "--user set-property --runtime -- caf-x-a.run-2.scope CPUWeight=100\n"
+      log =
+        capture_log(fn ->
+          state_of(start_supervised!({Weights, holder: ctx.holder, lease: lease}))
+        end)
+
+      assert ScopeStandIn.sets(ctx.dir) == [set(2), set(4)]
+      assert log =~ "run-5.scope stays, its lease is not read: {:unknown, :timeout}"
+      assert log =~ "run-6.scope stays, its lease is not read: {:refused, :no_scheduler}"
     end
 
-    test "lowers nothing when the leases are not read, and a cue makes it read again", ctx do
-      rows = start_supervised!({Agent, fn -> {:unknown, :timeout} end})
-      leases = fn -> Agent.get(rows, & &1) end
-      weights = start_supervised!({Weights, holder: ctx.holder, leases: leases})
+    test "a cue makes it read again", ctx do
+      answer = start_supervised!({Agent, fn -> {:unknown, :timeout} end})
+      lease = fn _id -> Agent.get(answer, & &1) end
+      weights = start_supervised!({Weights, holder: ctx.holder, lease: lease})
       state_of(weights)
-      refute File.exists?(Path.join(ctx.dir, "set"))
+      assert ScopeStandIn.sets(ctx.dir) == []
 
-      Agent.update(rows, fn _ -> [] end)
+      Agent.update(answer, fn _ -> {:ok, %{outcome: "granted", released_at: 9}} end)
       :ok = Weights.cue(weights, %{topic: "scheduler:ws"})
-      assert {:ok, text} = read_when(Path.join(ctx.dir, "set"), "run-2.scope")
-      assert text =~ "run-1.scope"
+      # The cue's own message comes before the second ask.
+      state_of(weights)
+      state_of(weights)
+      assert ScopeStandIn.sets(ctx.dir) == Enum.map([1, 2, 4, 5, 6], &set/1)
     end
   end
 
-  defp granted(id, released), do: %{id: id, outcome: "granted", released_at: released}
+  defp set(id), do: "--user set-property --runtime -- caf-x-a.run-#{id}.scope CPUWeight=100"
 
   defp unit(holder), do: Holder.unit(holder, "fix-1") <> ".scope"
 
