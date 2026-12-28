@@ -924,6 +924,35 @@ defmodule CodingAgentFramework.PromptsTest do
     assert {:ok, []} = prompts_until(ctx, &(&1 == []))
   end
 
+  # F-1014: Claude Code's sentence stands where the command would. An older page still has a Yes.
+  for release <- ["2.1.322", "2.1.354"] do
+    test "a menu on #{release} that withholds its text takes no Yes, and says why", ctx do
+      id = menu_prompt(ctx, unquote(release), permission: :withheld)
+      {:ok, [card]} = Prompts.read(ctx.prompts)
+      assert card.options == ["No", "esc"]
+      assert card.text =~ "(value cannot be shown in full"
+      assert card.text =~ "Claude Code shows none of this text"
+
+      assert {:refused, {:withheld, words}} = Prompts.answer(ctx.prompts, id, "Yes", "sam")
+      assert words =~ "at the agent's terminal"
+      assert card.refuses == %{"Yes" => words}
+      assert {:refused, {:bad, :choice}} = Prompts.answer(ctx.prompts, id, "Maybe", "sam")
+
+      # The press itself refuses it too, whoever asks for it.
+      ["dialog", "alpha", at, "menu"] = String.split(id, ":")
+
+      assert {:refused, {:withheld, ^words}} =
+               Sessions.answer_menu(ctx.sessions, "alpha", String.to_integer(at), "Yes",
+                 by: "sam",
+                 press: 5_000
+               )
+
+      assert ScreenStandIn.menu_answer(ctx.dir) == nil
+      assert {:ok, :sent} = Prompts.answer(ctx.prompts, id, "No", "sam")
+      assert ScreenStandIn.menu_answer(ctx.dir) == "No"
+    end
+  end
+
   test "a menu answered esc is Escape, and one answered at the viewer leaves the inbox", ctx do
     id = menu_prompt(ctx)
     assert {:ok, :sent} = Prompts.answer(ctx.prompts, id, "esc", "sam")
@@ -969,8 +998,8 @@ defmodule CodingAgentFramework.PromptsTest do
   end
 
   # A main session started on the menu screen: its prompt's id once a read of its pane found it.
-  defp menu_prompt(ctx) do
-    claude = ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), menu: true)
+  defp menu_prompt(ctx, release \\ "2.1.322", drawn \\ [menu: true]) do
+    claude = ScreenStandIn.write!(ctx.dir, release, stand_in_idle(), drawn)
     launch = SessionsSetup.launch(ctx, :at_start) |> Keyword.put(:claude, claude)
     assert {:ok, _} = Sessions.start(ctx.sessions, "alpha", ctx.account, launch)
     {:ok, [%{id: "dialog:alpha:" <> _ = id}]} = prompts_until(ctx, &(&1 != []))

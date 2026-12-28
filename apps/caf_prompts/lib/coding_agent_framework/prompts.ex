@@ -269,6 +269,7 @@ defmodule CodingAgentFramework.Prompts do
 
   @typedoc "A prompt, as the module doc says."
   @type prompt :: %{
+          optional(:refuses) => %{String.t() => String.t()},
           id: String.t(),
           kind: String.t(),
           status: String.t(),
@@ -523,7 +524,9 @@ defmodule CodingAgentFramework.Prompts do
     prompt leaves once a read of the pane no longer finds it, whoever answered. A menu prompt
     `unknown` is answered again when its press never sent Enter and the pane shows that menu
     with the marker on its first option (F-681); else refused `{:status, "unknown"}`, or
-    `Sessions`' `{:shown, screen}` or `{:moved, label}`;
+    `Sessions`' `{:shown, screen}` or `{:moved, label}`. A menu that does not show all of its
+    call's text takes only its No and `esc` (F-1014): its prompt's `refuses` has each other
+    label with why, and such an answer is refused `{:withheld, why}`;
   - `ask`: one answer per question, as `Mailbox.answer/4` takes them, or `{:withdraw, reason}`
     (a person dismissed it, `Mailbox.withdraw/4`: one more settle);
   - `remedy`: `"approve"` (its kind's remedy back on the allow-list, the operator's widening)
@@ -1920,6 +1923,9 @@ defmodule CodingAgentFramework.Prompts do
         deadline: nil
       }
 
+      # A Yes of a panel page opened before the card lost it is refused with its reason (F-1014).
+      refuses = Menu.refuses(m)
+      fields = if refuses == %{}, do: fields, else: Map.put(fields, :refuses, refuses)
       Map.merge(of(row), fields)
     end
   end
@@ -2422,6 +2428,9 @@ defmodule CodingAgentFramework.Prompts do
 
   defp choose(%{kind: "stop_cap"}, "go_on", _who), do: {:ok, :go_on}
   defp choose(%{kind: "stop_cap"}, "end", _who), do: {:ok, :end}
+
+  defp choose(%{kind: "dialog", refuses: refuses}, label, _who) when is_map_key(refuses, label),
+    do: {:refused, {:withheld, refuses[label]}}
 
   defp choose(%{kind: "dialog", options: options}, label, _who) when is_binary(label),
     do: if(label in options, do: {:ok, label}, else: {:refused, {:bad, :choice}})

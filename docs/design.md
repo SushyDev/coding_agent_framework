@@ -6893,7 +6893,16 @@ to amend" (F-228), drawn in place of the box or above it; drawn in its place, th
 may be all that follows it, and the `╌` rules inside it are no text. For calls that run side
 by side Claude Code draws a count at the right end of the title's line ("1 of 3"). It is read as
 the menu's `count`, apart from the title, since the spaces before it change with the pane's width
-(F-1011). So a permission dialog no
+(F-1011). Claude Code does not draw a text with one very long line whole, and says so in the menu
+(F-1014): a sentence in the text's place, or a line cut at 2,000 characters with a mark, and on
+2.1.354 a hint in the last line. `Screen` reads those marks, by release, as `withheld:` (`:all` or
+`:part`). Such a menu's card takes no Yes, since nobody allows what they can't read. The rule: no Yes only where
+Claude Code itself says that it does not show all, which on 2.1.322's Write and Edit is the mark
+"[+<number> chars]". WebFetch's menu ends a long prompt in "…" and says nothing, so its card
+keeps its Yes and says that the end may not be shown (`:maybe`). Without a Yes, the card's choices
+are its No and `esc`, its text says whether none or only the first part is shown and to answer at
+the terminal, and `Sessions.Menu.check/3` refuses a Yes `{:withheld, words}` at the press too.
+So a permission dialog no
 reading names (a read outside the working directories, F-228) reaches a person as a menu, not an
 unread screen that leaves the agent idle. One permission menu has no numbers (F-996): that
 for a call auto mode can't check, "No" first, then "Yes", with no `PermissionRequest`. It is read under

@@ -92,7 +92,11 @@ defmodule CodingAgentFramework.Screen do
       options, "No" then "Yes", have no numbers, so they are read by those labels alone. So is
       the dialog "Auto mode can't check actions in this session" (F-1007), whose one option,
       "Stay in auto mode", is its Enter; its shift+tab is no option. So is 2.1.322's WebFetch
-      menu, which draws no footer: it is read by its last option, with no box under it;
+      menu, which draws no footer: it is read by its last option, with no box under it.
+      A permission menu that says itself that it does not show all of the call's text has
+      `withheld:` too (F-1014): `:all` when a sentence of Claude Code's stands in place of a text,
+      `:part` when a line of it is cut. WebFetch's menu says nothing, so a line of its call that
+      ends in `…` is only `:maybe`. The sentence stays a line of `detail`;
     * `%{state: :exited}`: Claude Code has exited.
 
   A screen the release's reading cannot place, or places only by a guess, is unrecognized: a
@@ -136,6 +140,7 @@ defmodule CodingAgentFramework.Screen do
               optional(:title) => String.t(),
               optional(:detail) => [String.t()],
               optional(:count) => String.t(),
+              optional(:withheld) => :all | :part | :maybe,
               optional(:paths) => [String.t()],
               optional(:numbers) => %{String.t() => pos_integer},
               optional(:shortened) => [String.t()]
@@ -1056,10 +1061,12 @@ defmodule CodingAgentFramework.Screen do
 
     with at when is_integer(at) <- at || bare_menu(lines, reading),
          {:ok, _, region} <- split_at_last_rule(Enum.take(lines, at)) do
+      footer = Enum.at(lines, at)
+
       with :none <- ask(Enum.take(lines, at), reading),
-           :error <- notice(region, Enum.at(lines, at), menu),
-           :error <- menu_options(region),
-           do: unnumbered_options(region, Enum.at(lines, at), menu)
+           :error <- notice(region, footer, menu),
+           :error <- region |> menu_options() |> withheld(region, footer, menu),
+           do: region |> unnumbered_options(footer, menu) |> withheld(region, footer, menu)
     else
       {:ok, _} = read -> read
       :none -> :none
@@ -1077,7 +1084,7 @@ defmodule CodingAgentFramework.Screen do
 
     with [_, _, _, _, ^label] <- Regex.run(@option, List.last(shown, "")),
          {:ok, _, region} <- split_at_last_rule(shown),
-         {:ok, _} = read <- menu_options(region) do
+         {:ok, _} = read <- region |> menu_options() |> withheld(region, "", reading.menu) do
       read
     else
       _ -> :none
@@ -1207,6 +1214,47 @@ defmodule CodingAgentFramework.Screen do
       nil -> {nil, nil, nil}
     end
   end
+
+  # A permission menu that says it does not show all (F-1014), by its last line's hint or by a
+  # line of its own. A narrow pane may break such a line in two, so each is read with the one
+  # under it, and with no white space. The lines are the drawn ones: a command that prints such a
+  # sentence has it behind the `│` of its section.
+  defp withheld({:ok, read}, region, footer, %{withheld: marks}) do
+    lines = for line <- region, line != "", do: unspaced(line)
+    pairs = lines |> Enum.zip_with(Enum.drop(lines, 1) ++ [""], &{&1, &1 <> &2})
+    cut? = String.starts_with?(read.title, marks.titles)
+
+    cond do
+      Enum.any?(pairs, fn {_, two} ->
+        String.starts_with?(two, Enum.map(marks.none, &unspaced/1))
+      end) ->
+        {:ok, Map.put(read, :withheld, :all)}
+
+      hinted?(footer, marks[:hints] || []) or
+          (cut? and Enum.any?(pairs, fn {one, two} -> one =~ marks.part or two =~ marks.part end)) ->
+        {:ok, Map.put(read, :withheld, :part)}
+
+      read.title == marks.maybe and Enum.any?(asked(read.detail), &String.ends_with?(&1, "…")) ->
+        {:ok, Map.put(read, :withheld, :maybe)}
+
+      true ->
+        {:ok, read}
+    end
+  end
+
+  defp withheld(read, _region, _footer, _menu), do: read
+
+  # The call's own lines: a hook's note stands under them.
+  defp asked(detail), do: Enum.take_while(detail, &(not String.starts_with?(&1, "Hook ")))
+
+  defp hinted?(footer, hints) do
+    footer
+    |> String.trim()
+    |> String.split(" · ")
+    |> Enum.any?(&(&1 in hints or (String.ends_with?(&1, "…") and cut_of?(&1, hints))))
+  end
+
+  defp unspaced(line), do: String.replace(line, ~r/\s+/u, "")
 
   defp menu_reading(title, detail, labels, selected) do
     title
