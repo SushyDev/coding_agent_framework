@@ -7,7 +7,8 @@ defmodule CodingAgentFramework.Own do
   **A pid is the caller's** only when the framework can prove it, on this host's `/proc`:
 
   - it is in the caller's scope unit (`Holder.unit/2`, `.scope`), read as the unit's
-    `ControlGroup` and that group's `cgroup.procs`;
+    `ControlGroup` and that group's `cgroup.procs`, or in the scope of a run of the caller's that
+    holds a lease (`Holder.run_unit/3`, F-1004), a group beside it;
   - its start time, field 22 of `/proc/<pid>/stat` in clock ticks, reads the same before and
     after that read, so the member read is the process proved;
   - it is not the caller's own program (its record's pid, `<holder dir>/<name>.pid`), nor any
@@ -28,9 +29,10 @@ defmodule CodingAgentFramework.Own do
   caller's scope, killed by its pid.
 
   **The signal** (`signal/3`) is `:term` or `:kill`, never raised on its own. The start time and
-  the scope are read again in the same shell that sends it, so a pid that changed hands since the
-  proof is refused `:not_own` with nothing sent. The answer says whether the process is gone,
-  read from `/proc` until `wait:` ms pass (a zombie is gone: it never runs again).
+  the scope are read again in the same shell that sends it, so a pid that changed hands, or went
+  to another scope, since the proof is refused `:not_own` with nothing sent. The answer says whether
+  the process is gone, read from `/proc` until `wait:` ms pass (a zombie is gone: it never runs
+  again).
 
   **Hosts.** Only a host whose `scope` is `:systemd_user` has a cgroup per agent; on any other
   (macOS, or `scope: :none`) every call is refused `:unsupported`. A process group is no proof
@@ -154,7 +156,7 @@ defmodule CodingAgentFramework.Own do
   def prove(%__MODULE__{} = own, caller, {:pid, pid}) when is_integer(pid) and pid > 1 do
     with {:ok, cgroup} <- own.control_group.(Holder.unit(own.holder, caller)),
          {:ok, %{start: start}} <- stat(own.proc, pid),
-         :ok <- member(own, cgroup, pid),
+         {:ok, cgroup} <- holding(own, caller, cgroup, pid),
          :ok <- same(own.proc, pid, start),
          :ok <- not_self(own, caller, pid) do
       {:ok,
@@ -218,13 +220,17 @@ defmodule CodingAgentFramework.Own do
     end
   end
 
-  # The unit of this holder in the process's cgroup path names its agent (`Holder.unit/2`).
+  # The unit of this holder in the process's cgroup path names its agent (`Holder.unit/2`), a
+  # run's own unit too (`Holder.run_unit/3`).
   defp agent(own, pid) do
     case File.read(Path.join([own.proc, Integer.to_string(pid), "cgroup"])) do
       {:ok, text} ->
         unit = Regex.escape(Holder.unit(own.holder, ""))
 
-        case Regex.run(~r/\/#{unit}([A-Za-z0-9_-]+)\.scope(?:\/|$)/m, text) do
+        case Regex.run(
+               ~r/\/#{unit}([A-Za-z0-9_-]+)(?:\.run-[A-Za-z0-9_-]+)?\.scope(?:\/|$)/m,
+               text
+             ) do
           [_, agent] -> {:ok, agent}
           nil -> {:refused, :no_owner}
         end
@@ -334,10 +340,43 @@ defmodule CodingAgentFramework.Own do
   defp one_row({:refused, {:no_job, _}}), do: []
   defp one_row(other), do: other
 
+  # The group that holds `pid`: the caller's own, or that of a run of the caller's, which systemd
+  # makes beside it.
+  defp holding(own, caller, cgroup, pid) do
+    with {:refused, :not_own} <- member(own, cgroup, pid),
+         {:ok, runs} <- run_groups(own, caller, Path.dirname(cgroup)) do
+      Enum.reduce_while(runs, {:refused, :not_own}, fn run, none ->
+        case member(own, run, pid) do
+          {:refused, :not_own} -> {:cont, none}
+          found_or_unread -> {:halt, found_or_unread}
+        end
+      end)
+    end
+  end
+
+  defp run_groups(own, caller, slice) do
+    case File.ls(Path.join(own.cgroups, slice)) do
+      {:ok, names} ->
+        run = Holder.run_unit(own.holder, caller, "")
+
+        {:ok,
+         for(
+           name <- names,
+           String.starts_with?(name, run) and String.ends_with?(name, ".scope"),
+           do: Path.join(slice, name)
+         )}
+
+      {:error, reason} ->
+        {:unknown, {:cgroup, reason}}
+    end
+  end
+
   defp member(own, cgroup, pid) do
     case File.read(procs_path(own, cgroup)) do
       {:ok, text} ->
-        if Integer.to_string(pid) in String.split(text), do: :ok, else: {:refused, :not_own}
+        if Integer.to_string(pid) in String.split(text),
+          do: {:ok, cgroup},
+          else: {:refused, :not_own}
 
       # A scope that ended has no group left: nothing in it is anyone's.
       {:error, :enoent} ->

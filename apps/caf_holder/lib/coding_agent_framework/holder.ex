@@ -205,6 +205,21 @@ defmodule CodingAgentFramework.Holder do
     "caf-" <> key <> "-" <> name
   end
 
+  @doc """
+  The name of the scope unit of `name`'s run that holds lease `lease` (F-1004,
+  `model/tla/RunWeight.tla`): `<unit>.run-<lease>`. No agent's name has a dot, so no agent's unit
+  is ever named so.
+
+      iex> host = CodingAgentFramework.Host.local("box", "/run/bin/kill")
+      iex> paths = %{dtach: "/d", sh: "/s", env: "/e", rm: "/r"}
+      iex> {:ok, programs} = CodingAgentFramework.Programs.new(host, paths)
+      iex> {:ok, holder} = CodingAgentFramework.Holder.new(programs, "/tmp/agents")
+      iex> CodingAgentFramework.Holder.run_unit(holder, "alpha", "42")
+      "caf-73733ffdeabe-alpha.run-42"
+  """
+  @spec run_unit(t, String.t(), String.t()) :: String.t()
+  def run_unit(%__MODULE__{} = h, name, lease), do: unit(h, name) <> ".run-" <> lease
+
   defp scope(h, name), do: Host.scope_argv(h.host, h.systemd_run, unit(h, name))
 
   # A name that is not a plain variable name could hold `=` and change what `env` reads.
