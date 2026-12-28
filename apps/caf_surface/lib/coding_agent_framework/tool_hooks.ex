@@ -77,8 +77,14 @@ defmodule CodingAgentFramework.ToolHooks do
 
   @doc """
   Whether the app's `pre_tool_use/3` decides this call from the instance's state: its queue, its
-  records, its other agents. On another host's node (F-891) such a call is denied, and the rule is
-  not asked. An instance does not read this. A module without it says that no rule of its own does.
+  records, its other agents. For an agent on another host (F-891) such a call's rule runs at the
+  instance, with the instance's `part`, and the node waits for its decision. An instance does not
+  read this. A module without it says that no rule of its own does.
+
+  **Such a rule only reads.** It may run and its answer be lost with the link. Then the call is
+  denied, and the agent may send it again. So a rule that writes, or counts its calls, would do it
+  for a call that never ran, and twice for one that ran once. A call over 256 KiB can't be asked, and
+  is denied: decide from the instance's state only for the calls that need it, so not for each `Write`.
   """
   @callback reads_instance(event :: Intake.tool_event(), opts :: term) :: boolean
 

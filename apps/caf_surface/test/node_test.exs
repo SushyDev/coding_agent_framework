@@ -34,7 +34,7 @@ defmodule CodingAgentFramework.NodeTest do
     @behaviour CodingAgentFramework.ToolHooks
 
     @impl true
-    def reads_instance(event, _opts), do: event.tool_input["command"] == "land it"
+    def reads_instance(event, _opts), do: event.tool_input["command"] =~ ~r/^land/
 
     @impl true
     def pre_tool_use(%{tool_input: %{"command" => command}} = event, opts, _part) do
@@ -43,6 +43,11 @@ defmodule CodingAgentFramework.NodeTest do
         "crash" -> raise "a text"
         "fix" -> {:allow, updated_input: %{"command" => "make it"}}
         "hold" -> hold(opts[:tell])
+        "land it" -> {:deny, "#{opts[:at]} says no to #{event.agent}"}
+        "land all" -> {:allow, updated_input: %{"command" => "make it"}}
+        "land one" -> {:pass, updated_input: %{"command" => "make it"}}
+        "land two" -> {:ask, updated_input: %{"command" => "make it"}}
+        "land crash" -> raise "a text"
         _ -> :pass
       end
     end
@@ -1098,6 +1103,35 @@ defmodule CodingAgentFramework.NodeTest do
     over = &match?([%{id: ^id, released_at: at}] when is_integer(at), &1)
     assert {:ok, [_only]} = await(leases, over)
     assert CodingAgentFramework.refused_fact(c.instance, "mac") == {:ok, nil}
+  end
+
+  test "a rule that reads the instance runs there, for the run that the instance has", ctx do
+    heavy = [heavy: [%{match: "^make", class: :heavy, pool: true}]]
+    of_node = [tool_hooks: {Rules, at: "mac"}] ++ heavy
+    %{node: node, c: c} = world = linked(ctx, of_node, tool_hooks: {Rules, at: "ws"})
+    {_path, sid} = ordered(ctx, world)
+
+    assert ask(node, sid, "land it") == {"deny", "ws says no to d1"}
+    # A call that the instance corrects to a heavy command takes its lease here. One that a person
+    # would be asked about has none, so it is denied.
+    wrapper = "'#{node.home}/bin/caf-run' heavy 'toolu_"
+
+    for command <- ["land all", "land one"],
+        do: assert({"allow", %{"command" => ^wrapper <> _}} = ask(node, sid, command))
+
+    assert {"deny", "This command takes no lease" <> _} = ask(node, sid, "land two")
+    assert ask(node, sid, "land") == %{}
+    assert {"deny", "The rule for this call failed" <> _} = ask(node, sid, "land crash")
+
+    large = %{"text" => String.duplicate("x", Link.Reads.longest())}
+    assert {"deny", text} = ask(node, sid, "land", large)
+    assert text =~ "too large to send there" and text =~ "write it in parts"
+
+    {:ok, db} = Sessions.Hosts.open(Path.join(c.home, "caf.db"))
+    Sessions.Hosts.fence(db, "mac", "d1", 2)
+    assert {"deny", "A newer run" <> _} = ask(node, sid, "land")
+    # A rule that reads nothing of the instance is the node's own still.
+    assert ask(node, sid, "ls") == %{}
   end
 
   # Posts a call as the agent's Claude Code does, by the config that its start was given.

@@ -59,10 +59,11 @@ defmodule CodingAgentFramework.HostLinks do
   The options of each host's `CodingAgentFramework.Link.Host`, from the config `c`, the path of the
   instance's store and its reaper. The netcat is the one of the pool module's profile, by its full
   path, and the socket is the one in the home that the host's entry names. `notify` gets each event
-  of a host's processes as `{host, {part, event}}`, which `cue/1` reads.
+  of a host's processes as `{host, {part, event}}`, which `cue/1` reads. `answers` gives what a host's
+  node may ask, by the host's name (`CodingAgentFramework.Link.Reads`).
   """
-  @spec options(map, Path.t(), pid, (term -> any)) :: [keyword]
-  def options(c, path, reaper, notify) do
+  @spec options(map, Path.t(), pid, (term -> any), (String.t() -> map)) :: [keyword]
+  def options(c, path, reaper, notify, answers) do
     for name <- hosts(c.hosts) do
       decl = Hosts.declare(c.hosts[name])
 
@@ -76,6 +77,7 @@ defmodule CodingAgentFramework.HostLinks do
           lost: &lost(&1, name, &2),
           passed: &passed(&1, name, &2)
         ],
+        reads: [answers: answers.(name)],
         carrier: [
           host: decl.host,
           nc: Path.join(Host.caf_path(), "nc"),

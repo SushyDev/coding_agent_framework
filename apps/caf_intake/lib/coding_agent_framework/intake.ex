@@ -257,6 +257,15 @@ defmodule CodingAgentFramework.Intake do
   # goes back to this process and out to the plug (F-458). Not measured.
   @tool_context_margin 500
 
+  @doc """
+  The ms a tool hook's callback is waited for, when no `tool_deadline:` is given.
+
+      iex> CodingAgentFramework.Intake.tool_deadline()
+      5_000
+  """
+  @spec tool_deadline :: pos_integer
+  def tool_deadline, do: @tool_deadline
+
   @typedoc """
   A tool call, as a callback gets it: the agent (`nil` when the `agent:` lookup knows none), its
   account and session, `cwd` (the directory the call runs in, as Claude Code posted it, or

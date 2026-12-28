@@ -925,6 +925,7 @@ defmodule CodingAgentFramework.Config do
                   :transcripts,
                   :sessions,
                   :link,
+                  :reads,
                   :calls,
                   :node_runs,
                   :mcp,
@@ -1854,15 +1855,15 @@ defmodule CodingAgentFramework.Config do
   @doc """
   The parts a node starts (`role: :node`, F-891), by their keys, in the tree's order: what its
   host's logins and its delegates need, the hooks with their listener and drain, its end of the
-  link to the instance, what asks it for calls and leases, what carries out its orders, what tells it of the
+  link to the instance, what asks it for rules, calls and leases, what carries out its orders, what tells it of the
   agents' permission requests, what ends a run that an `unknown` end left, what removes the token of a run
   that is over, what tells the instance of the logins, the reader of failed logins, and the reader of
   how a call ended that took a one-time allow.
 
       iex> CodingAgentFramework.Config.node_parts()
       [:reaper, :names, :cues, :acts, :stream, :logins, :intake, :intake_http, :intake_drain,
-       :registry, :transcripts, :sessions, :link, :calls, :node_runs, :mcp, :mcp_http, :orders, :node_prompts,
-       :node_ends, :ends, :login_facts, :login_events, :once_ends, :listener]
+       :registry, :transcripts, :sessions, :link, :reads, :calls, :node_runs, :mcp, :mcp_http, :orders,
+       :node_prompts, :node_ends, :ends, :login_facts, :login_events, :once_ends, :listener]
   """
   @spec node_parts() :: [atom]
   def node_parts, do: @node_parts
