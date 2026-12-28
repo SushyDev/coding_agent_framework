@@ -408,7 +408,12 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
   test "without its tree a run that its own host can't take is refused at once", c do
     named = %{"command" => ": named; echo one"}
     labeled = %{"command" => ": labeled; echo one"}
-    for {run, more} <- [{"r1", named}, {"r2", labeled}], do: ask(c, run, "", more) && gone(c, run)
+
+    for {run, more} <- [{"r1", named}, {"r2", labeled}] do
+      ask(c, run, "", more)
+      gone(c, run)
+    end
+
     # The node could make no snapshot.
     for {run, more} <- [{"r3", named}, {"r4", labeled}],
         do: ask(c, run, "", Map.put(more, "commit", nil))
