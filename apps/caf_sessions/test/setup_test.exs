@@ -41,7 +41,18 @@ defmodule CodingAgentFramework.Sessions.SetupTest do
 
   defp soon(ms), do: System.monotonic_time(:millisecond) + ms
   defp read(ctx, file), do: File.read!(Path.join(ctx.dir, file))
-  defp gone?(group), do: Held.left(programs(), [group], timeout: 10_000) == {:ok, []}
+
+  # A zombie that `kill` finds can be reaped before `ps` lists it, which reads as unknown: asked again.
+  # A process that still runs answers at once.
+  defp gone?(group) do
+    read = fn ->
+      with {:unknown, _} = other <- Held.left(programs(), [group], timeout: 10_000),
+           do: {:not_yet, other}
+    end
+
+    {:ok, left} = await(read)
+    left == []
+  end
 
   test "the commands run in turn, in the worktree, and see the project's variables alone", ctx do
     System.put_env("CAF_SETUP_TEST", "the node's own")
