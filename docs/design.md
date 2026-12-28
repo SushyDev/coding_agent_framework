@@ -766,7 +766,9 @@ framework's hooks deciding:
     its end from the host's status file, as after a restart. The runs row's `cut` keeps the
     failed write's reason, `timeout` (the listener's write bound) or `closed`. A Ctrl-C
     reads the same as a cut there, so the wrapper traps INT and TERM (F-562, `Cancel`). A
-    followed job is canceled only so, or by its owner's `kill_own` (`CancelOnlyAsked`);
+    followed job is canceled only so, or by its owner's `kill_own` (`CancelOnlyAsked`). A run that an agent on
+    another host asked for differs (F-891, `HostLog.tla`): once the instance stored that its wrapper is gone, the job is
+    canceled, as its log's file goes with the wrapper and nobody could read what the job does;
   - **a cancel is kept until it is taken** (F-879, `model/tla/KeptCancel.tla`). The trap's first
     step makes a mark, an empty file in the instance's `runs/cancels/` named by the run's id and
     the wrapper's pid and start time. A framework that is busy, or down, so loses no cancel, and
@@ -2643,7 +2645,7 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 | `registry:<host>:<account>` | `Registry` | `Sessions`, `Mover` (a move's stop is asked again only on this cue and the stream's) |
 | `stream:<host>` | `Stream` | `Sessions`, `Delegates`, `Mailbox`, `Mover`, `Usage` (a headless session's windows and limit), `Limits` (a headless agent's limit), a node's `Sessions.Node` and `Prompts.Node` (F-891) |
 | `logins:<host>` | `Logins`; for another host, the link's transaction (F-891) | `Prompts` (a `login` prompt opened or closed), `Mailbox` (a mark cleared: rows held at a logged-out screen go in, F-582), a node's `Logins.Facts` (a login that changed is told to the instance, F-891) |
-| `links` | the instance's links to other hosts (`HostLinks`, F-891) | `StuckLinks` (F-925, F-958); an app reads `host_links/1` again |
+| `links` | the instance's links to other hosts (`HostLinks`, F-891) | `StuckLinks` (F-925, F-958); `Scheduler`, which may grant a run its own host again; an app reads `host_links/1` again |
 | `host_agents:<host>` (no `ids` once `Delegates` or the host's `Link` starts) | the link's transaction, for an agent on another host; `HostSeats.Moves`; `Delegates`, for a start there or a name that starts here again (F-891) | the `Tracker` alone reads the `ids`; `Mailbox`, `MCP.HostCaller`, `Prompts` (a give-up closes the agent's request) |
 | `host_prompts:<host>` | the link's transaction, when an agent there asks a person, its request is over, or an answer's outcome came (F-891) | `Prompts` |
 | `host_calls:<host>` | the link's transaction, when a call of an agent there came or its answer is over (F-891) | `MCP.HostCaller` |
@@ -6376,20 +6378,23 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   it. The node looks at the process every 2 s, and tells `run_over` once it is gone. The end of the
   connection says nothing, as it ends when the command begins. With the link down the run waits, says so,
   and is refused `caller_gone` at its own wait's end. An agent runs only heavy commands there, on its own
-  host. `--host`, `--pool` and any other class are refused `not_on_this_host`, with the name.
+  host or where the pool sends them (below). `--host`, `--pool` and any other class are refused `not_on_this_host`, with the name.
 - **The log of a run on another host** (F-891, `HostLog.tla`, `Runs.RunLog`, `Runs.LogLines`). The instance appends it
   to a file on the agent's host, over ssh, and the node gives it to the wrapper. The file's length is the offset of the
   next append. The end comes after the last byte, or says what is missing. A cut connection, a restart of either side and
-  a link that is down end nothing: the wrapper asks again with the count of the lines it printed. No instance sends a run
-  elsewhere yet.
+  a link that is down end nothing: the wrapper asks again with the count of the lines it printed. On the instance
+  `Runs.Elsewhere` asks the pool for the run and copies its log. A command goes there when its entry in the app's list
+  has `pool: true`; any other stays on its agent's host.
 - **The tree of a run that goes to another host** (F-891, `RunTree.tla`, `Runs.RunTree`). The agent's host writes the
   worktree into a commit, and the instance fetches it. **What git does not ignore goes to the other host with a run**, a
   stray `.env` too, as `Copies` sends it. The commit lies in a bare repository of the run's own, a folder under
   `<node home>/run-trees` that only the host's user reads. So the agent's repository gets no object and no ref, and nothing
   is left once the run is over. The run is the tree as it was when the agent asked: a whole snapshot is never made again.
-  A node that lost its store removes the folders that no row names. A run whose tree went so is refused `tree_gone`, and
-  nothing ran. A run whose snapshot fails has its own host alone, and its wrapper says why. No instance uses the commit
-  yet: a run still goes to its agent's host alone.
+  A node that lost its store removes the folders that no row names. A run whose tree went so, or whose
+  snapshot failed, has its own host alone, and its wrapper says why. **There the command runs in the worktree as it is
+  then**, as every run there does, and not in the tree as it was when the agent asked. When its own host can never take
+  the run, as it names another host or needs a label that this one lacks, it is refused `tree_gone` at once. A fetch
+  that fails while the snapshot is there is tried again, within the run's own wait.
 - **Where the instance keeps such a tree** (F-891, `RunFolder.tla`, `Runs.RunFolder`). Each agent has numbered folders under
   `<home>/run-folders`, each a repository of its own that reads the project's through git's alternates. A run
   holds the lowest free one by its row until it is over, so none waits for another. The folder's `HEAD` is the agent's own,

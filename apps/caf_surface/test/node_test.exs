@@ -1139,7 +1139,7 @@ defmodule CodingAgentFramework.NodeTest do
 
   # An agent `d1` on the node, that the instance knows with its fence. The instance orders its start. The node
   # refuses that one, since it has no such project, and the test starts the agent under the order's key itself.
-  defp ordered(ctx, %{node: node, tree: tree, parts: parts}) do
+  defp ordered(ctx, %{node: node, tree: tree, parts: parts}, cwd \\ nil) do
     {:ok, link} = Link.Hosts.part(parts.links, "mac", :link)
     assert {:ok, [1]} = Link.write(link, &Sessions.Hosts.orders(&1, "mac", [start_order("d1")]))
     assert_receive {:caf_cue, %{topic: "host_agents:mac", ids: ["d1"]}}, scaled(10_000)
@@ -1153,7 +1153,7 @@ defmodule CodingAgentFramework.NodeTest do
     key = Sessions.Orders.key("s", %{n: 1, fence: 1})
     {:ok, path} = MCP.issue(there.mcp, "d1", start: key)
 
-    launch = [role: :delegate, parent: "main", project: "app", cwd: own, claude: claude]
+    launch = [role: :delegate, parent: "main", project: "app", cwd: cwd || own, claude: claude]
     launch = launch ++ [model: "opus", order: key, mcp: path, env: node.env]
     launch = launch ++ [tool_timeout: 3_600_000, first: %{uuid: Stream.uuid(), text: "begin"}]
     assert {:ok, %{session_id: session}} = Sessions.start(there.sessions, "d1", account, launch)
@@ -1190,6 +1190,103 @@ defmodule CodingAgentFramework.NodeTest do
     over = &match?([%{id: ^id, released_at: at}] when is_integer(at), &1)
     assert {:ok, [_only]} = await(leases, over)
     assert CodingAgentFramework.refused_fact(c.instance, "mac") == {:ok, nil}
+  end
+
+  # F-891, unit 10e. The app's list sends the command to the host `box`, which has no node.
+  test "a node's run goes to another host with the agent's changes, and its log and end come back",
+       ctx do
+    on_exit(fn -> end_recorded(ctx.dir) end)
+    checkout = Path.join(ctx.dir, "ws/checkouts/app")
+    tree = Path.join(ctx.dir, "worktree")
+    File.mkdir_p!(checkout)
+    git(checkout, ["init", "-q", "-b", "main"])
+    File.write!(Path.join(checkout, "a.txt"), "one\n")
+    git(checkout, ["add", "-A"])
+    git(checkout, ["commit", "-qm", "first"])
+    git(checkout, ["clone", "-q", checkout, tree])
+    File.write!(Path.join(tree, "a.txt"), "changed\n")
+
+    hosts = with_commands(ctx.dir, Path.join(ctx.dir, "home-mac"))
+    entry = %{match: "^cat", class: :heavy, pool: true}
+    project = %{origin: checkout, trunk: "main", dir: "app", branches: ~r/\Afix\//, cap: 2}
+    projects = %{"app" => Map.merge(@app["app"], project)}
+    there = [heavy: [Map.put(entry, :needs, %{host: "box"})], hosts: hosts, projects: projects]
+    pool = [pool: %{revision: "abc", interval: 600_000, expiry: 1_200_000}]
+    %{node: node, c: c, parts: parts} = world = linked(ctx, [heavy: [entry]], pool ++ there)
+    {_path, session} = ordered(ctx, world, tree)
+    seat(c, "d1")
+
+    {"allow", %{"command" => command}} = ask(node, session, "cat a.txt; exit 3")
+    sh = ["-c", "exec " <> command]
+    run = Task.async(fn -> System.cmd(program!(:sh), sh, cd: tree) end)
+
+    # The host's own first beat, with this machine's load, may come after the test's. So it is given again.
+    beat = %{os: :linux, cores: 8, memory: 64_000_000_000, load: 0.0, free_cores: 8}
+    calm = %{pressure: %{cpu: 0.0, memory: 0.0}, revision: "abc", free_memory: 64_000_000_000}
+
+    leases = fn ->
+      {:ok, _} = Hosts.beat(parts.hosts, "box", Map.merge(beat, calm))
+      {:ok, Scheduler.leases(parts.scheduler)}
+    end
+
+    {:ok, [%{id: id, module: "d1", class: "heavy"}]} =
+      await(leases, &match?([%{outcome: "granted", host: "box"}], &1))
+
+    assert Task.await(run, scaled(60_000)) == {"changed\n", 3}
+    over = &match?([%{id: ^id, released_at: at}] when is_integer(at), &1)
+    assert {:ok, [_only]} = await(leases, over)
+    assert CodingAgentFramework.refused_fact(c.instance, "mac") == {:ok, nil}
+  end
+
+  # `mac`, with a node at `home`, and `box`, without one. Their ssh runs each command here, with the programs that
+  # a host needs, and one that names the node's netcat reaches the node. What a host publishes of itself, and the
+  # profile of its user `caf`, are folders of the test.
+  defp with_commands(dir, home) do
+    bin = Path.join(dir, "bin")
+    ssh = Path.join(dir, "ssh-here")
+    socket = Link.Listener.path(home)
+    File.mkdir_p!(bin)
+
+    # The host module publishes `cat` too, which the log's append uses.
+    names = Enum.uniq([:cat | Hosts.needs(Host.local("x", "/bin/kill"))])
+
+    for name <- names,
+        do: File.ln_s!(program!(name), Path.join(bin, Atom.to_string(name)))
+
+    File.ln_s!(Path.join(Path.dirname(program!(:kill)), "uname"), Path.join(bin, "uname"))
+    facts = Path.join(dir, "caf-host")
+    File.mkdir_p!(facts)
+    {os, 0} = System.cmd(Path.join(bin, "uname"), ["-s"])
+    lines = for name <- names, do: "#{name}\t#{Path.join(bin, Atom.to_string(name))}\n"
+    File.write!(Path.join(facts, "programs"), ["os\t", os | lines])
+    mac = Host.ssh("mac", ssh, "caf@mac", program!(:kill))
+    File.write!(Path.join(facts, "locale"), mac.locale <> "\n")
+
+    File.write!(ssh, """
+    #!#{program!(:bash)}
+    for word; do last=$word; done
+    case $last in *#{Host.caf_path()}/nc*) exec #{program!(:nc)} -N -U #{socket} ;; esac
+    while :; do case $1 in -o|-l) shift 2 ;; --) shift; break ;; -*) shift ;; *) break ;; esac; done
+    shift
+    line="$*" facts=/etc/caf-host profile=#{Host.caf_path()}
+    line=${line//"$facts"/#{facts}}
+    line=${line//"$profile"/#{bin}}
+    LANG= PATH="#{bin}" exec #{program!(:sh)} -c "$line"
+    """)
+
+    File.chmod!(ssh, 0o755)
+    box = Host.ssh("box", ssh, "me@box", program!(:kill))
+
+    %{
+      "mac" => %{host: mac, dir: "/var/lib/caf/fw", pool: true, node: %{home: home}},
+      "box" => %{host: box, dir: Path.join(dir, "box"), env: [{"PATH", bin}], pool: true}
+    }
+  end
+
+  defp git(dir, args) do
+    env = [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+    who = ["-c", "user.name=t", "-c", "user.email=t@t"]
+    {_, 0} = System.cmd(program!(:git), ["-C", dir | who ++ args], env: env)
   end
 
   test "a rule that reads the instance runs there, for the run that the instance has", ctx do

@@ -2419,7 +2419,7 @@ defmodule CodingAgentFramework do
   # read on a connection of its own; a read that fails is no beat, never a crash.
   defp pool(%{beats: nil}), do: []
 
-  defp pool(%{c: c, beats: beats, jobs_work: work}) do
+  defp pool(%{c: c, beats: beats, jobs_work: work} = w) do
     {:ok, p} = Hosts.pool(c.pool)
 
     hosts = Hosts.pool_hosts(c.hosts)
@@ -2430,6 +2430,9 @@ defmodule CodingAgentFramework do
     pool = pool ++ [lost: p.lost, whole_after: p.whole_after]
     # F-820: each pool host's most runs at once, from its entry's `runs:`.
     pool = pool ++ [runs: Hosts.pool_runs(c.hosts)]
+
+    # A wrapper on a host that is not heard would not hear of its grant (F-891). It reads a table alone.
+    pool = pool ++ [links: fn -> Enum.filter(HostLinks.hosts(c.hosts), &heard?(w, &1)) end]
     # F-621: each member's quiet windows, the workstation's too, by the zones `tz` holds.
     pool = pool ++ [quiet: quiet(c), time_zone_database: Config.time_zone_database()]
     [pool: pool ++ [workstation: member(c)]]
@@ -2707,8 +2710,8 @@ defmodule CodingAgentFramework do
           orders: fn -> Link.Node.orders(pid.(:link), 0) end,
           up?: fn -> link_up?(pid) end,
           fence: &node_fence(w, &1),
-          logs: Path.join(c.home, "run-logs"),
-          trees: %{dir: Path.join(c.home, "run-trees"), programs: w.programs},
+          logs: node_logs(c.home),
+          trees: node_trees(c.home, w.programs),
           worktree: &node_worktree(w, &1),
           states: &Runs.states(w.runs, &1)}
        end},
@@ -2889,6 +2892,10 @@ defmodule CodingAgentFramework do
   # The fence of the start that an agent here runs under, or nil.
   defp node_fence(w, agent), do: Sessions.Orders.fence(Sessions.Agents.get(w.agents, agent))
 
+  # Where a node keeps the logs of runs elsewhere, and the snapshots. The instance writes and reads them there.
+  defp node_logs(home), do: Path.join(home, "run-logs")
+  defp node_trees(home, programs), do: %{dir: Path.join(home, "run-trees"), programs: programs}
+
   # The folder of an agent's worktree here, whose snapshot goes with a run, or nil.
   defp node_worktree(w, agent) do
     with %{cwd: cwd} <- Sessions.Agents.get(w.agents, agent), do: cwd
@@ -2949,7 +2956,14 @@ defmodule CodingAgentFramework do
     {Endpoint, intake: pid.(:intake), secret: w.secret_check, node_runs: runs}
   end
 
-  defp hooks_plug(%{c: c} = w, pid) do
+  defp hooks_plug(w, pid) do
+    refused = w.previous && w.previous.refused
+    opts = [intake: pid.(:intake), secret: w.secret_check, refused: refused, runs: runs(w, pid)]
+    {Endpoint, opts}
+  end
+
+  # The options of `Runs.Plug` but the secret. The runs of agents on other hosts go to the pool by them too.
+  defp runs(%{c: c} = w, pid) do
     # Its wrappers run on the workstation, so their slot is its (F-292); a command the
     # app's list places on another host runs there as a job, in the agent's copy (F-296).
     units = fn class, agent, place -> run_units(:job, c, w, class, agent, place) end
@@ -2957,32 +2971,27 @@ defmodule CodingAgentFramework do
     # Whose a run is, by the scope of the wrapper that asks for it (F-879).
     {:ok, own} = Own.new(w.holder)
 
-    runs =
-      [
-        scheduler: fn -> pid.(:scheduler) end,
-        units: units,
-        # A pool run's grant takes its host's room itself (F-623).
-        pool_units: fn class, agent, place -> run_units(:pool, c, w, class, agent, place) end,
-        host: c.workstation,
-        policy: w.runs,
-        jobs: fn -> pid.(:jobs) end,
-        where: &run_place(w, known, &1, &2),
-        held: &Hosts.held(pid.(:hosts), &1),
-        # Started after it, so looked up at each run (F-354).
-        drain: fn -> pid.(:runs_drain) end,
-        # Each run on another host is a row it follows through restarts (F-456).
-        follow: fn -> pid.(:runs_follow) end,
-        owner: &Own.owner(own, &1),
-        # The instance's sync bounds, a first sync's apart (F-711).
-        sync_timeout: c.sync_bound.usual,
-        first_sync_timeout: c.sync_bound.first,
-        # The longest `caf-run --timeout` a run may name (F-734).
-        max_timeout: c.run_timeout_bound
-      ] ++ runs_pool(w)
-
-    refused = w.previous && w.previous.refused
-    opts = [intake: pid.(:intake), secret: w.secret_check, refused: refused, runs: runs]
-    {Endpoint, opts}
+    [
+      scheduler: fn -> pid.(:scheduler) end,
+      units: units,
+      # A pool run's grant takes its host's room itself (F-623).
+      pool_units: fn class, agent, place -> run_units(:pool, c, w, class, agent, place) end,
+      host: c.workstation,
+      policy: w.runs,
+      jobs: fn -> pid.(:jobs) end,
+      where: &run_place(w, known, &1, &2),
+      held: &Hosts.held(pid.(:hosts), &1),
+      # Started after it, so looked up at each run (F-354).
+      drain: fn -> pid.(:runs_drain) end,
+      # Each run on another host is a row it follows through restarts (F-456).
+      follow: fn -> pid.(:runs_follow) end,
+      owner: &Own.owner(own, &1),
+      # The instance's sync bounds, a first sync's apart (F-711).
+      sync_timeout: c.sync_bound.usual,
+      first_sync_timeout: c.sync_bound.first,
+      # The longest `caf-run --timeout` a run may name (F-734).
+      max_timeout: c.run_timeout_bound
+    ] ++ runs_pool(w)
   end
 
   # What both lists read.
@@ -3896,7 +3905,8 @@ defmodule CodingAgentFramework do
         scheduler: fn -> pid.(:scheduler) end,
         entry: &own_entry(c, w, &1),
         write: write.(pid.(:links)),
-        folders: %{at: run_folders(c, w), over: fn -> over(w.db) end}
+        folders: %{at: run_folders(c, w), over: fn -> over(w.db) end},
+        away: runs_away(c, w, pid)
       }
     end
 
@@ -3924,6 +3934,55 @@ defmodule CodingAgentFramework do
       ]
   end
 
+  # The bound of a find of a host's programs, for one step of a run elsewhere.
+  @run_reach 15_000
+
+  # What a run of an agent on another host needs to go to any host of the pool (`Runs.Elsewhere`). Each host's
+  # programs are read when a run needs them, as `Hosts` finds them again.
+  defp runs_away(c, w, pid) do
+    out = Config.path(c, "parts/host-runs")
+    there = fn host -> Hosts.reach(pid.(:hosts), host, :reach, @run_reach) end
+    home = &Hosts.declare(c.hosts[&1]).node.home
+
+    trees = fn host ->
+      with {:ok, %{programs: programs}} <- there.(host),
+           do: {:ok, node_trees(home.(host), programs)}
+    end
+
+    log = fn host ->
+      with {:ok, %{programs: programs}} <- there.(host),
+           do:
+             {:ok, %{dir: node_logs(home.(host)), programs: programs, here: w.programs, out: out}}
+    end
+
+    source = fn %{host: host, run: run} ->
+      with {:ok, at} <- trees.(host), do: HostGit.source(at.programs, Runs.RunTree.repo(at, run))
+    end
+
+    %{
+      remote: Runs.Plug.init([secret: w.secret_check] ++ runs(w, pid)),
+      place: &seat_place(c, w, &1),
+      source: source,
+      trees: trees,
+      log: log,
+      out: out,
+      linked?: &heard?(w, &1)
+    }
+  end
+
+  defp heard?(w, host), do: Link.Heard.known(w.heard, host) == :heard
+
+  # The project of an agent on another host, by its start, and that project's repository here.
+  defp seat_place(c, w, %{host: host, agent: agent}) do
+    with %{project: project} <- HostSeats.newest(w.host_seats, host, agent),
+         {:ok, %{repo: repo}} <- tidy_project(c, project) do
+      {:ok, %{project: project, repo: repo}}
+    else
+      nil -> {:refused, {:no_seat, agent}}
+      refused -> refused
+    end
+  end
+
   # Where the trees of runs that go to another host are here.
   defp run_folders(c, w),
     do: %{dir: Config.path(c, Places.run_folders()), programs: w.programs}
@@ -3934,12 +3993,12 @@ defmodule CodingAgentFramework do
     with {:ok, db} <- HostSeats.open(path), do: {:ok, &(not HostSeats.open?(db, &1))}
   end
 
-  # What a command needs that an agent on another host runs there: the app's list says it, never the
-  # node. Only a heavy one is run there so far.
+  # What a command of an agent on another host needs, and where it may go: the app's list says it, never the node.
+  # Only a heavy one is run so far.
   defp own_entry(c, w, %{class: "heavy", command: command}) do
-    with {:ok, %{class: :heavy, needs: needs, key: key}} <- Runs.entry(w.runs, command),
+    with {:ok, %{class: :heavy} = entry} <- Runs.entry(w.runs, command),
          {:ok, units} <- pool_units(c, :heavy, nil) do
-      {:ok, %{needs: needs, key: key, units: units}}
+      {:ok, entry |> Map.take([:needs, :key, :pool, :db, :forwards]) |> Map.put(:units, units)}
     else
       {:refused, _} = refused -> refused
       _ -> {:refused, :not_listed}

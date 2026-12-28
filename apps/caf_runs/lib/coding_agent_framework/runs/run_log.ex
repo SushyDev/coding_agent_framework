@@ -40,6 +40,8 @@ defmodule CodingAgentFramework.Runs.RunLog do
   # A run's id, and a job's. No name begins with a dot, so none is `@removed`.
   @name ~r/\A[A-Za-z0-9_-][A-Za-z0-9_.-]{0,199}\z/
   @removed ".removed"
+  # A SHA-256, as `from_file/5` names its file.
+  @out_name ~r/\A[0-9A-F]{64}\z/
 
   @locked ~S"""
   k=$1 d=$2 t=$3 s=$4 x=$5 n=$6 h=$7 r=$8 i=$2/in.$$; shift 8
@@ -151,6 +153,23 @@ defmodule CodingAgentFramework.Runs.RunLog do
     else
       {:error, why} -> {:refused, {:out, why}}
       refused -> refused
+    end
+  end
+
+  @doc """
+  Removes from `out` what an instance that ended during an append left there: the text of a run. Only for the start of
+  the instance, before its first append. Only files with a name that `append/6` gives go.
+  """
+  @spec clear(String.t()) :: :ok
+  def clear(out) do
+    for name <- names(out), name =~ @out_name, do: File.rm(Path.join(out, name))
+    :ok
+  end
+
+  defp names(dir) do
+    case File.ls(dir) do
+      {:ok, names} -> names
+      {:error, _} -> []
     end
   end
 

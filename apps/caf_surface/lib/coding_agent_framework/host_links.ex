@@ -117,9 +117,9 @@ defmodule CodingAgentFramework.HostLinks do
       when own != host and word in @outcomes,
       do: MCP.HostCalls.settle(db, host, order, word)
 
-  def apply_fact(_db, own, host, %{kind: word, order: %{kind: "run"}})
+  def apply_fact(db, own, host, %{kind: word, order: %{kind: "run"} = order})
       when own != host and word in @outcomes,
-      do: Runs.HostRuns.settle()
+      do: Runs.HostRuns.settle(db, host, order)
 
   def apply_fact(db, own, host, fact), do: Sessions.Hosts.apply_fact(db, own, host, fact)
 

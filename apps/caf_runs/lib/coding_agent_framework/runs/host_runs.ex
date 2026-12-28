@@ -6,14 +6,20 @@ defmodule CodingAgentFramework.Runs.HostRuns do
   `CodingAgentFramework.Runs.HostAsker` asks for the leases.
 
   **The facts.** `run`: the command's wrapper asked its node for a lease. Its body is `%{"run" => id,
-  "pid" => pid, "start" => time, "class" => "heavy", "command" => text, "place" => key, "wait" => ms}`.
+  "pid" => pid, "start" => time, "class" => "heavy", "command" => text, "place" => key, "wait" => ms, "commit" => id}`.
   `pid` and `start` name the wrapper's process, which becomes the command. `place` is a place key or nil.
+  `commit` is the snapshot of the agent's worktree (`CodingAgentFramework.Runs.RunTree`). Without one, as from an
+  older node, the run has its own host alone.
   `run_over`, its body `%{"run" => id}`: that process is gone.
 
   **The order** `run`, its body the run's `"run"`, `"pid"`, `"start"`, `"class"` and `"line"`. The line is
   one that `CodingAgentFramework.Runs.Plug` would say to a wrapper here: `granted <lease>`, `refused <why>
   <time>` or, while it waits, `queued …`. It is nil when there is nothing to say yet. The order has the
   process each time, so a node that lost its store watches it again (`lost/2`).
+
+  **A run on another host** (`model/tla/HostLog.tla`). Its order has `"job"` and `"host"` too, from when that job
+  started. The row keeps the job whose order the node took (`taken`), since the node makes the log's file with it.
+  The end's order has `"size"`, how long the log is on the agent's host, and `"gap"`, nil or why it is not whole.
 
   **The lease.** Its holder is `{"host_run", "<host> <id>"}`, and `states/2` answers the `Scheduler` for it.
   The run is live until its node says `run_over`, or a person removes the host. That its host is silent
@@ -44,7 +50,8 @@ defmodule CodingAgentFramework.Runs.HostRuns do
   alias CodingAgentFramework.Runs
   alias CodingAgentFramework.Store
 
-  @columns ~w(host run agent fence pid start class command place wait age at state line over_at folder)a
+  @columns ~w(host run agent fence pid start class command place wait age at state line over_at folder
+              tree job on_host taken size gap)a
   @key "host = ?1 AND run = ?2"
 
   @schema """
@@ -55,8 +62,19 @@ defmodule CodingAgentFramework.Runs.HostRuns do
     line TEXT, over_at INTEGER, UNIQUE (host, run));
   CREATE INDEX IF NOT EXISTS host_runs_open ON host_runs (id) WHERE state = 'open';
   """
-  # A store of a build before the folders has the table without it.
-  @added [host_runs: ["folder INTEGER"]]
+  # A store of an older build has the table without these.
+  @added [
+    host_runs: [
+      "folder INTEGER",
+      "tree TEXT",
+      "job TEXT",
+      "on_host TEXT",
+      "taken TEXT",
+      "size INTEGER",
+      "gap TEXT"
+    ]
+  ]
+  @commit ~r/\A[0-9a-f]{40,64}\z/
 
   @type row :: map
 
@@ -94,12 +112,13 @@ defmodule CodingAgentFramework.Runs.HostRuns do
 
   defp read(host, %{agent: agent, fence: fence, age: age, body: body}) do
     names = ~w(run pid start class command place wait)a
-    run = Map.new(names, &{&1, body[Atom.to_string(&1)]})
+    run = names |> Map.new(&{&1, body[Atom.to_string(&1)]}) |> Map.put(:tree, body["commit"])
     texts = [run.run, run.pid, run.start, run.class, run.command, run.place || "none"]
 
     good? =
       Enum.all?(texts, &(is_binary(&1) and &1 != "")) and is_integer(age) and
         is_integer(run.wait) and run.wait > 0 and
+        (run.tree == nil or (is_binary(run.tree) and run.tree =~ @commit)) and
         match?({:ok, _}, Runs.caller(run.pid, run.start)) and not (run.run =~ ~r/\s/)
 
     if good?,
@@ -122,6 +141,15 @@ defmodule CodingAgentFramework.Runs.HostRuns do
 
   defp order(%{agent: agent, fence: fence} = run, line) do
     body = %{"run" => run.run, "pid" => run.pid, "start" => run.start, "class" => run.class}
+
+    away = %{
+      "job" => run[:job],
+      "host" => run[:on_host],
+      "size" => run[:size],
+      "gap" => run[:gap]
+    }
+
+    body = if run[:job], do: Map.merge(body, away), else: body
     %{agent: agent, kind: "run", fence: fence, body: Map.put(body, "line", line)}
   end
 
@@ -137,6 +165,33 @@ defmodule CodingAgentFramework.Runs.HostRuns do
       "UPDATE host_runs SET line = ?3 WHERE #{@key} AND state = 'open' AND line IS NULL RETURNING id"
 
     if Store.query(db, sql, [row.host, row.run, line]) == [], do: [], else: [order(row, line)]
+  end
+
+  @doc "The run of `row` has the job `job`, which started on `host`. Answers its order, `[]` when the run is over."
+  @spec started(Store.db(), row, String.t(), String.t()) :: [map]
+  def started(db, row, job, host) do
+    sql =
+      "UPDATE host_runs SET job = ?3, on_host = ?4 WHERE #{@key} AND state = 'open' AND line IS NULL " <>
+        "RETURNING id"
+
+    if Store.query(db, sql, [row.host, row.run, job, host]) == [],
+      do: [],
+      else: [order(get(db, row.host, row.run), nil)]
+  end
+
+  @doc """
+  The run on another host ended with `line`. `size` bytes of its log are on the agent's host, and `gap` is nil when
+  that is all of it. Answers its order, `[]` when the run is over.
+  """
+  @spec ended(Store.db(), row, String.t(), non_neg_integer, String.t() | nil) :: [map]
+  def ended(db, row, line, size, gap) do
+    sql =
+      "UPDATE host_runs SET line = ?3, size = ?4, gap = ?5 WHERE #{@key} AND state = 'open' " <>
+        "AND line IS NULL RETURNING id"
+
+    if Store.query(db, sql, [row.host, row.run, line, size, gap]) == [],
+      do: [],
+      else: [order(get(db, row.host, row.run), line)]
   end
 
   @doc "The order that says where the run of `row` stands in the queue. It is no answer, so it is not kept."
@@ -162,14 +217,35 @@ defmodule CodingAgentFramework.Runs.HostRuns do
     []
   end
 
+  @doc """
+  The tree of the run of `row` is gone, so it has its own host alone from now on. Answers the order that says `line`
+  once: `[]` when this was written before, or the run is over.
+  """
+  @spec alone(Store.db(), row, String.t()) :: [map]
+  def alone(db, row, line) do
+    sql =
+      "UPDATE host_runs SET tree = NULL WHERE #{@key} AND state = 'open' AND tree IS NOT NULL RETURNING id"
+
+    if Store.query(db, sql, [row.host, row.run]) == [], do: [], else: [order(row, line)]
+  end
+
   @doc "Whether an open run of `agent` has the folder `number`."
   @spec folder_held?(Store.db(), String.t(), pos_integer) :: boolean
   def folder_held?(db, agent, number),
     do: rows(db, "agent = ?1 AND state = 'open' AND folder = ?2", [agent, number]) != []
 
-  @doc "The outcome of an order `run`. It changes nothing: the node's own facts say what became of the run."
-  @spec settle() :: {:ok, [], []}
-  def settle, do: {:ok, [], []}
+  @doc """
+  The node of `host` answered an `order` `run`. Of one that names a job the row keeps that: the job's log can go there
+  now. What became of the run is said by the node's own facts.
+  """
+  @spec settle(Store.db(), String.t(), map) :: {:ok, [], []}
+  def settle(db, host, %{body: %{"run" => run, "job" => job}}) when is_binary(job) do
+    Store.query(db, "UPDATE host_runs SET taken = ?3 WHERE #{@key} AND job = ?3", [host, run, job])
+
+    {:ok, [], []}
+  end
+
+  def settle(_db, _host, _order), do: {:ok, [], []}
 
   @doc """
   The node of `host` has a new store. The order of each open run is written again, with its process, so the
@@ -229,6 +305,22 @@ defmodule CodingAgentFramework.Runs.HostRuns do
       "state = 'open' AND line IS NULL AND host IN (SELECT value FROM json_each(?1)) ORDER BY id"
 
     rows(db, where, [JSON.encode!(hosts)])
+  end
+
+  @doc """
+  The runs that went with no end while they could go to another host (rule 8 of `HostLog.tla`), also of a host that
+  a person removed. A job of one may still run. `stopped/2` takes it from this list.
+  """
+  @spec left(Store.db()) :: [row]
+  def left(db),
+    do: rows(db, "state = 'over' AND line IS NULL AND tree IS NOT NULL ORDER BY id", [])
+
+  @doc "The end of a run of `left/1` is asked for, and `Runs.Follow` keeps that. Its line says that its caller is gone."
+  @spec stopped(Store.db(), row) :: []
+  def stopped(db, row) do
+    sql = "UPDATE host_runs SET line = ?3 WHERE #{@key} AND state = 'over' AND line IS NULL"
+    Store.query(db, sql, [row.host, row.run, "ended unknown caller_gone"])
+    []
   end
 
   @doc "The row of a run, or nil."
