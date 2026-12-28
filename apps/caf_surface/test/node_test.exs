@@ -1115,9 +1115,10 @@ defmodule CodingAgentFramework.NodeTest do
     calm = %{pressure: %{cpu: 0.0, memory: 0.0}, revision: "abc", free_memory: 64_000_000_000}
     assert {:ok, %{veto: []}} = Hosts.beat(parts.hosts, "mac", Map.merge(beat, calm))
 
+    # A file and no pipe. While `File.write!` waits for a pipe's reader, no file call of this VM is answered. The
+    # node makes such calls before it tells the grant, so the command would never read.
     gate = Path.join(ctx.dir, "gate")
-    {_, 0} = System.cmd(program!(:mkfifo), [gate])
-    line = "echo on; read -r word < '#{gate}'; echo $word; exit 3"
+    line = "echo on; #{shell_until_file(gate)}; echo go; exit 3"
     {"allow", %{"command" => command}} = ask(node, session, line)
     run = Task.async(fn -> System.cmd(program!(:sh), ["-c", "exec " <> command]) end)
 
@@ -1125,8 +1126,7 @@ defmodule CodingAgentFramework.NodeTest do
     open = &match?([%{outcome: "granted", released_at: nil}], &1)
     leases = fn -> {:ok, Scheduler.leases(parts.scheduler)} end
     {:ok, [%{id: id, module: "d1", class: "heavy", host: "mac"}]} = await(leases, open)
-    # A write to a pipe waits for its reader, so the command runs now.
-    File.write!(gate, "go\n")
+    File.write!(gate, "")
     assert Task.await(run, scaled(20_000)) == {"on\ngo\n", 3}
 
     over = &match?([%{id: ^id, released_at: at}] when is_integer(at), &1)

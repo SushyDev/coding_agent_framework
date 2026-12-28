@@ -19,6 +19,8 @@
 (*   6. A step that writes or removes holds the folder's lock. It can      *)
 (*      outlive the node, so the next step waits for that lock.            *)
 (*   7. At its start the node removes each folder that no row names.       *)
+(*   8. A step that failed, or is late, is not waited for: the instance    *)
+(*      hears of the run with no commit, and it has its own host alone.    *)
 (*                                                                         *)
 (* One run is enough: each has a folder of its own. The link's order and   *)
 (* the lease are HostRun.tla's. The folder on the instance is not here.    *)
@@ -40,6 +42,8 @@ Breaks == {
     "RemoveUnderWriter", \* a removal does not wait for the lock
     "SweepAll",          \* the start removes the folders of open runs too
     "NoSweep",           \* the start removes no folder
+    "WaitForTree",      \* a run whose snapshot failed is not told
+    "AloneGoes",        \* the instance sends a run elsewhere that was told with no commit
     "NewTree"            \* the instance takes another commit for a run it knows
 }
 
@@ -48,6 +52,8 @@ ASSUME Break \in Breaks /\ {MaxEdits, MaxCrashes, MaxWipes} \subseteq Nat
 \* A folder is None, Part of a snapshot, or the version of the worktree that it holds.
 None == 0
 Part == -1
+\* A fact with no commit.
+Alone == -2
 
 VARIABLES
     cur,     \* the version of the agent's worktree
@@ -57,7 +63,7 @@ VARIABLES
     dir,     \* the folder
     writer,  \* a step that writes the snapshot lives, and holds the lock
     fact,    \* the commit on its way to the instance, or None
-    inst,    \* its row: "none", "open", "has" (fetched) or "refused"
+    inst,    \* its row: "none", "open", "alone", "has" (fetched) or "refused"
     want,    \* the commit in it
     got,     \* the commit it fetched
     first,   \* only to state rule 3: the first whole snapshot
@@ -120,6 +126,12 @@ Tell ==
     /\ up /\ ~writer /\ row = "asked" /\ dir > None /\ row' = "whole" /\ fact' = dir
     /\ UNCHANGED <<cur, wrap, up, dir, writer, there, first, bounds>>
 
+\* Rule 8. A late step may still write, and a removal waits for it.
+TellAlone ==
+    /\ up /\ row = "asked" /\ dir = Part /\ Break # "WaitForTree"
+    /\ row' = "whole" /\ fact' = Alone
+    /\ UNCHANGED <<cur, wrap, up, dir, writer, there, first, bounds>>
+
 SeeOver ==
     /\ up /\ wrap = "over" /\ row \in {"asked", "whole"}
     /\ row' = IF Break = "ForgetFirst" THEN "gone" ELSE "over"
@@ -160,8 +172,10 @@ StartUp ==
 \* Rule 4.
 Apply ==
     /\ fact # None /\ fact' = None
-    /\ CASE inst = "none" -> inst' = "open" /\ want' = fact
-         [] inst = "open" /\ fact # want ->
+    /\ CASE inst = "none" /\ fact = Alone ->
+                inst' = (IF Break = "AloneGoes" THEN "open" ELSE "alone") /\ UNCHANGED want
+         [] inst = "none" /\ fact # Alone -> inst' = "open" /\ want' = fact
+         [] inst = "open" /\ fact \notin {want, Alone} ->
                 IF Break = "NewTree" THEN want' = fact /\ UNCHANGED inst
                                      ELSE inst' = "refused" /\ UNCHANGED want
          [] OTHER -> UNCHANGED <<inst, want>>
@@ -176,25 +190,26 @@ Fetch ==
 -----------------------------------------------------------------------------
 
 Framework ==
-    \/ Ask \/ Begin \/ Finish \/ ClearPart \/ Tell \/ SeeOver \/ RemoveDir \/ StartUp \/ Apply
+    \/ Ask \/ Begin \/ Finish \/ ClearPart \/ Tell \/ TellAlone \/ SeeOver \/ RemoveDir \/ StartUp \/ Apply
     \/ Fetch
 
 Next == Framework \/ Edit \/ End \/ Fail \/ RemoveEarly \/ Crash \/ Wipe
 
-\* A step that fails each time leaves the run asking: its wait ends it. So `Finish` is fair alone.
+\* A step may fail each time, but it ends.
 Spec ==
-    /\ Init /\ [][Next]_vars /\ WF_vars(Ask) /\ WF_vars(Begin) /\ SF_vars(Finish)
-    /\ WF_vars(ClearPart) /\ WF_vars(Tell) /\ WF_vars(SeeOver) /\ WF_vars(RemoveDir)
+    /\ Init /\ [][Next]_vars /\ WF_vars(Ask) /\ WF_vars(Begin) /\ WF_vars(Finish \/ Fail)
+    /\ WF_vars(ClearPart) /\ WF_vars(Tell) /\ SF_vars(TellAlone) /\ WF_vars(SeeOver) /\ WF_vars(RemoveDir)
     /\ WF_vars(StartUp) /\ WF_vars(Apply) /\ WF_vars(Fetch)
 
 TypeOK ==
     /\ cur \in 1..(MaxEdits + 1) /\ wrap \in {"asks", "over"}
     /\ row \in {"none", "asked", "whole", "over", "gone"} /\ {up, writer} \subseteq BOOLEAN
-    /\ dir \in Part..(MaxEdits + 1) /\ {fact, want, got, first} \subseteq 0..(MaxEdits + 1)
-    /\ inst \in {"none", "open", "has", "refused"}
+    /\ dir \in Part..(MaxEdits + 1) /\ {want, got, first} \subseteq 0..(MaxEdits + 1)
+    /\ fact \in Alone..(MaxEdits + 1) /\ fact # Part
+    /\ inst \in {"none", "open", "alone", "has", "refused"}
 
-\* The run is the first whole snapshot, whatever the agent changed since.
-FirstTree == got # None => got = first
+\* A run elsewhere has the first whole snapshot, whatever the agent changed since.
+FirstTree == inst = "has" => got = first /\ got # None
 
 \* A run that still asks finds its snapshot, unless the node's store was lost.
 Kept == inst = "refused" => wrap = "over" \/ wipes > 0
@@ -203,6 +218,6 @@ Kept == inst = "refused" => wrap = "over" \/ wipes > 0
 Gone == (wrap = "over") ~> [](dir = None)
 
 \* Each run that asks is fetched or refused, or it ends.
-Served == (wrap = "asks") ~> (inst \in {"has", "refused"} \/ wrap = "over")
+Served == (wrap = "asks") ~> (inst \in {"alone", "has", "refused"} \/ wrap = "over")
 
 =============================================================================

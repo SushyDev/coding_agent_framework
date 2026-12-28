@@ -7,14 +7,17 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Runs, Shell, Store}
-  alias CodingAgentFramework.Runs.{NodeAsker, NodePlug, NodeRuns}
+  alias CodingAgentFramework.Runs.{LogLines, NodeAsker, NodePlug, NodeRuns}
 
+  doctest LogLines
   doctest NodeRuns
   doctest NodePlug
 
   @secret "node-s3cret"
   # Longer than a wrapper takes to ask, and short enough to wait for.
   @subject_wait 3
+  # How often a wrapper is told that the link is down.
+  @subject_note 200
 
   setup do
     dir = test_dir()
@@ -44,6 +47,9 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
       up?: fn -> Agent.get(ctx.link, & &1.up) end,
       fence: &if(&1 == "app-fix", do: 2),
       states: &Runs.states(ctx.runs, &1),
+      logs: Path.join(ctx.dir, "run-logs"),
+      trees: %{dir: Path.join(ctx.dir, "run-trees"), programs: ctx[:programs] || programs()},
+      worktree: fn _agent -> ctx[:tree] end,
       every: 50,
       again_after: 50
     ]
@@ -54,7 +60,15 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
 
   defp listen(%{runs: runs}) do
     test = self()
-    opts = [runs: fn -> find(test) end, secret: @secret, beat: 100]
+
+    opts = [
+      runs: fn -> find(test) end,
+      secret: @secret,
+      beat: 100,
+      tail: 20,
+      note_every: @subject_note
+    ]
+
     bandit = {Bandit, plug: {NodePlug, opts}, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
     {:ok, {_, port}} = bandit |> start_supervised!() |> ThousandIsland.listener_info()
     :ok = Runs.prepare(runs, programs(), port, @secret, tell: true)
@@ -68,9 +82,13 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
   end
 
   # The wrapper in a process of its own. Its standard error goes to a file, which the test reads.
-  defp wrapped(ctx, id, command, opts \\ "") do
+  defp wrapped(ctx, id, command, opts \\ "", to \\ "") do
     err = Path.join(ctx.dir, "#{id}.err")
-    line = ~s(exec '#{Runs.wrapper(ctx.runs)}' #{opts} heavy #{id} app-fix -- "$1" 2> '#{err}')
+
+    cd = if ctx[:tree], do: "cd '#{ctx.tree}' && "
+
+    line =
+      ~s(#{cd}exec '#{Runs.wrapper(ctx.runs)}' #{opts} heavy #{id} app-fix -- "$1" #{to} 2> '#{err}')
 
     task =
       Task.async(fn ->
@@ -101,15 +119,15 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
   end
 
   # The instance's order for the run of a fact.
-  defp order(ctx, %{agent: agent, fence: fence, body: body}, line) do
-    body = body |> Map.take(~w(run pid start class)) |> Map.put("line", line)
+  defp order(ctx, %{agent: agent, fence: fence, body: body}, line, more \\ %{}) do
+    body = body |> Map.take(~w(run pid start class)) |> Map.put("line", line) |> Map.merge(more)
 
     Agent.update(ctx.link, fn s ->
       order = %{n: length(s.orders) + 1, agent: agent, kind: "run", fence: fence, body: body}
       %{s | orders: s.orders ++ [order]}
     end)
 
-    NodeAsker.look(find())
+    if asker = find(), do: NodeAsker.look(asker)
   end
 
   defp up(ctx, up?) do
@@ -268,6 +286,378 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
     up(ctx, true)
     order(ctx, asked, "granted 8")
     assert ended(run) == {0, "two\n"}
+  end
+
+  # A run on another host, named after the rules of `model/tla/HostLog.tla`. The test appends as the instance
+  # does. The wrapper's output goes to a file, so the test sees each line as it is printed.
+  defp elsewhere(ctx, id, opts \\ "") do
+    run = wrapped(ctx, id, "mix test", opts, "> '#{ctx.dir}/#{id}.out'")
+    {Map.put(run, :out, Path.join(ctx.dir, "#{id}.out")), fact(ctx, "run", id)}
+  end
+
+  defp job(asked, n \\ 1), do: "run-#{asked.body["run"]}-#{n}"
+
+  defp started(ctx, asked, n \\ 1) do
+    job = job(asked, n)
+    order(ctx, asked, "started on box (job #{job})", %{"job" => job, "host" => "box"})
+
+    {:ok, _} =
+      await(fn -> if File.exists?(log(ctx, asked, n)), do: {:ok, :on}, else: :not_yet end)
+  end
+
+  defp log(ctx, asked, n \\ 1),
+    do: Path.join([ctx.dir, "run-logs", asked.body["run"], job(asked, n) <> ".log"])
+
+  defp append(ctx, asked, text, n \\ 1), do: File.write!(log(ctx, asked, n), text, [:append])
+
+  defp ends(ctx, asked, size, more \\ %{}, line \\ "ended exit 3 fetch none"),
+    do:
+      order(
+        ctx,
+        asked,
+        line,
+        Map.merge(%{"job" => job(asked), "host" => "box", "size" => size}, more)
+      )
+
+  defp printed(run, text) do
+    {:ok, _} =
+      await(fn -> if File.read!(run.out) == text, do: {:ok, text}, else: {:not_yet, text} end)
+  end
+
+  # The connection ends, and the wrapper asks again.
+  defp cut(ctx) do
+    :ok = stop_supervised(:asker)
+    asker!(ctx)
+    {:ok, _} = await(fn -> if waiting() == %{}, do: :not_yet, else: {:ok, :back} end)
+  end
+
+  test "a log is printed byte by byte as it is, however it was cut, and the end comes after it",
+       ctx do
+    {run, asked} = elsewhere(ctx, "toolu_1")
+    order(ctx, asked, "queued (position 2)")
+    started(ctx, asked)
+    said(run, "caf-run: started on box (job run-toolu_1-1)")
+
+    # In a character of two bytes, in a line that is written over, and in a last text without a newline.
+    append(ctx, asked, "one\nca\xC3")
+    printed(run, "one\n")
+    cut(ctx)
+    append(ctx, asked, "\xA9\n10%\r2")
+    printed(run, "one\ncaé\n")
+    cut(ctx)
+    append(ctx, asked, "0%\r\n\nla")
+    printed(run, "one\ncaé\n10%\r20%\r\n\n")
+    cut(ctx)
+    append(ctx, asked, "st")
+
+    all = "one\ncaé\n10%\r20%\r\n\nlast"
+    ends(ctx, asked, byte_size(all))
+    assert ended(run) == {3, ""}
+    assert File.read!(run.out) == all
+    refute File.read!(run.err) =~ "missing"
+    fact(ctx, "run_over", "toolu_1")
+    refute File.exists?(Path.dirname(log(ctx, asked)))
+    assert [_] = facts(ctx, "run")
+  end
+
+  test "an end that came while the node was down is told after the whole log", ctx do
+    {run, asked} = elsewhere(ctx, "toolu_1")
+    started(ctx, asked)
+    append(ctx, asked, "one\n")
+    printed(run, "one\n")
+    :ok = stop_supervised(:asker)
+    append(ctx, asked, "two\nthree")
+    ends(ctx, asked, 13)
+    asker!(ctx)
+    assert ended(run) == {3, ""}
+    assert File.read!(run.out) == "one\ntwo\nthree"
+  end
+
+  test "the end says what of the log is missing, and the exit code stays the job's", ctx do
+    code = "; the exit code is the job's own"
+
+    for {id, size, more, line, status, note} <- [
+          {"a", 1238, %{}, "ended exit 3 fetch none", 3,
+           "1234 bytes at the end of the log are missing here#{code}"},
+          {"b", 4, %{"gap" => "unread"}, "ended exit 3 fetch none", 3,
+           "the rest of the log could not be read, after 4 bytes#{code}"},
+          {"c", 4, %{"gap" => "cut"}, "ended exit 3 fetch none", 3,
+           "the log is cut here after 4 bytes; the whole log is on box (job run-c-1)"},
+          {"d", 1238, %{}, "ended unknown lost", 69,
+           "1234 bytes at the end of the log are missing here"}
+        ] do
+      {run, asked} = elsewhere(ctx, id)
+      started(ctx, asked)
+      append(ctx, asked, "one\n")
+      ends(ctx, asked, size, more, line)
+      assert ended(run) == {status, ""}
+      assert File.read!(run.out) == "one\n"
+      assert "caf-run: #{note}" in String.split(File.read!(run.err), "\n")
+    end
+  end
+
+  test "a second job in the place of a lost one is printed from its own first line", ctx do
+    {run, asked} = elsewhere(ctx, "toolu_1")
+    started(ctx, asked)
+    append(ctx, asked, "one\ntwo\n")
+    printed(run, "one\ntwo\n")
+    started(ctx, asked, 2)
+    append(ctx, asked, "again\n", 2)
+    printed(run, "one\ntwo\nagain\n")
+    cut(ctx)
+    append(ctx, asked, "last\n", 2)
+    ends(ctx, asked, 11, %{"job" => job(asked, 2)})
+    assert ended(run) == {3, ""}
+    assert File.read!(run.out) == "one\ntwo\nagain\nlast\n"
+  end
+
+  test "with the link down a run elsewhere goes on, and its wrapper says why nothing comes",
+       ctx do
+    {run, asked} = elsewhere(ctx, "toolu_1")
+    started(ctx, asked)
+    up(ctx, false)
+    said(run, "; the run on box goes on, and its log comes when the link is back\n")
+    assert File.read!(run.err) =~ "caf-run: no link since "
+    up(ctx, true)
+    append(ctx, asked, "one\n")
+    ends(ctx, asked, 4)
+    assert ended(run) == {3, ""}
+    assert File.read!(run.out) == "one\n"
+  end
+
+  # Rule 4 of `HostRun.tla`: the same step removes the log.
+  test "a wrapper that is killed while the node is down is over, and its log is gone", ctx do
+    {run, asked} = elsewhere(ctx, "toolu_1")
+    started(ctx, asked)
+    append(ctx, asked, "one\n")
+    :ok = stop_supervised(:asker)
+    {_, 0} = System.cmd(program!(:kill), ["-KILL", asked.body["pid"]])
+    assert {status, ""} = ended(run)
+    assert status != 0
+    asker!(ctx)
+    fact(ctx, "run_over", "toolu_1")
+    refute File.exists?(Path.dirname(log(ctx, asked)))
+  end
+
+  test "an ask with no count gets the log from its first line, one with a count the rest", ctx do
+    sleeper = Port.open({:spawn_executable, program!(:sleep)}, args: ["600"])
+    {:os_pid, pid} = Port.info(sleeper, :os_pid)
+    {start, 0} = System.cmd(program!(:ps), ["-o", "lstart=", "-p", "#{pid}"], env: ps_env())
+    {:ok, process} = Runs.caller("#{pid}", start)
+    [_, start] = String.split(process, " ", parts: 2)
+    body = %{"run" => "toolu_9", "pid" => "#{pid}", "start" => start, "class" => "heavy"}
+    asked = %{agent: "app-fix", fence: 2, body: body}
+
+    fields = %{
+      "class" => "heavy",
+      "id" => "toolu_9",
+      "agent" => "app-fix",
+      "follow" => "run-toolu_9"
+    }
+
+    fields = Map.merge(fields, %{"pid" => "#{pid}", "start" => start})
+    opts = NodePlug.init(runs: fn -> find() end, secret: @secret)
+
+    follow = fn more ->
+      conn = Plug.Test.conn(:post, "/runs", URI.encode_query(Map.merge(fields, more)))
+      conn |> Plug.Conn.put_req_header("x-caf-secret", @secret) |> NodePlug.call(opts)
+    end
+
+    assert follow.(%{}).resp_body == "unknown no_run\n"
+    started(ctx, asked)
+    append(ctx, asked, "one\ntwo\nlast")
+    ends(ctx, asked, 12)
+    looked()
+    first = "started on box (job run-toolu_9-1)\nfollowed\no one\no two\n"
+    rest = "p last\nended exit 3 fetch none\n"
+    assert follow.(%{}).resp_body == first <> "\n" <> rest
+    assert follow.(%{"got" => "1", "job" => "run-toolu_9-1"}).resp_body == "o two\n\n" <> rest
+    assert follow.(%{"got" => "2", "job" => "run-toolu_9-0"}).resp_body == first <> "\n" <> rest
+    {_, 0} = System.cmd(program!(:kill), ["-KILL", "#{pid}"])
+  end
+
+  # The snapshot of the agent's worktree, named after the rules of `model/tla/RunTree.tla`.
+  defp worktree(ctx, more \\ %{}) do
+    tree = Path.join(ctx.dir, "tree")
+    File.mkdir!(tree)
+
+    for args <- [["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "first"]],
+        do: git(tree, args)
+
+    File.write!(Path.join(tree, "a.txt"), "one\n")
+    ctx = Map.merge(ctx, Map.merge(%{tree: tree}, more))
+    :ok = stop_supervised(:asker)
+    asker!(ctx)
+    ctx
+  end
+
+  defp git(dir, args) do
+    env = [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+    who = ["-c", "user.name=t", "-c", "user.email=t@t"]
+    {out, 0} = System.cmd(program!(:git), ["-C", dir | who ++ args], env: env)
+    out
+  end
+
+  # A git whose `write-tree` waits once, until the test opens the gate.
+  defp slow_git(ctx) do
+    gate = Path.join(ctx.dir, "gate")
+    {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: scaled(5_000))
+    path = Path.join(ctx.dir, "git")
+
+    File.write!(path, """
+    #!#{program!(:sh)}
+    case " $* " in *' write-tree '*)
+      [ -e '#{gate}.on' ] || { echo > '#{gate}.on'; read -r _ < '#{gate}'; } ;;
+    esac
+    exec '#{program!(:git)}' "$@"
+    """)
+
+    File.chmod!(path, 0o755)
+    worktree(ctx, %{programs: programs(host(), %{git: path}), gate: gate})
+  end
+
+  defp in_git(ctx) do
+    on = ctx.gate <> ".on"
+    {:ok, _} = await(fn -> if File.exists?(on), do: {:ok, :on}, else: :not_yet end)
+  end
+
+  defp trees(ctx) do
+    case File.ls(Path.join(ctx.dir, "run-trees")) do
+      {:ok, names} -> names
+      {:error, :enoent} -> []
+    end
+  end
+
+  defp no_trees(ctx) do
+    {:ok, _} =
+      await(fn -> if trees(ctx) == [], do: {:ok, :gone}, else: {:not_yet, trees(ctx)} end)
+  end
+
+  test "the fact names the commit of the agent's tree as it was, and the commit goes with the run",
+       ctx do
+    ctx = worktree(ctx)
+    run = wrapped(ctx, "toolu_1", "cat a.txt")
+    asked = fact(ctx, "run", "toolu_1")
+    File.write!(Path.join(ctx.tree, "a.txt"), "two\n")
+    repo = Path.join(ctx.dir, "run-trees/toolu_1/repo.git")
+    assert git(repo, ["show", asked.body["commit"] <> ":a.txt"]) == "one\n"
+    order(ctx, asked, "granted 7")
+    assert ended(run) == {0, "two\n"}
+    refute File.read!(run.err) =~ "here only"
+    fact(ctx, "run_over", "toolu_1")
+    no_trees(ctx)
+  end
+
+  # Rule 8.
+  test "a run with no snapshot has its own host alone, and says why", ctx do
+    plain = Path.join(ctx.dir, "plain")
+    File.mkdir!(plain)
+    :ok = stop_supervised(:asker)
+    asker!(Map.put(ctx, :tree, plain))
+
+    for {id, tree, why} <- [
+          {"a", plain, "no copy of the worktree: git index failed"},
+          {"b", ctx.dir, "its folder is not the agent's worktree"}
+        ] do
+      run = wrapped(Map.put(ctx, :tree, tree), id, "echo ran")
+      asked = fact(ctx, "run", id)
+      assert %{"commit" => nil} = asked.body
+      said(run, "caf-run: here only (#{why})\n")
+      # It is no answer: the wrapper waits on, is told its place, and asks a new node again.
+      order(ctx, asked, "queued (position 2)")
+      said(run, "caf-run: queued (position 2)\n")
+      :ok = stop_supervised(:asker)
+      said(run, "caf-run: not granted yet (node_restart); asking again for up to ")
+      asker!(Map.put(ctx, :tree, plain))
+      assert Task.yield(run.task, 0) == nil
+      order(ctx, asked, "granted 7")
+      assert ended(run) == {0, "ran\n"}
+      assert [_, _] = String.split(File.read!(run.err), "here only")
+    end
+  end
+
+  # Rules 1 to 4.
+  test "a node that ends during a snapshot tells of the run once, with its commit", ctx do
+    ctx = slow_git(ctx)
+    run = wrapped(ctx, "toolu_1", "echo ran")
+    in_git(ctx)
+    :ok = stop_supervised(:asker)
+    asker!(ctx)
+    looked()
+    assert trees(ctx) == ["toolu_1"]
+    assert facts(ctx, "run") == []
+    File.write!(ctx.gate, "go\n")
+    asked = fact(ctx, "run", "toolu_1")
+    assert asked.body["commit"] =~ ~r/\A[0-9a-f]{40}\z/
+    order(ctx, asked, "granted 7")
+    assert ended(run) == {0, "ran\n"}
+    assert [_] = facts(ctx, "run")
+  end
+
+  # Rules 5 and 6.
+  test "a run that is killed during its snapshot is told to nobody, and leaves nothing", ctx do
+    ctx = slow_git(ctx)
+    run = wrapped(ctx, "toolu_1", "echo no")
+    in_git(ctx)
+    %{pid: pid} = NodeRuns.get(Agent.get(ctx.link, & &1.db), "toolu_1")
+    {_, 0} = System.cmd(program!(:kill), ["-KILL", pid])
+    fact(ctx, "run_over", "toolu_1")
+    assert trees(ctx) == ["toolu_1"]
+    File.write!(ctx.gate, "go\n")
+    no_trees(ctx)
+    assert {status, ""} = ended(run)
+    assert status != 0
+    assert facts(ctx, "run") == []
+  end
+
+  # The bound of the wrapper's first `curl` is its wait, and 5 s.
+  test "a job that outlives its wrapper's wait is followed, and no line comes twice", ctx do
+    {run, asked} = elsewhere(ctx, "toolu_1", "--wait #{@subject_wait}")
+    started(ctx, asked)
+    append(ctx, asked, "one\n")
+    printed(run, "one\n")
+    {:ok, _} = await(fn -> followed(run) end, scaled(20_000))
+    append(ctx, asked, "two\n")
+    ends(ctx, asked, 8)
+    assert ended(run) == {3, ""}
+    assert File.read!(run.out) == "one\ntwo\n"
+    assert [_, _] = String.split(File.read!(run.err), "following run-toolu_1 on pool to its end")
+  end
+
+  defp followed(run) do
+    if File.read!(run.err) =~ "caf-run: following ", do: {:ok, :on}, else: :not_yet
+  end
+
+  test "an order whose name can have no file holds up no other, and its end says so", ctx do
+    {bad, asked} = elsewhere(ctx, "toolu_1")
+    {good, other} = elsewhere(ctx, "toolu_2")
+    more = %{"job" => "a/b", "host" => "box"}
+    order(ctx, asked, "started on box (job a/b)", more)
+    started(ctx, other)
+    append(ctx, other, "one\n")
+    ends(ctx, other, 4)
+    assert ended(good) == {3, ""}
+    order(ctx, asked, "ended exit 3 fetch none", Map.put(more, "size", 4))
+    assert ended(bad) == {3, ""}
+    said(bad, "caf-run: 4 bytes at the end of the log are missing here")
+  end
+
+  test "a store of a build before the runs on other hosts gets the new columns", ctx do
+    path = Path.join(ctx.dir, "old.db")
+
+    {:ok, old} =
+      Store.open(path, """
+      CREATE TABLE node_runs (run TEXT PRIMARY KEY, agent TEXT NOT NULL,
+        fence INTEGER NOT NULL, pid TEXT NOT NULL, start TEXT NOT NULL, state TEXT NOT NULL,
+        line TEXT, over_at INTEGER);
+      """)
+
+    row = [run: "toolu_1", agent: "app-fix", fence: 2, pid: "42", start: "Mon", state: "open"]
+    Store.insert(old, "node_runs", row)
+    {:ok, db} = NodeRuns.open(path)
+
+    assert %{state: "open", job: nil, size: nil, gap: nil, tree: "none"} =
+             NodeRuns.get(db, "toolu_1")
   end
 
   test "what this host cannot do yet is refused by its name, and stores nothing", ctx do
