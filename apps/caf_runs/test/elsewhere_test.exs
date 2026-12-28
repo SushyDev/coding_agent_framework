@@ -151,6 +151,7 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
         beat: 200,
         pool_timeout: scaled(60_000),
         lease_read: 300,
+        say: Map.get(tags, :say, 60_000),
         # A find of the host past it reads as a host that is away.
         start_timeout: Map.get(tags, :start_timeout, scaled(5_000))
       )
@@ -495,7 +496,7 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
     assert [%{holder: {"job", ^job}}] = on_ws(c)
   end
 
-  @tag other_hosts: false
+  @tag other_hosts: false, say: 200
   test "without the yes such a run waits, and the queue says why", c do
     set(c, :on, [])
     ask(c, "r1", "echo one")
