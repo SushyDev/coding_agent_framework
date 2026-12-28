@@ -136,13 +136,15 @@ defmodule CodingAgentFramework.Copies do
 
   alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Host, Programs, Shell}
-  alias CodingAgentFramework.Copies.{GitConfig, Keep, Pick, Setup, Table}
+  alias CodingAgentFramework.Copies.{GitConfig, Keep, Pick, Setup, Steps, Table}
 
   require Logger
 
   @call 5_000
   # How soon the rows a restart ended are written after a busy store (F-810).
   @settle 5_000
+  # The longest one read of a worktree by this machine's git takes in a sync.
+  @read 30_000
   @fetch_prefix ".caf-fetch-"
   @removal "copies:remove"
   # $1..$6: mkdir, flock, rsync, the copy, its lock, the wait in seconds; then rsync's server
@@ -386,7 +388,7 @@ defmodule CodingAgentFramework.Copies do
   Answers `{:ok, :ran}` or `{:ok, :skipped}` (its marker held the digest), the turn still the
   run's, also when the side's verdict came with a lost status (`Setup.outcome/2`). Otherwise `{:refused, {:setup, tree, reason}}`, the turn settled as after a sync: a
   side that has exited (`{:exit, status, tail}`, `{:no_key, path}`, `{:lock, ms}`, `{:marker,
-  tail}`) gives it back, and one that may still run (`{:timeout, ms}` or another cut) keeps it
+  tail}`) gives it back, and one that may still run (`{:timeout, _}` or another cut) keeps it
   until it can no longer take the lock. A copy with no tree, or a host that lacks a program
   (`{:no_program, names}`), is refused before anything is sent, the turn left as it was.
 
@@ -531,6 +533,7 @@ defmodule CodingAgentFramework.Copies do
   (F-615): a sync begins on a turn `taken` or `synced`. Options: `:timeout`
   (ms) of the whole sync (push, reset and rsync share it), `:lock_wait` (ms) each host side
   waits for the lock, `:fetch` the paths to record, `:reaper` a `Shell.Reaper`,
+  `:read_timeout` (ms, 30 000 by default) of each read by this machine's git, apart from `:timeout`,
   `:clean_on_link` (false by default) whether a changed link removes all that git does not track
   from the tree; asked for a copy with no number it is refused `{:clean, {:not_numbered, name}}`
   before anything is sent. Answers
@@ -540,7 +543,10 @@ defmodule CodingAgentFramework.Copies do
   git missing a command or too old does; `{:status, status, output}` for the rsync;
   `{:copy_differs, paths}` when the check after the rsync finds tracked files of the copy that
   are not the worktree's (at most 50 paths), and `{:check, reason}` when the workstation's git
-  could not write the tree the check expects. A host
+  could not write the tree the check expects. At the bound the reason is `{:timeout, %{ms: ms, step:
+  step, took: took}}` (F-1009): the step that ran then, the `ms` it had, and how long each step
+  before it took, in order. The steps are `config`, `head`, `index`, `list`, `begin`, `push`,
+  `reset`, `git_config`, `clean`, `compare`, `send`, `expect`, `check` and `differ`. A host
   whose programs lack `git` is refused `{:no_program, [:git]}` before anything is sent. A
   worktree whose index git cannot write as a tree, as during a merge with conflicts, is refused
   `{:index, status, output}` before anything is sent.
@@ -553,35 +559,46 @@ defmodule CodingAgentFramework.Copies do
     # The three commands share the one timeout, so every host side is sent before `until` less
     # the wait, and none can take the lock after `until` (Copy.tla's LockSettled).
     until = System.os_time(:millisecond) + timeout + wait
-    deadline = System.monotonic_time(:millisecond) + timeout
+    steps = Steps.start(timeout, opts)
+    read = Keyword.get(opts, :read_timeout, @read)
 
     with {:ok, {path, lock}} <- tree(copy),
          :ok <- may_clean(copy, Keyword.get(opts, :clean_on_link, false)),
          {:ok, _} <- Programs.take(copy.programs, host_needs(copy.programs.host)),
          {:ok, %{local: local, dir: dir, shim: shim} = config} <- call(copies, :config),
-         {:ok, git_config} <- git_config(copy, config),
-         {:ok, head} <- head(local, worktree),
-         {:ok, index} <- index(local, worktree, head, dir),
-         {:ok, current} <- list(local, worktree),
+         {:ok, git_config, steps} <-
+           Steps.run(steps, :config, fn _ -> git_config(copy, config, read) end),
+         {:ok, head, steps} <- Steps.run(steps, :head, fn _ -> head(local, worktree, read) end),
+         {:ok, index, steps} <-
+           Steps.run(steps, :index, fn _ -> index(local, worktree, head, dir, read) end),
+         {:ok, current, steps} <- Steps.run(steps, :list, fn _ -> list(local, worktree, read) end),
          record = record(worktree, Keyword.get(opts, :fetch, [])),
          ask = {:begin, key(copy), run, until, copy.tree, {current, worktree}},
-         {:ok, {previous, cleans}} <- call(copies, ask) do
+         {:ok, {previous, cleans}, steps} <-
+           Steps.run(steps, :begin, fn _ -> call(copies, ask) end) do
       gone = gone(worktree, previous -- current)
       reach = reach(copy.programs.host, shim)
-      at = %{path: path, lock: lock, wait: wait, reach: reach, git: git_env(copy)}
-      step = fn -> Keyword.put(Keyword.take(opts, [:reaper]), :timeout, left(deadline)) end
+
+      at =
+        %{path: path, lock: lock, wait: wait, reach: reach, git: git_env(copy)}
+        |> Map.put(:read, read)
+
       clean? = Keyword.get(opts, :clean_on_link, false)
+      reset = &reset(copy.programs, head, index, at, &1)
 
       outcome =
-        with :ok <- push(local, copy.programs, worktree, head, index, at, step.()),
-             :ok <- reset(copy.programs, head, index, at, step.()),
-             :ok <- put_git_config(copy, git_config, step.()),
-             :ok <- clean(copy.programs, at, step, cleans),
+        with {:ok, _, steps} <-
+               Steps.run(steps, :push, &push(local, copy.programs, worktree, head, index, at, &1)),
+             {:ok, _, steps} <- Steps.run(steps, :reset, reset),
+             {:ok, _, steps} <-
+               Steps.run(steps, :git_config, &put_git_config(copy, git_config, &1)),
+             {:ok, _, steps} <- clean(copy.programs, at, steps, cleans || []),
              list = {dir, current, gone},
-             {:ok, paths} <- differing(local, copy.programs, worktree, list, at, step, clean?) do
-          with {:ok, _} <- send_paths(local, copy.programs, worktree, {dir, paths}, at, step),
-               do: check(local, copy.programs, worktree, {dir, index.tree}, at, step.())
-        end
+             {:ok, paths, steps} <-
+               differing(local, copy.programs, worktree, list, at, steps, clean?),
+             list = {dir, paths},
+             {:ok, _, steps} <- send_paths(local, copy.programs, worktree, list, at, steps),
+             do: check(local, copy.programs, worktree, {dir, index.tree}, at, steps)
 
       finish(copies, copy, run, {current, worktree, head}, record, outcome)
     end
@@ -597,9 +614,9 @@ defmodule CodingAgentFramework.Copies do
   `names`, whole and before the run's first sync (F-923): a build that looks for `../<sibling>`
   would else find another worktree's. Options: `sync/5`'s `:timeout`, `:lock_wait` and `:reaper`.
   Answers `{:ok, removed}`, the turn as it was, or `{:refused, {:sync, reason}}`, the turn
-  settled as after a cut sync. A tree whose removal was cut is marked, so a later run that names
-  it builds it from nothing, and one that does not removes it again. A copy with no number is
-  left alone.
+  settled as after a cut sync; the step a timeout names is `trees`. A tree whose removal was cut
+  is marked, so a later run that names it builds it from nothing, and one that does not removes it
+  again. A copy with no number is left alone.
 
       {:ok, ["lib_beta"]} = Copies.only_trees(copies, copy, "job-7", ["app_alpha"],
         timeout: 60_000, lock_wait: 30_000)
@@ -619,11 +636,11 @@ defmodule CodingAgentFramework.Copies do
       paths = Enum.flat_map(gone, &[Path.join(group, &1), Path.join([group, ".caf-setup", &1])])
       at = %{path: path, lock: lock, wait: wait, git: []}
       [env | words] = git_side_words(copy.programs, at, @trees, [rm | paths])
-      run_opts = [timeout: timeout] ++ Keyword.take(opts, [:reaper])
+      side = &(copy.programs.host |> Shell.run(env, words, &1) |> step(:trees, wait))
 
       {how, answer} =
-        case copy.programs.host |> Shell.run(env, words, run_opts) |> step(:trees, wait) do
-          {:ok, _} -> {:synced, {:ok, gone}}
+        case Steps.run(Steps.start(timeout, opts), :trees, side) do
+          {:ok, _, _steps} -> {:synced, {:ok, gone}}
           {how, reason} -> {cut(how, :sync, reason), {:refused, {:sync, reason}}}
         end
 
@@ -685,8 +702,6 @@ defmodule CodingAgentFramework.Copies do
   @spec forget(GenServer.server(), String.t()) :: {:ok, non_neg_integer} | {:unknown, term}
   def forget(copies, path), do: call(copies, {:forget, path})
 
-  defp left(deadline), do: max(deadline - System.monotonic_time(:millisecond), 1)
-
   defp host_needs(%Host{reach: :local} = host), do: @host_needs ++ Host.awake_needs(host)
   defp host_needs(%Host{} = host), do: @host_needs ++ [:head, :mv] ++ Host.awake_needs(host)
 
@@ -721,20 +736,20 @@ defmodule CodingAgentFramework.Copies do
   # `Shell.git_env/1`, from Copies' own directory so no repository's conditional include
   # applies. Without a `:git_config` the file names no keys. None for this machine, and none for
   # a host reached as `caf`, whose gits read caf's own config (F-380).
-  defp git_config(%{programs: %{host: host}} = copy, config) do
+  defp git_config(%{programs: %{host: host}} = copy, config, read) do
     if host.reach == :local or Host.caf?(host),
       do: {:ok, nil},
-      else: host_git_config(copy, config)
+      else: host_git_config(copy, config, read)
   end
 
-  defp host_git_config(_copy, %{git_config: nil}), do: GitConfig.flatten("", []) |> text()
+  defp host_git_config(_copy, %{git_config: nil}, _read), do: GitConfig.flatten("", []) |> text()
 
-  defp host_git_config(_copy, %{local: local, dir: dir, git_config: file, homes: homes}) do
+  defp host_git_config(_copy, %{local: local, dir: dir, git_config: file, homes: homes}, read) do
     set = [{"GIT_CONFIG_GLOBAL", file}, {"GIT_CONFIG_NOSYSTEM", "1"}]
     args = ["-C", dir, "config", "--global", "--list", "--includes", "-z"]
     words = Shell.git_env(set) ++ [local.paths.git | args]
 
-    case Shell.run(local.host, local.paths.env, words, timeout: 30_000) do
+    case Shell.run(local.host, local.paths.env, words, timeout: read) do
       {:ok, %{status: 0, output: out}} ->
         out |> GitConfig.flatten(homes) |> text()
 
@@ -826,16 +841,17 @@ defmodule CodingAgentFramework.Copies do
   # those, and a sync with none sends nothing and waits for no second. A removal for a link
   # comes before the link is written, so a cut between the two leaves the difference for the
   # next sync.
-  defp differing(local, programs, worktree, {dir, current, gone}, at, step, clean?) do
+  defp differing(local, programs, worktree, {dir, current, gone}, at, steps, clean?) do
     all = current ++ gone
+    compare = &rsync(local, programs, worktree, {dir, all}, at, &1, :compare)
 
-    with {:ok, out} <- rsync(local, programs, worktree, {dir, all}, at, step.(), :compare) do
+    with {:ok, out, steps} <- Steps.run(steps, :compare, compare) do
       lines = for l <- String.split(out, "\n", trim: true), do: String.split(l, " ", parts: 2)
 
       if clean? and Enum.any?(lines, &match?(["cL" <> _, _], &1)) do
-        with :ok <- clean(programs, at, step, [[]]), do: {:ok, all}
+        with {:ok, _, steps} <- clean(programs, at, steps, [[]]), do: {:ok, all, steps}
       else
-        {:ok, named(lines, current, gone)}
+        {:ok, named(lines, current, gone), steps}
       end
     end
   end
@@ -857,25 +873,25 @@ defmodule CodingAgentFramework.Copies do
 
   # Each `git clean` of `Keep.cleans/2` in turn. The setup steps' markers go first: nothing says
   # whether what a step installed is among the kept paths.
-  defp clean(_programs, _at, _step, nil), do: :ok
-
-  defp clean(programs, at, step, cleans) do
+  defp clean(programs, at, steps, cleans) do
     markers = Path.join([Path.dirname(at.path), ".caf-setup", Path.basename(at.path)])
 
-    Enum.reduce_while(cleans, :ok, fn args, :ok ->
+    Enum.reduce_while(cleans, {:ok, nil, steps}, fn args, {:ok, _, steps} ->
       [env | args] = git_side_words(programs, at, @clean, [programs.paths.rm, markers | args])
 
-      case programs.host |> Shell.run(env, args, step.()) |> step(:clean, at.wait) do
-        {:ok, _} -> {:cont, :ok}
+      side = &(programs.host |> Shell.run(env, args, &1) |> step(:clean, at.wait))
+
+      case Steps.run(steps, :clean, side) do
+        {:ok, _, _} = cleaned -> {:cont, cleaned}
         cut -> {:halt, cut}
       end
     end)
   end
 
-  defp send_paths(_local, _programs, _worktree, {_dir, []}, _at, _step), do: {:ok, ""}
+  defp send_paths(_local, _programs, _worktree, {_dir, []}, _at, steps), do: {:ok, nil, steps}
 
-  defp send_paths(local, programs, worktree, list, at, step),
-    do: rsync(local, programs, worktree, list, at, step.(), :send)
+  defp send_paths(local, programs, worktree, list, at, steps),
+    do: Steps.run(steps, :send, &rsync(local, programs, worktree, list, at, &1, :send))
 
   # `mode` is `:send`, or `:compare`, which writes nothing and answers a line per difference.
   defp rsync(local, programs, worktree, {dir, paths}, at, opts, mode) do
@@ -910,19 +926,19 @@ defmodule CodingAgentFramework.Copies do
   # tree from a copy of its index, against the same in the copy, under the copy's lock. The
   # worktree's index stat data stays valid in its copy, so only edited files are hashed here. A
   # file edited after the rsync read it differs, and refuses the run as any other difference.
-  defp check(local, programs, worktree, {dir, base}, at, opts) do
+  defp check(local, programs, worktree, {dir, base}, at, steps) do
     temp = Path.join(dir, "check-#{System.unique_integer([:positive])}")
+    expect = fn _ -> local |> expected(worktree, base, temp, at.read) |> free() end
 
     try do
-      with {:ok, want} <- expected(local, worktree, base, temp) |> free() do
-        rm = programs.paths.rm
-        [env | args] = git_side_words(programs, at, @check, [base, want, rm])
-
-        case programs.host |> Shell.run(env, args, opts) |> step(:check, at.wait) do
-          {:ok, out} -> compare(local, worktree, base, temp, want, out)
-          other -> other
-        end
-      end
+      with {:ok, want, steps} <- Steps.run(steps, :expect, expect),
+           [env | args] = git_side_words(programs, at, @check, [base, want, programs.paths.rm]),
+           side = &(programs.host |> Shell.run(env, args, &1) |> step(:check, at.wait)),
+           {:ok, out, steps} <- Steps.run(steps, :check, side),
+           do:
+             Steps.run(steps, :differ, fn _ ->
+               compare(local, worktree, base, temp, want, out, at.read)
+             end)
     after
       File.rm(temp)
     end
@@ -931,20 +947,20 @@ defmodule CodingAgentFramework.Copies do
   # The worktree's tracked files as a tree: its index's entries for the index tree, each updated
   # from its file. An entry only in the index, as `git add -N` makes, is no tracked file of the
   # copy's either, which reads the same tree into its own.
-  defp expected(local, worktree, base, temp) do
+  defp expected(local, worktree, base, temp, read) do
     set = [{"GIT_INDEX_FILE", temp}]
 
-    with {:ok, file} <- git_line(local, worktree, ["rev-parse", "--git-path", "index"]),
+    with {:ok, file} <- git_line(local, worktree, ["rev-parse", "--git-path", "index"], read),
          :ok <- copy_index(Path.expand(file, worktree), temp),
-         {:ok, _} <- git_line(local, worktree, ["read-tree", "-m", "-i", base], set),
-         {:ok, _} <- git_line(local, worktree, ["add", "-u"], set),
-         do: git_line(local, worktree, ["write-tree"], set)
+         {:ok, _} <- git_line(local, worktree, ["read-tree", "-m", "-i", base], read, set),
+         {:ok, _} <- git_line(local, worktree, ["add", "-u"], read, set),
+         do: git_line(local, worktree, ["write-tree"], read, set)
   end
 
   defp free({:refused, reason}), do: {:free, {:check, reason}}
   defp free(ok), do: ok
 
-  defp compare(local, worktree, base, temp, want, out) do
+  defp compare(local, worktree, base, temp, want, out, read) do
     case Regex.run(~r/caf-check: ([0-9a-f]+)\n(.*)\z/s, out) do
       [_, ^want, _] ->
         :synced
@@ -953,7 +969,7 @@ defmodule CodingAgentFramework.Copies do
         args = ["diff-index", "--cached", "--raw", "-z", "--no-abbrev", base]
         words = Shell.git_env([{"GIT_INDEX_FILE", temp}]) ++ [local.paths.git, "-C", worktree]
 
-        case Shell.run(local.host, local.paths.env, words ++ args, timeout: 30_000) do
+        case Shell.run(local.host, local.paths.env, words ++ args, timeout: read) do
           {:ok, %{status: 0, output: ours}} -> {:free, {:copy_differs, differs(ours, theirs)}}
           other -> {:free, {:check, other}}
         end
@@ -1005,6 +1021,7 @@ defmodule CodingAgentFramework.Copies do
 
   defp cut_word({:status, status, _out}), do: "status #{status}"
   defp cut_word({:git, step, status, _out}), do: "git_#{step} #{status}"
+  defp cut_word({:timeout, %{step: _} = named}), do: Steps.words(named)
   defp cut_word(why) when is_tuple(why) and is_atom(elem(why, 0)), do: "#{elem(why, 0)}"
   defp cut_word(why) when is_atom(why), do: "#{why}"
   defp cut_word(_why), do: "other"
@@ -1465,10 +1482,10 @@ defmodule CodingAgentFramework.Copies do
   end
 
   # The worktree's head commit, or `:none` for a head with no commit yet.
-  defp head(local, worktree) do
+  defp head(local, worktree, read) do
     args = ["-C", worktree, "rev-parse", "--verify", "-q", "HEAD"]
 
-    case Shell.run(local.host, local.paths.env, git(local, args), timeout: 30_000) do
+    case Shell.run(local.host, local.paths.env, git(local, args), timeout: read) do
       {:ok, %{status: 0, output: out}} -> {:ok, String.trim(out)}
       {:ok, %{status: 1, output: ""}} -> {:ok, :none}
       other -> {:refused, {:git, other}}
@@ -1480,17 +1497,18 @@ defmodule CodingAgentFramework.Copies do
   # worktree's, named by the call's own `GIT_INDEX_FILE`: the worktree's index is never written,
   # nor locked under the agent's own git. git renames a new index into place whole, so the copy
   # is one version or the other. A worktree with no index file yet has an empty one.
-  defp index(local, worktree, head, dir) do
+  defp index(local, worktree, head, dir, read) do
     temp = Path.join(dir, "index-#{System.unique_integer([:positive])}")
 
     try do
-      with {:ok, file} <- git_line(local, worktree, ["rev-parse", "--git-path", "index"]),
+      with {:ok, file} <- git_line(local, worktree, ["rev-parse", "--git-path", "index"], read),
            :ok <- copy_index(Path.expand(file, worktree), temp),
-           {:ok, tree} <- git_line(local, worktree, ["write-tree"], [{"GIT_INDEX_FILE", temp}]),
-           {:ok, base} <- base_tree(local, worktree, head) do
+           {:ok, tree} <-
+             git_line(local, worktree, ["write-tree"], read, [{"GIT_INDEX_FILE", temp}]),
+           {:ok, base} <- base_tree(local, worktree, head, read) do
         if tree == base,
           do: {:ok, %{tree: tree, commit: nil}},
-          else: index_commit(local, worktree, head, tree)
+          else: index_commit(local, worktree, head, tree, read)
       end
     after
       File.rm(temp)
@@ -1513,26 +1531,26 @@ defmodule CodingAgentFramework.Copies do
   end
 
   # The head's tree, or for a head with no commit the empty tree, as this repository hashes it.
-  defp base_tree(local, worktree, :none),
-    do: git_line(local, worktree, ["hash-object", "-t", "tree", "/dev/null"])
+  defp base_tree(local, worktree, :none, read),
+    do: git_line(local, worktree, ["hash-object", "-t", "tree", "/dev/null"], read)
 
-  defp base_tree(local, worktree, head),
-    do: git_line(local, worktree, ["rev-parse", "--verify", "-q", head <> "^{tree}"])
+  defp base_tree(local, worktree, head, read),
+    do: git_line(local, worktree, ["rev-parse", "--verify", "-q", head <> "^{tree}"], read)
 
-  defp index_commit(local, worktree, head, tree) do
+  defp index_commit(local, worktree, head, tree, read) do
     parent = if head == :none, do: [], else: ["-p", head]
     args = ["commit-tree", "--no-gpg-sign", "-m", "caf-sync-index" | parent] ++ [tree]
 
-    with {:ok, commit} <- git_line(local, worktree, args, @index_commit),
+    with {:ok, commit} <- git_line(local, worktree, args, read, @index_commit),
          do: {:ok, %{tree: tree, commit: commit}}
   end
 
   # One git command in the worktree whose answer is one line. One that fails, as `write-tree`
   # does on an index with conflicts, refuses the sync.
-  defp git_line(local, worktree, args, set \\ []) do
+  defp git_line(local, worktree, args, read, set \\ []) do
     words = Shell.git_env(set) ++ [local.paths.git, "-C", worktree | args]
 
-    case Shell.run(local.host, local.paths.env, words, timeout: 30_000) do
+    case Shell.run(local.host, local.paths.env, words, timeout: read) do
       {:ok, %{status: 0, output: out}} -> {:ok, String.trim(out)}
       {:ok, %{status: status, output: out}} -> {:refused, {:index, status, out}}
       other -> {:refused, {:index, other}}
@@ -1544,20 +1562,20 @@ defmodule CodingAgentFramework.Copies do
   # Only the paths the worktree has: `--cached` also lists a file removed and not staged, which
   # rsync would answer 24 for once its folder is gone too. Such a path goes as gone (`gone/2`).
   # git's `--deleted` names them, in a fraction of the time a stat of each path here takes.
-  defp list(local, worktree) do
+  defp list(local, worktree, read) do
     with {:ok, listed} <-
-           ls_files(local, worktree, ["--cached", "--others", "--exclude-standard"]),
-         {:ok, deleted} <- ls_files(local, worktree, ["--deleted"]) do
+           ls_files(local, worktree, ["--cached", "--others", "--exclude-standard"], read),
+         {:ok, deleted} <- ls_files(local, worktree, ["--deleted"], read) do
       left_out = MapSet.new(deleted)
       keep? = &(not fetch_path?(&1) and not MapSet.member?(left_out, &1))
       {:ok, listed |> Enum.uniq() |> Enum.filter(keep?)}
     end
   end
 
-  defp ls_files(local, worktree, flags) do
+  defp ls_files(local, worktree, flags, read) do
     args = ["-C", worktree, "ls-files", "-z" | flags]
 
-    case Shell.run(local.host, local.paths.env, git(local, args), timeout: 30_000) do
+    case Shell.run(local.host, local.paths.env, git(local, args), timeout: read) do
       {:ok, %{status: 0, output: out}} -> {:ok, String.split(out, <<0>>, trim: true)}
       other -> {:refused, {:git, other}}
     end

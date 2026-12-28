@@ -614,7 +614,7 @@ framework's hooks deciding:
     |---|---|
     | the copy's turn: `{:turn_held, holder, until}`, `{:cut, until}`, `{:turn, …}`, `{:copy_busy, job}` | wait |
     | a host-side lock: `{:sync, {:lock, _}}`, `{:setup, tree, {:lock, _}}` | wait |
-    | no answer: a sync or setup step's `{:timeout, ms}` or status 255 (ssh's), `{:host, {:unknown, _}}` | wait |
+    | no answer: a sync or setup step's `{:timeout, _}` or status 255 (ssh's), `{:host, {:unknown, _}}` | wait |
     | the pool: `{:placement, :host_away \| :copy_busy \| :held \| {:unknown, _}}`, `{:lease, _}`, `{:fence, _}`, `{:start, :not_held}` | wait |
     | a sibling's `{:beside, name, why}` | as its `why` |
     | a sync step's own failure: `{:sync, {:git, step, status, _}}`, `{:sync, {:status, status, _}}`, `{:sync, {:git_config, …}}` | final |
@@ -4558,6 +4558,11 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   surface's config sets both per instance for runs on another host, `sync_bound: %{usual:
   60_000, first: 240_000}` by default; `first` is at most 240 s, so the wrapper's ask, which
   runs 300 s past its job's timeout, still holds the sync, its lock wait and the start.
+  A sync cut at its bound names the step that ran then (F-1009, `Copies.Steps`): the refusal is
+  `{:sync, {:timeout, %{ms: ms, step: step, took: took}}}`, `ms` the time that step had and
+  `took` the time of each step before it, in order. The log line of the kept turn says the
+  same, such as `sync:timeout in reset; head 41 ms, list 9 ms`. What `caf-run` prints stays
+  `sync:timeout`, and the job's row keeps the whole reason.
   A copy is removed with its worktree, by the sweep that removed the tree (F-323, "The
   worktree"), and so are the copies of the git worktrees nested in it, `<name>+…` (F-460). A
   copy nested in a checkout, `+checkout+…`, has no sweep of its own, since Claude Code removes
