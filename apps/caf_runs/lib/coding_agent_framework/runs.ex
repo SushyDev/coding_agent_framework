@@ -13,7 +13,7 @@ defmodule CodingAgentFramework.Runs do
   (F-348, F-349): `^(cd \\S+ && )?mix test` also takes a command run from another directory.
   `pre_tool_use/2` is the
   `PreToolUse` policy: the app's own callback answers first, and when it lets a `Bash` call run
-  as it is (`:pass` or `:allow`, or a correction of its input) and the command matches, the
+  as it is (`:pass` or `:allow`, or either with a correction) and the command matches, the
   call is corrected with `updatedInput` into
 
       '<home>/bin/caf-run' <class> <tool_use_id> <agent> -- '<command>'
@@ -1379,6 +1379,11 @@ defmodule CodingAgentFramework.Runs do
   `then` (the app's callback, or nil) answers first, and the rewrite applies to its answer
   (see the module's doc). A callback that raises is taken as `:pass`.
 
+  Rewritten are `:pass`, `:allow`, `{:pass, opts}` and `{:allow, opts}` with a keyword list, when the command
+  that would run, corrected or not, is heavy. Each becomes `{:allow, updated_input: …}` and keeps its
+  `additional_context:`. A deny is not, nor is an ask (`:ask`, `{:ask, opts}`): a heavy command that a person
+  allows there runs with no lease. Any other answer is given back unchanged.
+
       iex> {:ok, runs} = CodingAgentFramework.Runs.new("/srv/caf",
       ...>   CodingAgentFramework.TestHost.programs(), [%{match: "^make", class: :delegate}])
       iex> pre = CodingAgentFramework.Runs.pre_tool_use(runs, nil)
@@ -1440,7 +1445,8 @@ defmodule CodingAgentFramework.Runs do
   # The input the call would run with, when the app lets it run as it is or corrects it.
   defp runs_as_is(answer, event) when answer in [:pass, :allow], do: {:ok, event.tool_input, []}
 
-  defp runs_as_is({:allow, opts}, event) when is_list(opts) do
+  # A key it does not know is dropped, so a bad answer costs a heavy command no lease.
+  defp runs_as_is({word, opts}, event) when word in [:pass, :allow] and is_list(opts) do
     if Keyword.keyword?(opts),
       do:
         {:ok, opts[:updated_input] || event.tool_input, Keyword.take(opts, [:additional_context])},
