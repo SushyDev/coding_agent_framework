@@ -71,6 +71,40 @@ defmodule CodingAgentFramework.SessionsStopNowTest do
     refute alive?(pid)
   end
 
+  # F-1024: a session's folder that takes no file, as on a full disk.
+  test "a stop now ends a delegate whose message waits for its file", ctx do
+    {pid, id, out} = full(ctx, "d1")
+    assert Stream.write(ctx.stream, id, {:message, "hi"}) == {:unknown, {:spool, :eacces}}
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "d1", press: @press, for: :now)
+    refute alive?(pid)
+    File.chmod!(out, 0o700)
+  end
+
+  test "a stop whose line waits for its file answers no_exit, and its line goes in later", ctx do
+    {pid, id, out} = full(ctx, "d1")
+    stop = Task.async(fn -> Sessions.stop(ctx.sessions, "d1", press: @press) end)
+    stream_until(ctx, id, & &1.ending)
+    # The stop's deadline is on the clock of `Sessions`, which only a test moves.
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    sent = {:unknown, {:spool, :eacces}}
+    assert Task.await(stop, scaled(10_000)) == {:unknown, {:no_exit, sent}}
+    assert %{status: "stopping", reason: "no_exit"} = Table.get(ctx.table, "test", "d1")
+    assert alive?(pid)
+
+    File.chmod!(out, 0o700)
+    stream_until(ctx, id, & &1.gone)
+    refute alive?(pid)
+  end
+
+  defp full(ctx, name) do
+    launch = headless(ctx, :on_message)
+    {:ok, %{pid: pid, session_id: id}} = Sessions.start(ctx.sessions, name, ctx.account, launch)
+    turn_ended(ctx, id)
+    out = Path.join(Stream.dir(ctx.dir, id), "out")
+    File.chmod!(out, 0o500)
+    {pid, id, out}
+  end
+
   test "a stop now signals no process but the one its row names by pid and start time", ctx do
     {:ok, %{pid: pid}} =
       Sessions.start(ctx.sessions, "d1", ctx.account, headless(ctx, :on_message))

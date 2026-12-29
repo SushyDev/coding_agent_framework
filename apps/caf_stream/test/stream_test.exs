@@ -133,6 +133,119 @@ defmodule CodingAgentFramework.StreamTest do
     assert HeadlessStandIn.taken(ctx.dir) == ["message u1"]
   end
 
+  # F-1024: Linux takes at most 131,072 bytes in one argument of a program, and a message's line may
+  # have 262,144.
+  test "a message longer than one argument of a program goes in", ctx do
+    s = hold!(ctx, "l1")
+    {:ok, empty} = Line.encode({:message, Stream.uuid(), ""})
+
+    sent =
+      for size <- [150_000, 262_144 - byte_size(empty)] do
+        text = String.duplicate("x", size)
+        assert {:ok, %{uuid: u}} = Stream.write(s, "l1", {:message, text})
+        row!(ctx, s, &(&1.messages[u].state == :delivered and &1.idle))
+        "message #{u}"
+      end
+
+    assert HeadlessStandIn.taken(ctx.dir) == sent
+  end
+
+  # A folder that takes no new file stands for a full disk. The line stays marked, and each read
+  # tries again (Stream.tla's Claim, which comes later).
+  test "an answer whose file can't be written goes in later, once", ctx do
+    {s, req, out} = asked!(ctx, "f1")
+    File.chmod!(out, 0o500)
+    assert Stream.write(s, "f1", {:answer, req, :allow}) == {:unknown, {:spool, :eacces}}
+    row!(ctx, s, &(&1.requests[req].state == :answering))
+    File.chmod!(out, 0o700)
+
+    row!(ctx, s, &(&1.requests[req].state == :answered and &1.idle))
+    {:ok, _} = Stream.read(s)
+    assert ["message " <> _, "answer " <> ^req] = HeadlessStandIn.taken(ctx.dir)
+  end
+
+  # Stream.tla's AnswerClaimed: only while the request's answer is under way.
+  test "an answer that waits for its file never goes in once its request is canceled", ctx do
+    {s, req, out} = asked!(ctx, "f2")
+    File.chmod!(out, 0o500)
+    assert Stream.write(s, "f2", {:answer, req, :allow}) == {:unknown, {:spool, :eacces}}
+
+    cancel = JSON.encode!(%{type: "control_cancel_request", request_id: req})
+    File.write!(Path.join(Stream.dir(ctx.dir, "f2"), "events.jsonl"), cancel <> "\n", [:append])
+    File.chmod!(out, 0o700)
+
+    assert row!(ctx, s, &(&1.requests[req].state == :canceled)).lines == %{}
+    {:ok, _} = Stream.read(s)
+    assert ["message " <> _] = HeadlessStandIn.taken(ctx.dir)
+  end
+
+  test "an end whose file can't be written goes in later", ctx do
+    s = hold!(ctx, "f6")
+    out = Path.join(Stream.dir(ctx.dir, "f6"), "out")
+    File.chmod!(out, 0o500)
+    assert Stream.end_session(s, "f6") == {:unknown, {:spool, :eacces}}
+    assert Stream.write(s, "f6", {:message, "hi"}) == {:refused, :ending}
+    refute row!(ctx, s, & &1.ending).gone
+    File.chmod!(out, 0o700)
+    row!(ctx, s, & &1.gone)
+  end
+
+  test "a message whose file can't be written is taken back once there is room", ctx do
+    s = hold!(ctx, "f7")
+    out = Path.join(Stream.dir(ctx.dir, "f7"), "out")
+    File.chmod!(out, 0o500)
+    assert Stream.write(s, "f7", {:message, "u1", "hi"}) == {:unknown, {:spool, :eacces}}
+    assert {:unknown, {:sh, _, _}} = Stream.take_back(s, "f7", "u1")
+    row!(ctx, s, &(&1.messages["u1"].state == :writing))
+
+    File.chmod!(out, 0o700)
+    assert Stream.take_back(s, "f7", "u1") == {:ok, :back}
+    row = row!(ctx, s, &(&1.messages["u1"].state == :undelivered))
+    assert row.lines == %{}
+    assert HeadlessStandIn.taken(ctx.dir) == []
+  end
+
+  test "a marked line whose file two reads can't write goes in at the third, once", ctx do
+    s = marked!(ctx, "f3", "hi")
+    out = Path.join(Stream.dir(ctx.dir, "f3"), "out")
+    File.chmod!(out, 0o500)
+
+    log = capture_log(fn -> for _ <- 1..2, do: {:ok, _} = Stream.read(s) end)
+    assert [_, _] = String.split(log, "line u1 to f3 waits: its file can't be written (:eacces)")
+    assert HeadlessStandIn.taken(ctx.dir) == []
+
+    File.chmod!(out, 0o700)
+
+    log =
+      capture_log(fn -> row!(ctx, s, &(&1.messages["u1"].state == :delivered and &1.idle)) end)
+
+    assert [_, _] = String.split(log, "line u1 to f3, whose file could not be written, went in")
+    assert HeadlessStandIn.taken(ctx.dir) == ["message u1"]
+  end
+
+  # The build before F-1024 marked such a line, and could not write its file.
+  test "a long line the build before left marked goes in at the next read, once", ctx do
+    s = marked!(ctx, "f4", String.duplicate("x", 150_000))
+    row!(ctx, s, &(&1.messages["u1"].state == :delivered and &1.idle))
+    {:ok, _} = Stream.read(s)
+    assert HeadlessStandIn.taken(ctx.dir) == ["message u1"]
+  end
+
+  test "a long line left marked by a process that is gone is sent again, and goes in once", ctx do
+    text = String.duplicate("x", 150_000)
+    s = marked!(ctx, "f5", text)
+    kill_held!(ctx, "f5")
+    row!(ctx, s, & &1.gone)
+    assert %{messages: %{"u1" => %{state: :undelivered}}, lines: lines} = row!(ctx, s, & &1.gone)
+    assert lines == %{}
+
+    :ok = GenServer.stop(s)
+    s = hold!(%{ctx | stream: start!(ctx)}, "f5")
+    assert {:ok, _} = Stream.write(s, "f5", {:message, "u1", text})
+    row!(ctx, s, &(&1.messages["u1"].state == :delivered and &1.idle))
+    assert HeadlessStandIn.taken(ctx.dir) == ["message u1"]
+  end
+
   # Stream.tla's StaleMark: a store that was lost, or a folder used again.
   test "a follow removes the mark an earlier FIFO of that name left", ctx do
     dir = Stream.dir(ctx.dir, "m1")
@@ -764,6 +877,27 @@ defmodule CodingAgentFramework.StreamTest do
       )
 
     s
+  end
+
+  # A live delegate whose request waits for an answer, and its folder of spool files.
+  defp asked!(ctx, session) do
+    s = hold!(ctx, session)
+    {:ok, %{uuid: u}} = Stream.write(s, session, {:message, "ask once"})
+    req = "req-" <> u
+    row!(ctx, s, &(&1.requests[req] != nil))
+    {s, req, Path.join(Stream.dir(ctx.dir, session), "out")}
+  end
+
+  # A live delegate, and a `Stream` started on what one that died between the mark of message u1 and
+  # its file left.
+  defp marked!(ctx, session, text) do
+    :ok = GenServer.stop(hold!(ctx, session))
+    {:ok, db} = Table.open(ctx.db)
+    %{^session => d} = Table.delegates(db, "test")
+    {:ok, line} = Line.encode({:message, "u1", text})
+    fold = Fold.mark(d.fold, {:message, "u1", text}, line, 0)
+    Table.write(db, "test", [{session, %{d | fold: fold}}], nil)
+    start!(ctx)
   end
 
   # The stand-in's argv and environment for a start (`session_id:`) or a resume (`resume:`).

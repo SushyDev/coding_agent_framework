@@ -545,7 +545,7 @@ Mark(m) ==
 \* the row's resume count now. A spool already claimed is never claimed
 \* again: its line went in, or goes in, by its command. The command first waits
 \* for the FIFO's mark. A wait that ends at its deadline changed nothing here, and
-\* the line is claimed later.
+\* the line is claimed later. So is one whose spool file can't be written, as on a full disk (F-1024).
 Claim(m) ==
     /\ up /\ Writing(m) /\ Break # "WriteInFramework" /\ Marked(resumes)
     /\ LET l == Line(m) IN

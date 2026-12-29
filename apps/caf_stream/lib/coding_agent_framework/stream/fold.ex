@@ -322,7 +322,8 @@ defmodule CodingAgentFramework.Stream.Fold do
   end
 
   def event(fold, %{"type" => "control_cancel_request", "request_id" => id}) do
-    fold
+    # An answer that has not gone in by then never does (`Stream.tla`'s AnswerClaimed).
+    %{fold | lines: Map.delete(fold.lines, id)}
     |> settle(:requests, id, :held, :canceled)
     |> settle(:requests, id, :answering, :canceled)
   end

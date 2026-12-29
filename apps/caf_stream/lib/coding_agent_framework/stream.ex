@@ -377,7 +377,9 @@ defmodule CodingAgentFramework.Stream do
          wake: Keyword.get(opts, :wake, @wake),
          delegates: delegates,
          unreadable: bad,
-         read?: Table.last_read(db, host.name) != :unread
+         read?: Table.last_read(db, host.name) != :unread,
+         # The open lines whose file a read could not write, each told once.
+         unspooled: MapSet.new()
        }
        |> Map.merge(Reader.loop(opts)), {:continue, :restarted}}
     else
@@ -615,7 +617,7 @@ defmodule CodingAgentFramework.Stream do
     # Claim again what a restart, or a write whose process had not opened its FIFO in time, left
     # marked or spooled, for a live delegate only. This read comes each interval, cue or not. Each
     # line's claim is a step (F-469): a busy store stops there and keeps the claims saved before it.
-    {_ok_or_busy, s} = Skip.steps(__MODULE__, s, reclaims(s), &reclaim(&2, &1))
+    {_ok_or_busy, s} = Skip.steps(__MODULE__, still_open(s), reclaims(s), &reclaim(&2, &1))
     unreadable = for {session, _} <- s.unreadable, do: {session, unreadable(session)}
     {{:ok, %{ids: written, failed: Enum.reverse(failed, unreadable)}}, s}
   end
@@ -788,9 +790,39 @@ defmodule CodingAgentFramework.Stream do
   end
 
   defp reclaim(s, {session, id, ends}) do
-    if Interrupt.asked?(s.delegates[session].fold, id),
-      do: settle_line(s, session, id, ends),
-      else: elem(claim(s, session, id, ends, 1), 1)
+    if Interrupt.asked?(s.delegates[session].fold, id) do
+      settle_line(s, session, id, ends)
+    else
+      {reply, s} = claim(s, session, id, ends, 1)
+      tell_unspooled(s, {session, id}, reply)
+    end
+  end
+
+  # No caller waits for a read's claim, so the log says that a line's file can't be written: once,
+  # not at each read, and once more when the line went in.
+  defp tell_unspooled(s, {session, id} = line, reply) do
+    case {reply, line in s.unspooled} do
+      {{:unknown, {:spool, why}}, false} ->
+        Logger.warning(
+          "Stream: line #{id} to #{session} waits: its file can't be written (#{inspect(why)}); " <>
+            "each read tries again"
+        )
+
+        %{s | unspooled: MapSet.put(s.unspooled, line)}
+
+      {{:ok, _}, true} ->
+        Logger.info("Stream: line #{id} to #{session}, whose file could not be written, went in")
+        %{s | unspooled: MapSet.delete(s.unspooled, line)}
+
+      _ ->
+        s
+    end
+  end
+
+  # A line that an exit or a take-back settled is told no more.
+  defp still_open(s) do
+    open? = fn {session, id} -> is_map_key(s.delegates[session].fold.lines, id) end
+    %{s | unspooled: MapSet.filter(s.unspooled, open?)}
   end
 
   # The line of `interrupt_turn/5` is not claimed again: another turn may run by now (`HostInterrupt.tla`,
@@ -811,20 +843,18 @@ defmodule CodingAgentFramework.Stream do
     %{line: line, phase: phase} = d.fold.lines[id]
     out = out(s, session, id)
 
-    with {:ok, s} <- spool(s, session, id, phase, out, line, ends),
+    with {:ok, s} <- spool(s, session, id, phase, out, line),
          {:ok, s} <- run_claim(s, session, id, out, ends, looks) do
       {{:ok, :written}, s}
     end
   end
 
-  defp spool(s, _session, _id, :spooled, _out, _line, _ends), do: {:ok, s}
+  defp spool(s, _session, _id, :spooled, _out, _line), do: {:ok, s}
 
-  defp spool(s, session, id, :marked, out, line, ends) do
-    {script, args} = Spool.write(s.p, out, line)
-
-    case sh(s, script, args, left(ends)) do
-      {:ok, %{status: 0}} -> {:ok, save(s, session, &Fold.phase(&1, id, :spooled))}
-      other -> {failed(other), s}
+  defp spool(s, session, id, :marked, out, line) do
+    case Spool.write(out, line) do
+      :ok -> {:ok, save(s, session, &Fold.phase(&1, id, :spooled))}
+      {:error, why} -> {{:unknown, {:spool, why}}, s}
     end
   end
 

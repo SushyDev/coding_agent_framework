@@ -1,7 +1,8 @@
 defmodule CodingAgentFramework.Stream.Spool do
   @moduledoc """
-  The shell commands of one spooled line, for `Stream` to run with `sh -c`: write its file, claim
-  it, take it back. Each answers `{script, args}`.
+  One spooled line's file: `write/2` writes it, and `claim/4` and `take_back/3` answer the shell
+  commands, as `{script, args}`, that `Stream` runs with `sh -c`. The write is no command: a program
+  on Linux takes at most 131,072 bytes in one argument, and a message's line may be longer (F-1024).
 
   The file (`Fold.spool/2` names it) is there until one of two things takes it: a claim removes it,
   and then writes the line; a take-back renames it to `<file>.back`, and then the line never goes in
@@ -15,10 +16,6 @@ defmodule CodingAgentFramework.Stream.Spool do
   `<file>.back` stays, so a second take-back whose first answer was lost reads the same.
   """
 
-  # A line written again under its uuid is a new one: what was taken back before says nothing of it.
-  @write ~S"""
-  "$3" -f "$1.back" && printf '%s' "$2" > "$1"
-  """
   # Exit 9: no file, so a claim took it before (this run's or an earlier one's). Exit 10: it was
   # taken back. Exit 11: the FIFO has no mark after `$6` looks, and the file is still there.
   # An open for writing waits for a reader, so the FIFO is opened read-write first, which waits for
@@ -58,15 +55,38 @@ defmodule CodingAgentFramework.Stream.Spool do
         }
 
   @doc """
-  Writes `line` to `file`, whole, and forgets an earlier take-back of it.
+  Writes `line` to `file`, whole, and forgets an earlier take-back of it: a line written again under
+  its uuid is a new one. The line goes to `<file>.tmp` first, which only this user may read, and a
+  rename gives it its name. So `file` never holds a part of a line, and after `{:error, reason}`
+  this write made no `file`. A death before the rename leaves `<file>.tmp`, which nothing claims and the
+  next write of the line replaces.
 
-      iex> p = %{rm: "/bin/rm", cat: "/bin/cat", mv: "/bin/mv", sleep: "/bin/sleep"}
-      iex> {_script, args} = CodingAgentFramework.Stream.Spool.write(p, "out/u1.json", "{}")
-      iex> args
-      ["out/u1.json", "{}", "/bin/rm"]
+      iex> CodingAgentFramework.Stream.Spool.write("/none/u1.json", "{}")
+      {:error, :enoent}
   """
-  @spec write(programs, String.t(), String.t()) :: {String.t(), [String.t()]}
-  def write(p, file, line), do: {@write, [file, line, p.rm]}
+  @spec write(String.t(), String.t()) :: :ok | {:error, File.posix()}
+  def write(file, line) do
+    tmp = file <> ".tmp"
+
+    with :ok <- File.write(tmp, ""),
+         :ok <- File.chmod(tmp, 0o600),
+         :ok <- File.write(tmp, line),
+         :ok <- forget(file <> ".back"),
+         :ok <- File.rename(tmp, file) do
+      :ok
+    else
+      {:error, why} ->
+        _ = File.rm(tmp)
+        {:error, why}
+    end
+  end
+
+  defp forget(back) do
+    case File.rm(back) do
+      {:error, :enoent} -> :ok
+      other -> other
+    end
+  end
 
   @doc """
   Claims `file` and writes its line into `fifo`, once the mark `<fifo>.open` is there. It looks for
