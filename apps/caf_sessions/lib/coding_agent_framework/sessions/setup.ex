@@ -142,8 +142,9 @@ defmodule CodingAgentFramework.Sessions.Setup do
 
   @doc """
   Ends what is left of a setup's `group` on this host, of this boot: TERM, `grace:` ms, KILL, and `grace:`
-  ms again. Nothing is signaled while the group can't be read, and a group whose number another program
-  has now is gone. Answers `:ok` once it is gone, or `{:unknown, {:setup_left, what}}` with the
+  ms again. Nothing is signaled while the group can't be read: it is read again for up to `grace:` ms,
+  since a group that ends between the kernel's answer and `ps`'s reads so (F-1042). A group whose number
+  another program has now is gone. Answers `:ok` once it is gone, or `{:unknown, {:setup_left, what}}` with the
   processes that still run, `%{pid, name}`, or why nobody can say.
   """
   @spec end_group(Programs.t(), group, keyword) :: :ok | {:unknown, {:setup_left, term}}
@@ -158,8 +159,9 @@ defmodule CodingAgentFramework.Sessions.Setup do
   defp signal(programs, group, signals, grace) do
     Enum.reduce_while(signals, :ok, fn signal, _ ->
       if signal, do: Shell.signal(programs.host.kill, signal, elem(group, 0))
+      now = now()
 
-      case gone(programs, group, now() + if(signal, do: grace, else: 0)) do
+      case gone(programs, group, if(signal, do: now + grace, else: now), now + grace) do
         :ok -> {:halt, :ok}
         {:ok, processes} -> {:cont, {:unknown, {:setup_left, processes}}}
         why -> {:halt, {:unknown, {:setup_left, why}}}
@@ -167,15 +169,16 @@ defmodule CodingAgentFramework.Sessions.Setup do
     end)
   end
 
-  defp gone(programs, group, until) do
+  # A group that lives is waited for until `until`, and one that can't be read until `unread`.
+  defp gone(programs, group, until, unread) do
     case Held.left(programs, [group], timeout: @read) do
       {:ok, []} ->
         :ok
 
       other ->
-        if now() < until do
+        if now() < if(match?({:ok, _}, other), do: until, else: unread) do
           Process.sleep(@again)
-          gone(programs, group, until)
+          gone(programs, group, until, unread)
         else
           other
         end
