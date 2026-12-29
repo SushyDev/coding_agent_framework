@@ -41,6 +41,15 @@ defmodule CodingAgentFramework.ServicesTest do
     exec #{bash} -c 'read -r -t #{stand_in_idle()} l; exit 0' "$0"
     """)
 
+    # The same, with a child in its group that ignores TERM and the terminal's hang-up.
+    {_, 0} = System.cmd(program!(:mkfifo), [Path.join(dir, "fifo")])
+
+    File.write!(Path.join(dir, "nanny"), """
+    : 2>/dev/null > "#{dir}/pids/$$" || exit 0
+    #{bash} -c 'trap "" HUP TERM; : > "$0/pids/$$"; echo $$ > "$0/child"; read -r -t #{stand_in_idle()} l <> "$0/fifo"' "#{dir}" &
+    exec #{bash} -c 'read -r -t #{stand_in_idle()} l; exit 0' "$0"
+    """)
+
     # A service that echoes each line it reads, prefixed; and one that listens on the port its
     # argument names until one connection ends (nc stays a child, so the recorded pid's command
     # line names this test's directory).
@@ -490,6 +499,40 @@ defmodule CodingAgentFramework.ServicesTest do
     assert {:ok, %{state: "ended"}} = Services.stop(c.services, "web-a", "db", timeout: 500)
     assert System.monotonic_time(:millisecond) - began >= 500
     assert {:ok, :gone} = gone(pid)
+  end
+
+  test "EndedIsGone: a stop ends a child of the service that ignores TERM too", c do
+    assert {:ok, %{pid: pid}} = start(c, "web-a", "db", "box", script: "nanny")
+    child = child!(c)
+    assert {:ok, %{state: "ended"}} = Services.stop(c.services, "web-a", "db", timeout: 500)
+    refute alive?(pid)
+    assert {:ok, :gone} = gone(child)
+  end
+
+  test "EndedIsGone: a stop of a service that ended on its own ends the child it left", c do
+    assert {:ok, %{pid: pid}} = start(c, "web-a", "db", "box", script: "nanny")
+    child = child!(c)
+    {_, 0} = System.cmd(program!(:kill), ["-KILL", to_string(pid)])
+    assert {:ok, _} = settled(c, "db", &(&1.state == "gone"))
+    assert alive?(child)
+    assert {:ok, %{state: "ended"}} = Services.stop(c.services, "web-a", "db", timeout: 500)
+    assert {:ok, :gone} = gone(child)
+  end
+
+  test "Ends: an end the connection cut ends the child that ignores TERM at a later settle", c do
+    assert {:ok, %{pid: pid}} = start(c, "web-a", "db", "box", script: "nanny")
+    child = child!(c)
+    File.write!(Path.join(c.dir, "down"), "")
+    assert {:unknown, {:end, _}} = Services.stop(c.services, "web-a", "db", timeout: 500)
+    File.rm!(Path.join(c.dir, "down"))
+    assert {:ok, _} = settled(c, "db", &(&1.state == "ended"))
+    refute alive?(pid)
+    assert {:ok, :gone} = gone(child)
+  end
+
+  defp child!(c) do
+    {:ok, text} = read_when(Path.join(c.dir, "child"), ~r/\A\d+\n/)
+    text |> String.trim() |> String.to_integer()
   end
 
   test "ServiceEndsWithOwner: a start that settles after its owner's end does not stay running",

@@ -354,6 +354,30 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
     assert {:ok, :gone} = Holder.Process.signal(p, zombie_record, "TERM", group: true)
   end
 
+  # F-1048, GroupEnd.tla's `GoneIsGone`: only a `ps` that ran says that a pid is gone.
+  test "a ps that was killed says of no pid that it is gone", ctx do
+    ps = Path.join(ctx.dir, "ps-killed")
+    File.write!(ps, "#!/bin/sh\nkill -KILL $$\n")
+    File.chmod!(ps, 0o755)
+    pid = hold!(ctx, "alpha", echo_tail!(ctx.dir))
+    {:ok, %{"alpha" => %{record: record}}} = Holder.Process.read(ctx.p, ["alpha"])
+    programs = programs(host(), %{ps: ps})
+    {:ok, holder} = Holder.new(programs, ctx.dir, timeout: scaled(5_000))
+    {:ok, p} = Holder.Process.new(programs, holder)
+
+    for opts <- [[], [group: true]] do
+      assert {:unknown, {:signal, {:ok, %{status: 1, output: out}}}} =
+               Holder.Process.signal(p, record, "TERM", opts)
+
+      assert out =~ "ps ended with 137"
+    end
+
+    assert {:ok, %{"alpha" => %{process: :unknown}}} = Holder.Process.read(p, ["alpha"])
+
+    assert {:unknown, {:push, _}} = Holder.Process.push(p, "alpha", record, "hello\n")
+    assert alive?(pid)
+  end
+
   # F-921, LostJob.tla's `Orphan`: the terminal's hang-up does not reach a child that ignores it.
   test "a program killed alone is dead by itself, and not while its group lives",
        %{p: p} = ctx do

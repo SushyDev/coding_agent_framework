@@ -73,6 +73,13 @@
 (* an extra database's create, an unanswered read, restarts and a row's   *)
 (* removal get none.                                                       *)
 (*                                                                         *)
+(* A server too busy at the start (F-1048): the sweep of a start may go    *)
+(* unanswered. Then every orphan stays (`unswept`), runs go on, and a later*)
+(* settle sweeps what is safe beside them: it lists the databases, reads   *)
+(* the rows after, and drops the clones and the prefixes that no row names.*)
+(* Before a prefix's drop it takes the prefix from `Jobs`, which refuses a *)
+(* run's clone of that prefix until the drop is over. Cut builds and old   *)
+(* templates wait for the next start that is answered.                     *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_Clone_<value>.cfg that TLC must fail.                       *)
 (***************************************************************************)
@@ -80,7 +87,8 @@ EXTENDS Naturals, FiniteSets
 
 CONSTANTS
     Break,  \* "none", or the guard removed (see Breaks)
-    Hosts   \* the hosts a grant may name: {"srv"}, or {"srv", "bare"}
+    Hosts,  \* the hosts a grant may name: {"srv"}, or {"srv", "bare"}
+    Late    \* a start's sweep may go unanswered, so a later settle sweeps (F-1048)
 
 Breaks == {
     "none",
@@ -90,10 +98,13 @@ Breaks == {
     "CloneOnly",    \* the drop and the sweep drop the clone alone, not the run's prefix
     "PrefixTaken",  \* a run clones while another run of its prefix holds a clone
     "CloneWithoutServer", \* a conditional run takes the database steps on any host it is granted
+    "RowsFirst",    \* the late sweep reads the rows first and lists the databases after
+    "LateUnasked",  \* the late sweep drops a prefix without taking it: a run may get it meanwhile
     "SkipWithServer" \* a conditional run takes an unanswered read as no server, and skips its clone
 }
 
 ASSUME Break \in Breaks
+ASSUME Late \in BOOLEAN
 ASSUME Hosts \in {{"srv"}, {"srv", "bare"}}
 
 Jobs == {"j1", "j2", "j3"}
@@ -127,9 +138,13 @@ VARIABLES
     dbs,       \* n -> the runs that use database n (a clone); {} when it is not there
     latest,    \* the digest whose template was last put in place or cloned from, or None
     extra,     \* p -> some database of prefix p is there (a run's extras, any number)
-    host       \* j -> the host its grant names, or None before it is asked
+    host,      \* j -> the host its grant names, or None before it is asked
+    unswept,   \* the server did not answer the start's sweep, and no later one swept it
+    taking,    \* the prefix the late sweep drops now, or None
+    rows       \* RowsFirst: the runs whose rows named a clone when the late sweep read them, else {}
 
-vars == <<state, dig, ready, building, gen, dbs, latest, extra, host>>
+late == <<unswept, taking, rows>>
+vars == <<state, dig, ready, building, gen, dbs, latest, extra, host, late>>
 
 \* Run j takes the database steps on its host: the host has a server (CloneWithoutServer: or j
 \* is conditional, whatever its host).
@@ -141,9 +156,14 @@ MayClone(j, d) == dig[j] = d /\ state[j] \in {"asked", "building", "built"}
 \* Run j's clone is there.
 HasClone(j) == \E n \in Names : j \in dbs[n]
 
-\* Another run of j's prefix, whose row is there, holds a clone: j's clone is refused.
+\* Run j's row is there and names its clone.
+Named(j) == state[j] # "gone" /\ HasClone(j)
+
+\* Another run of j's prefix, whose row is there, holds a clone, or the late sweep drops the
+\* prefix now: j's clone is refused.
 PrefixTaken(j) ==
-    \E k \in Jobs \ {j} : Prefix(k) = Prefix(j) /\ state[k] # "gone" /\ HasClone(k)
+    \/ \E k \in Jobs \ {j} : Prefix(k) = Prefix(j) /\ Named(k)
+    \/ taking = Prefix(j) /\ Break # "LateUnasked"
 
 -----------------------------------------------------------------------------
 
@@ -157,6 +177,9 @@ Init ==
     /\ latest = None
     /\ extra = [p \in Prefixes |-> FALSE]
     /\ host = [j \in Jobs |-> None]
+    /\ unswept = FALSE
+    /\ taking = None
+    /\ rows = {}
 
 \* The run's row is written, its grant names its host, and its copy is synced there; its digest
 \* is of the files the app names, or Empty when it names none.
@@ -166,7 +189,7 @@ Ask(j) ==
         /\ dig' = [dig EXCEPT ![j] = d]
         /\ host' = [host EXCEPT ![j] = h]
         /\ state' = [state EXCEPT ![j] = "asked"]
-    /\ UNCHANGED <<ready, building, gen, dbs, latest, extra>>
+    /\ UNCHANGED <<ready, building, gen, dbs, latest, extra, late>>
 
 \* The read of the server on a host with none answers that its file is not there. A run whose
 \* `db:` is not conditional is refused no_server; a conditional one makes no clone, and its
@@ -176,14 +199,14 @@ NoServer(j) ==
     /\ ~OnServer(j)
     /\ j \notin Cond
     /\ state' = [state EXCEPT ![j] = "ended"]
-    /\ UNCHANGED <<dig, ready, building, gen, dbs, latest, extra, host>>
+    /\ UNCHANGED <<dig, ready, building, gen, dbs, latest, extra, host, late>>
 
 Skip(j) ==
     /\ state[j] = "asked"
     /\ ~OnServer(j)
     /\ j \in Cond
     /\ state' = [state EXCEPT ![j] = "cloned"]
-    /\ UNCHANGED <<dig, ready, building, gen, dbs, latest, extra, host>>
+    /\ UNCHANGED <<dig, ready, building, gen, dbs, latest, extra, host, late>>
 
 \* The read of the server goes unanswered: the run is refused, conditional or not
 \* (SkipWithServer: a conditional run takes it as no server, and skips its clone).
@@ -192,7 +215,7 @@ Unanswered(j) ==
     /\ OnServer(j)
     /\ state' = [state EXCEPT ![j] =
                     IF Break = "SkipWithServer" /\ j \in Cond THEN "cloned" ELSE "ended"]
-    /\ UNCHANGED <<dig, ready, building, gen, dbs, latest, extra, host>>
+    /\ UNCHANGED <<dig, ready, building, gen, dbs, latest, extra, host, late>>
 
 \* The run creates its digest's build database: one create succeeds. Its check for the
 \* template came first and may be stale, so the template may already be there.
@@ -203,7 +226,7 @@ BuildStart(j) ==
     /\ building[dig[j]] = None
     /\ building' = [building EXCEPT ![dig[j]] = j]
     /\ state' = [state EXCEPT ![j] = "building"]
-    /\ UNCHANGED <<dig, ready, gen, dbs, latest, extra, host>>
+    /\ UNCHANGED <<dig, ready, gen, dbs, latest, extra, host, late>>
 
 \* Another run's build is there: refused template_busy, at once.
 Busy(j) ==
@@ -213,7 +236,7 @@ Busy(j) ==
     /\ ~ready[dig[j]]
     /\ building[dig[j]] \notin {None, j}
     /\ state' = [state EXCEPT ![j] = "ended"]
-    /\ UNCHANGED <<dig, ready, building, gen, dbs, latest, extra, host>>
+    /\ UNCHANGED <<dig, ready, building, gen, dbs, latest, extra, host, late>>
 
 \* The migrate command exited 0: the build is marked a template and renamed into place, and its
 \* comment names it used now. A name already taken keeps its template, and this build is dropped.
@@ -225,7 +248,7 @@ BuildDone(j) ==
     /\ gen' = [gen EXCEPT ![dig[j]] = IF ready[dig[j]] THEN @ ELSE @ + 1]
     /\ latest' = IF ready[dig[j]] THEN latest ELSE dig[j]
     /\ state' = [state EXCEPT ![j] = "built"]
-    /\ UNCHANGED <<dig, dbs, extra, host>>
+    /\ UNCHANGED <<dig, dbs, extra, host, late>>
 
 \* The migrate command failed: the build is dropped, and the run refused.
 BuildFail(j) ==
@@ -233,7 +256,7 @@ BuildFail(j) ==
     /\ building[dig[j]] = j
     /\ building' = [building EXCEPT ![dig[j]] = None]
     /\ state' = [state EXCEPT ![j] = "ended"]
-    /\ UNCHANGED <<dig, ready, gen, dbs, latest, extra, host>>
+    /\ UNCHANGED <<dig, ready, gen, dbs, latest, extra, host, late>>
 
 \* The clone: the template's comment names it used now, then CREATE DATABASE
 \* caf_<instance>_job_<id> TEMPLATE caf_<instance>_tpl_<digest>. A name already there is
@@ -256,7 +279,7 @@ MakeClone(j) ==
                      /\ state' = [state EXCEPT ![j] = "cloned"]
                 ELSE /\ state' = [state EXCEPT ![j] = "ended"]
                      /\ UNCHANGED dbs
-    /\ UNCHANGED <<dig, ready, building, gen, extra, host>>
+    /\ UNCHANGED <<dig, ready, building, gen, extra, host, late>>
 
 \* The empty clone: CREATE DATABASE caf_<instance>_job_<id> TEMPLATE template0, which is always
 \* there. No build, no template's lock or comment: no template of ours changes, nor `latest`.
@@ -274,24 +297,24 @@ MakeEmpty(j) ==
                      /\ state' = [state EXCEPT ![j] = "cloned"]
                 ELSE /\ state' = [state EXCEPT ![j] = "ended"]
                      /\ UNCHANGED dbs
-    /\ UNCHANGED <<dig, ready, building, gen, latest, extra, host>>
+    /\ UNCHANGED <<dig, ready, building, gen, latest, extra, host, late>>
 
 \* The start is sent, or refused before it (fence, forward, a row no longer asked).
 Start(j) ==
     /\ state[j] = "cloned"
     /\ state' = [state EXCEPT ![j] = "running"]
-    /\ UNCHANGED <<dig, ready, building, gen, dbs, latest, extra, host>>
+    /\ UNCHANGED <<dig, ready, building, gen, dbs, latest, extra, host, late>>
 
 Refuse(j) ==
     /\ state[j] = "cloned"
     /\ state' = [state EXCEPT ![j] = "ended"]
-    /\ UNCHANGED <<dig, ready, building, gen, dbs, latest, extra, host>>
+    /\ UNCHANGED <<dig, ready, building, gen, dbs, latest, extra, host, late>>
 
 \* The job's end is read and written to its row.
 End(j) ==
     /\ state[j] = "running"
     /\ state' = [state EXCEPT ![j] = "ended"]
-    /\ UNCHANGED <<dig, ready, building, gen, dbs, latest, extra, host>>
+    /\ UNCHANGED <<dig, ready, building, gen, dbs, latest, extra, host, late>>
 
 \* The running job makes an extra database under its prefix, `CAF_DB_PREFIX`, which only a job
 \* with a clone is given.
@@ -300,7 +323,7 @@ MakeExtra(j) ==
     /\ HasClone(j)
     /\ ~extra[Prefix(j)]
     /\ extra' = [extra EXCEPT ![Prefix(j)] = TRUE]
-    /\ UNCHANGED <<state, dig, ready, building, gen, dbs, latest, host>>
+    /\ UNCHANGED <<state, dig, ready, building, gen, dbs, latest, host, late>>
 
 \* The drop of the run's clone and of every database of its prefix, once its row holds its end
 \* (DropEarly: while it runs; CloneOnly: the clone alone). The code drops the prefix first and
@@ -311,13 +334,13 @@ Drop(j) ==
         /\ j \in dbs[n]
         /\ dbs' = [dbs EXCEPT ![n] = {}]
     /\ extra' = IF Break = "CloneOnly" THEN extra ELSE [extra EXCEPT ![Prefix(j)] = FALSE]
-    /\ UNCHANGED <<state, dig, ready, building, gen, latest, host>>
+    /\ UNCHANGED <<state, dig, ready, building, gen, latest, host, late>>
 
 \* A row is removed (an app's cleanup), maybe before its clone's drop got through.
 Gone(j) ==
     /\ state[j] = "ended"
     /\ state' = [state EXCEPT ![j] = "gone"]
-    /\ UNCHANGED <<dig, ready, building, gen, dbs, latest, extra, host>>
+    /\ UNCHANGED <<dig, ready, building, gen, dbs, latest, extra, host, late>>
 
 \* A restart: a run not yet started is interrupted; a running one is owed, and stays. Then the
 \* sweep drops every build, every clone none of whose runs is open, every prefix none of whose
@@ -335,7 +358,59 @@ Restart ==
                        \/ \E j \in Jobs : Prefix(j) = p /\ state'[j] \in Open /\ HasClone(j)']
     /\ \E old \in SUBSET {d \in Digests : ready[d] /\ d # latest} :
         ready' = [d \in Digests |-> ready[d] /\ d \notin old]
+    /\ unswept' = FALSE
+    /\ taking' = None
+    /\ rows' = {}
     /\ UNCHANGED <<dig, gen, latest, host>>
+
+\* A restart whose sweep the server did not answer: nothing is dropped, and runs go on.
+RestartUnanswered ==
+    /\ Late
+    /\ \E j \in Jobs : state[j] \in Open
+    /\ state' = [j \in Jobs |-> IF state[j] \in {"asked", "building", "built", "cloned"}
+                                 THEN "ended" ELSE state[j]]
+    /\ unswept' = TRUE
+    /\ taking' = None
+    /\ rows' = {}
+    /\ UNCHANGED <<dig, ready, building, gen, dbs, latest, extra, host>>
+
+\* RowsFirst: the rows are read before the databases are listed.
+LateRows ==
+    /\ Break = "RowsFirst"
+    /\ unswept
+    /\ taking = None
+    /\ rows' = {j \in Jobs : Named(j)}
+    /\ UNCHANGED <<state, dig, ready, building, gen, dbs, latest, extra, host, unswept, taking>>
+
+\* The runs whose rows name a clone, as the late sweep knows them.
+Known == IF Break = "RowsFirst" THEN rows ELSE {j \in Jobs : Named(j)}
+
+\* The late sweep, in a settle: it takes a prefix with a database there that no row's run has.
+\* `Jobs` answers, so the rows are as they are now.
+LateTake(p) ==
+    /\ unswept
+    /\ taking = None
+    /\ extra[p]
+    /\ ~\E j \in Known : Prefix(j) = p
+    /\ taking' = p
+    /\ UNCHANGED <<state, dig, ready, building, gen, dbs, latest, extra, host, unswept, rows>>
+
+LateDrop ==
+    /\ taking # None
+    /\ extra' = [extra EXCEPT ![taking] = FALSE]
+    /\ taking' = None
+    /\ UNCHANGED <<state, dig, ready, building, gen, dbs, latest, host, unswept, rows>>
+
+\* Once no prefix is left to take, it drops each clone that no row names, and the server is
+\* swept. A prefix some row has goes with that row's own drop.
+LateClones ==
+    /\ unswept
+    /\ taking = None
+    /\ \A p \in Prefixes : extra[p] => \E j \in Known : Prefix(j) = p
+    /\ dbs' = [n \in Names |-> IF dbs[n] \cap Known # {} THEN dbs[n] ELSE {}]
+    /\ unswept' = FALSE
+    /\ rows' = {}
+    /\ UNCHANGED <<state, dig, ready, building, gen, latest, extra, host, taking>>
 
 \* RetireAnytime: the retirement away from a start, as on a beat, where a run may be between its
 \* template's check and its clone.
@@ -344,7 +419,7 @@ Retire(d) ==
     /\ ready[d]
     /\ d # latest
     /\ ready' = [ready EXCEPT ![d] = FALSE]
-    /\ UNCHANGED <<state, dig, building, gen, dbs, latest, extra, host>>
+    /\ UNCHANGED <<state, dig, building, gen, dbs, latest, extra, host, late>>
 
 \* Every run has ended and every clone is dropped: nothing is left to do.
 Done ==
@@ -357,6 +432,9 @@ Next ==
         \/ MakeClone(j) \/ MakeEmpty(j) \/ Start(j) \/ Refuse(j) \/ End(j) \/ MakeExtra(j) \/ Drop(j) \/ Gone(j)
         \/ NoServer(j) \/ Skip(j) \/ Unanswered(j)
     \/ Restart
+    \/ RestartUnanswered
+    \/ LateRows \/ LateDrop \/ LateClones
+    \/ \E p \in Prefixes : LateTake(p)
     \/ \E d \in Digests : Retire(d)
     \/ Done
 
@@ -367,6 +445,10 @@ Spec ==
         /\ WF_vars(BuildStart(j) \/ Busy(j) \/ MakeClone(j) \/ MakeEmpty(j) \/ NoServer(j) \/ Skip(j))
         /\ WF_vars(BuildDone(j) \/ BuildFail(j))
         /\ WF_vars(Start(j) \/ Refuse(j))
+    \* A restart may cut the late sweep, and only so often: each settle begins it again.
+    /\ \A p \in Prefixes : SF_vars(LateTake(p))
+    /\ SF_vars(LateDrop)
+    /\ SF_vars(LateClones)
 
 -----------------------------------------------------------------------------
 
@@ -380,6 +462,9 @@ TypeOK ==
     /\ latest \in Digests \cup {None}
     /\ extra \in [Prefixes -> BOOLEAN]
     /\ host \in [Jobs -> Hosts \cup {None}]
+    /\ unswept \in BOOLEAN
+    /\ taking \in Prefixes \cup {None}
+    /\ rows \subseteq Jobs
 
 \* A run on a host with a server has its clone from before its start until its end is read.
 CloneBeforeStart ==
@@ -425,6 +510,15 @@ SweepDropsOrphans ==
     [][Restart =>
         /\ \A n \in Names : \A j \in dbs'[n] : state'[j] \in Open
         /\ \A p \in Prefixes : extra'[p] => \E j \in Jobs : Prefix(j) = p /\ state'[j] \in Open]_vars
+
+\* A server that did not answer a start's sweep is swept later, with no restart.
+SweptLater == unswept ~> ~unswept
+
+\* The late sweep leaves no clone, and no database of a prefix, that no row names.
+LateDropsOrphans ==
+    [][LateClones =>
+        /\ \A n \in Names : dbs'[n] # {} => \E j \in dbs'[n] : state[j] # "gone"
+        /\ \A p \in Prefixes : extra'[p] => \E j \in Jobs : Prefix(j) = p /\ Named(j)]_vars
 
 \* No database of a run's prefix outlives its clone: a prefix's databases are there only while a
 \* run of the prefix holds its clone. With DropAfterEnd, the drop after a run's end leaves none,

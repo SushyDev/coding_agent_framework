@@ -627,6 +627,7 @@ framework's hooks deciding:
     | a sibling's `{:beside, name, why}` | as its `why` |
     | a sync step's own failure: `{:sync, {:git, step, status, _}}`, `{:sync, {:status, status, _}}`, `{:sync, {:git_config, …}}` | final |
     | a setup step's: `{:setup, tree, {:exit \| :status, status, _}}`, `{:no_key, path}`, `{:marker, _}` | final |
+    | a late sweep drops the prefix now: `{:db, {:prefix_taken, :sweep}}` (F-1048) | wait |
     | the start's own steps (`{:host, …}`, `{:forward, …}`, `{:db, …}`), the worktree's git (`{:index, …}`, `{:git, …}`), `{:run_ended, job}`, any other | final |
   - **light runs** (F-894, `RemotePlace.tla`'s `Here`, `RemoteRun.tla`'s `LightSaysChange`): an
     entry of class `light` is a small command that changes no tracked file, such as a model check.
@@ -1769,7 +1770,8 @@ and a crash is healed by its supervisor, deterministically, from the rows.
   linked to it, one work at a time in the order asked. The work writes rows through `Jobs`,
   which takes a write only from the work it runs now, and an end only on a row that holds
   none. Until the start's sweep ended, a run is refused `:sweeping` (class `wait`), so the
-  sweep never drops what a run makes. `Jobs.host_work/1` shows the work and its queue.
+  sweep never drops what a run makes. `Jobs.host_work/1` shows the work, its queue and the hosts
+  whose database server the sweep left.
 - **The top.** The instance's supervisor is `:rest_for_one` in the order each box needs, the
   base first. Escalation goes up the tree as OTP's does; a restart of the whole instance is the
   restart every spec already models, and past the top's intensity the app's own supervisor
@@ -4562,7 +4564,12 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   week unless set) that is not the one last used of its migrations (its project and `paths`).
   A template's comment holds that family and the time it was last put in place or cloned
   from. Only that sweep retires a template: before it, no run of the instance is between its
-  template and its clone. The names of before F-386, of no instance, are swept the same way
+  template and its clone. A host whose server did not answer that sweep in time is named in the
+  log, and each later settle tries it (F-1048): it lists the databases, reads the rows after, and
+  drops the clones and the prefixes that no row names. While it drops a prefix, a run with the
+  same prefix is refused `{:prefix_taken, :sweep}`. Cut builds and old templates wait for the next
+  start, since a run may be at work on one.
+  The names of before F-386, of no instance, are swept the same way
   once and never made again;
 - another host may be away (asleep, off the network) and may lack programs, so nothing of it is
   read at the tree's start (F-280, `Host.tla`). Each placement of new work there finds its
@@ -8111,6 +8118,11 @@ service holds its state as its held process (pid and start time) and its restart
 never holds a Claude Code session; agents are started as delegates. Any agent the tree holds may
 start one (`Grants.may_start_service?`).
 
+A service's end is the end of its group (F-1048, `GroupEnd.tla`). What it started and left in its
+group gets TERM too, and KILL after the grace, also when the service's own process is gone by then.
+The group is read as the service's own before each signal, by the boot that its record names. The
+row reads `ended` only once nothing of the group runs. A process that left the group is not seen.
+
 A service's process may end on its own. The settle reads each running row's process, and a row
 whose process and socket read dead is written `gone`, its forward ended (`Team.tla`'s GoneSaid,
 F-752). A gone row keeps its owner, who restarts or stops it, and it ends with its owner as a
@@ -10066,7 +10078,13 @@ once a newer job was sent), `LastIsKept` (no job is stopped for one not sent), `
 `RunningHoldsRoom` hold in each state. `LostIsFollowed` and `OldStops` hold in time. A job may
 also leave no end, or lose its wrapper alone (F-920, F-921): `LostIsDead` (nothing runs of a job
 read lost), `LostWaits`, `LostIsGiven`, `GoneIsTold` and `OrphanEnds` (a job with no wrapper ends
-at its timeout). `TermFirst` (F-1042): such a job is sent TERM before its KILL. Its twenty-four Breaks each remove one rule. `RunOwner.tla` (F-879) models the two reads that prove a run's owner while
+at its timeout). `TermFirst` (F-1042): such a job is sent TERM before its KILL. Its twenty-four
+Breaks each remove one rule.
+`GroupEnd.tla` (F-1048) models the end of a held program that is its whole group, as a service is:
+`EndedIsGone` (nothing of the group runs once the end is written), `OwnOnly` (no signal to another's
+group), `GoneIsGone` (`gone` is said only of a group that is gone) and `Ends`. Its Breaks read or
+signal the leader alone, skip the boot, or take a `ps` that failed for a pid that is gone.
+`RunOwner.tla` (F-879) models the two reads that prove a run's owner while
 the wrapper may end and its pid be used again: `EndedByOwner` (only the true owner's `kill_own`
 ends the run) and `OwnerKnown` (a wrapper there at both reads has its owner). Its Breaks take the
 copy's name, the typed name, or the pid with no start time. It has a node's ask too (F-891): `ProvenIsTrue` and
@@ -10401,7 +10419,12 @@ server or one without, and run j1's `db:` is conditional (`when: :host_has_serve
 run whose `db:` is not conditional starts only on a host with one), with `CloneBeforeStart` now
 for a run on a host with a server. Breaks: `CloneWithoutServer` (a conditional run takes the
 database steps whatever its host) and `SkipWithServer` (a read of the server not answered is
-taken as no server, so a run on a host with one starts without its clone).
+taken as no server, so a run on a host with one starts without its clone). With `Late` (F-1048) a
+restart's sweep may go unanswered, and a later settle sweeps beside the runs: `SweptLater` (the
+server is swept with no restart) and `LateDropsOrphans` (it leaves nothing that no row names).
+Breaks: `RowsFirst` (the rows are read before the databases are listed, so a new run's clone is
+dropped) and `LateUnasked` (a prefix is dropped without asking `Jobs` for it, so a run that got it
+meanwhile loses its databases).
 
 `HomeMove.tla` (F-470) models `mix caf.move`'s run over its journal (`HomeMove`,
 `HomeMove.Journal`, `HomeMove.Files`): two trees, each on the same filesystem as its new place
