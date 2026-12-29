@@ -503,6 +503,56 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert back == %{old_program(ctx.before) | model: @new.model}
   end
 
+  # F-1054: the row's old model is stored, so the way back runs the one that replaces it, named.
+  test "a replaced model is no refresh's target, and a way back runs the new one", ctx do
+    {old, new} = {ctx.before.model, "claude-opus-5-6"}
+    replacing(ctx, %{old => new, "claude-m-1" => "claude-m-2"})
+
+    assert refresh(%{@new | model: "claude-m-1"}) ==
+             {:refused, {:model_replaced, "claude-m-1", "claude-m-2"}}
+
+    assert %{move: nil, status: "running", pid: pid} = row(ctx)
+    assert pid == ctx.old
+
+    named = %{release: ctx.before.release, model: new}
+    launch = Keyword.put(MoverSetup.interactive(ctx.dir), :model, new)
+    plan(ctx, :launch, [:ignored, {:answer, {:ok, launch ++ [program: named]}}])
+    assert {:ok, %{act: act}} = refresh()
+    assert {:ok, %{outcome: "failed", reason: reason, answer: answer}} = ended(ctx, act)
+
+    assert JSON.decode!(reason) ==
+             ["back", "{:launch, :program_ignored}", ["model_replaced", old, new]]
+
+    assert JSON.decode!(answer) == %{"release" => ctx.before.release, "model" => new}
+    assert {:ok, %{model: ^new}} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert [@new, back] = asked(ctx)
+    assert back == %{old_program(ctx.before) | model: new}
+  end
+
+  test "a restart of a session on a replaced model launches the new one, and names both", ctx do
+    own = Map.take(ctx.before, [:release, :model])
+    new = %{own | model: "claude-opus-5-6"}
+    replacing(ctx, %{own.model => new.model})
+    # The app's launch, with the model it was asked for.
+    launch = Keyword.put(MoverSetup.interactive(ctx.dir), :model, new.model)
+    plan(ctx, :launch, [{:answer, {:ok, launch ++ [program: new]}}])
+    set_facts(ctx, {:current, new})
+    assert {:ok, %{act: act, from: ^own, to: ^new}} = refresh(own, restart: true)
+    assert {:ok, %{outcome: "verified", answer: answer}} = ended(ctx, act)
+    assert JSON.decode!(answer) == %{"release" => own.release, "model" => new.model}
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert row.model == new.model and asked(ctx) == [new]
+  end
+
+  defp replacing(ctx, replaced) do
+    GenServer.stop(mover(), :shutdown)
+
+    MoverSetup.restart(%{
+      ctx
+      | mover_opts: Keyword.put(ctx.mover_opts, :replaced_models, replaced)
+    })
+  end
+
   # RefreshBack's failure: no third try, the row left resumable (MoveLeavesResumable).
   test "a way back that fails too leaves the row stopped with its session, naming both", ctx do
     plan(ctx, :launch, [{:answer, {:refused, :no_release}}, {:answer, {:refused, :gone}}])

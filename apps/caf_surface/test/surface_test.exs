@@ -159,16 +159,22 @@ defmodule CodingAgentFramework.SurfaceTest do
              state_of(start(config).copies)
   end
 
-  # F-915: each part that gives Claude Code a model has the config's list.
-  test "refused_models reaches every part that launches or switches a model", ctx do
-    parts = start(%{ctx.config | refused_models: ["fable"]})
+  # F-915, F-1054: each part that gives Claude Code a model has the config's list and its map.
+  test "refused_models and replaced_models reach every part that launches or switches", ctx do
+    replaced = %{"claude-opus-5-5" => "claude-opus-5-6"}
+    parts = start(%{ctx.config | refused_models: ["fable"], replaced_models: replaced})
 
-    for part <- ~w(sessions mailbox delegates mains mover)a,
-        do: assert({part, state_of(parts[part]).refused_models} == {part, ["fable"]})
+    for part <- ~w(sessions mailbox delegates mains mover)a do
+      assert %{refused_models: ["fable"], replaced_models: ^replaced} = state_of(parts[part])
+    end
 
     refused = {:refused, {:model_refused, "claude-fable-5-2"}}
     args = %{"project" => "app", "name" => "app-two", "brief" => "Go."}
     args = Map.put(args, "model", "claude-fable-5-2")
+    assert MCP.call(parts.mcp, "app-main", "start_main", args) == refused
+
+    args = Map.put(args, "model", "claude-opus-5-5")
+    refused = {:refused, {:model_replaced, "claude-opus-5-5", "claude-opus-5-6"}}
     assert MCP.call(parts.mcp, "app-main", "start_main", args) == refused
   end
 
@@ -1171,6 +1177,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     me = :"surface_hooks_#{System.unique_integer([:positive])}"
     Process.register(self(), me)
     more = [tool_hooks: {Hooks, deny: "No fetches.", to: me}, refused_models: ["fable"]]
+    more = more ++ [replaced_models: %{"claude-opus-5-5" => "claude-opus-5-6"}]
     {:ok, config} = Config.new(ctx.fields ++ more)
     parts = start(config)
 
@@ -1215,6 +1222,10 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     assert %{"permissionDecision" => "deny", "permissionDecisionReason" => "The model fable" <> _} =
              refused["hookSpecificOutput"]
+
+    old = %{"model" => "claude-opus-5-5", "id" => "old"}
+    denied = JSON.decode!(post_input.("PreToolUse", "Agent", old))["hookSpecificOutput"]
+    assert denied["permissionDecisionReason"] =~ "is replaced here by claude-opus-5-6"
 
     assert post_input.("PreToolUse", "Agent", %{"model" => "opus", "id" => "allowed"}) == ""
     assert post.("PreToolUse", "Read") == ""

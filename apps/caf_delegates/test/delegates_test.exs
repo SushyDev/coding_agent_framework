@@ -3526,6 +3526,24 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert notice.text =~ "has started"
   end
 
+  # F-1054: the app replaced the model while the start waited. The stored start goes on, on the new
+  # id, which both rows then keep; a start that names the old one now is refused.
+  test "a waiting start on a model replaced since starts on the new one", ctx do
+    until = limit(ctx, 3_600)
+    assert {:ok, %{id: id, waiting: ^until}} = start(ctx, "app", "unit/one")
+    replaced = %{"opus" => "claude-opus-5-6"}
+    :sys.replace_state(ctx.sessions, &%{&1 | replaced_models: replaced}, scaled(5_000))
+    restart(ctx, replaced_models: replaced)
+
+    assert start(ctx, "app", "unit/two") ==
+             {:refused, {:model_replaced, "opus", "claude-opus-5-6"}}
+
+    Agent.update(ctx.clock, fn _ -> until + 120_000 end)
+    assert {:ok, %{model: model}} = cue_until(ctx, id, &(&1.status == "finished"))
+    assert model == "claude-opus-5-6"
+    assert %{model: ^model} = session_row(ctx, "app-unit-one")
+  end
+
   # F-932 (`Limit.tla`'s PickUnsure and StartBound): at its deadline a waiting start whose account
   # checks cannot tell asks again at each later pass. Usage not yet read, after a restart, takes
   # the same bound, which the row keeps. Past the row's deadline plus `check_wait:` (5 minutes by

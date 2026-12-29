@@ -450,7 +450,9 @@ defmodule CodingAgentFramework.MCP do
                "end takes it back. The options interactive and keep are refused there"
          })
   # F-915: said by each tool that takes a model.
-  @model_refused "A model this instance does not allow is refused: model_refused, with its name."
+  @model_refused "A model this instance does not allow is refused: model_refused, with its name. " <>
+                   "An older model it replaces is refused: model_replaced, with its name and " <>
+                   "then the id to use."
   # F-932: said by each tool that starts work on an account the pick finds.
   @pick_unknown "unknown{none_usable}: an account could not be checked now, and nothing was " <>
                   "started; ask again. "
@@ -879,8 +881,9 @@ defmodule CodingAgentFramework.MCP do
       name: "resume",
       description:
         "Resumes a stopped agent: your delegate, another main session or its delegate. Once per state, under a claim. " <>
-          "It runs on the model it had. When a main session's own model is refused, model_refused, " <>
-          "call it again with model. A delegate takes no model here.",
+          "It runs on the model it had, or on the one that replaces it here. When a main session's " <>
+          "own model is refused, model_refused, call it again with model. model_replaced names " <>
+          "the model you gave and then the id to use. A delegate takes no model here.",
       inputSchema: %{
         type: "object",
         properties: %{

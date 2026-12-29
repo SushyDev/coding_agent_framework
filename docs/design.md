@@ -2616,6 +2616,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `projects`, `mains` | the projects, and the main sessions declared on them | none |
 | `main_model`, `operator` | a main session's model; the operator's name | `"opus"`, `"operator"` |
 | `refused_models` | words; a model with one as a part of its name is refused `{:model_refused, name}` wherever the framework gives Claude Code a model (F-915) | none |
+| `replaced_models` | whole ids of older models, each to the id to use: `%{"claude-opus-5-5" => "claude-opus-5-6"}`. An old id that is given is refused `{:model_replaced, name, new}`; a stored one launches as the new id, and its act names both (F-1054) | `%{}` |
 | `permission_modes` | each role's `--permission-mode` (`main`, `interactive`, `headless`), pinned, not the account's own default; `manual` asks before a tool runs, so the request reaches the inbox (F-227) | `auto`, `auto`, `manual` |
 | `ports` | `%{intake, mcp}` on 127.0.0.1: the listeners bind it, or take the app's own socket for it (`parts`' `fd`, F-413), read before each start to be 127.0.0.1 on that port or the start is refused. They serve HTTP/1 only and close a connection that opens with the HTTP/2 preface (F-626) | required, unless `agents: false` |
 | `git` | the author agents commit as, and each project's override | no author |
@@ -6188,7 +6189,7 @@ and a move may begin from that row in the meantime (F-461's new-3).
   surface hands it `ClaudeCLI.efforts/0`; no other part copies the list, and `Delegates` still
   checks the value.
 - An instance refuses the models its app names (F-915): `refused_models: ["fable"]`, a list of
-  words, empty by default. `ClaudeCLI.allowed/2` alone decides: a model is refused when a part of
+  words, empty by default. `ClaudeCLI.allowed/3` alone decides: a model is refused when a part of
   its name is one of the words, upper and lower case alike. A part ends at each character that is
   no letter and no digit, so `claude-fable-5-2` and `fable[1m]` are refused, and
   `claude-opus-5-6` is not. A word that holds another character, such as `opus-5`, could never
@@ -6210,6 +6211,31 @@ and a move may begin from that row in the meantime (F-461's new-3).
   through. Also not covered: a word Claude Code turns into a model itself, such as `best`; a
   person's own `/model` in the terminal; a model that Claude Code's settings name; and a command
   of the app's own that starts Claude Code.
+- An app names older models by their full id, and no agent starts, resumes or switches to one
+  (F-1054): `replaced_models: %{"claude-opus-5-5" => "claude-opus-5-6"}`, from the old id to the
+  one to use, empty by default. `refused_models` refuses a family by a word; this names one
+  version. `ClaudeCLI.newest/2` alone finds the new id, and `ClaudeCLI.allowed/3` judges with it,
+  before the words. Whole ids are compared, upper and lower case alike, without a release date at
+  the end (`-` or `@` and eight digits) and without a variant in brackets after it. So
+  `claude-opus-5-5-20261101` and `claude-opus-5-5[1m]` match, and `claude-opus-5-50` does not. The
+  variant is kept on the new id, and the date is not.
+  The start refuses the map as `{:bad, :replaced_models, why}`: `{:not_two_ids, old, new}` for an
+  entry that is not two model names, or one with a variant; `{:same, old}`; `{:twice, old}` for two
+  entries of one old model; `{:chain, old, new}` when the new id is replaced too, a cycle
+  included; and `{:model_refused, new}` for a new id that `refused_models` refuses.
+  A name that is given now is refused `{:refused, {:model_replaced, name, new}}`, before anything
+  is written or started: at a start, a main session's resume with a `model`, a refresh, `set_model`,
+  and for `main_model` and `handover` in the config. The `Agent` hook denies it with the new id.
+  A name that is stored is not refused, so the agent comes up. `Sessions` launches the new id at a
+  queued start, a resume that names no model, a delegate's resume, a move and a node's order. The
+  agent's row keeps the new id, and the start's or resume's act has `model: %{from: old, to: new}`
+  in its detail. `Delegates` writes the new id on its own row once the launch is answered.
+  `Mover` replaces the row's model itself where it names the program: a restart in place, whose act
+  has the two ids in `from` and `to`, and a refresh's way back, whose reason ends with
+  `{:model_replaced, old, new}`. This is no hidden fallback: the config declares it and the act
+  says it. A session that runs is not stopped. A node judges its orders by its own config, so a
+  node needs the key too. Not covered is what `refused_models` does not cover either (above), and a
+  provider's own form of an id, such as one with a prefix, unless the map has that form.
 - A delegate starts without Claude Code's built-in git instructions, which a main session
   keeps. Claude Code reads the setting as `includeGitInstructions ?? true`, so every delegate's
   settings overlay (`Accounts.overlay/5`, written by `Sessions` at each start and resume, an

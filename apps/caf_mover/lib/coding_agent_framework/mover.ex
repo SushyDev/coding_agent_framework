@@ -167,11 +167,16 @@ defmodule CodingAgentFramework.Mover do
      when the way back is refused for anything else is the row left `stopped` with its
      session id, and the act says `{:down, first, second}`.
 
-  `refused_models:` (F-915) are the models the instance refuses, `ClaudeCLI.allowed/2`'s words. A
+  `refused_models:` (F-915) are the models the instance refuses, `ClaudeCLI.allowed/3`'s words. A
   move of a session that runs one, and a refresh to one, are refused `{:model_refused, name}`
   before anything is begun. A refresh away from one has no old model to go back to: its way back
   runs the old release with the new model. The act's reason then ends with
   `{:model_refused, old}`, and its answer has it as `model_refused`.
+
+  `replaced_models:` (F-1054) are the old ids and the ones to use, `ClaudeCLI.newest/2`'s. A refresh
+  to an old id is refused `{:model_replaced, name, new}`. A move, a restart in place and a way back
+  take the row's stored model, so they run the new one: a restart's act names both in `from` and
+  `to`, and a way back's reason ends with `{:model_replaced, old, new}`.
 
   A restart (F-899, `Move.tla`'s Restart) is a refresh its caller asks for with `restart: true`:
   the release, model and account stay, and the new process reads the settings only a start reads.
@@ -537,6 +542,7 @@ defmodule CodingAgentFramework.Mover do
           facts: Keyword.get(opts, :facts),
           programs: Keyword.get(opts, :programs),
           refused_models: Keyword.get(opts, :refused_models, []),
+          replaced_models: Keyword.get(opts, :replaced_models, %{}),
           stop: Keyword.get(opts, :stop, @stop),
           press: Keyword.get(opts, :press),
           resume_wait: Keyword.get(opts, :resume_wait, @resume_wait),
@@ -604,7 +610,7 @@ defmodule CodingAgentFramework.Mover do
          false <- Map.has_key?(s.calls, name) and {:refused, {:moving, :begin}},
          true <- movable?(row) or {:refused, {:not_running, row.status}},
          # Its resume would be refused after the stop, so the session keeps running here (F-915).
-         :ok <- ClaudeCLI.allowed(row.model, s.refused_models),
+         :ok <- allowed(s, newest(s, row.model)),
          :ok <- named(s, row, to),
          by = s.clock.() + s.timeout,
          {:ok, act} <- claim(s, actor, row, given, key, by) do
@@ -660,6 +666,8 @@ defmodule CodingAgentFramework.Mover do
     with %{} <- row || {:refused, :no_session},
          to = account || row.account,
          :ok <- refreshable(s, row, program, to, restart),
+         # A restart names the row's stored model, so it launches the one to use (F-1054).
+         program = if(restart, do: Map.update!(program, :model, &newest(s, &1)), else: program),
          {:ok, state} <- move_state(s, row, key, "refresh"),
          detail = refresh_detail(row, program, to, restart),
          {:ok, act} <- Acts.claim(s.acts, actor, name, state, :refresh, detail: detail),
@@ -799,7 +807,7 @@ defmodule CodingAgentFramework.Mover do
     with {:ok, to} <- target(s, row, to),
          {:ok, account} <- Accounts.ready(s.accounts, to),
          :ok <- trusted(account, row),
-         :ok <- account_checked(s, row, to, :move, current(row)),
+         :ok <- account_checked(s, row, to, :move, current(s, row)),
          :ok <- checked_note(s, act, to) do
       case Sessions.begin_move(s.sessions, row.name, %{to: to, act: act, deadline: deadline}) do
         {:ok, _} ->
@@ -832,7 +840,7 @@ defmodule CodingAgentFramework.Mover do
         # F-181: among the usable others, the one with the most room; F-564: for the row's model.
         Usage.pick(readings, s.accounts.names -- [row.account], System.os_time(:second),
           usable: s.usable,
-          model: Map.get(row, :model)
+          model: newest(s, Map.get(row, :model))
         )
 
       :unread ->
@@ -917,7 +925,11 @@ defmodule CodingAgentFramework.Mover do
   # F-788: what a refresh is refused by without reading anything that may wait.
   defp refreshable(s, row, program, to, restart) do
     same = to == row.account and Map.take(row, [:release, :model]) == program
-    allowed = if program?(program), do: ClaudeCLI.allowed(program.model, s.refused_models)
+    stored? = same and restart
+
+    allowed =
+      if program?(program),
+        do: allowed(s, if(stored?, do: newest(s, program.model), else: program.model))
 
     cond do
       s.facts == nil -> {:refused, :no_facts}
@@ -986,11 +998,18 @@ defmodule CodingAgentFramework.Mover do
   end
 
   # F-915: a way back to a refused model would leave the session down, so it runs the old release
-  # with the new model. The row and the act's reason name the model that did not come back.
+  # with the new model. The row and the act's reason name the model that did not come back. A
+  # replaced one (F-1054) goes back as the one to use.
   defp allowed_back(s, %{old: old, new: new} = programs) do
-    case ClaudeCLI.allowed(old.model, s.refused_models) do
-      :ok -> programs
-      _ -> %{programs | old: %{old | model: new.model}} |> Map.put(:model_refused, old.model)
+    case allowed(s, old.model) do
+      :ok ->
+        programs
+
+      {:refused, {:model_replaced, was, newest}} ->
+        %{programs | old: %{old | model: newest}} |> Map.put(:model_replaced, [was, newest])
+
+      _ ->
+        %{programs | old: %{old | model: new.model}} |> Map.put(:model_refused, old.model)
     end
   end
 
@@ -1043,8 +1062,12 @@ defmodule CodingAgentFramework.Mover do
   defp refresh_kind(%{account: to}, to), do: :refresh
   defp refresh_kind(_row, _to), do: :switch
 
-  # The program a move keeps: the row's own.
-  defp current(row), do: %{release: Map.get(row, :release), model: Map.get(row, :model)}
+  # The program a move keeps: the row's own, its model as it launches.
+  defp current(s, row),
+    do: %{release: Map.get(row, :release), model: newest(s, Map.get(row, :model))}
+
+  defp allowed(s, model), do: ClaudeCLI.allowed(model, s.refused_models, s.replaced_models)
+  defp newest(s, model), do: ClaudeCLI.newest(model, s.replaced_models)
 
   # A refresh on its own account starts where its account already trusts it.
   defp switch_trusted(_s, %{account: to}, to), do: :ok
@@ -1408,9 +1431,15 @@ defmodule CodingAgentFramework.Mover do
     answer = named || Map.take(row, [:release, :model])
 
     {back, answer} =
-      case raw(row)["model_refused"] do
-        nil -> {{:back, why}, answer}
-        old -> {{:back, why, {:model_refused, old}}, Map.put(answer, :model_refused, old)}
+      case raw(row) do
+        %{"model_refused" => old} ->
+          {{:back, why, {:model_refused, old}}, Map.put(answer, :model_refused, old)}
+
+        %{"model_replaced" => [old, new]} ->
+          {{:back, why, {:model_replaced, old, new}}, answer}
+
+        _ ->
+          {{:back, why}, answer}
       end
 
     reason = turns(row, back)
@@ -1666,7 +1695,7 @@ defmodule CodingAgentFramework.Mover do
   # F-849 (`Move.tla`'s StopDeclined): a drain may take long, so the app's check of the target is
   # asked again right before each stop; a no gives the move up, and the session runs on.
   defp stop(s, row) do
-    case account_checked(s, row, row.move_to, :move, current(row)) do
+    case account_checked(s, row, row.move_to, :move, current(s, row)) do
       :ok -> stop_asked(s, row)
       {:refused, why} -> give_up(s, row, why)
     end

@@ -169,12 +169,18 @@ defmodule CodingAgentFramework.Config do
     default. A move's resume takes the agent row's;
   - `refused_models`: the models the framework gives no Claude Code (F-915), a list of words such
     as `["fable"]`; none by default. A model with one of them as a part of its name is refused
-    `{:model_refused, name}` (`ClaudeCLI.allowed/2`) at a start, a resume, a move, a refresh and
+    `{:model_refused, name}` (`ClaudeCLI.allowed/3`) at a start, a resume, a move, a refresh and
     `set_model`. A word that holds more than letters and digits, such as `opus-5`, could never
     match a part: `{:bad, :refused_models, {:not_letters_and_digits, "opus-5"}}`. A
     `main_model` or a `handover` model that is refused is `{:bad, key, {:model_refused, name}}`.
     A session that runs already is not stopped. A word that Claude Code turns into a model, such as
     `best`, and a person's own `/model` in the terminal are not seen;
+  - `replaced_models`: whole ids of older models, each to the id to use in its place (F-1054), such
+    as `%{"claude-opus-5-5" => "claude-opus-5-6"}`; `%{}` by default. An old id that is given is
+    refused `{:model_replaced, name, new}` where `refused_models` refuses; one that is stored
+    launches as the new id, and its act names both. `ClaudeCLI.newest/2` has the rule. A map out of
+    shape is `{:bad, :replaced_models, why}` (`ClaudeCLI.bad_replaced_models/2`), and a
+    `main_model` or a `handover` model in it `{:bad, key, {:model_replaced, name, new}}`;
   - `permission_modes`: each role's `--permission-mode` (F-227), a map of `main`,
     `interactive` and `headless` to modes `ClaudeCLI.permission_modes/0` lists; a role left out
     keeps its default, `auto` for a main session and an interactive delegate, `manual` for a
@@ -811,6 +817,7 @@ defmodule CodingAgentFramework.Config do
     :repo_acts,
     :permission_modes,
     :refused_models,
+    :replaced_models,
     :claude_settings,
     :claude_settings_by_kind,
     :sync_bound,
@@ -847,6 +854,7 @@ defmodule CodingAgentFramework.Config do
     :nice,
     :weight,
     :refused_models,
+    :replaced_models,
     :restarts,
     :restart_wait,
     :slow_start,
@@ -896,6 +904,7 @@ defmodule CodingAgentFramework.Config do
     git: %{author: nil, projects: %{}},
     main_model: "opus",
     refused_models: [],
+    replaced_models: %{},
     permission_modes: %{},
     operator: "operator",
     tool_timeout: 3_600_000,
@@ -1083,6 +1092,9 @@ defmodule CodingAgentFramework.Config do
 
       (bad = ClaudeCLI.bad_model_words(Map.get(fields, :refused_models, []))) != nil ->
         {:refused, {:bad, :refused_models, bad}}
+
+      (bad = bad_replaced(fields)) != nil ->
+        {:refused, {:bad, :replaced_models, bad}}
 
       (bad = bad_model(fields)) != nil ->
         {:refused, bad}
@@ -1843,7 +1855,13 @@ defmodule CodingAgentFramework.Config do
     end
   end
 
-  # The first model the config itself names that its `refused_models` refuses (F-915), or nil. A
+  defp bad_replaced(fields) do
+    replaced = Map.get(fields, :replaced_models, %{})
+    ClaudeCLI.bad_replaced_models(replaced, Map.get(fields, :refused_models, []))
+  end
+
+  # The first model the config itself names that its `refused_models` refuses (F-915) or its
+  # `replaced_models` replaces (F-1054), or nil. A
   # handover out of shape is `bad_handover/1`'s.
   defp bad_model(fields) do
     handed =
@@ -1856,8 +1874,11 @@ defmodule CodingAgentFramework.Config do
     default = if fields[:role] != :node, do: __MODULE__.__struct__().main_model
     main = Map.get(fields, :main_model, default)
 
+    refused = Map.get(fields, :refused_models, [])
+    replaced = Map.get(fields, :replaced_models, %{})
+
     Enum.find_value([{:main_model, main} | handed], fn {key, model} ->
-      case ClaudeCLI.allowed(model, Map.get(fields, :refused_models, [])) do
+      case ClaudeCLI.allowed(model, refused, replaced) do
         :ok -> nil
         {:refused, why} -> {:bad, key, why}
       end

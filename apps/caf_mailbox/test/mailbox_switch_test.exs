@@ -248,6 +248,19 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
     assert %{model: "opus"} = row(ctx)
   end
 
+  # F-1054
+  test "a switch to a replaced model is refused with the one to use, with nothing typed", ctx do
+    replaced = %{"claude-opus-5-5" => "claude-opus-5-6"}
+    opts = Keyword.merge(ctx.mopts, sessions: ctx.sessions, replaced_models: replaced)
+    m = start_supervised!({Mailbox, opts})
+    main(ctx, ctx.sessions, [])
+
+    assert Mailbox.set_model(m, "main", "claude-opus-5-5[1m]") ==
+             {:refused, {:model_replaced, "claude-opus-5-5[1m]", "claude-opus-5-6[1m]"}}
+
+    assert ScreenStandIn.submitted(ctx.dir) == []
+  end
+
   test "the checks refuse before anything is typed", ctx do
     m = mailbox(ctx, ctx.sessions)
     assert {:refused, :bad_effort} = Mailbox.set_effort(m, "main", "extreme")

@@ -501,6 +501,7 @@ defmodule CodingAgentFramework.Mains do
           run: %{host: s.programs.host, git: run.git, env: run.env, reaper: s.reaper},
           launch: Keyword.get(opts, :launch, []),
           refused_models: Keyword.get(opts, :refused_models, []),
+          replaced_models: Keyword.get(opts, :replaced_models, %{}),
           mcp: Keyword.get(opts, :mcp, fn _ -> {:ok, nil} end),
           scheduler: Keyword.get(opts, :scheduler),
           lease: Keyword.get(opts, :lease, %{"seat" => 1}),
@@ -740,7 +741,7 @@ defmodule CodingAgentFramework.Mains do
          :ok <- not_waiting(s, name),
          :ok <- brief_ok(brief),
          :ok <- model_ok(model),
-         :ok <- ClaudeCLI.allowed(model || s.launch[:model], s.refused_models),
+         :ok <- ClaudeCLI.allowed(model || s.launch[:model], s.refused_models, s.replaced_models),
          :ok <- effort_ok(effort),
          true <- meta == nil or is_map(meta) or {:refused, {:bad, :meta}},
          :ok <- title_ok(title),
@@ -772,7 +773,9 @@ defmodule CodingAgentFramework.Mains do
          :ok <- made(s, agent.project),
          :ok <- model_ok(model),
          # The model `launch_model/2` will take: a resume never picks another by itself (F-915).
-         :ok <- ClaudeCLI.allowed(model || agent.model || s.launch[:model], s.refused_models),
+         # A stored name that is replaced goes on, and `Sessions` launches the new one (F-1054).
+         judged = model || newest(s, agent.model) || s.launch[:model],
+         :ok <- ClaudeCLI.allowed(judged, s.refused_models, s.replaced_models),
          :ok <- effort_ok(effort),
          :ok <- title_ok(title) do
       start = %{p: p, brief: nil, from: nil, model: model, kept: agent.model, title: title}
@@ -1095,7 +1098,7 @@ defmodule CodingAgentFramework.Mains do
   # A start picks again and declares its agent row; a resume takes its row's account first, as
   # `resume_main/3` does, the agent row read now.
   defp again_account(s, row, %{resume: nil} = start) do
-    with {:ok, account} <- pick(s, nil, model: start.model),
+    with {:ok, account} <- pick(s, nil, model: newest(s, start.model)),
          {:ok, _} <- Sessions.declare(s.sessions, row.name, row.project),
          do: {:ok, account, nil}
   end
@@ -1846,6 +1849,9 @@ defmodule CodingAgentFramework.Mains do
     opts = [timeout: @call, caller_deadline: row.deadline - @slack]
     Sessions.resume(sessions, row.name, start.account, start.resume, launch, opts)
   end
+
+  # The model a stored name launches on (F-1054): a start kept at a limit, or a row's own.
+  defp newest(s, model), do: ClaudeCLI.newest(model, s.replaced_models)
 
   # The model the caller names (F-141's new-8), else the app's; a resume that names none runs
   # the one its row keeps, as a move's resume does; a row that keeps none (an imported
