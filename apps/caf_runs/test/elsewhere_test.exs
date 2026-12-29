@@ -132,7 +132,8 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
     HostAsker.cue(asker)
     started("r2")
     assert Enum.all?(Jobs.of_run(c.jobs, "run-r1"), &(&1.state in ~w(interrupted refused)))
-    refute_received {:order, %{"run" => "r1", "job" => job}} when job != nil
+    # Only an order that names a job has the key.
+    refute_received {:order, %{"run" => "r1", "job" => _}}
   end
 
   test "a host that a person removed has its runs' jobs ended", c do
