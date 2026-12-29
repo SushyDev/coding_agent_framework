@@ -10,15 +10,16 @@ defmodule CodingAgentFramework.Sessions.Menu do
   when it was read, so a later start never shows it), `at` (wall-clock ms of the read that
   found it: the prompt's key), `title`, `detail`, `count` (`"1 of 2"`, drawn for calls
   that run side by side, or nil), `options` (the labels, in order) and `selected` (the label
-  the marker is on, as last read), and once answered `label` (an option's label, or `esc`), `by`, `act` (its row in `Acts`) and `mark`: `pressing` while its press is
-  under way, then `sent` or `unknown`. An unknown press whose Enter never went keeps `keys:
-  "marker"`, and may be answered again while the pane shows that menu with the marker on its
-  first option (F-681, `again/2`); its press, while under way, keeps the unknown answer it
-  follows in `after`. `withheld` is there when Claude Code says that it does not show all of the
-  call's text (F-1014): `all` when it shows none of it, `part` when it cut a line. Such a menu
-  takes no Yes (`choices/1`, `check/3`). `maybe` is a text that may go on: it takes every option.
-  `place` is where its read stands among `Intake`'s rows (`place/1`), so a
-  call posted since can tell that an equal menu is another call's (F-1011, `Sessions.Calls`).
+  the marker is on, as last read), and once answered `label` (an option's label, or `esc`), `by`,
+  `act` (its row in `Acts`) and `mark`: `pressing` while its press is under way, then `sent` or
+  `unknown`. An unknown press whose Enter never went keeps `keys: "marker"`, and may be answered
+  again while the pane shows that menu with the marker on its first option (F-681, `again/2`); its
+  press, while under way, keeps the unknown answer it follows in `after`. `withheld` is there when
+  Claude Code says that it does not show all of the call's text (F-1014): `all` when it shows none
+  of it, `part` when it cut a line. Such a menu takes no Yes (`choices/1`, `check/3`). `maybe` is
+  a text that may go on: it takes every option. `place` is where its read stands among `Intake`'s
+  rows (`place/1`), so a call posted since can tell that an equal menu is another call's (F-1011,
+  `Sessions.Calls`).
   A menu is one menu by its title, detail, options and count, as read:
   a permission menu's detail alone may name its call (F-997), and the count alone tells equal
   calls that run side by side apart (F-1011). A resized pane wraps the detail
