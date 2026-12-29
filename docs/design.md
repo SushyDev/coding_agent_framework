@@ -6928,15 +6928,13 @@ reading for delegates:
   kept within the pipe's atomic size (512 bytes on macOS; a deny's message is cut to fit), so lines
   written together never mix. A line that does not parse ends the session, so each is built by one
   encoder.
-- **A line whose file can't be written does not stay in the way** (F-1024, `Stream.tla`'s
-  `WriteFails`). `Stream` writes the spool file itself, first as `<file>.tmp`, readable by its own user
-  alone, then renames it. So a line may be as long as `Line` allows, 262,144 bytes. A shell's argument
-  takes at most 131,072 on Linux. When the write or the rename fails, as on a full disk:
-  - The call that marked the line puts the row back as it was before the mark, and answers
-    `{:refused, {:spool, reason}}`. Nothing went in, and the same line may be written again at once.
-  - A line that a dead framework left marked has no caller. It stays marked, and each read tries again,
-    until it goes in or the process ends. The log says once that it waits, and once that it went in.
-    A row whose undo met a busy store is such a line too, and its write answers unknown.
+- **A line whose file can't be written waits for a later read** (F-1024). `Stream` writes the spool file
+  itself, first as `<file>.tmp`, readable by its own user alone, then renames it. So a line may be as long as
+  `Line` allows, 262,144 bytes. A shell's argument takes at most 131,072 on Linux. When the write or the
+  rename fails, as on a full disk, the row stays marked and the write answers `{:unknown, {:spool, reason}}`.
+  Each read of `Stream` tries again, until the line goes in, is taken back, its request is canceled or the
+  process ends. No other part tries again, so `Mailbox` keeps its row `sending`. The log says once that
+  the line waits, and once that it went in.
 - **Turns are events.** A turn ends with exactly one `result`, whose `user_message_uuids` name
   the messages it took. A message goes in only after its delegate's turn has ended: one written
   during a turn joins it. A delegate can start a turn by itself (a background task that ends

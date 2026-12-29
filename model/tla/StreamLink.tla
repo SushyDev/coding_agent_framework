@@ -134,23 +134,11 @@ BeginsMsg(m) ==
     /\ did' = [did EXCEPT ![m] = "begun"]
     /\ UNCHANGED <<vars, inbox, out, back, told, goneTold, dark, offs, opened>>
 
-\* The line's file can't be written. The mark is undone, and the node settles the order as
-\* refused: the message leaves no row, and what comes behind it goes on. With no turn here
-\* yet, the last report is that of the start's own turn, which was told. A node that ends
-\* between the two takes the step without this answer (F(Next)), and writes the line again.
-RefusesWrite(m) ==
-    /\ out[m] = "none"
-    /\ WriteFailsTo(m, [row[m] EXCEPT !.st = "ended", !.via = "none"],
-                    IF undo.report = "none" THEN "delivered" ELSE undo.report)
-    /\ out' = [out EXCEPT ![m] = "refused"]
-    /\ UNCHANGED <<inbox, did, back, told, goneTold, dark, offs, opened>>
-
 \* Stream's Claim, in two steps. The node starts the command, which opens the file.
 \* A node that restarts may start a second one. Of two, one alone removes the file.
 Opens(m) ==
     /\ up /\ Writing(m) /\ spool[Line(m)] = "none" /\ m \notin back
     /\ opened' = opened \cup {m} /\ mine' = mine \cup {Line(m)} /\ hand' = hand \ {m}
-    /\ undo' = Cleared
     /\ UNCHANGED <<cc, disk, up, restarts, resumes, offset, idle, seen, gone, row, gen, hold,
                    report, ending, reading, wmem, begun, telling, ghosts>>
     /\ UNCHANGED <<inbox, did, out, back, told, goneTold, dark, offs>>
@@ -218,7 +206,7 @@ TellsTurn ==
     /\ told' = Results(offset)
     /\ report' = IF report = "ready" THEN "delivered" ELSE report
     /\ UNCHANGED <<cc, disk, up, restarts, resumes, offset, idle, seen, gone, row, gen, hold, ending,
-                   reading, mine, wmem, begun, undo, telling, hand, ghosts>>
+                   reading, mine, wmem, begun, telling, hand, ghosts>>
     /\ UNCHANGED <<inbox, did, out, back, goneTold, dark, offs, opened>>
 
 TellsGone ==
@@ -242,7 +230,7 @@ PowerOff ==
     /\ back' \in {back, {}}
     /\ dark' = dark \union {o \in Orders : did[o] = "begun" /\ out[o] = "none"}
     /\ reading' = 0 /\ mine' = {} /\ wmem' = <<0, 0>> /\ begun' = {} /\ telling' = FALSE
-    /\ hand' = {} /\ opened' = {} /\ undo' = Cleared
+    /\ hand' = {} /\ opened' = {}
     /\ UNCHANGED <<lives, fifos, turn, turns, ansTaken, cfifo, aspool, restarts, resumes, offset, idle, seen,
                    gone, row, gen, hold, report, ending, written, awritten, partialRead, malformed,
                    dwrong, wrong, endCut, endEarly, endLost, joined, inbox, did, out, told, goneTold>>
@@ -259,7 +247,7 @@ ForgetsClaim(m) ==
 LNext ==
     \/ F(Next) \/ Arrives \/ BeginsEnd \/ Kills \/ SettlesEnd \/ TellsTurn \/ TellsGone \/ PowerOff
     \/ \E m \in Msgs : BeginsMsg(m) \/ TakesBack(m) \/ SettlesMsg(m) \/ ForgetsClaim(m)
-                       \/ Opens(m) \/ Removes(m) \/ RemoveFails(m) \/ RefusesWrite(m)
+                       \/ Opens(m) \/ Removes(m) \/ RemoveFails(m)
 
 LFairness ==
     /\ WF_lvars(F(FrameworkStarts)) /\ WF_lvars(F(Read)) /\ WF_lvars(F(EventWritten))

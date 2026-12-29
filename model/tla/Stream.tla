@@ -67,13 +67,8 @@
 (* log's end with a newline, so it is one line that does not parse and   *)
 (* the resumed process's first event is whole.                            *)
 (*                                                                         *)
-(* The spool write before the claim is no step of its own: a death between *)
-(* them is a death before the claim. When it fails (a full disk), the call *)
-(* that marked the line puts the row back as it was before the mark, and   *)
-(* says so (WriteFails). A row marked by a run that died, or whose undo    *)
-(* failed too, stays marked, and a later read writes and claims it (Claim).*)
-(*                                                                         *)
-(* Left abstract: time and deadlines; what a line says;    *)
+(* Left abstract: the spool write before the claim (a death between them  *)
+(* is a death before the claim); time and deadlines; what a line says;    *)
 (* turns Claude Code starts on its own (a finished background task, or a  *)
 (* cut-off turn it runs again at a resume), which this model leaves out;  *)
 (* interrupts, beyond a request's cancel; the parent's delivery of the    *)
@@ -152,8 +147,7 @@ Breaks == {
     "MsgAfterEnd",         \* a message is marked after an end is
     "NoOpenWait",          \* a claim does not wait for the mark that its FIFO is open
     "StaleMark",           \* a follow leaves the mark an earlier FIFO of that name had
-    "WrittenIsTaken",      \* at the exit, a line its claim wrote counts as delivered
-    "UndoAfterWrite"       \* a mark is undone though its line's spool was written and claimed
+    "WrittenIsTaken"       \* at the exit, a line its claim wrote counts as delivered
 }
 
 ASSUME Break \in Breaks
@@ -205,8 +199,6 @@ VARIABLES
     mine,       \* memory: lines this run of the framework marked or claimed
     wmem,       \* memory: a message line the framework is writing (WriteInFramework)
     begun,      \* memory: message lines the framework began this run (WriteInFramework)
-    undo,       \* memory: the message whose write is under way, and `report` before its mark;
-                \*         Failed once a write failed, which bounds the failures to one
     telling,    \* memory: Sessions held the process and has not yet told Stream
     hand,       \* memory: rows Mailbox marked this run, not yet claimed (Delivery's)
     \* ghosts
@@ -222,7 +214,7 @@ VARIABLES
 cc == <<alive, lives, fifos, turn, pipe, tail, cutEnd, log, heard, turns, req, ansTaken>>
 disk == <<spool, cat, cfifo, aspool>>
 fw == <<up, restarts, resumes, offset, idle, seen, gone, row, gen, hold, report, ending,
-        reading, mine, wmem, begun, undo, telling, hand>>
+        reading, mine, wmem, begun, telling, hand>>
 ghosts == <<handled, written, awritten, partialRead, malformed, dwrong, wrong, endCut,
             endEarly, endLost, joined>>
 vars == <<cc, disk, fw, ghosts>>
@@ -267,11 +259,6 @@ MsgLine(l, whole) == [k |-> "msg", id |-> l[1], u |-> UuidOf(l[1], l[2]), l |-> 
                       whole |-> whole]
 OtherLine(k, id) == [k |-> k, id |-> id, u |-> NoU, l |-> <<0, 0>>, whole |-> TRUE]
 
-NoUndo == [m |-> 0, report |-> "none"]
-Failed == [m |-> 0, report |-> "failed"]
-\* No write is under way any more.
-Cleared == IF undo = Failed THEN Failed ELSE NoUndo
-
 -----------------------------------------------------------------------------
 Init ==
     /\ alive = TRUE /\ lives = 1 /\ fifos = {} /\ turn = "idle" /\ pipe = <<>> /\ tail = None
@@ -286,7 +273,6 @@ Init ==
     /\ hand = {} /\ gen = [m \in Msgs |-> 0]
     /\ hold = [r \in Reqs |-> "none"] /\ report = "none" /\ ending = "none"
     /\ reading = 0 /\ mine = {} /\ wmem = <<0, 0>> /\ begun = {} /\ telling = TRUE
-    /\ undo = NoUndo
     /\ handled = <<>> /\ written = [l \in Lines |-> 0] /\ awritten = [r \in Reqs |-> 0]
     /\ partialRead = FALSE /\ malformed = FALSE /\ dwrong = {} /\ wrong = {}
     /\ endCut = FALSE /\ endEarly = FALSE /\ endLost = FALSE /\ joined = FALSE
@@ -409,7 +395,7 @@ ProcStarts ==
     /\ telling' = TRUE
     /\ UNCHANGED <<fifos, tail, cutEnd, log, heard, turns, req, ansTaken, disk, up, restarts, resumes,
                    offset, idle, seen, gone, row, hand, gen, hold, report, ending, reading, mine,
-                   wmem, begun, undo, ghosts>>
+                   wmem, begun, ghosts>>
 
 -----------------------------------------------------------------------------
 (* A claim command: started by the framework, it does not end with it *)
@@ -458,14 +444,14 @@ FrameworkDies ==
     /\ up /\ restarts < MaxRestarts
     /\ up' = FALSE /\ restarts' = restarts + 1
     /\ reading' = 0 /\ mine' = {} /\ wmem' = <<0, 0>> /\ begun' = {} /\ telling' = FALSE
-    /\ hand' = {} /\ undo' = Cleared
+    /\ hand' = {}
     /\ UNCHANGED <<cc, disk, resumes, offset, idle, seen, gone, row, gen, hold, report, ending,
                    ghosts>>
 
 FrameworkStarts ==
     /\ ~up /\ up' = TRUE
     /\ UNCHANGED <<cc, disk, restarts, resumes, offset, idle, seen, gone, row, hand, gen, hold,
-                   report, ending, reading, mine, wmem, begun, undo, telling, ghosts>>
+                   report, ending, reading, mine, wmem, begun, telling, ghosts>>
 
 \* A replay that names message m's line now.
 Names(e) == e.k = "replay" /\ gen[e.id] > 0 /\ e.u = UuidOf(e.id, gen[e.id])
@@ -498,7 +484,7 @@ Read ==
                 /\ IF Break = "OffsetAfterHandle"
                      THEN reading' = i /\ UNCHANGED offset
                      ELSE offset' = i /\ UNCHANGED reading
-    /\ UNCHANGED <<cc, disk, up, restarts, resumes, seen, gone, gen, ending, mine, wmem, begun, undo,
+    /\ UNCHANGED <<cc, disk, up, restarts, resumes, seen, gone, gen, ending, mine, wmem, begun,
                    hand, telling, written, awritten, partialRead, malformed, dwrong, wrong, endCut,
                    endEarly, endLost, joined>>
 
@@ -510,7 +496,7 @@ ReadFinished ==
          ELSE /\ Handle(log[reading])
               /\ handled' = [handled EXCEPT ![reading] = @ + 1]
               /\ UNCHANGED offset
-    /\ UNCHANGED <<cc, disk, up, restarts, resumes, seen, gone, gen, ending, mine, wmem, begun, undo,
+    /\ UNCHANGED <<cc, disk, up, restarts, resumes, seen, gone, gen, ending, mine, wmem, begun,
                    hand, telling, written, awritten, partialRead, malformed, dwrong, wrong, endCut,
                    endEarly, endLost, joined>>
 
@@ -524,7 +510,7 @@ ReadUnfinished ==
 
 \* What sets seen leaves the rest of the framework as it was.
 SeenOnly == UNCHANGED <<cc, disk, up, restarts, resumes, offset, idle, gone, row, hand, gen, hold,
-                        report, ending, reading, mine, wmem, begun, undo, ghosts>>
+                        report, ending, reading, mine, wmem, begun, ghosts>>
 
 \* A read finds the delegate's socket live.
 LiveSeen ==
@@ -551,35 +537,15 @@ Mark(m) ==
     /\ idle' = FALSE /\ report' = "none"
     /\ seen' = IF Break = "NoWriteSeen" THEN seen ELSE TRUE
     /\ mine' = mine \cup {<<m, gen[m] + 1>>}
-    /\ undo' = IF undo = Failed THEN Failed ELSE [m |-> m, report |-> report]
     /\ UNCHANGED <<cc, disk, up, restarts, resumes, offset, gone, hold, ending, reading, wmem,
                    begun, telling, handled, written, awritten, partialRead, malformed, wrong,
                    endCut, endEarly, endLost, joined>>
-
-\* The line's spool can't be written, so no claim runs. The call that marked
-\* it puts the row back as it was: due (again, if it was found undelivered),
-\* its turn ended, the report as it was. The process was seen, and stays so.
-\* A row that is no longer as the mark left it is not touched. An undo that
-\* fails is no step: the row stays marked, and Claim comes later.
-\* `r` and `rep` are the row and the report it leaves: StreamLink.tla's node has its own.
-WriteFailsTo(m, r, rep) ==
-    /\ up /\ ~gone /\ undo.m = m /\ Writing(m)
-    /\ spool[Line(m)] = "none" \/ Break = "UndoAfterWrite"
-    /\ undo' = Failed
-    /\ row' = [row EXCEPT ![m] = r] /\ hand' = hand \ {m}
-    /\ gen' = [gen EXCEPT ![m] = @ - 1] /\ mine' = mine \ {Line(m)}
-    /\ spool' = [spool EXCEPT ![Line(m)] = "none"]
-    /\ idle' = TRUE /\ report' = rep
-    /\ UNCHANGED <<cc, cat, cfifo, aspool, up, restarts, resumes, offset, seen, gone, hold, ending,
-                   reading, wmem, begun, telling, ghosts>>
-
-WriteFails(m) == WriteFailsTo(m, D!Due(m), undo.report)
 
 \* Spool the line and start its claim command, which names the FIFO of
 \* the row's resume count now. A spool already claimed is never claimed
 \* again: its line went in, or goes in, by its command. The command first waits
 \* for the FIFO's mark. A wait that ends at its deadline changed nothing here, and
-\* the line is claimed later.
+\* the line is claimed later. So is one whose spool file can't be written, as on a full disk (F-1024).
 Claim(m) ==
     /\ up /\ Writing(m) /\ Break # "WriteInFramework" /\ Marked(resumes)
     /\ LET l == Line(m) IN
@@ -590,7 +556,6 @@ Claim(m) ==
          /\ cfifo' = [cfifo EXCEPT ![l] = resumes]
          /\ mine' = mine \cup {l}
          /\ hand' = hand \ {m}
-         /\ undo' = IF Break = "UndoAfterWrite" THEN undo ELSE Cleared
     /\ UNCHANGED <<cc, aspool, up, restarts, resumes, offset, idle, seen, gone, row, gen, hold,
                    report, ending, reading, wmem, begun, telling, ghosts>>
 
@@ -604,7 +569,7 @@ WriteBegins(m) ==
     /\ wmem' = Line(m) /\ begun' = begun \cup {Line(m)}
     /\ UNCHANGED <<alive, lives, fifos, turn, tail, cutEnd, log, heard, turns, req, ansTaken, disk, up,
                    restarts, resumes, offset, idle, seen, gone, row, hand, gen, hold, report,
-                   ending, reading, mine, undo, telling, handled, awritten, partialRead, malformed,
+                   ending, reading, mine, telling, handled, awritten, partialRead, malformed,
                    dwrong, wrong, endCut, endEarly, endLost, joined>>
 
 WriteEnds ==
@@ -614,7 +579,7 @@ WriteEnds ==
     /\ wmem' = <<0, 0>>
     /\ UNCHANGED <<alive, lives, fifos, turn, tail, cutEnd, log, heard, turns, req, ansTaken, disk, up,
                    restarts, resumes, offset, idle, seen, gone, row, hand, gen, hold, report,
-                   ending, reading, mine, begun, undo, telling, ghosts>>
+                   ending, reading, mine, begun, telling, ghosts>>
 
 \* An answer meant for request a, which its sender saw, takes hold h: the
 \* one it names. Under ByNewest it takes whichever is held.
@@ -624,7 +589,7 @@ AnswerAsked(a, h) ==
     /\ hold' = [hold EXCEPT ![h] = "answering"]
     /\ wrong' = IF h # a THEN wrong \cup {<<a, h>>} ELSE wrong
     /\ UNCHANGED <<cc, disk, up, restarts, resumes, offset, idle, seen, gone, row, hand, gen,
-                   report, ending, reading, mine, wmem, begun, undo, telling, handled, written, awritten,
+                   report, ending, reading, mine, wmem, begun, telling, handled, written, awritten,
                    partialRead, malformed, dwrong, endCut, endEarly, endLost, joined>>
 
 \* The answer's line is spooled and claimed; it fits the pipe's atomic
@@ -645,7 +610,7 @@ ReportDelivered ==
     /\ up /\ idle /\ report = "ready"
     /\ report' = "delivered"
     /\ UNCHANGED <<cc, disk, up, restarts, resumes, offset, idle, seen, gone, row, hand, gen, hold,
-                   ending, reading, mine, wmem, begun, undo, telling, ghosts>>
+                   ending, reading, mine, wmem, begun, telling, ghosts>>
 
 \* An end is asked: Sessions checks that the report is delivered; Stream
 \* marks the row once the turn has ended and no message is under way or
@@ -657,7 +622,7 @@ EndMarked ==
     /\ \A m \in Msgs : ~Sending(m) /\ ~Undelivered(m)
     /\ ending' = "marked"
     /\ UNCHANGED <<cc, disk, up, restarts, resumes, offset, idle, seen, gone, row, hand, gen, hold,
-                   report, reading, mine, wmem, begun, undo, telling, ghosts>>
+                   report, reading, mine, wmem, begun, telling, ghosts>>
 
 \* The end's line is spooled and claimed, like an answer's.
 EndClaimed ==
@@ -666,7 +631,7 @@ EndClaimed ==
     /\ pipe' = IF alive THEN Append(pipe, OtherLine("end", 0)) ELSE pipe
     /\ UNCHANGED <<alive, lives, fifos, turn, tail, cutEnd, log, heard, turns, req, ansTaken, disk, up,
                    restarts, resumes, offset, idle, seen, gone, row, hand, gen, hold, report,
-                   reading, mine, wmem, begun, undo, telling, ghosts>>
+                   reading, mine, wmem, begun, telling, ghosts>>
 
 \* The delegate's pid is gone, after this run's claims have ended. Once
 \* the log is read to its end, a message still writing is settled by the
@@ -683,7 +648,7 @@ ExitSeenOnce(read) ==
                    THEN D!Delivered(m) ELSE D!DueAgain(m)]
     /\ hold' = [r \in Reqs |-> IF hold[r] \in {"held", "answering"} THEN "lost" ELSE hold[r]]
     /\ UNCHANGED <<cc, disk, up, restarts, resumes, offset, idle, seen, gen, report, ending, hand,
-                   reading, mine, wmem, begun, undo, telling, ghosts>>
+                   reading, mine, wmem, begun, telling, ghosts>>
 
 ExitSeen == ExitSeenOnce(offset = Len(log))
 
@@ -693,14 +658,14 @@ ExitSeen == ExitSeenOnce(offset = Len(log))
 MsgStored ==
     /\ D!NextId \in Msgs /\ D!Store(D!NextId, Parent, Dg, "msg")
     /\ UNCHANGED <<cc, disk, up, restarts, resumes, offset, idle, seen, gone, gen, hold, report,
-                   ending, reading, mine, wmem, begun, undo, telling, ghosts>>
+                   ending, reading, mine, wmem, begun, telling, ghosts>>
 
 \* A row that rode a line settles once the line's own row settled, as it
 \* did: delivered, or due again in its place (Delivery's RideSettles).
 RideSettled(q) ==
     /\ D!RideSettles(q)
     /\ UNCHANGED <<cc, disk, up, restarts, resumes, offset, idle, seen, gone, gen, hold, report,
-                   ending, reading, mine, wmem, begun, undo, telling, ghosts>>
+                   ending, reading, mine, wmem, begun, telling, ghosts>>
 
 \* A resume follows the row again: its offset, messages and requests stay;
 \* the next FIFO is made, a cut last line of the log is ended with a
@@ -718,7 +683,7 @@ FollowFrom(at, had, last) ==
          ELSE handled' = had /\ UNCHANGED <<log, cutEnd>>
     /\ offset' = at
     /\ UNCHANGED <<alive, lives, fifos, turn, pipe, tail, heard, turns, req, ansTaken, disk, up,
-                   restarts, row, hand, gen, hold, report, reading, mine, wmem, begun, undo,
+                   restarts, row, hand, gen, hold, report, reading, mine, wmem, begun,
                    written, awritten, partialRead, malformed, dwrong, wrong, endCut,
                    endEarly, endLost, joined>>
 
@@ -731,7 +696,7 @@ Next ==
     \/ \E r \in Reqs : RequestOpens(r) \/ RequestCancelled(r) \/ AnswerClaimed(r)
                        \/ \E h \in Reqs : AnswerAsked(r, h)
     \/ \E l \in Lines : CatBegins(l) \/ CatEnds(l)
-    \/ \E m \in Msgs : Mark(m) \/ WriteFails(m) \/ Claim(m) \/ WriteBegins(m) \/ RideSettled(m)
+    \/ \E m \in Msgs : Mark(m) \/ Claim(m) \/ WriteBegins(m) \/ RideSettled(m)
     \/ FrameworkDies \/ FrameworkStarts \/ Read \/ ReadFinished \/ ReadUnfinished
     \/ WriteEnds \/ LiveSeen \/ HeldTold \/ ReportDelivered \/ EndMarked \/ EndClaimed
     \/ ExitSeen \/ FollowAgain \/ MsgStored
@@ -768,7 +733,6 @@ TypeOK ==
     /\ spool \in [Lines -> {"none", "claimed"}]
     /\ cat \in [Lines -> {"none", "running", "writing", "done", "broken"}]
     /\ cfifo \in [Lines -> 0..MaxResumes] /\ cutEnd \in BOOLEAN /\ telling \in BOOLEAN
-    /\ undo \in [m : 0..MaxMsgs, report : {"none", "ready", "delivered", "failed"}]
     /\ report \in {"none", "ready", "delivered"} /\ ending \in {"none", "marked", "claimed"}
 
 \* The reader handles no event twice, across restarts and resumes.

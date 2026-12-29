@@ -8,11 +8,11 @@ defmodule CodingAgentFramework.MailboxUnspooledTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Grants, Mailbox, Sessions, SessionsSetup, Stream}
+  alias CodingAgentFramework.{Grants, HeadlessStandIn, Mailbox, Sessions, SessionsSetup, Stream}
   alias CodingAgentFramework.Mailbox.Table
 
-  # What the test is about: how often a refused message is written while nothing else happens.
-  # `Mailbox`'s own timer for a refused row is 5 s, so this time has room for three writes.
+  # What the test is about: `Mailbox` writes the message once in this time, and `Stream`'s reads
+  # alone try again. Its own timer for a refused row is 5 s, so a second write would show.
   @subject_watch 12_000
 
   defmodule Between do
@@ -84,7 +84,7 @@ defmodule CodingAgentFramework.MailboxUnspooledTest do
     {:ok, stream: between, sessions: sessions, mailbox: mailbox, mtable: mtable, box: box}
   end
 
-  test "a queued message is written again at the timer, not at each cue of its own write", ctx do
+  test "Mailbox writes a message once, and it goes in once its file can be written", ctx do
     {:ok, %{session_id: sid}} = Task.await(start(ctx), scaled(60_000))
     {:ok, _} = await(fn -> if idle?(ctx, sid), do: {:ok, 1} end, scaled(10_000))
     full(ctx, true)
@@ -93,12 +93,16 @@ defmodule CodingAgentFramework.MailboxUnspooledTest do
     %{uuid: uuid} = Table.get(ctx.mtable, id)
     writes = writes(uuid, System.monotonic_time(:millisecond) + @subject_watch, [])
 
-    assert length(writes) in 1..4,
+    assert [{_, {:unknown, {:spool, :eacces}}}] = writes,
            "#{length(writes)} writes in #{@subject_watch} ms; the first answers: " <>
              inspect(Enum.take(writes, 3)) <> "; the row: " <> inspect(Table.get(ctx.mtable, id))
 
+    assert %{status: "sending", attempt: attempt} = Table.get(ctx.mtable, id)
+    assert JSON.decode!(attempt) == ["spool", "eacces"]
+
     open(ctx, sid)
     assert {:ok, _} = delivered(ctx, id)
+    assert Enum.count(HeadlessStandIn.taken(ctx.dir), &(&1 == "message #{uuid}")) == 1
   end
 
   test "a start's first line goes in once its file can be written", ctx do
@@ -112,6 +116,7 @@ defmodule CodingAgentFramework.MailboxUnspooledTest do
            "the first write answered #{inspect(answer)}"
 
     assert writes(uuid, System.monotonic_time(:millisecond), []) == []
+    assert HeadlessStandIn.taken(ctx.dir) == ["message #{uuid}"]
   end
 
   # As `Delegates` does: the brief is marked for the start, which writes it as its first line.

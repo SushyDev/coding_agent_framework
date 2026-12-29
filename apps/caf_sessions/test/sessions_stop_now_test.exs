@@ -71,6 +71,39 @@ defmodule CodingAgentFramework.SessionsStopNowTest do
     refute alive?(pid)
   end
 
+  # F-1024: its `end_session` line has no file yet, as on a full disk.
+  test "a stop whose line can't be written yet ends the delegate later, and a stop now at once",
+       ctx do
+    [{pid1, id1}, {pid2, _}] =
+      for name <- ["d1", "d2"] do
+        launch = headless(ctx, :on_message)
+
+        {:ok, %{pid: pid, session_id: id}} =
+          Sessions.start(ctx.sessions, name, ctx.account, launch)
+
+        turn_ended(ctx, id)
+        File.chmod!(Path.join(Stream.dir(ctx.dir, id), "out"), 0o500)
+        {pid, id}
+      end
+
+    stops =
+      for name <- ["d1", "d2"] do
+        opts = [press: @press, timeout: scaled(2_000)]
+        Task.async(fn -> Sessions.stop(ctx.sessions, name, opts) end)
+      end
+
+    for answer <- Task.await_many(stops, scaled(30_000)),
+        do: assert({:unknown, {:no_exit, _}} = answer)
+
+    assert alive?(pid1) and alive?(pid2)
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "d2", press: @press, for: :now)
+    refute alive?(pid2)
+
+    File.chmod!(Path.join(Stream.dir(ctx.dir, id1), "out"), 0o700)
+    stream_until(ctx, id1, & &1.gone)
+    refute alive?(pid1)
+  end
+
   test "a stop now signals no process but the one its row names by pid and start time", ctx do
     {:ok, %{pid: pid}} =
       Sessions.start(ctx.sessions, "d1", ctx.account, headless(ctx, :on_message))

@@ -150,64 +150,59 @@ defmodule CodingAgentFramework.StreamTest do
     assert HeadlessStandIn.taken(ctx.dir) == sent
   end
 
-  # Stream.tla's WriteFails. A folder that takes no new file stands for a full disk.
-  test "a line whose file can't be written is refused, and its row is as before", ctx do
-    s = hold!(ctx, "f1")
-    {:ok, %{uuid: u1}} = Stream.write(s, "f1", {:message, "ask once"})
-    req = "req-" <> u1
-    row!(ctx, s, &(&1.requests[req] != nil))
-    out = Path.join(Stream.dir(ctx.dir, "f1"), "out")
-
+  # A folder that takes no new file stands for a full disk. The line stays marked, and each read
+  # tries again (Stream.tla's Claim, which comes later).
+  test "an answer whose file can't be written goes in later, once", ctx do
+    {s, req, out} = asked!(ctx, "f1")
     File.chmod!(out, 0o500)
-    assert Stream.write(s, "f1", {:answer, req, :allow}) == {:refused, {:spool, :eacces}}
-    File.chmod!(out, 0o700)
-    assert {:ok, _} = Stream.write(s, "f1", {:answer, req, :allow})
-    before = row!(ctx, s, & &1.idle)
-
-    File.chmod!(out, 0o500)
-    assert Stream.write(s, "f1", {:message, "u2", "hi"}) == {:refused, {:spool, :eacces}}
-    assert {:refused, {:spool, :eacces}} = Stream.end_session(s, "f1")
-    after_ = row!(ctx, s, & &1.idle)
-    assert Map.take(after_, [:messages, :lines]) == Map.take(before, [:messages, :lines])
+    assert Stream.write(s, "f1", {:answer, req, :allow}) == {:unknown, {:spool, :eacces}}
+    row!(ctx, s, &(&1.requests[req].state == :answering))
     File.chmod!(out, 0o700)
 
-    assert {:ok, _} = Stream.write(s, "f1", {:message, "u2", "hi"})
-    row!(ctx, s, &(&1.messages["u2"].state == :delivered and &1.idle))
-    assert HeadlessStandIn.taken(ctx.dir) == ["message #{u1}", "answer #{req}", "message u2"]
+    row!(ctx, s, &(&1.requests[req].state == :answered and &1.idle))
+    {:ok, _} = Stream.read(s)
+    assert ["message " <> _, "answer " <> ^req] = HeadlessStandIn.taken(ctx.dir)
   end
 
-  test "a line whose undo met a busy store stays marked, and a later read writes it", ctx do
-    s = hold!(ctx, "f2")
-    :ok = GenServer.stop(s)
-    {:ok, lock} = Table.open(ctx.db)
-
-    # The cue of the mark's write comes before the line's file: the store is held from there on.
-    test = self()
-
-    notify = fn _cue ->
-      if Process.get(:held) == nil do
-        Process.put(:held, true)
-        Store.query(lock, "BEGIN IMMEDIATE", [])
-        send(test, :held)
-      end
-    end
-
-    out = Path.join(Stream.dir(ctx.dir, "f2"), "out")
+  # Stream.tla's AnswerClaimed: only while the request's answer is under way.
+  test "an answer that waits for its file never goes in once its request is canceled", ctx do
+    {s, req, out} = asked!(ctx, "f2")
     File.chmod!(out, 0o500)
-    s = start!(ctx, notify: notify)
+    assert Stream.write(s, "f2", {:answer, req, :allow}) == {:unknown, {:spool, :eacces}}
 
-    log =
-      capture_log(fn ->
-        assert Stream.write(s, "f2", {:message, "u1", "hi"}, timeout: scaled(5_000)) ==
-                 {:unknown, {:spool, :eacces}}
-      end)
-
-    assert_received :held
-    assert log =~ "skipped a tick"
-    Store.query(lock, "ROLLBACK", [])
+    cancel = JSON.encode!(%{type: "control_cancel_request", request_id: req})
+    File.write!(Path.join(Stream.dir(ctx.dir, "f2"), "events.jsonl"), cancel <> "\n", [:append])
     File.chmod!(out, 0o700)
-    row!(ctx, s, &(&1.messages["u1"].state == :delivered and &1.idle))
-    assert HeadlessStandIn.taken(ctx.dir) == ["message u1"]
+
+    assert row!(ctx, s, &(&1.requests[req].state == :canceled)).lines == %{}
+    {:ok, _} = Stream.read(s)
+    assert ["message " <> _] = HeadlessStandIn.taken(ctx.dir)
+  end
+
+  test "an end whose file can't be written goes in later", ctx do
+    s = hold!(ctx, "f6")
+    out = Path.join(Stream.dir(ctx.dir, "f6"), "out")
+    File.chmod!(out, 0o500)
+    assert Stream.end_session(s, "f6") == {:unknown, {:spool, :eacces}}
+    assert Stream.write(s, "f6", {:message, "hi"}) == {:refused, :ending}
+    refute row!(ctx, s, & &1.ending).gone
+    File.chmod!(out, 0o700)
+    row!(ctx, s, & &1.gone)
+  end
+
+  test "a message whose file can't be written is taken back once there is room", ctx do
+    s = hold!(ctx, "f7")
+    out = Path.join(Stream.dir(ctx.dir, "f7"), "out")
+    File.chmod!(out, 0o500)
+    assert Stream.write(s, "f7", {:message, "u1", "hi"}) == {:unknown, {:spool, :eacces}}
+    assert {:unknown, {:sh, _, _}} = Stream.take_back(s, "f7", "u1")
+    assert row!(ctx, s, & &1.messages["u1"]).messages["u1"].state == :writing
+
+    File.chmod!(out, 0o700)
+    assert Stream.take_back(s, "f7", "u1") == {:ok, :back}
+    row = row!(ctx, s, &(&1.messages["u1"].state == :undelivered))
+    assert row.lines == %{}
+    assert HeadlessStandIn.taken(ctx.dir) == []
   end
 
   test "a marked line whose file two reads can't write goes in at the third, once", ctx do
@@ -884,7 +879,15 @@ defmodule CodingAgentFramework.StreamTest do
     s
   end
 
-  # The stand-in's argv and environment for a start (`session_id:`) or a resume (`resume:`).
+  # A live delegate whose request waits for an answer, and its folder of spool files.
+  defp asked!(ctx, session) do
+    s = hold!(ctx, session)
+    {:ok, %{uuid: u}} = Stream.write(s, session, {:message, "ask once"})
+    req = "req-" <> u
+    row!(ctx, s, &(&1.requests[req] != nil))
+    {s, req, Path.join(Stream.dir(ctx.dir, session), "out")}
+  end
+
   # A live delegate, and a `Stream` started on what one that died between the mark of message u1 and
   # its file left.
   defp marked!(ctx, session, text) do
@@ -897,6 +900,7 @@ defmodule CodingAgentFramework.StreamTest do
     start!(ctx)
   end
 
+  # The stand-in's argv and environment for a start (`session_id:`) or a resume (`resume:`).
   defp stand_in(ctx, start) do
     account = Account.at("work", Path.join(ctx.dir, "claude"))
     env = %{home: ctx.dir, path: "/nowhere", term: "dumb", lang: "C.UTF-8"}

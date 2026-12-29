@@ -152,8 +152,7 @@ defmodule CodingAgentFramework.Stream do
   `:timeout` is the write's deadline (default 5 s).
 
   Answers `{:ok, %{uuid: uuid}}` once the line is in the pipe; `{:refused, reason}` when nothing
-  was written and the row is as it was (`{:spool, posix}` when the line's file could not be written, as
-  on a full disk, `:not_live`, `:turn_running`, `:message_waiting`,
+  was marked or written (`:not_live`, `:turn_running`, `:message_waiting`,
   `{:undelivered, uuid}`, `:ending`, `:no_request`, `:gone`, …, as `Fold.check/2` says);
   `{:unknown, reason}` when the row is marked and the line may or may not go in: the replay, a
   later claim or the exit settles it. A message found undelivered at an exit goes again, first,
@@ -453,10 +452,9 @@ defmodule CodingAgentFramework.Stream do
          :ok <- live(s, d),
          :ok <- in_place(term, log(s.home, session), d) do
       # Mark (AnswerAsked for an answer): the row first, before anything is written.
-      marked = Fold.mark(d.fold, line_term, line, System.os_time(:millisecond))
-      s = save(s, session, %{d | fold: marked})
+      d = put_in(d.fold, Fold.mark(d.fold, line_term, line, System.os_time(:millisecond)))
+      s = save(s, session, d)
       {reply, s} = claim(s, session, elem(line_term, 1), ends, looks(ends))
-      {reply, s} = unmark(reply, s, session, d.fold)
       {:reply, with({:ok, _} <- reply, do: {:ok, %{uuid: elem(line_term, 1)}}), s}
     else
       other -> {:reply, other, s}
@@ -835,21 +833,6 @@ defmodule CodingAgentFramework.Stream do
       {:reply, _back_or_unknown, s} -> s
     end
   end
-
-  # WriteFails: the line has no file, so nothing can claim it, and the row goes back to what it was
-  # before this call's mark. Nothing else changed it since: it is one call. Only that the process was
-  # seen live stays, or its exit could be missed. With the store busy the row stays marked, and
-  # a later read writes the line.
-  defp unmark({:unknown, {:spool, why}} = unknown, s, session, before) do
-    undo = fn -> save(s, session, &%{before | live_seen: &1.live_seen}) end
-
-    case Skip.write(__MODULE__, s, undo) do
-      {:ok, s} -> {{:refused, {:spool, why}}, s}
-      {:busy, s} -> {unknown, s}
-    end
-  end
-
-  defp unmark(reply, s, _session, _before), do: {reply, s}
 
   # Claim: spool the line (again, whole, if no claim can have taken it), then run the claim
   # command, which removes the spool before it writes. Answers the outcome and the state. Only a
