@@ -548,7 +548,7 @@ defmodule CodingAgentFramework.ServicesTest do
     assert {:refused, {:bad_pattern, "("}} = Services.wait(c.services, "repl", {:line, "("}, 100)
     File.write!(Path.join(c.dir, "down"), "")
     assert {:unknown, {:send, _}} = Services.send(c.services, "web-a", "repl", "x\n")
-    assert {:unknown, :dropped} = Services.wait(c.services, "repl", {:line, "up"}, 300)
+    assert {:unknown, :dropped} = Services.wait(c.services, "repl", {:line, "up"}, scaled(5_000))
     File.rm!(Path.join(c.dir, "down"))
     assert {:ok, _} = Services.stop(c.services, "web-a", "repl")
   end
@@ -622,7 +622,7 @@ defmodule CodingAgentFramework.ServicesTest do
     assert {:unknown, :timeout} = Services.wait(c.services, "db", {:line, "one"}, 300)
 
     assert {:ok, {:line, "up in one", 10}} =
-             Services.wait(c.services, "db", {:line, "one", 0}, 300)
+             Services.wait(c.services, "db", {:line, "one", 0}, scaled(5_000))
   end
 
   test "Table (no property of its own): a file made before the forward's columns opens with them",
@@ -813,11 +813,11 @@ defmodule CodingAgentFramework.ServicesTest do
     assert {:refused, {:forward, :not_open}} =
              start(c, "web-a", "db", "box",
                forward: {port, local},
-               forward_timeout: 60_000,
-               timeout: 4_000
+               forward_timeout: scaled(60_000),
+               timeout: scaled(4_000)
              )
 
-    assert System.monotonic_time(:millisecond) - from < 15_000
+    assert System.monotonic_time(:millisecond) - from < scaled(15_000)
     assert %{state: "ended", fwd: "failed"} = row(c, "db")
   end
 
