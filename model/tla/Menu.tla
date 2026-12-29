@@ -86,6 +86,30 @@
 (* (`Sessions.menu_act/5` claims `menu: at`, the `at` that                 *)
 (* `Sessions.Menu.seen/4` wrote), and the model by the draw and the place. *)
 (*                                                                         *)
+(* A call that never runs, refused at its menu or dropped with its turn,   *)
+(* has no post of its own that says so. It is left out of `asked` too once *)
+(* it has ended (`over`, with `Turns`), else an equal call posted later    *)
+(* would count against every card of its session. A main agent's calls end *)
+(* with their turn: a `Stop` that was not blocked, the session's end, or a *)
+(* later `PreToolUse` or prompt of the main agent under another            *)
+(* `prompt_id`, one first posted after the call: a post of an older turn,  *)
+(* stored late, ends nothing (AnyId). A prompt queued into a running turn  *)
+(* posts at once, under that turn's id, and ends nothing (PromptEnds).    *)
+(* A subagent's calls end with its own `SubagentStop`, never with the main *)
+(* agent's turn, which ends while a background subagent's menu stands      *)
+(* (TurnEndsAll). A call whose menu a press of ours refused is marked,     *)
+(* when its card can be of one call only (MarkLast). An end not known is   *)
+(* no end: it costs a press at most. The ends are read with the calls that *)
+(* ran, before the pane (EndAfter). No configuration has `Turns` with      *)
+(* `Tall`, whose calls end by a step of their own (`Over`).                *)
+(*                                                                         *)
+(* `Intake` may store a post after one that came later, while its store is *)
+(* busy. So an end counts for a call only when both its row and its        *)
+(* arrival are later than the call's, and so must another `prompt_id`'s    *)
+(* first post be. When the two disagree the call stays open. LateEnds is   *)
+(* an end stored late; judged by its row alone it would end the calls that *)
+(* came after it (LateEnd).                                                *)
+(*                                                                         *)
 (* A read's steps are apart only with `Races`. No configuration of the     *)
 (* gate has `Races` with a restart or a deadline, so none puts one of      *)
 (* these between two steps of a read. `slow/Menu_EqualRestart`, run by     *)
@@ -140,6 +164,7 @@ CONSTANTS
                   \* ask nobody
     Races,        \* whether a call may be posted or answered during a read of the pane, and may
                   \* never run (one denied); else a read is one step, and each call answered runs
+    Turns,        \* whether calls are a main agent's or a subagent's, and end with its turn
     MaxRestarts,  \* restarts of Sessions
     MaxTries,     \* how many times a person answers a menu again after an unknown press
     Tall,         \* F-1014: whether the pane shows only a part of each menu; else all of it
@@ -198,11 +223,19 @@ Breaks == {
     "OldEnd",       \* a call whose input was corrected keeps the end of its old text
     "DropOne",      \* a stored request is dropped once one of the calls it may be of has ended
     "DropUnmatched", \* a stored request that has no posted call's input is dropped
-    "KeepUnsure"    \* a stored request whose call is not sure is never dropped
+    "KeepUnsure",   \* a stored request whose call is not sure is never dropped
+    \* F-1011, under Turns:
+    "NoEnd",        \* a call that never ran counts for the rest of its session
+    "EndAfter",     \* the calls that ended are read after the pane, not before it
+    "PromptEnds",   \* any later prompt ends the main agent's calls, one queued into their turn too
+    "AnyId",        \* a post of an older turn, stored late, ends the calls of the turn that runs
+    "LateEnd",      \* an end stored late is judged by its row alone, not by when it came
+    "TurnEndsAll",  \* the main agent's turn ends a subagent's calls too
+    "MarkLast"      \* a press that refused marks the newest equal call, not its card's
 }
 
-ASSUME Break \in Breaks /\ MaxAsks \in Nat /\ Races \in BOOLEAN
-ASSUME Tall \in BOOLEAN /\ (Tall => ~Races /\ MaxAsks = 0 /\ MaxTries = 0)
+ASSUME Break \in Breaks /\ MaxAsks \in Nat /\ Races \in BOOLEAN /\ Turns \in BOOLEAN
+ASSUME Tall \in BOOLEAN /\ (Tall => ~Races /\ ~Turns /\ MaxAsks = 0 /\ MaxTries = 0)
 
 \* F-828: the answer goes through Prompts' steps before the press.
 Late == MaxAsks > 0
@@ -222,7 +255,7 @@ Keys == {"none", "marker", "end"}
 NoCount == <<0, 0>>
 None == [m |-> "none", c |-> NoCount, mark |-> "none", label |-> "none", at |-> 0, place |-> 0,
          asked |-> {}, o |-> FALSE, met |-> FALSE, keys |-> "none", try |-> 0, tx |-> {},
-         un |-> {}, card |-> {}]
+         un |-> {}, card |-> {}, dead |-> {}]
 NoMenu == [m |-> "none", c |-> NoCount, sel |-> "none", n |-> 0, i |-> 0]
 
 \* F-1014's texts, for the configurations of Tall, and the part each shows on a pane that is `big_`
@@ -246,7 +279,8 @@ VARIABLES
     draws,     \* the menus drawn so far
     row,       \* the agent row's menu: None, or [m, c, mark, label (the answer marked), at (the
                \* draw its read found), place (the equal calls posted before that read), asked
-               \* (the equal calls the menu may be of, by number: see Asked), met (ghost: both
+               \* (the equal calls the menu may be of, by number: see Asked), dead (ghost: those
+               \* of `asked` that had ended when their read began), met (ghost: both
                \* reads met a call that counts against the card: see Meets), keys (an
                \* unknown press's: "marker" when only the keys that move the marker may have
                \* gone, "end" when an Enter or Escape may have),
@@ -255,7 +289,7 @@ VARIABLES
     restarts,
     call,      \* a person's answer on its way to Sessions: {} or {[m, label, at]}, at the draw of
                \* the card answered
-    task,      \* the press in flight: {} or {[m, c, place, asked, met, label, by, step, at]}, step
+    task,      \* the press in flight: {} or {[m, c, place, asked, dead, met, label, by, step, at]}, step
                \* "check", "back" or "left" (Enter or Escape went), at its claim's key
     results,   \* the task's answer not yet taken: {} or {[m, mark, keys, at]}
     claims,    \* the keys whose claim `Acts` holds: open, or settled and not freed
@@ -275,8 +309,10 @@ VARIABLES
     other,     \* changes with each unequal call posted: a subagent's comes under the same session
     ran,       \* m -> the numbers of its calls that ran once their menu was answered; one denied
                \* never runs
-    look,      \* the read of the pane under way: {} or {[p (posts, read first), r (ran, read
-               \* first), o (other), s (the pane, read next), seen (whether it was), nth (1, or 2
+    subs,      \* m -> the numbers of its calls that a subagent posted; the rest are the main agent's
+    over,      \* m -> the numbers of its calls that ended and never ran
+    look,      \* the read of the pane under way: {} or {[p (posts, read first), r (the calls that
+               \* ran or ended, read first), e (ghost: those that had), o (other), s (the pane, read next), seen (whether it was), nth (1, or 2
                \* for the read once more)]}
     again,     \* ghost: draws that stood while a press was refused for the sign: n -> times
     strays,    \* ghost: draws an Enter or Escape went on that the card was not read from
@@ -289,7 +325,8 @@ VARIABLES
                \* framework read as sent, on a card with one call
     untrue     \* ghost: draws read into a card whose one text is another call's
 
-tvars == <<big, askers, stored, could, nos, untrue>>
+evars == <<subs, over>>
+tvars == <<big, askers, stored, could, nos, untrue, evars>>
 
 mvars == <<posts, wait, other, ran, look, again, strays, lies, tvars>>
 
@@ -315,11 +352,21 @@ Past(r, n) == \E j \in (r.place + 1)..n : \E i \in r.asked : i < j
 Sign(r) ==
     /\ ~Tall /\ Break # "NoSign"
     /\ Past(r, posts[r.m]) \/ (Break = "EveryCall" /\ other # r.o)
+\* The calls that ran, and those that ended and never did.
+GoneCalls == [m \in Menus |-> ran[m] \cup over[m]]
+\* What a read of the calls finds of them, first of all.
+Ended == IF Break = "NoEnd" THEN ran ELSE GoneCalls
 \* The calls of `m` the menu just read may be of: those posted by the end of the read that had not
-\* run at its start.
+\* run or ended at its start.
 Asked(l, m) ==
     (1..(IF Break = "OneId" THEN l.p[m] ELSE posts[m]))
-        \ (IF Break = "RanAfter" THEN ran[m] ELSE l.r[m])
+        \ (IF Break = "RanAfter" THEN ran[m]
+           ELSE IF Break = "EndAfter" THEN l.r[m] \cup over[m] ELSE l.r[m])
+\* The calls of `m` whose menu stands or is still to be drawn: the last ones posted.
+Live(m) ==
+    IF screen.m = m \/ (wait # <<>> /\ Head(wait).m = m)
+    THEN (posts[m] - Len(wait) + (IF screen.m = "none" THEN 1 ELSE 0))..posts[m]
+    ELSE {}
 \* Whether a call posted during the read, past its first look at the calls, counts against the card
 \* it would open.
 Meets(l) ==
@@ -338,10 +385,10 @@ Known == {c \in stored : May(c) = {c}}
 \* Whether the stored request of `c` is dropped, when the calls `r` had ended: once every call it
 \* may be of has. One that has no posted call's input is never dropped, since its call is not known.
 Dropped(c, r) ==
-    LET over == {d \in May(c) : d[2] \in r[d[1]]}
+    LET done == {d \in May(c) : d[2] \in r[d[1]]}
     IN /\ Break # "KeepEnded" /\ (Break = "KeepUnsure" => c \in Known)
-       /\ \/ over = May(c) /\ (over # {} \/ Break = "DropUnmatched")
-          \/ Break = "DropOne" /\ over # {}
+       /\ \/ done = May(c) /\ (done # {} \/ Break = "DropUnmatched")
+          \/ Break = "DropOne" /\ done # {}
 \* Whether a stored request says that a hook unseen corrects inputs: then no end is trusted.
 Unseen(r) == \E c \in stored : May(c) = {} /\ ~Dropped(c, r)
 \* A card of a part names no menu that a read could tell; the calls that fit do.
@@ -424,14 +471,54 @@ Ends(t, label) ==
 (* The program and a person at the viewer *)
 
 \* The program posts `k` equal calls, once no menu of an earlier call is left: one alone, whose
-\* menu has no count, or several that run side by side, each menu with its count.
-Post(m, k) ==
+\* menu has no count, or several that run side by side, each menu with its count. With Turns they
+\* are the main agent's, or a subagent's (`s`).
+Post(m, k, s) ==
     /\ ~Tall /\ screen.m = "none" /\ wait = <<>> /\ draws + k <= MaxDraws
     /\ posts' = [posts EXCEPT ![m] = @ + k]
     /\ wait' = [i \in 1..k |-> [m |-> m, c |-> IF k = 1 THEN NoCount ELSE <<i, k>>,
                               i |-> 0]]
+    /\ subs' = IF s THEN [subs EXCEPT ![m] = @ \cup ((posts[m] + 1)..(posts[m] + k))] ELSE subs
     /\ UNCHANGED <<screen, draws, row, up, restarts, call, task, results, claims, sent, late,
-                   confirmed, wrongs, other, ran, look, again, strays, lies, pvars, tvars>>
+                   confirmed, wrongs, other, ran, over, look, again, strays, lies, pvars, big,
+                   askers, stored, could, nos, untrue>>
+
+\* The calls of `ends` that never ran have ended.
+EndCalls(ends) ==
+    /\ over' = [m \in Menus |-> over[m] \cup (ends[m] \ ran[m])]
+    /\ over' # over
+    /\ UNCHANGED <<screen, draws, row, up, restarts, call, task, results, claims, sent, late,
+                   confirmed, wrongs, posts, wait, other, ran, subs, look, again, strays, lies,
+                   pvars, big, askers, stored, could, nos, untrue>>
+
+\* The main agent's turn ends, and its calls with it: none of their menus stands or is to come.
+\* Under PromptEnds a prompt is taken for that end, which a person may queue at any moment. Under
+\* AnyId a late post of a turn that ended is, once there is one.
+TurnEnds ==
+    /\ Turns
+    /\ (\A m \in Menus : Live(m) \subseteq subs[m])
+       \/ Break = "PromptEnds"
+       \/ (Break = "AnyId" /\ \E m \in Menus : ~(over[m] \subseteq subs[m]))
+    /\ EndCalls([m \in Menus |->
+                    (1..posts[m]) \ (IF Break = "TurnEndsAll" THEN {} ELSE subs[m])])
+
+\* The subagent ends, and its calls with it.
+SubEnds ==
+    /\ Turns
+    /\ \A m \in Menus : Live(m) \cap subs[m] = {}
+    /\ EndCalls(subs)
+
+\* An end is stored late: it came after the calls up to `j`, none of whose menus stands or is to
+\* come, and others were posted since. It ends those it came after, the main agent's or a subagent's
+\* (`s`). Under LateEnd it ends every one stored before it.
+LateEnds ==
+    /\ Turns
+    /\ \E j \in Draws, s \in BOOLEAN :
+         LET whose == [m \in Menus |-> IF s THEN subs[m] ELSE (1..posts[m]) \ subs[m]]
+             came == [m \in Menus |-> whose[m] \cap (1..j)]
+         IN /\ \E m \in Menus : came[m] # {} /\ j < posts[m]
+            /\ \A m \in Menus : came[m] \cap Live(m) = {}
+            /\ EndCalls(IF Break = "LateEnd" THEN whose ELSE came)
 
 \* F-1014: a call is posted at any moment, of any agent: one that asks, whose menu will be drawn,
 \* or one that asks nobody.
@@ -446,7 +533,7 @@ PostTall(m, asks_) ==
                    ELSE UNCHANGED <<wait, askers>>
     /\ UNCHANGED <<screen, draws, row, up, restarts, call, task, results, claims, sent, late,
                    confirmed, wrongs, other, ran, look, again, strays, lies, pvars, big,
-                   stored, could, nos, untrue>>
+                   stored, could, nos, untrue, evars>>
 
 \* A configuration puts On here: calls of one text have one input, and calls of others do not.
 ByText == FALSE
@@ -463,7 +550,7 @@ Store(c) ==
            ELSE {d \in Calls : d[2] <= posts[d[1]] /\ d[1] # "u" /\ (ByText => d[1] = c[1])}}
     /\ UNCHANGED <<screen, draws, row, up, restarts, call, task, results, claims, sent, late,
                    confirmed, wrongs, posts, wait, other, ran, look, again, strays, lies, pvars,
-                   big, askers, nos, untrue>>
+                   big, askers, nos, untrue, evars>>
 
 \* A person attaches with a terminal of another size, or the framework sizes the pane, at any
 \* moment. The pane keeps that size when the person leaves.
@@ -471,7 +558,7 @@ Resize ==
     /\ Tall /\ big' = ~big
     /\ UNCHANGED <<screen, draws, row, up, restarts, call, task, results, claims, sent, late,
                    confirmed, wrongs, posts, wait, other, ran, look, again, strays, lies, pvars,
-                   askers, stored, could, nos, untrue>>
+                   askers, stored, could, nos, untrue, evars>>
 
 \* A call is known to have ended: it ran, or its agent stopped. Not while its menu waits or stands.
 Over(c) ==
@@ -523,8 +610,8 @@ ViewerAnswer ==
 \* those that ran, are read first.
 Look ==
     /\ Races /\ up /\ row.mark # "pressing" /\ look = {}
-    /\ look' = {[p |-> posts, r |-> ran, o |-> Break = "EveryCall" /\ other, s |-> NoMenu,
-                 seen |-> FALSE, nth |-> 1]}
+    /\ look' = {[p |-> posts, r |-> Ended, e |-> GoneCalls, o |-> Break = "EveryCall" /\ other,
+                 s |-> NoMenu, seen |-> FALSE, nth |-> 1]}
     /\ UNCHANGED <<screen, draws, row, up, restarts, call, task, results, claims, sent, late,
                    confirmed, wrongs, posts, wait, other, ran, again, strays, lies, pvars, tvars>>
 
@@ -547,7 +634,8 @@ Seen(l) ==
                       \/ Break \notin {"NoSign", "NoSignSeen"} /\ Past(row, p[s.m])
                       \/ l.o # row.o
               THEN [None EXCEPT !.m = s.m, !.c = s.c, !.at = s.n, !.place = p[s.m],
-                                 !.asked = Asked(l, s.m), !.o = l.o, !.met = l.nth = 2 /\ Meets(l)]
+                                 !.asked = Asked(l, s.m), !.o = l.o,
+                                 !.dead = Asked(l, s.m) \cap l.e[s.m], !.met = l.nth = 2 /\ Meets(l)]
               ELSE row
 
 \* F-1014: the card of a menu that shows only a part. It is changed in place while every call it was
@@ -576,7 +664,7 @@ SeenTall(l) ==
        /\ call' = IF kept \/ Break = "OldCard" THEN call ELSE {[c EXCEPT !.at = 0] : c \in call}
        /\ untrue' = IF s.m # "none" /\ One(f) /\ f.tx # {<<s.m, s.i>>}
                     THEN untrue \cup {s.n} ELSE untrue
-       /\ UNCHANGED <<big, askers, stored, could, nos>>
+       /\ UNCHANGED <<big, askers, stored, could, nos, evars>>
 
 SeenAny(l) == IF Tall THEN SeenTall(l) ELSE Seen(l) /\ UNCHANGED <<call, tvars>>
 
@@ -584,7 +672,8 @@ SeenAny(l) == IF Tall THEN SeenTall(l) ELSE Seen(l) /\ UNCHANGED <<call, tvars>>
 \* the pane are read once more. The calls read last here and first there are one step: one posted
 \* between the two is as one posted before both. Under FirstPane the first read's pane is kept.
 Twice(l) ==
-    /\ look' = {[p |-> posts, r |-> ran, o |-> Break = "EveryCall" /\ other, nth |-> l.nth + 1,
+    /\ look' = {[p |-> posts, r |-> Ended, e |-> GoneCalls,
+                 o |-> Break = "EveryCall" /\ other, nth |-> l.nth + 1,
                  s |-> IF Break = "FirstPane" THEN l.s ELSE NoMenu, seen |-> Break = "FirstPane"]}
     /\ UNCHANGED <<row, call, tvars>>
 
@@ -595,7 +684,8 @@ Read ==
                              THEN Twice(l)
                              ELSE SeenAny(l) /\ look' = {}
        \/ /\ ~Races /\ row.mark # "pressing"
-          /\ SeenAny([p |-> posts, r |-> ran, o |-> FALSE, s |-> screen, nth |-> 1])
+          /\ SeenAny([p |-> posts, r |-> Ended, e |-> GoneCalls, o |-> FALSE, s |-> screen,
+                      nth |-> 1])
           /\ look' = {}
     /\ UNCHANGED <<screen, draws, up, restarts, task, results, claims, sent, late,
                    confirmed, wrongs, posts, wait, other, ran, again, strays, lies, pvars>>
@@ -637,7 +727,8 @@ Answer(l) ==
 Mark(m, l, by, try, n, saw) ==
     /\ row' = [row EXCEPT !.mark = "pressing", !.label = l, !.keys = "none", !.try = try]
     /\ task' = {[m |-> m, c |-> row.c, place |-> row.place, asked |-> row.asked, o |-> row.o,
-                 met |-> row.met, label |-> l, by |-> by, step |-> "check", at |-> KeyOf(try),
+                 dead |-> row.dead, met |-> row.met, label |-> l, by |-> by, step |-> "check",
+                 at |-> KeyOf(try),
                  n |-> n, tx |-> row.tx, fits |-> All(row), saw |-> saw, on |-> <<>>]}
     /\ look' = {}
 
@@ -733,7 +824,7 @@ Left(t) ==
        \/ results' = Result(t, "unknown", "end") /\ UNCHANGED <<lies, nos, ran>>
     /\ UNCHANGED <<screen, draws, row, up, restarts, call, claims, sent, late, confirmed, wrongs,
                    posts, wait, other, look, again, strays, pvars, big, askers, stored,
-                   could, untrue>>
+                   could, untrue, evars>>
 
 \* Sessions takes the task's answer and settles its claim: sent or unknown stays marked and
 \* claimed, with the keys that went; a refusal, which pressed nothing, takes the mark back and
@@ -756,6 +847,14 @@ Pressed(r) ==
     /\ claims' = IF r.mark = "none" /\ Break # "KeepClaim" THEN claims \ {r.at} ELSE claims
     /\ Told(r.n)
     /\ UNCHANGED <<screen, draws, up, restarts, call, task, sent, late, confirmed, wrongs, mvars>>
+
+\* A press of ours refused the call (`esc` stands for No too) and read as sent: the call is marked as
+\* ended, when the card can be of one call only. The mark is lost once a read takes the row away.
+\* Under MarkLast the newest equal call is marked, which may be another's.
+MarkRefused ==
+    /\ Turns /\ up /\ row.mark = "sent" /\ row.label = "esc" /\ Cardinality(row.asked) = 1
+    /\ EndCalls([m \in Menus |-> IF m # row.m THEN {}
+                                 ELSE IF Break = "MarkLast" THEN {posts[m]} ELSE row.asked])
 
 \* A restart: the call under way, the task and its answer are lost (the task ends with
 \* Sessions); the row stays, and so does its claim, closed as interrupted.
@@ -883,9 +982,11 @@ Init ==
     /\ posts = [m \in Menus |-> 0] /\ wait = <<>> /\ look = {} /\ strays = {} /\ lies = {}
     /\ other = FALSE /\ ran = [m \in Menus |-> {}] /\ again = [n \in Draws |-> 0]
     /\ big = FALSE /\ askers = {} /\ stored = {} /\ could = {} /\ nos = {} /\ untrue = {}
+    /\ subs = [m \in Menus |-> {}] /\ over = [m \in Menus |-> {}]
 
 Next ==
-    \/ \E m \in Menus, k \in Batches : Post(m, k)
+    \/ \E m \in Menus, k \in Batches, s \in {FALSE, Turns} : Post(m, k, s)
+    \/ TurnEnds \/ SubEnds \/ LateEnds \/ MarkRefused
     \/ \E m \in Menus, a \in BOOLEAN : PostTall(m, a)
     \/ \E c \in askers : Store(c)
     \/ \E c \in Calls : Over(c)
@@ -927,6 +1028,8 @@ TypeOK ==
     /\ ran \in [Menus -> SUBSET (IF Tall THEN 1..MaxPosts ELSE Draws)]
     /\ stored \subseteq askers /\ askers \subseteq Calls
     /\ could \subseteq stored \X Calls
+    /\ row.dead \subseteq row.asked
+    /\ subs \in [Menus -> SUBSET Draws] /\ over \in [Menus -> SUBSET Draws]
     /\ Batches \subseteq Draws /\ Cardinality(look) <= 1
     /\ posts \in [Menus -> 0..(IF Tall THEN MaxPosts ELSE MaxDraws)]
     /\ draws + Len(wait) <= MaxDraws
@@ -946,7 +1049,8 @@ OnlyAsked == \A c \in confirmed : c.by = "person"
 OnNamed == wrongs = {}
 
 \* F-1011: an Enter or Escape goes only on the draw the card was read from, never on an equal menu
-\* that came after it (NoSign, NoSignBack, NoCount, PlaceAfter, OneId, RanAfter).
+\* that came after it (NoSign, NoSignBack, NoCount, PlaceAfter, OneId, RanAfter, EndAfter,
+\* PromptEnds, AnyId, LateEnd, TurnEndsAll, MarkLast).
 OnRead == strays = {}
 
 \* F-1011: a press whose menu was read as gone is not told unknown, and one whose menu was read as
@@ -964,6 +1068,15 @@ TwoReads == \A l \in look : l.nth <= 2
 \* call (NoRepeat).
 RefusedMet ==
     \A t \in task : t.step = "check" /\ screen.n = t.at[1] /\ ~Stands(t) => t.met
+
+\* F-1011: a press on the menu that stands is never refused only for a call that had ended when the
+\* read for its card began (NoEnd).
+RefusedLive ==
+    \A t \in task : t.step = "check" /\ screen.n = t.at[1] /\ ~Stands(t)
+                    => Past([t EXCEPT !.asked = @ \ t.dead], posts[t.m])
+
+\* F-1011: no call is taken as ended while its menu stands or is still to be drawn.
+EndedIsOver == \A m \in Menus : over[m] \cap Live(m) = {}
 
 \* A menu's draw is answered at most once, whatever the outcome: one Enter or Escape of the
 \* framework's goes on it at most, and no key of the framework's goes on it after one (F-681:
