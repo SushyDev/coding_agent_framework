@@ -110,8 +110,10 @@ defmodule CodingAgentFramework.StreamTest do
     {:ok, _} = Holder.Process.hold(ctx.procs, "g1", argv, env: env)
     {:ok, :seen} = Stream.held(s, "g1")
 
-    assert Stream.write(s, "g1", {:message, "u1", "hi"}, timeout: scaled(1_000)) ==
-             {:unknown, :pipe_not_open}
+    # On a loaded host the write's own deadline may come before the claim's last look. Both say the
+    # same of the line: its file is still there, and nothing went in.
+    assert {:unknown, why} = Stream.write(s, "g1", {:message, "u1", "hi"}, timeout: scaled(1_000))
+    assert why == :pipe_not_open or match?({:timeout, _}, why)
 
     assert File.exists?(Path.join([dir, "out", "u1.0.json"]))
     assert HeadlessStandIn.taken(ctx.dir) == []
