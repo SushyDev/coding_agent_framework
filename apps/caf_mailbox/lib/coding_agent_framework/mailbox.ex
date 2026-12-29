@@ -4015,6 +4015,18 @@ defmodule CodingAgentFramework.Mailbox do
     length_refused(s, m, refused, text, true)
   end
 
+  # The link writes nothing for a removed host any more. An earlier call for this hand may have been
+  # written, and then the removal's word settles the row. With no word it never went, nor what rides it.
+  defp ordered(s, m, {:refused, :removed}) do
+    if Transport.Host.settle(m, words(s, m), m.fence) == :ask do
+      back = @off_carrier ++ [attempt: :removed]
+      for r <- Table.host_rows(s.db), r.via == "host" and r.at == m.id, do: write(s, r, back)
+      write(s, m, back)
+    end
+  end
+
+  defp ordered(s, m, {_refused_or_unknown, why}), do: tried(s, m, why)
+
   # No row ends for the length of others. One with rides that `fits?` alone goes again, once, with
   # none (`alone?/1`), also to the same run. Any other is undelivered, and its sender is told. The
   # rides are due again, for the same run too: nothing refused them for themselves.
@@ -4039,18 +4051,6 @@ defmodule CodingAgentFramework.Mailbox do
 
   # `decoded/1` has the tuple as a list.
   defp alone?(m), do: match?(["alone", _why], decoded(m.attempt))
-
-  # The link writes nothing for a removed host any more. An earlier call for this hand may have been
-  # written, and then the removal's word settles the row. With no word it never went, nor what rides it.
-  defp ordered(s, m, {:refused, :removed}) do
-    if Transport.Host.settle(m, words(s, m), m.fence) == :ask do
-      back = [status: "queued", via: nil, at: nil, sent_at: nil, run: nil, attempt: :removed]
-      for r <- Table.host_rows(s.db), r.via == "host" and r.at == m.id, do: write(s, r, back)
-      write(s, m, back)
-    end
-  end
-
-  defp ordered(s, m, {_refused_or_unknown, why}), do: tried(s, m, why)
 
   defp tried(s, m, why), do: if(m.attempt != Store.text(why), do: write(s, m, attempt: why))
 
