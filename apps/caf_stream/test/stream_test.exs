@@ -941,7 +941,11 @@ defmodule CodingAgentFramework.StreamTest do
   # Ends the process `Holder.Process` recorded for `session`, by its pid, and waits for its
   # socket. The record is `<pid> <start time>`.
   defp kill_held!(ctx, session) do
-    [pid | _] = File.read!(Holder.Process.record_path(ctx.procs, session)) |> String.split(" ")
+    # On a loaded host the record may come after the socket.
+    record = Holder.Process.record_path(ctx.procs, session)
+    read = fn -> with {:ok, text} when text != "" <- File.read(record), do: {:ok, text} end
+    {:ok, text} = await(read, scaled(10_000))
+    [pid | _] = String.split(text, " ")
     kill(pid)
     {:ok, :absent} = await(fn -> absent(Holder.state(ctx.holder, session)) end, scaled(10_000))
   end

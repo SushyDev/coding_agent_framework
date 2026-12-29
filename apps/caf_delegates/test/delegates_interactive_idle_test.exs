@@ -399,14 +399,15 @@ defmodule CodingAgentFramework.DelegatesInteractiveIdleTest do
 
     registry = start_supervised!({Hold, {ctx.registry, self()}})
     :ok = Hold.arm(registry, &(&1 == :read))
-    held = [projects: projects, idle_bound: 60_000, registry: registry, read_bound: 1_000]
+    held = [projects: projects, idle_bound: 60_000, registry: registry]
+    held = held ++ [read_bound: scaled(1_000)]
     ctx = restart_with(ctx, Keyword.merge(ctx.dopts, held))
     Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
     assert_receive {:holding, :read}, scaled(10_000)
     Agent.update(ctx.clock, &(&1 + 59_500))
 
     # The read is never answered: the pass ends with no row's state.
-    assert %{idle: idle, again_at: again} = :sys.get_state(ctx.delegates, scaled(10_000))
+    assert %{idle: idle, again_at: again} = :sys.get_state(ctx.delegates, scaled(20_000))
     assert idle == %{}
     assert again == Agent.get(ctx.clock, & &1) + 500
 

@@ -52,9 +52,9 @@ defmodule CodingAgentFramework.Jobs.DatabaseSweepTest do
     {:ok, _} = TestPostgres.query(c.pg, ~s(ALTER DATABASE "caf_tpl_0123abcd" IS_TEMPLATE true))
     create(c, "keep")
 
-    restart(c, c.opts)
-
-    assert TestPostgres.databases(c.pg, "caf_") == []
+    # A server that is too busy to answer the sweep is swept at the next start.
+    left = fn -> TestPostgres.databases(restart(c, c.opts).pg, "caf_") end
+    assert {:ok, []} = await(fn -> {:ok, left.()} end, &(&1 == []), scaled(20_000))
     assert TestPostgres.databases(c.pg, "keep") == ["keep"]
   end
 

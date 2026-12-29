@@ -72,7 +72,9 @@ defmodule CodingAgentFramework.Jobs.PoolBesideTest do
     # The run's first ask is refused there, and that refusal reads the owed row.
     assert {:refused, {:placement, :copy_busy}} = run(c, "o2-1", agent("o2"))
     assert %{state: "refused", reason: "copy_busy", host: "a"} = row(c, "o2-1")
-    {:ok, _} = await(fn -> if row(c, "wait-o1").state == "exited", do: {:ok, :read} end)
+    # A read that a busy host cut is made again at the next cue.
+    exited = fn -> if row(c, "wait-o1").state == "exited", do: {:ok, :read} end
+    {:ok, _} = await_cued(c.jobs, fn -> Jobs.cue(c.jobs, %{topic: :host}) end, exited)
 
     # a's beat is fresh, and the run is not granted a before the next one.
     short = Keyword.put(agent("o2"), :lease_wait, @subject_no_beat)

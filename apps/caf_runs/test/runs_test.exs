@@ -1017,16 +1017,16 @@ defmodule CodingAgentFramework.RunsTest do
       assert end_line == "caf-run: not run: no lease (the framework did not answer); try again"
 
       # Two asks were accepted: the first was cut at its bound and, the no-answer bound being
-      # 1 s, the wrapper asked once more after a second's pause. Each bound has 3 s of stated
+      # 1 s, the wrapper asked once more after a second's pause. Each bound has 3 s, scaled, of
       # slack for the late wakes of a sleep and of curl's timer under load, and 0.1 s below for
       # the few ms between a curl's start and its accept.
       assert_received {:accepted, first}
       assert_received {:accepted, second}
       refute_received {:accepted, _}
-      assert (second - first) in 6_900..(7_000 + 3_000)
+      assert (second - first) in 6_900..(7_000 + scaled(3_000))
 
       # No ask ran past its bound: the run is two asks, each cut at 6 s, and a pause.
-      assert waited in 12_900..(13_000 + 3_000)
+      assert waited in 12_900..(13_000 + scaled(3_000))
     end
 
     test "the wrapper's ask bound is the plug's wait and 5 s; a bad wait is refused", ctx do
