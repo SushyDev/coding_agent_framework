@@ -92,7 +92,7 @@ defmodule CodingAgentFramework.RemotePoolSetup do
          pool: [
            hosts: ["a", "b"],
            beats: fn -> Agent.get(world, &Map.values(&1.beats)) end,
-           lost: 600_000,
+           lost: scaled(600_000),
            whole_after: Map.get(tags, :whole_after, 1_800_000)
          ]}
       )
@@ -145,7 +145,7 @@ defmodule CodingAgentFramework.RemotePoolSetup do
          scheduler: scheduler,
          notify: &Scheduler.cue(scheduler, &1),
          interval: 200,
-         pool_lost: 600_000}
+         pool_lost: scaled(600_000)}
       )
 
     migrate = "for f in migrations/*.sql; do #{program!(:psql)} -X -q -f \"$f\" || exit 1; done"
