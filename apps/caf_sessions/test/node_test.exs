@@ -1311,6 +1311,9 @@ defmodule CodingAgentFramework.SessionsNodeTest do
 
     {:ok, pid} = await(act, scaled(10_000))
     ref = Process.monitor(pid)
+
+    # The act is killed by another process, so its order after the monitor is not given. This answer is.
+    assert Process.alive?(pid)
     Process.exit(node, :kill)
     assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, scaled(5_000)
   end

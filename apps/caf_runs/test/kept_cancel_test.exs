@@ -117,8 +117,9 @@ defmodule CodingAgentFramework.Runs.KeptCancelTest do
     %{dir: dir, err: err, task: task, pgid: pgid, asked: asked, runs: runs, caller: caller}
   end
 
-  defp signal(c, name) do
-    args = [name, "--", "-" <> c.pgid]
+  # `times` signals come from one `kill`: the wrapper may end before a second program has started.
+  defp signal(c, name, times \\ 1) do
+    args = [name, "--"] ++ List.duplicate("-" <> c.pgid, times)
     assert {:ok, %{status: 0}} = Shell.run(host(), program!(:kill), args, timeout: scaled(5_000))
   end
 
@@ -274,8 +275,7 @@ defmodule CodingAgentFramework.Runs.KeptCancelTest do
 
   test "two TERMs in a row still make the mark and the ask" do
     c = started(:empty)
-    signal(c, "-TERM")
-    signal(c, "-TERM")
+    signal(c, "-TERM", 2)
     assert_receive {:cancel, %{"cancel" => "run-t1"}}, scaled(10_000)
     assert {:ok, %{status: 143}} = Task.await(c.task, scaled(30_000))
     assert marks(Runs.cancels(c.runs)) == [{:ok, "run-t1", c.caller}]
