@@ -198,7 +198,6 @@ defmodule CodingAgentFramework.PromptsEqualCallsTest do
     end
   end
 
-  # Posts a call as a session's hook does, and returns its row's id once `Intake` passed it.
   # The calls of the session that no post and no press has ended yet, by their `tool_use_id`.
   defp open(ctx) do
     {:ok, db} = Intake.Table.open(Path.join(ctx.dir, "caf.db"))
@@ -206,6 +205,7 @@ defmodule CodingAgentFramework.PromptsEqualCallsTest do
     Enum.map(calls, & &1.tool_use_id)
   end
 
+  # Posts a call as a session's hook does, and returns its row's id once `Intake` passed it.
   defp call(ctx, command, fields \\ %{}) do
     body = %{
       "hook_event_name" => "PreToolUse",
