@@ -133,6 +133,16 @@ defmodule CodingAgentFramework.StreamTest do
     assert HeadlessStandIn.taken(ctx.dir) == ["message u1"]
   end
 
+  # F-1024: Linux takes at most 131,072 bytes in one argument of a program, and a message's line may
+  # have 262,144.
+  test "a message longer than one argument of a program goes in", ctx do
+    s = hold!(ctx, "l1")
+    text = String.duplicate("x", 150_000)
+    assert {:ok, %{uuid: u}} = Stream.write(s, "l1", {:message, text})
+    row!(ctx, s, &(&1.messages[u].state == :delivered and &1.idle))
+    assert HeadlessStandIn.taken(ctx.dir) == ["message #{u}"]
+  end
+
   # Stream.tla's StaleMark: a store that was lost, or a folder used again.
   test "a follow removes the mark an earlier FIFO of that name left", ctx do
     dir = Stream.dir(ctx.dir, "m1")
