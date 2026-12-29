@@ -201,6 +201,31 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
     refute alive?(pid)
   end
 
+  # How long one `ps` takes on the slow host, in seconds: the four of an end take longer than the
+  # 3 s that one shell has (F-1042).
+  @subject_slow_ps "1.2"
+
+  test "an end gets to its KILL on a host whose ps is slow: each step has its own bound", ctx do
+    ps = Path.join(ctx.dir, "slow-ps")
+    slow = Path.join(ctx.dir, "slow")
+
+    File.write!(ps, """
+    #!#{program!(:sh)}
+    [ ! -e "#{slow}" ] || #{program!(:sleep)} #{@subject_slow_ps}
+    exec #{program!(:ps)} "$@"
+    """)
+
+    File.chmod!(ps, 0o755)
+    programs = programs(host(), %{ps: ps})
+    {:ok, holder} = Holder.new(programs, ctx.dir, timeout: scaled(3_000))
+    {:ok, p} = Holder.Process.new(programs, holder)
+    pid = hold!(%{ctx | p: p}, "deaf", ~s(trap '' TERM; ) <> echo_tail!(ctx.dir))
+    {:ok, %{"deaf" => %{record: record}}} = Holder.Process.read(p, ["deaf"])
+    File.write!(slow, "")
+    assert {:ok, :ended} = Holder.Process.end_held(p, "deaf", record, 300)
+    refute alive?(pid)
+  end
+
   test "a wait on the host answers once the program is dead, or the last reading at its end",
        %{p: p} = ctx do
     pid = hold!(ctx, "waited", echo_tail!(ctx.dir))

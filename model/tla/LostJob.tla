@@ -46,6 +46,11 @@
 (* host ends it at its timeout (F-921). Jobs does (`TimeOut`), and writes  *)
 (* that end, so its lease is not held for ever.                            *)
 (*                                                                         *)
+(* A stop of such a job has two signals: TERM, and KILL once the command   *)
+(* had its time. The host may be so busy that a try is cut at any step     *)
+(* (F-1042). What a try did stays on the host (`termed`), so the next one  *)
+(* goes on from there, and does not begin again.                           *)
+(*                                                                         *)
 (* A run that waits says each time why (`Say`). When only its own lost     *)
 (* lease holds the unit it waits for, the line names that lease.           *)
 (*                                                                         *)
@@ -102,6 +107,8 @@ Breaks == {
     "LostForgotten",  \* a restart forgets that a lost row's end is still to be given
     "DeadByWrapper",  \* a job is read gone by its wrapper alone, its command not looked for
     "StopByWrapper",  \* a stop, the timeout's too, finds a job by its wrapper alone
+    "BeginsAgain",   \* a stop cut after its TERM leaves nothing, and the next one begins again
+    "KillsFirst",    \* a command with no wrapper is sent KILL with no TERM before
     "NoTimeOut"       \* nothing ends a job whose wrapper died alone at its timeout
 }
 
@@ -145,6 +152,7 @@ VARIABLES
     mark,    \* j -> its lease is marked lost
     spell,   \* j -> its host expired since the Scheduler last read a good beat (a record)
     stop,    \* j -> its row asks its stop
+    termed,  \* j -> its command, with no wrapper, was sent TERM and had its time to end
     wrote,   \* j -> the lines its job wrote
     off,     \* j -> the lines of it read
     shown,   \* j -> the lines of it the caller was shown
@@ -159,9 +167,9 @@ VARIABLES
     downs    \* the restarts so far
 
 hvars == <<host>>
-jvars == <<row, on, job, lease, freed, mark, spell, stop, wrote>>
+jvars == <<row, on, job, lease, freed, mark, spell, stop, termed, wrote>>
 rvars == <<off, shown, run, cur, req, ends, out, line, unit, other, downs>>
-vars == <<host, row, on, job, lease, freed, mark, spell, stop, wrote,
+vars == <<host, row, on, job, lease, freed, mark, spell, stop, termed, wrote,
           off, shown, run, cur, req, ends, out, line, unit, other, downs>>
 
 -----------------------------------------------------------------------------
@@ -208,6 +216,7 @@ Init ==
     /\ mark = [j \in Ids |-> FALSE]
     /\ spell = [j \in Ids |-> FALSE]
     /\ stop = [j \in Ids |-> FALSE]
+    /\ termed = [j \in Ids |-> FALSE]
     /\ wrote = [j \in Ids |-> 0]
     /\ off = [j \in Ids |-> 0]
     /\ shown = [j \in Ids |-> 0]
@@ -234,7 +243,7 @@ Expire(h) ==
     /\ host[h] = "quiet"
     /\ host' = [host EXCEPT ![h] = "expired"]
     /\ spell' = [j \in Ids |-> spell[j] \/ (Held(j) /\ on[j] = h)]
-    /\ UNCHANGED <<row, on, job, lease, freed, mark, stop, wrote, rvars>>
+    /\ UNCHANGED <<row, on, job, lease, freed, mark, stop, termed, wrote, rvars>>
 
 Answer(h) ==
     /\ host[h] # "up"
@@ -245,25 +254,32 @@ Answer(h) ==
 Write(j) ==
     /\ job[j] = "running" /\ wrote[j] = 0
     /\ wrote' = [wrote EXCEPT ![j] = 1]
-    /\ UNCHANGED <<hvars, row, on, job, lease, freed, mark, spell, stop, rvars>>
+    /\ UNCHANGED <<hvars, row, on, job, lease, freed, mark, spell, stop, termed, rvars>>
 
 End(j) ==
     /\ job[j] = "running"
     /\ job' = [job EXCEPT ![j] = "ended"]
-    /\ UNCHANGED <<hvars, row, on, lease, freed, mark, spell, stop, wrote, rvars>>
+    /\ UNCHANGED <<hvars, row, on, lease, freed, mark, spell, stop, termed, wrote, rvars>>
 
 \* A job's wrapper is killed alone, and its command runs on.
 Orphan(j) ==
     /\ job[j] = "running"
     /\ job' = [job EXCEPT ![j] = "orphan"]
-    /\ UNCHANGED <<hvars, row, on, lease, freed, mark, spell, stop, wrote, rvars>>
+    /\ UNCHANGED <<hvars, row, on, lease, freed, mark, spell, stop, termed, wrote, rvars>>
+
+\* A stop may end the command of a job with no wrapper: it was sent TERM, and had its time.
+MayKill(j) == termed[j] \/ Break = "KillsFirst"
+
+\* Nothing of a job runs any more, so what its stop did is of no use.
+Over(j) == termed' = [termed EXCEPT ![j] = FALSE]
 
 \* The timeout of a job whose wrapper died alone has passed. Its host answers, and Jobs ends its
 \* command there and writes that end. When the timeout comes is left open.
 TimeOut(j) ==
     /\ Works /\ Break \notin {"NoTimeOut", "StopByWrapper"}
-    /\ row[j] = "open" /\ job[j] = "orphan" /\ host[on[j]] = "up"
+    /\ row[j] = "open" /\ job[j] = "orphan" /\ host[on[j]] = "up" /\ MayKill(j)
     /\ job' = [job EXCEPT ![j] = "ended"]
+    /\ Over(j)
     /\ UNCHANGED <<hvars, row, on, lease, freed, mark, spell, stop, wrote, rvars>>
 
 \* Nothing of a job runs any longer, and it wrote no end: its host restarted, all of it was
@@ -271,6 +287,7 @@ TimeOut(j) ==
 Vanish(j) ==
     /\ Alive(j)
     /\ job' = [job EXCEPT ![j] = "gone"]
+    /\ Over(j)
     /\ UNCHANGED <<hvars, row, on, lease, freed, mark, spell, stop, wrote, rvars>>
 
 -----------------------------------------------------------------------------
@@ -282,7 +299,7 @@ Lose(j) ==
     /\ Held(j) /\ row[j] = "open" /\ ~mark[j]
     /\ host[on[j]] = "expired"
     /\ mark' = [mark EXCEPT ![j] = TRUE]
-    /\ UNCHANGED <<hvars, row, on, job, lease, freed, spell, stop, wrote, rvars>>
+    /\ UNCHANGED <<hvars, row, on, job, lease, freed, spell, stop, termed, wrote, rvars>>
 
 \* The mark of a lease is cleared at its host's next good beat.
 Clear(j) ==
@@ -290,7 +307,7 @@ Clear(j) ==
     /\ Held(j) /\ host[on[j]] = "up" /\ (mark[j] \/ spell[j])
     /\ mark' = [mark EXCEPT ![j] = @ /\ Break = "MarkStays"]
     /\ spell' = [spell EXCEPT ![j] = FALSE]
-    /\ UNCHANGED <<hvars, row, on, job, lease, freed, stop, wrote, rvars>>
+    /\ UNCHANGED <<hvars, row, on, job, lease, freed, stop, termed, wrote, rvars>>
 
 \* The queue grants the request a host that answers and where no lease of the run is, once the
 \* unit it needs is free.
@@ -304,14 +321,14 @@ Grant(j, h) ==
     /\ on' = [on EXCEPT ![j] = h]
     /\ lease' = [lease EXCEPT ![j] = "held"]
     /\ stop' = IF Break = "StopAtGrant" THEN [i \in Ids |-> stop[i] \/ row[i] = "open"] ELSE stop
-    /\ UNCHANGED <<hvars, job, freed, mark, spell, wrote, rvars>>
+    /\ UNCHANGED <<hvars, job, freed, mark, spell, termed, wrote, rvars>>
 
 \* The lease of a request dropped, whose row holds it no longer, is released.
 Release(j) ==
     /\ Works
     /\ row[j] = "dropped" /\ Held(j)
     /\ Give(j)
-    /\ UNCHANGED <<hvars, row, on, job, mark, spell, stop, wrote, rvars>>
+    /\ UNCHANGED <<hvars, row, on, job, mark, spell, stop, termed, wrote, rvars>>
 
 \* A lost lease is released once its host was expired past the bound, by which time each job
 \* there has ended (Pool.tla's Gone).
@@ -320,7 +337,7 @@ ReleaseLost(j) ==
     /\ Held(j) /\ mark[j]
     /\ host[on[j]] = "expired" /\ ~Alive(j)
     /\ Give(j)
-    /\ UNCHANGED <<hvars, row, on, job, mark, spell, stop, wrote, rvars>>
+    /\ UNCHANGED <<hvars, row, on, job, mark, spell, stop, termed, wrote, rvars>>
 
 \* Another run takes the unit, or gives it back.
 Other ==
@@ -345,21 +362,39 @@ Send(j) ==
     /\ job' = [job EXCEPT ![j] = "running"]
     /\ stop' = IF Break = "OldRunsOn" THEN stop
                ELSE [i \in Ids |-> stop[i] \/ (i < j /\ row[i] = "open")]
-    /\ UNCHANGED <<hvars, on, lease, freed, mark, spell, wrote, rvars>>
+    /\ UNCHANGED <<hvars, on, lease, freed, mark, spell, termed, wrote, rvars>>
 
 \* The granted job is refused with nothing sent: its host is away, or the run holds its end.
 Refuse(j) ==
     /\ Works
     /\ row[j] = "granted"
     /\ row' = [row EXCEPT ![j] = "dropped"]
-    /\ UNCHANGED <<hvars, on, job, lease, freed, mark, spell, stop, wrote, rvars>>
+    /\ UNCHANGED <<hvars, on, job, lease, freed, mark, spell, stop, termed, wrote, rvars>>
+
+\* The first half of a stop of a job with no wrapper, for a cancel or its timeout: TERM, and the
+\* time the command has. One that ends in that time is Vanish's.
+Term(j) ==
+    /\ Works /\ Break # "StopByWrapper"
+    /\ job[j] = "orphan" /\ ~termed[j] /\ host[on[j]] = "up"
+    /\ stop[j] \/ (row[j] = "open" /\ Break # "NoTimeOut")
+    /\ termed' = [termed EXCEPT ![j] = TRUE]
+    /\ UNCHANGED <<hvars, row, on, job, lease, freed, mark, spell, stop, wrote, rvars>>
+
+\* A stop's try is cut between its halves, any number of times. What it did stays, so that is no
+\* step of the design. Under BeginsAgain the next try knows nothing of it.
+Cut(j) ==
+    /\ Break = "BeginsAgain" /\ termed[j]
+    /\ termed' = [termed EXCEPT ![j] = FALSE]
+    /\ UNCHANGED <<hvars, row, on, job, lease, freed, mark, spell, stop, wrote, rvars>>
 
 \* A job asked to stop is stopped once its host answers, whether or not its wrapper runs.
 Kill(j) ==
     /\ Works
     /\ stop[j] /\ host[on[j]] = "up"
     /\ IF Break = "StopByWrapper" THEN job[j] = "running" ELSE Alive(j)
+    /\ job[j] = "orphan" => MayKill(j)
     /\ job' = [job EXCEPT ![j] = "killed"]
+    /\ Over(j)
     /\ UNCHANGED <<hvars, row, on, lease, freed, mark, spell, stop, wrote, rvars>>
 
 \* An open job's end is read from its host and its lease released, whoever listens. It is the
@@ -373,7 +408,7 @@ ReadEnd(j) ==
                                        ELSE IF runs THEN "ended" ELSE "stale"]
           /\ ends' = IF runs THEN ends \cup {j} ELSE ends
     /\ Give(j)
-    /\ UNCHANGED <<hvars, on, job, mark, spell, stop, wrote,
+    /\ UNCHANGED <<hvars, on, job, mark, spell, stop, termed, wrote,
                    off, shown, run, cur, req, out, line, unit, other, downs>>
 
 \* Its host answers that nothing of an open job runs and that it wrote no end. Its lease is
@@ -388,7 +423,7 @@ ReadGone(j) ==
                                        ELSE IF waits THEN "lost" ELSE "gone"]
           /\ ends' = IF j = Last /\ ~waits THEN ends \cup {j} ELSE ends
     /\ Give(j)
-    /\ UNCHANGED <<hvars, on, job, mark, spell, stop, wrote,
+    /\ UNCHANGED <<hvars, on, job, mark, spell, stop, termed, wrote,
                    off, shown, run, cur, req, out, line, unit, other, downs>>
 
 \* The newer job was dropped with nothing sent: the lost job's end is the run's, and is handed on.
@@ -399,7 +434,7 @@ GiveLost(j) ==
     /\ Break = "LostForgotten" => downs = 0
     /\ row' = [row EXCEPT ![j] = "gone"]
     /\ ends' = ends \cup {j}
-    /\ UNCHANGED <<hvars, on, job, lease, freed, mark, spell, stop, wrote,
+    /\ UNCHANGED <<hvars, on, job, lease, freed, mark, spell, stop, termed, wrote,
                    off, shown, run, cur, req, out, line, unit, other, downs>>
 
 -----------------------------------------------------------------------------
@@ -421,7 +456,7 @@ AskAgain ==
     /\ run' = "waits"
     /\ req' = req + 1
     /\ row' = [row EXCEPT ![req + 1] = "asked"]
-    /\ UNCHANGED <<hvars, on, job, lease, freed, mark, spell, stop, wrote,
+    /\ UNCHANGED <<hvars, on, job, lease, freed, mark, spell, stop, termed, wrote,
                    off, shown, cur, ends, out, line, unit, other, downs>>
 
 \* Its request was refused with nothing sent, and it asks once more.
@@ -430,7 +465,7 @@ AskOnceMore ==
     /\ row[req] = "dropped" /\ ends = {}
     /\ req' = req + 1
     /\ row' = [row EXCEPT ![req + 1] = "asked"]
-    /\ UNCHANGED <<hvars, on, job, lease, freed, mark, spell, stop, wrote,
+    /\ UNCHANGED <<hvars, on, job, lease, freed, mark, spell, stop, termed, wrote,
                    off, shown, run, cur, ends, out, line, unit, other, downs>>
 
 \* The wait's line says what holds the run.
@@ -457,7 +492,7 @@ Back ==
     /\ run' = "back" /\ line' = "none"
     /\ off' = IF Break = "FromStart" THEN [off EXCEPT ![cur] = 0] ELSE off
     /\ IF Break = "DropFreesOld" THEN Give(cur) ELSE UNCHANGED <<lease, freed>>
-    /\ UNCHANGED <<hvars, on, job, mark, spell, stop, wrote, shown, cur, req, ends, out, unit, other, downs>>
+    /\ UNCHANGED <<hvars, on, job, mark, spell, stop, termed, wrote, shown, cur, req, ends, out, unit, other, downs>>
 
 \* The old job is followed again.
 Found ==
@@ -476,7 +511,7 @@ Finish ==
           /\ out' = IF whole THEN "code" ELSE "unread"
     /\ run' = "done" /\ line' = "none"
     /\ row' = [row EXCEPT ![req] = IF @ \in {"asked", "granted"} THEN "dropped" ELSE @]
-    /\ UNCHANGED <<hvars, on, job, lease, freed, mark, spell, stop, wrote,
+    /\ UNCHANGED <<hvars, on, job, lease, freed, mark, spell, stop, termed, wrote,
                    off, shown, cur, req, ends, unit, other, downs>>
 
 \* The run's job is gone with no end, and no newer one is asked for.
@@ -490,7 +525,7 @@ Deadline ==
     /\ run = "waits" /\ row[req] \notin SentRows /\ ends = {}
     /\ row' = [row EXCEPT ![req] = "dropped"]
     /\ run' = "done" /\ out' = "unknown" /\ line' = "none"
-    /\ UNCHANGED <<hvars, on, job, lease, freed, mark, spell, stop, wrote,
+    /\ UNCHANGED <<hvars, on, job, lease, freed, mark, spell, stop, termed, wrote,
                    off, shown, cur, req, ends, unit, other, downs>>
 
 -----------------------------------------------------------------------------
@@ -502,7 +537,7 @@ Down ==
     /\ downs' = 1
     /\ run' = "down" /\ line' = "none"
     /\ row' = [j \in Ids |-> IF row[j] \in {"asked", "granted"} THEN "dropped" ELSE row[j]]
-    /\ UNCHANGED <<hvars, on, job, lease, freed, mark, spell, stop, wrote,
+    /\ UNCHANGED <<hvars, on, job, lease, freed, mark, spell, stop, termed, wrote,
                    off, shown, cur, req, ends, out, unit, other>>
 
 \* The follow takes the last job sent. Under AdoptRequest it takes the one its row names, the
@@ -526,7 +561,7 @@ Next ==
     \/ \E h \in Hosts : Quiet(h) \/ Expire(h) \/ Answer(h)
     \/ \E j \in Ids : Write(j) \/ End(j) \/ Lose(j) \/ Clear(j) \/ Release(j) \/ ReleaseLost(j)
     \/ \E j \in Ids, h \in Hosts : Grant(j, h)
-    \/ \E j \in Ids : Orphan(j) \/ TimeOut(j) \/ Vanish(j)
+    \/ \E j \in Ids : Orphan(j) \/ Term(j) \/ Cut(j) \/ TimeOut(j) \/ Vanish(j)
     \/ \E j \in Ids : Send(j) \/ Refuse(j) \/ Kill(j) \/ ReadEnd(j) \/ ReadGone(j) \/ GiveLost(j)
     \/ Other
     \/ Show \/ AskAgain \/ AskOnceMore \/ Say \/ Sent \/ Back \/ Found \/ Finish
@@ -540,7 +575,7 @@ Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(Back \/ Sent)
     /\ WF_vars(Found) /\ WF_vars(FinishGone) /\ WF_vars(Adopt) /\ WF_vars(Late)
-    /\ \A j \in Ids : WF_vars(Kill(j)) /\ WF_vars(TimeOut(j)) /\ WF_vars(GiveLost(j))
+    /\ \A j \in Ids : WF_vars(Term(j)) /\ WF_vars(Kill(j)) /\ WF_vars(TimeOut(j)) /\ WF_vars(GiveLost(j))
 
 -----------------------------------------------------------------------------
 
@@ -554,6 +589,7 @@ TypeOK ==
     /\ mark \in [Ids -> BOOLEAN]
     /\ spell \in [Ids -> BOOLEAN]
     /\ stop \in [Ids -> BOOLEAN]
+    /\ termed \in [Ids -> BOOLEAN]
     /\ wrote \in [Ids -> 0..1]
     /\ off \in [Ids -> 0..1]
     /\ shown \in [Ids -> 0..2]
@@ -607,6 +643,10 @@ OrphanEnds ==
     \A j \in Ids :
         (Works /\ job[j] = "orphan" /\ host[on[j]] = "up")
             ~> (~Works \/ job[j] # "orphan" \/ host[on[j]] # "up")
+
+\* A command left with no wrapper gets TERM and its time before the KILL, whoever stops it.
+TermFirst ==
+    [][\A j \in Ids : job[j] = "orphan" /\ job'[j] \in {"killed", "ended"} => termed[j]]_vars
 
 \* The run's job is never stopped for a newer one that was not sent.
 LastIsKept == [][\A j \in Ids : Alive(j) /\ job'[j] = "killed" => j # Last]_vars

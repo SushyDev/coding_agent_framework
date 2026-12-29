@@ -91,7 +91,8 @@ defmodule CodingAgentFramework.Jobs do
   there, takes the exit file's turn as the timeout's timer does (`mkdir <exit>.won`), writes
   `canceled` to it and kills the job's group, the wrapper's own pid and start time checked in
   the same shell. When the wrapper died alone, the group it left is read as the job's own in
-  that shell, sent TERM, read again, and sent KILL after a second. The row reads `canceled` only once the job reads dead, so its lease is
+  that shell, sent TERM, read again, and sent KILL after a second. A TERM leaves a mark beside
+  the exit file, so a try after one that a busy host cut goes on to the KILL. The row reads `canceled` only once the job reads dead, so its lease is
   released only then (`NoRunUnleased`). A job that ended by itself first keeps its own end. An
   end is written to a row only while the row holds none: a call's write still on its way when
   `Jobs` has settled the row is refused, so the end is the row's once (`EndOnce`).
@@ -260,10 +261,14 @@ defmodule CodingAgentFramework.Jobs do
   #
   # Once the wrapper is gone, only a group read as the job's own is signaled, and it is read
   # again before the KILL (F-921). No wrapper is left to end that group, so it is signaled
-  # whoever took the turn. The wait is bounded by the clock, as `Holder.Process`'s read is.
+  # whoever took the turn. A busy host may cut this shell at any step (F-1042). So a TERM that
+  # went leaves `<exit>.term`, and a try that finds it sends no TERM again: it goes on to the
+  # KILL. When the TERM went is not known, so that try gives the whole wait too, beside its
+  # first read. `sent` is printed once a signal went, and never after a read that failed.
   @cancel Holder.Process.group_sh() <>
             ~S"""
-            p=$1 k=$2 e=$4 q=$5 f=$7 z=$8 w=${10}
+            p=$1 k=$2 e=$4 q=$5 f=$7 z=$8 w=${10} d=
+            if [ -d "$e.term" ]; then "$z" "$9" </dev/null >/dev/null 2>&1 & d=$!; fi
             if t=$(LC_ALL=C TZ=UTC "$p" -o lstart= -p "$q" 2>&1); then t=$(echo $t)
             elif [ -z "$t" ]; then t=gone
             else printf '%s\n' "$t"; exit 1; fi
@@ -279,19 +284,23 @@ defmodule CodingAgentFramework.Jobs do
               exit
             fi
             [ "$t" = gone ] || { echo gone; exit 0; }
-            group() { caf_group "$p" "$k" "$q" "$f"; }
-            case $(group) in
-              live) ;;
-              gone|old) echo gone; exit 0 ;;
-              *) echo 'group not read'; exit 1 ;;
-            esac
-            ! "$3" "$e.won" 2>/dev/null || echo "$w" > "$e" || exit 1
-            "$k" -TERM -- "-$q" 2>/dev/null
-            "$z" "$9" </dev/null >/dev/null 2>&1 & d=$!
-            while [ "$(group)" = live ] && kill -0 "$d" 2>/dev/null; do "$z" 0.1; done
-            ! kill -0 "$d" 2>/dev/null || kill "$d" 2>/dev/null
-            [ "$(group)" != live ] || "$k" -KILL -- "-$q" 2>/dev/null
-            echo sent
+            ours() {
+              case $(caf_group "$p" "$k" "$q" "$f") in
+                live) ;;
+                gone|old) echo "$1"; exit 0 ;;
+                *) echo 'group not read'; exit 1 ;;
+              esac
+            }
+            if [ -z "$d" ]; then
+              ours gone
+              ! "$3" "$e.won" 2>/dev/null || echo "$w" > "$e" || exit 1
+              "$k" -TERM -- "-$q" && "$3" "$e.term" || exit 1
+              "$z" "$9"
+            else
+              wait "$d"
+            fi
+            ours sent
+            "$k" -KILL -- "-$q" && echo sent
             """
   # How long a group whose wrapper is gone has between a cancel's TERM and its KILL.
   @term_wait 1_000

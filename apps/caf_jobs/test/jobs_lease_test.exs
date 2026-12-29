@@ -100,8 +100,48 @@ defmodule CodingAgentFramework.JobsLeaseTest do
     end
   end
 
-  test "OrphanEnds: a job whose wrapper died alone is ended at its timeout, not before", c do
-    c = leased(c, %{"slot" => 1})
+  # How long a list of every process takes on the slow host, in seconds. The stop reads it before
+  # its TERM and again before its KILL, and has 3 s for one shell (F-1042).
+  @subject_slow_list "1.2"
+
+  # `c` with a host "slow", this machine with a `ps` that takes that long once `slow` exists.
+  defp slow_lists(c) do
+    ps = Path.join(c.dir, "slow-ps")
+
+    File.write!(ps, """
+    #!#{program!(:sh)}
+    case "$1" in -A) [ ! -e "#{c.dir}/slow" ] || #{program!(:sleep)} #{@subject_slow_list} ;; esac
+    exec #{program!(:ps)} "$@"
+    """)
+
+    File.chmod!(ps, 0o755)
+    slow = %{programs: programs(host(), %{ps: ps}), dir: Path.join(c.dir, "ws")}
+    hosts = Map.put(c.opts[:hosts], "test", slow)
+    %{c | opts: Keyword.merge(c.opts, hosts: hosts, interval: 200)}
+  end
+
+  test "OldStops: a stop gets to its KILL on a host whose list of processes is slow", c do
+    c = c |> slow_lists() |> leased(%{"slot" => 1})
+    job = Task.async(fn -> run(c, "js", "test", ["deaf"], heavy()) end)
+    pid = orphaned(c, "js")
+    File.write!(Path.join(c.dir, "slow"), "")
+
+    assert {:ok, :asked} = Jobs.cancel(c.jobs, "js")
+    assert {:unknown, _canceled} = Task.await(job, scaled(30_000))
+    assert {:ok, :gone} = await(fn -> if not alive?(pid), do: {:ok, :gone} end, scaled(20_000))
+    assert {:ok, _} = settled_as(c.jobs, "js", "canceled")
+    assert {:ok, _} = released(c, "js")
+  end
+
+  test("OrphanEnds: a job whose wrapper died alone is ended at its timeout, not before", c,
+    do: c |> leased(%{"slot" => 1}) |> orphan_ends()
+  )
+
+  test("OrphanEnds: the same on a host whose list of processes is slow", c,
+    do: c |> slow_lists() |> leased(%{"slot" => 1}) |> orphan_ends()
+  )
+
+  defp orphan_ends(c) do
     job = Task.async(fn -> run(c, "jt", "test", ["deaf"], heavy()) end)
     pid = orphaned(c, "jt")
     # The call ends, as with a restart, so the row is owed and the settle reads it.
@@ -118,7 +158,8 @@ defmodule CodingAgentFramework.JobsLeaseTest do
     assert %{state: "running", cancel: nil} = row(c, "jt")
     assert alive?(pid)
 
-    # Its deadline has passed, by more than the grace.
+    # Its deadline has passed, by more than the grace. Only a host of `slow_lists/1` reads `slow`.
+    File.write!(Path.join(c.dir, "slow"), "")
     {:ok, db} = Jobs.Table.open(Path.join(c.opts[:dir], "jobs.db"))
     :ok = Jobs.Table.put(db, %{Jobs.Table.get(db, "jt") | deadline: 0})
     assert {:ok, %{job: "jt", end: {:unknown, :timeout}}} = late(c.jobs)
