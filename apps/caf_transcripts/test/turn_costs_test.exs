@@ -168,7 +168,7 @@ defmodule CodingAgentFramework.Transcripts.TurnCostsTest do
     )
 
     log =
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         {:ok, t} = Transcripts.start_link(Keyword.put(ctx.opts, :db, path))
         File.write!(ctx.path, prompt("u1", "go") <> assistant("m1", text("Done."), 9))
         {:ok, %{failed: []}} = Transcripts.read(t, [{"b", "s1", ctx.path}])

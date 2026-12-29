@@ -275,7 +275,7 @@ defmodule CodingAgentFramework.JobsSettleTest do
     end
 
     log =
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         # The give-back runs before the start answers any call.
         state_of(start_supervised!({Jobs, c.opts}))
       end)
@@ -370,7 +370,7 @@ defmodule CodingAgentFramework.JobsSettleTest do
       {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(path) end, scaled(10_000))
 
       {jobs, log} =
-        ExUnit.CaptureLog.with_log(fn ->
+        CodingAgentFramework.TestLog.with_log(fn ->
           jobs = start_supervised!({Jobs, c.opts ++ [interval: 60_000]})
           assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(jobs, scaled(30_000))
           jobs
@@ -408,7 +408,7 @@ defmodule CodingAgentFramework.JobsSettleTest do
       )
 
       {jobs, _log} =
-        ExUnit.CaptureLog.with_log(fn ->
+        CodingAgentFramework.TestLog.with_log(fn ->
           jobs = start_supervised!({Jobs, c.opts ++ [interval: 60_000]})
           assert %{marks: [], busy: %{streak: 2}} = :sys.get_state(jobs, scaled(30_000))
           jobs
@@ -475,7 +475,7 @@ defmodule CodingAgentFramework.JobsSettleTest do
       {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(path) end, scaled(10_000))
 
       {jobs, log} =
-        ExUnit.CaptureLog.with_log(fn ->
+        CodingAgentFramework.TestLog.with_log(fn ->
           jobs = start_supervised!({Jobs, c.opts ++ [interval: 60_000]})
 
           assert %{marks: [%{id: "ja", state: "interrupted"}]} =

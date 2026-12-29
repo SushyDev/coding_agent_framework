@@ -176,7 +176,7 @@ defmodule CodingAgentFramework.ServicesTest do
     end
 
     log =
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         state_of(start_supervised!({Services, c.opts}))
       end)
 

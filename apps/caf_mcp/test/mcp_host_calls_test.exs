@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost, only: [await: 1, scaled: 1, state_of: 1, test_dir: 0]
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Grants, MCP, Store}
   alias CodingAgentFramework.MCP.{HostCaller, HostCalls}
@@ -518,7 +518,7 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
     :atomics.put(removed, 1, 1)
 
     {_, log} =
-      ExUnit.CaptureLog.with_log(fn ->
+      CodingAgentFramework.TestLog.with_log(fn ->
         remove(c)
         send(pid, {:done, {:ok, 7}})
         idle()

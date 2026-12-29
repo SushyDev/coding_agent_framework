@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.SettingsTest do
   doctest CodingAgentFramework.Settings.Table
 
   import CodingAgentFramework.TestHost, only: [state_of: 1, scaled: 1, test_dir: 0]
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Accounts, Intake, Sessions, Settings, Store}
   alias CodingAgentFramework.Accounts.{Declared, LiveKeys}

@@ -42,7 +42,7 @@ defmodule CodingAgentFramework.ReconnectsTest do
   end
 
   import CodingAgentFramework.TestHost, only: [await: 1, scaled: 1, test_dir: 0]
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Acts, Reconnects}
 

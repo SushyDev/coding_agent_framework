@@ -1,7 +1,7 @@
 defmodule CodingAgentFramework.AccountsOverlayTest do
   use ExUnit.Case, async: true
 
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Accounts, TestHost}
 

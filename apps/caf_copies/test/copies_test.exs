@@ -357,7 +357,7 @@ defmodule CodingAgentFramework.CopiesTest do
       assert {:ok, :taken} = Copies.take(c.copies, c.remote, "r2")
 
       log =
-        ExUnit.CaptureLog.capture_log([level: :info], fn ->
+        CodingAgentFramework.TestLog.capture_log([level: :info], fn ->
           assert {:refused, {:sync, {:git, :reset, unquote(status), _}}} =
                    sync(c, c.remote, "r2", timeout: scaled(20_000), lock_wait: scaled(20_000))
         end)
@@ -812,7 +812,7 @@ defmodule CodingAgentFramework.CopiesTest do
     Task.shutdown(task, :brutal_kill)
 
     {copies, log} =
-      ExUnit.CaptureLog.with_log([level: :info], fn ->
+      CodingAgentFramework.TestLog.with_log([level: :info], fn ->
         start_supervised!({Copies, dir: Path.join(c.dir, "local"), programs: programs()})
       end)
 
@@ -989,7 +989,7 @@ defmodule CodingAgentFramework.CopiesTest do
     {:ok, hold} =
       await(fn -> CodingAgentFramework.Store.hold(Path.join([c.dir, "local", "copies.db"])) end)
 
-    ExUnit.CaptureLog.capture_log(fn ->
+    CodingAgentFramework.TestLog.capture_log(fn ->
       Process.exit(held, :kill)
       key = {c.local.programs.host.name, c.local.project, c.local.name}
       # The end is kept, and `Copies` lives on. A state read waits out a busy write under way.
@@ -1023,7 +1023,7 @@ defmodule CodingAgentFramework.CopiesTest do
     {:ok, lock} = await(fn -> CodingAgentFramework.Store.hold(path) end, scaled(10_000))
 
     {copies, log} =
-      ExUnit.CaptureLog.with_log(fn ->
+      CodingAgentFramework.TestLog.with_log(fn ->
         copies = start_supervised!({Copies, dir: Path.join(c.dir, "local"), programs: programs()})
         assert %{busy: %{skipped: 1}, settles: [_]} = :sys.get_state(copies, scaled(30_000))
         copies

@@ -7,7 +7,7 @@ defmodule CodingAgentFramework.Copies.StepsTest do
   doctest CodingAgentFramework.Copies.Steps
 
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Copies, Host, Programs}
 

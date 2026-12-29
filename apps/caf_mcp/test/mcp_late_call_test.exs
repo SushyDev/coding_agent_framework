@@ -142,7 +142,7 @@ defmodule CodingAgentFramework.MCPLateCallTest do
     gone = local_port(client)
     :ok = :gen_tcp.close(client)
 
-    ExUnit.CaptureLog.capture_log(fn ->
+    CodingAgentFramework.TestLog.capture_log(fn ->
       :ok = :gen_tcp.close(hold)
       assert_receive {:served, ^gone}, scaled(10_000)
     end)
@@ -164,7 +164,7 @@ defmodule CodingAgentFramework.MCPLateCallTest do
     waiting = connect(port)
     :ok = :gen_tcp.send(waiting, request(ctx, "after"))
 
-    ExUnit.CaptureLog.capture_log(fn ->
+    CodingAgentFramework.TestLog.capture_log(fn ->
       :ok = :gen_tcp.close(hold)
       assert %{"ok" => _} = answer(waiting)
     end)
@@ -198,7 +198,7 @@ defmodule CodingAgentFramework.MCPLateCallTest do
     assert_receive {:message, acting, "app-main", "app-fix", "hold"}, scaled(10_000)
     :ok = :gen_tcp.close(client)
 
-    ExUnit.CaptureLog.capture_log(fn ->
+    CodingAgentFramework.TestLog.capture_log(fn ->
       send(acting, :go)
       assert_receive {:served, ^served}, scaled(10_000)
     end)

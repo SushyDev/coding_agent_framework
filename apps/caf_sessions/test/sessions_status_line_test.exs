@@ -87,17 +87,25 @@ defmodule CodingAgentFramework.SessionsStatusLineTest do
       cue = %{topic: "registry:test:work", ids: []}
 
       log =
-        ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
-          Sessions.cue(ctx.sessions, cue)
-          # Read between the two: cues queued together are one tick (F-795).
-          assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(ctx.sessions, scaled(10_000))
-          Sessions.cue(ctx.sessions, cue)
-          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(ctx.sessions, scaled(10_000))
-          {_, other} = own_dir(ctx, "m-other")
+        CodingAgentFramework.TestLog.capture_log(
+          [format: "$metadata$message\n", metadata: [:pid]],
+          fn ->
+            Sessions.cue(ctx.sessions, cue)
+            # Read between the two: cues queued together are one tick (F-795).
+            assert %{busy: %{skipped: 1, streak: 1}} =
+                     :sys.get_state(ctx.sessions, scaled(10_000))
 
-          assert Sessions.start(ctx.sessions, "m-other", ctx.account, other) ==
-                   {:unknown, :store_busy}
-        end)
+            Sessions.cue(ctx.sessions, cue)
+
+            assert %{busy: %{skipped: 2, streak: 2}} =
+                     :sys.get_state(ctx.sessions, scaled(10_000))
+
+            {_, other} = own_dir(ctx, "m-other")
+
+            assert Sessions.start(ctx.sessions, "m-other", ctx.account, other) ==
+                     {:unknown, :store_busy}
+          end
+        )
 
       from = "pid=#{:erlang.pid_to_list(ctx.sessions)}"
       lines = String.split(log, "\n")

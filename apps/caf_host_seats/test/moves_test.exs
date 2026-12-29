@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Host, HostSeats, Link, Programs, Store, Watch}
   alias CodingAgentFramework.HostGit.Starts

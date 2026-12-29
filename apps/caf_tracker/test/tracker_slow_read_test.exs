@@ -7,7 +7,7 @@ defmodule CodingAgentFramework.TrackerSlowReadTest do
   """
   use ExUnit.Case, async: true
 
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{TestHost, Tracker, TrackerSetup}
   alias CodingAgentFramework.Registry.Table

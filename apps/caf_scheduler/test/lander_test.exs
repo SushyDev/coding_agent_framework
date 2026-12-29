@@ -8,7 +8,7 @@ defmodule CodingAgentFramework.LanderTest do
 
   import CodingAgentFramework.TestHost
 
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Scheduler, Store}
   alias CodingAgentFramework.Scheduler.Landers
@@ -344,7 +344,7 @@ defmodule CodingAgentFramework.LanderTest do
     {:ok, lock} = await(fn -> CodingAgentFramework.Store.hold(ctx.opts[:db]) end)
 
     log =
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         drain = [scheduler: s, timeout: 30_000, notify: &send(test, &1)]
         start_supervised!({Scheduler.Drain, drain})
         assert_receive {:reopen, {:ok, :open}}, scaled(30_000)

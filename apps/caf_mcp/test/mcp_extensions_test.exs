@@ -480,7 +480,7 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
     key = "mcp-call:#{id}"
 
     log =
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         send(worker, {:go, {:ok, :landed}})
         assert_receive {:not_stored, ^key, teller}, scaled(5_000)
         # The process that told writes the line after `Mailbox`'s answer, then ends.
@@ -561,7 +561,8 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
       await(fn -> CodingAgentFramework.Store.hold(path) end, scaled(10_000))
 
     mcp =
-      ExUnit.CaptureLog.with_log(fn -> start_supervised!({MCP, ctx.opts}) end) |> elem(0)
+      CodingAgentFramework.TestLog.with_log(fn -> start_supervised!({MCP, ctx.opts}) end)
+      |> elem(0)
 
     assert %{called: ^id} = :sys.get_state(mcp, scaled(10_000))
     assert %{state: "called"} = Enum.find(MCP.calls(mcp), &(&1.id == id))
@@ -580,7 +581,7 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
   # keeps its state, as GenServer's default did.
   test "a stray message is logged, and a call still answers", ctx do
     log =
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         send(ctx.mcp, :stray)
         assert is_list(MCP.calls(ctx.mcp))
       end)

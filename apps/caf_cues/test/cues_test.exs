@@ -81,7 +81,7 @@ defmodule CodingAgentFramework.CuesTest do
     Cues.started(cues, :bad, stand_in(:bad))
     Cues.started(cues, :good, stand_in(:good))
 
-    ExUnit.CaptureLog.capture_log(fn ->
+    CodingAgentFramework.TestLog.capture_log(fn ->
       Cues.cue(cues, %{topic: "stream:ws", ids: []})
       drained(cues, [:good])
     end)

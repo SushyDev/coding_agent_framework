@@ -2,7 +2,7 @@ defmodule CodingAgentFramework.Mailbox.TableTest do
   @moduledoc "`Mailbox.Table`: one answer per row, one row per uuid, a file F-77 made, and the reset of F-518's old names."
   use ExUnit.Case, async: true
 
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.Mailbox.Table
   alias CodingAgentFramework.{Store, TestHost, TestPlan}

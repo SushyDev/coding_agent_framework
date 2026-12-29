@@ -3,7 +3,7 @@ defmodule CodingAgentFramework.AccountsLiveKeysTest do
   # `settings.json`, which running sessions read again. A row says what the framework wrote.
   use ExUnit.Case, async: true
 
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Accounts, Store, TestHost}
   alias CodingAgentFramework.Accounts.LiveKeys

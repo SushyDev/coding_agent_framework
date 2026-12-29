@@ -9,7 +9,7 @@ defmodule CodingAgentFramework.IntakeBusyTest do
 
   import CodingAgentFramework.IntakeSetup
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Intake, Store}
 

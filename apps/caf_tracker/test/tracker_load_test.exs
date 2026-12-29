@@ -8,7 +8,7 @@ defmodule CodingAgentFramework.TrackerLoadTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost, only: [state_of: 1, await: 1, scaled: 1]
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.Tracker
 

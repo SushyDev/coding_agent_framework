@@ -347,7 +347,7 @@ defmodule CodingAgentFramework.BackgroundsTest do
 
     for answer <- [{:refused, :no_mailbox}, {:unknown, {:timeout, 1}}, {:refused, :ended}] do
       Agent.update(ctx.answers, fn _ -> answer end)
-      ExUnit.CaptureLog.capture_log(fn -> check(ctx) end)
+      CodingAgentFramework.TestLog.capture_log(fn -> check(ctx) end)
       assert_received {:told, _, _, "background:s1:b1", false}
     end
 

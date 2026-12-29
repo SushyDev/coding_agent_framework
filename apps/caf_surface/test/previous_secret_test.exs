@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.PreviousSecretTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Config, Endpoint, HeadlessStandIn, Home, Intake, Sessions, Tmux}
   alias CodingAgentFramework.Intake.Secrets

@@ -8,7 +8,7 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
 
   import CodingAgentFramework.ElsewhereSetup
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Jobs, Scheduler}
   alias CodingAgentFramework.Runs.{Follow, HostAsker, HostRuns, RunLog}

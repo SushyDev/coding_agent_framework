@@ -133,14 +133,14 @@ defmodule CodingAgentFramework.IntakePruneTest do
     Table.put_place(db, "h", "gone", nil, 0, now - 20 * @day)
     Table.put_place(db, "h", "slow", "UserPromptSubmit", 0, now - 10 * @day)
 
-    log = ExUnit.CaptureLog.capture_log(fn -> assert tick(intake) == [note] end)
+    log = CodingAgentFramework.TestLog.capture_log(fn -> assert tick(intake) == [note] end)
     assert log =~ ~s(reader "gone")
     refute log =~ ~s(reader "slow")
     assert Enum.map(Table.rows_by_id(db, [p1, p2]), & &1.id) == [p1, p2]
 
     # The row stays, and the warning is given once.
     assert Table.place(db, "h", "gone") == 0
-    refute ExUnit.CaptureLog.capture_log(fn -> tick(intake) end) =~ ~s(reader "gone")
+    refute CodingAgentFramework.TestLog.capture_log(fn -> tick(intake) end) =~ ~s(reader "gone")
   end
 
   # F-351's new-2: a reader idle for 10 days and then gone for 8. It gave its place on its
@@ -158,13 +158,13 @@ defmodule CodingAgentFramework.IntakePruneTest do
     unread = for _ <- 1..2, do: add(db, "UserPromptSubmit", nil, now - div(15 * @day, 2))
     Table.put_place(db, "h", "interventions", "UserPromptSubmit", read, now - 8 * @day)
 
-    log = ExUnit.CaptureLog.capture_log(fn -> assert tick(intake) == [read] end)
+    log = CodingAgentFramework.TestLog.capture_log(fn -> assert tick(intake) == [read] end)
     refute log =~ "interventions"
     assert Enum.map(Table.rows_by_id(db, unread), & &1.id) == unread
 
     # 14 days after it stopped, with no write since: stale, and the prompts go.
     Table.put_place(db, "h", "interventions", "UserPromptSubmit", read, now - 15 * @day)
-    log = ExUnit.CaptureLog.capture_log(fn -> assert tick(intake) == unread end)
+    log = CodingAgentFramework.TestLog.capture_log(fn -> assert tick(intake) == unread end)
     assert log =~ ~s(reader "interventions")
   end
 
@@ -270,13 +270,16 @@ defmodule CodingAgentFramework.IntakePruneTest do
       held = hold(path)
 
       log =
-        ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
-          send(intake, :prune)
-          send(intake, :prune)
+        CodingAgentFramework.TestLog.capture_log(
+          [format: "$metadata$message\n", metadata: [:pid]],
+          fn ->
+            send(intake, :prune)
+            send(intake, :prune)
 
-          assert %{busy: %{skipped: 2, streak: 2}} =
-                   :sys.get_state(intake, TestHost.scaled(10_000))
-        end)
+            assert %{busy: %{skipped: 2, streak: 2}} =
+                     :sys.get_state(intake, TestHost.scaled(10_000))
+          end
+        )
 
       assert skips(log, intake, "Intake") == 1
       assert Intake.place(intake, "interventions", nil, 0) == {:unknown, :store_busy}

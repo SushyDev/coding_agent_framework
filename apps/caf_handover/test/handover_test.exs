@@ -7,7 +7,7 @@ defmodule CodingAgentFramework.HandoverTest do
   @moduletag :capture_log
 
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Handover, Store}
   alias CodingAgentFramework.Handover.{Config, Table}
@@ -237,7 +237,7 @@ defmodule CodingAgentFramework.HandoverTest do
     {:ok, held} = await(fn -> Store.hold(ctx.db) end, scaled(10_000))
     runs(ctx, "a", @release)
 
-    ExUnit.CaptureLog.capture_log(fn ->
+    CodingAgentFramework.TestLog.capture_log(fn ->
       Handover.cue(pid, %{topic: "registry:ws:w", ids: []})
 
       skipped = fn ->

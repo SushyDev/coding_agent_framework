@@ -194,7 +194,7 @@ defmodule CodingAgentFramework.OnceEndsTest do
     end
 
     log =
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         ends(c, write: refused, every: 20)
         for _ <- 1..3, do: assert_receive(:tried, scaled(10_000))
         # Its stop ends the last try, so every line it writes is captured.

@@ -361,13 +361,16 @@ defmodule CodingAgentFramework.RecordsEventsTest do
       {:ok, held} = await(fn -> Store.hold(ctx.db) end)
 
       log =
-        ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
-          # F-860: cues queued before a read are one read, so each cue here waits for its skip.
-          Records.cue(r, %{topic: "delegates:#{@host}"})
-          assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(r, scaled(10_000))
-          Records.cue(r, %{topic: "delegates:#{@host}"})
-          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(r, scaled(10_000))
-        end)
+        CodingAgentFramework.TestLog.capture_log(
+          [format: "$metadata$message\n", metadata: [:pid]],
+          fn ->
+            # F-860: cues queued before a read are one read, so each cue here waits for its skip.
+            Records.cue(r, %{topic: "delegates:#{@host}"})
+            assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(r, scaled(10_000))
+            Records.cue(r, %{topic: "delegates:#{@host}"})
+            assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(r, scaled(10_000))
+          end
+        )
 
       assert skips(log, r, "Records") == 1
 
@@ -390,7 +393,7 @@ defmodule CodingAgentFramework.RecordsEventsTest do
       delegate(ctx, "app-research", tie(a, "research"))
       {:ok, held} = await(fn -> Store.hold(ctx.db) end)
 
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         Records.cue(r, %{topic: "delegates:#{@host}"})
         assert {:ok, _} = await(fn -> skipped(r, 2) end)
       end)

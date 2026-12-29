@@ -76,7 +76,7 @@ defmodule CodingAgentFramework.MailboxTest do
                {:unknown, :store_busy}
 
       log =
-        ExUnit.CaptureLog.capture_log(fn ->
+        CodingAgentFramework.TestLog.capture_log(fn ->
           :ok = Mailbox.cue(m, %{topic: "stream:test", ids: []})
           :sys.get_state(m, scaled(10_000))
           :ok = Mailbox.cue(m, %{topic: "stream:test", ids: []})
@@ -118,7 +118,7 @@ defmodule CodingAgentFramework.MailboxTest do
       two = Table.store(ctx.mtable, row.("d2", "second"))
       Agent.update(arm, fn _ -> :armed end)
 
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         m = restart(Keyword.put(ctx.mopts, :notify, notify))
         Process.put(:mailbox, m)
         assert_receive {:held, first, held}, scaled(10_000)
@@ -181,7 +181,7 @@ defmodule CodingAgentFramework.MailboxTest do
       Agent.update(arm, fn _ -> :armed end)
 
       {{m, second, held}, _log} =
-        ExUnit.CaptureLog.with_log(fn ->
+        CodingAgentFramework.TestLog.with_log(fn ->
           m = restart(Keyword.put(ctx.mopts, :notify, notify))
           assert_receive {:held, first, held}, scaled(10_000)
           second = if first == one, do: two, else: one
@@ -1081,7 +1081,7 @@ defmodule CodingAgentFramework.MailboxTest do
     {:ok, lock} = await(fn -> CodingAgentFramework.Store.hold(ctx.mopts[:db]) end, scaled(10_000))
 
     {m, log} =
-      ExUnit.CaptureLog.with_log(fn ->
+      CodingAgentFramework.TestLog.with_log(fn ->
         m = restart(Keyword.put(ctx.mopts, :grants, grants))
         assert %{operators: true} = :sys.get_state(m, scaled(30_000))
         m

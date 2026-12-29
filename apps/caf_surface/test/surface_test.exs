@@ -2551,7 +2551,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     {:ok, config} = Config.new([weight: %{heavy: 200}] ++ ctx.fields)
 
     log =
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         parts = CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, config}))
         refute is_map_key(parts, :runs_weights)
       end)

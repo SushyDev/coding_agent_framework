@@ -7,7 +7,7 @@ defmodule CodingAgentFramework.IntakeClosedTest do
 
   import CodingAgentFramework.IntakeSetup
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Intake, Store}
   alias CodingAgentFramework.Intake.{Once, Table}

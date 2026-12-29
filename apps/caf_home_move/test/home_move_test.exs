@@ -593,7 +593,9 @@ defmodule CodingAgentFramework.HomeMoveTest do
     opts = [remove_old: true, progress: raising, progress_every: 0]
 
     log =
-      ExUnit.CaptureLog.capture_log(fn -> send(self(), {:result, both(c.move, opts)}) end)
+      CodingAgentFramework.TestLog.capture_log(fn ->
+        send(self(), {:result, both(c.move, opts)})
+      end)
 
     assert_received {:result, {:ok, steps}}
     assert Enum.map(steps, &elem(&1, 0)) == HomeMove.steps(c.move, true)

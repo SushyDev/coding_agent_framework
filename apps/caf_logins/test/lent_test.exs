@@ -4,7 +4,7 @@ defmodule CodingAgentFramework.LentTest do
   # hands the rest to a shell, as sshd does. The tokens are placeholders.
   use ExUnit.Case, async: true
 
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, Host, InputGate, Logins}

@@ -172,7 +172,7 @@ defmodule CodingAgentFramework.TranscriptsTickTest do
     assert sized?(next_pass(), ctx, 2)
 
     # Removed while the list is refused, which settles none: list 4's pass is the first that can.
-    ExUnit.CaptureLog.capture_log(fn ->
+    CodingAgentFramework.TestLog.capture_log(fn ->
       set(ctx, 3, {:raise, "no rows"})
       assert sized?(pass(3), ctx, 2)
       File.rm!(fail)
@@ -203,7 +203,7 @@ defmodule CodingAgentFramework.TranscriptsTickTest do
 
     set(ctx, 3, {:raise, "no rows"})
 
-    ExUnit.CaptureLog.capture_log(fn ->
+    CodingAgentFramework.TestLog.capture_log(fn ->
       ctx.start.(live: ctx.live)
       assert sized?(pass(3), ctx, 2)
       assert sized?(next_pass(), ctx, 2)
@@ -244,7 +244,7 @@ defmodule CodingAgentFramework.TranscriptsTickTest do
 
     # Changed: a pass sizes it once more, then none. The read comes while the list is refused,
     # which settles none, so list 4's pass is the first that can end it.
-    ExUnit.CaptureLog.capture_log(fn ->
+    CodingAgentFramework.TestLog.capture_log(fn ->
       set(ctx, 3, {:raise, "no rows"})
       refute sized?(pass(3), ctx, 2)
       File.write!(ctx.paths[2], prompt("p9"), [:append])

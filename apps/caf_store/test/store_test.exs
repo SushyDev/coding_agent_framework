@@ -1,7 +1,7 @@
 defmodule CodingAgentFramework.StoreTest do
   use ExUnit.Case, async: true
 
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Store, TestHost}
 

@@ -951,7 +951,7 @@ defmodule CodingAgentFramework.UsageTest do
 
       {:ok, held} = TestHost.await(fn -> Store.hold(db) end)
 
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         :ok = Usage.cue(usage, %{topic: "stream:h", ids: [1]})
         assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(usage, TestHost.scaled(10_000))
       end)

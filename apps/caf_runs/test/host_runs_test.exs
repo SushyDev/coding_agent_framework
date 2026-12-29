@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.Runs.HostRunsTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.Runs.{HostAsker, HostRuns}
   alias CodingAgentFramework.{Scheduler, Store}

@@ -529,7 +529,11 @@ defmodule CodingAgentFramework.DelegatesInteractiveSetup do
   their own at the same time, so a test that counts lines or refuses one reads only its own's.
   """
   def own_log(fun),
-    do: ExUnit.CaptureLog.with_log([format: "$metadata$message\n", metadata: [:pid]], fun)
+    do:
+      CodingAgentFramework.TestLog.with_log(
+        [format: "$metadata$message\n", metadata: [:pid]],
+        fun
+      )
 
   @doc """
   The lines of `log` that the process `delegates` wrote.

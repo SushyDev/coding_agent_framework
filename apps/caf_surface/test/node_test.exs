@@ -4,7 +4,7 @@ defmodule CodingAgentFramework.NodeTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   doctest CodingAgentFramework.HostLinks
   doctest CodingAgentFramework.NodeRules

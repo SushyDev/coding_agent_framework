@@ -261,7 +261,7 @@ defmodule CodingAgentFramework.RefusalsTest do
       assert one in all
       {:ok, held} = await(fn -> Store.hold(Path.join(Path.dirname(c.transcript), "caf.db")) end)
 
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         send(pid, :go)
         state = :sys.get_state(refusals, scaled(10_000))
         assert %{skipped: 1} = Skip.count(state)

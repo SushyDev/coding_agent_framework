@@ -297,11 +297,14 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
       {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(ctx.db) end)
 
       log =
-        ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
-          send(ctx.records, :place)
-          send(ctx.records, :place)
-          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(ctx.records, scaled(10_000))
-        end)
+        CodingAgentFramework.TestLog.capture_log(
+          [format: "$metadata$message\n", metadata: [:pid]],
+          fn ->
+            send(ctx.records, :place)
+            send(ctx.records, :place)
+            assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(ctx.records, scaled(10_000))
+          end
+        )
 
       assert skips(log, ctx.records, "Records") == 1
 
@@ -351,11 +354,14 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
     {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(ctx.db) end)
 
     {records, log} =
-      ExUnit.CaptureLog.with_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
-        records = start_only(ctx, :held, [])
-        assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(records, scaled(10_000))
-        records
-      end)
+      CodingAgentFramework.TestLog.with_log(
+        [format: "$metadata$message\n", metadata: [:pid]],
+        fn ->
+          records = start_only(ctx, :held, [])
+          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(records, scaled(10_000))
+          records
+        end
+      )
 
     assert skips(log, records, "Records") == 1
     :ok = CodingAgentFramework.Store.let_go(held)

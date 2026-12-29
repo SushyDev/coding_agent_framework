@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.TranscriptsLiveTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.Transcripts
 

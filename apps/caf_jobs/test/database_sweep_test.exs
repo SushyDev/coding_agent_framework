@@ -211,7 +211,7 @@ defmodule CodingAgentFramework.Jobs.DatabaseSweepTest do
     for name <- [job(c, "ghost"), ghost <> "a", build], do: create(c, name)
     busy_server(c)
 
-    {c, log} = ExUnit.CaptureLog.with_log(fn -> restart(c, c.opts) end)
+    {c, log} = CodingAgentFramework.TestLog.with_log(fn -> restart(c, c.opts) end)
     assert log =~ "the start's sweep left databases on box:"
     assert unswept(c.jobs) == ["box"]
 
