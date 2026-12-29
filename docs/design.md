@@ -10069,8 +10069,8 @@ subagent's calls). `MarkRefused` marks a call whose menu a press refused; `MarkL
 call instead, and fails `OnRead`. The code is `Intake.refused_by_press/5`,
 which `Sessions` calls once a press that refuses was read as sent and its card could be of one call
 alone (`Sessions.Calls.refused/4`). `Menu_EqualEnds`
-checks them with two menus, and `slow/Menu_EndsThree` with three. No configuration has `Turns` with
-`Tall`.
+checks them with two menus, and `slow/Menu_EndsThree` with three. `Menu_TallTurns` has `Turns` with
+`Tall`: a menu that shows a part, of calls that end with their turn or their subagent.
 
 `Checkout.tla` (F-141) models a project's checkout ("Main sessions"): the clone made once under
 a temporary name and renamed whole, the pull owed after a landing and at each start of `Mains`,
