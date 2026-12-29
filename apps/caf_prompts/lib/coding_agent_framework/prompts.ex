@@ -1768,12 +1768,13 @@ defmodule CodingAgentFramework.Prompts do
         other -> JSON.encode!(other)
       end
 
-    text = String.trim("#{data["tool_name"]} #{String.slice(input, 0, @input)}")
+    # The codes first: a trim would drop a hidden character at the end (F-1014).
+    text = seen("#{data["tool_name"]} #{String.slice(input, 0, @input)}")
 
     # A denial says why the classifier refused (F-490d), as cut as the input, that an allow
     # keeps its rule, and that an allow once writes none (F-660).
     if kind == "denied" do
-      reason = String.slice(to_string(data["reason"]), 0, @input)
+      reason = data["reason"] |> to_string() |> String.slice(0, @input) |> seen()
 
       %{
         text:
@@ -1792,6 +1793,8 @@ defmodule CodingAgentFramework.Prompts do
 
     %{text: text, options: ~w(go_on end)}
   end
+
+  defp seen(text), do: text |> Menu.seeable() |> String.trim()
 
   # The held request's tool and its input as JSON, cut at `bound` bytes on a character's
   # boundary (F-345): the fields an app reads, where the text is for a person.

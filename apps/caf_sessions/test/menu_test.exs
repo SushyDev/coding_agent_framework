@@ -350,6 +350,15 @@ defmodule CodingAgentFramework.Sessions.MenuTest do
       assert title =~ "edit to a#{code}b?" and not (title =~ hidden)
     end
 
+    # A menu that fits its pane, and the rows of one whose text is not known.
+    screen = %{@screen | title: "Bash\u{202E} command", detail: ["ls\u{200B} a", "b"]}
+    {:write, field} = Menu.seen(nil, screen, 7, 100)
+    assert Menu.text(field) =~ "Bash\\u202E command ls\\u200B a b"
+    # Its lines stay as they were read, since they say which menu it is.
+    assert field["detail"] == screen.detail and Menu.seen(field, screen, 7, 200) == :same
+    rows = Menu.text(seen(nil, cut([], [2], %{detail: ["a\u{202E}b"]}), 100))
+    assert rows =~ "It shows:\na\\u202Eb"
+
     # What a person can see stays as it is.
     assert card(%{"command" => "echo é → 日本 \\u202E"}) =~ "command: echo é → 日本 \\u202E"
   end

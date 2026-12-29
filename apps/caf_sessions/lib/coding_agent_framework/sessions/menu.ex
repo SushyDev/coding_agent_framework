@@ -177,7 +177,15 @@ defmodule CodingAgentFramework.Sessions.Menu do
     end)
   end
 
-  defp seeable(text) do
+  @doc """
+  The text with each character that a person can't see, or that changes how others are seen, written
+  as its code (F-1014). What a Yes rests on is shown so. A key or a comparison takes the text itself.
+
+      iex> CodingAgentFramework.Sessions.Menu.seeable("ls\\u200B é\\r")
+      "ls\\\\u200B é\\\\u000D"
+  """
+  @spec seeable(String.t()) :: String.t()
+  def seeable(text) do
     Regex.replace(@hidden, text, fn <<char::utf8>> ->
       code = char |> Integer.to_string(16) |> String.pad_leading(4, "0")
       if char > 0xFFFF, do: "\\u{#{code}}", else: "\\u" <> code
@@ -526,10 +534,11 @@ defmodule CodingAgentFramework.Sessions.Menu do
       iex> CodingAgentFramework.Sessions.Menu.text(field)
       "Bash command · from the x agent"
 
+  A character that nobody can see, or that changes how others are seen, is written as its code
+  (`seeable/1`). A host draws this text whole and as plain text, or offers no Yes.
+
   One whose text is withheld says so, and why it takes no Yes (F-1014). A cut menu's card has the
-  stored text of its call, whole, in place of the rows that stand. A character that nobody can see,
-  or that changes how others are seen, is written as its code (`\\u202E`). A host draws this text
-  whole and as plain text, or offers no Yes:
+  stored text of its call, whole, in place of the rows that stand:
 
       iex> field = %{"title" => "Do you want to proceed?", "detail" => ["b"],
       ...>   "options" => ["Yes", "No"], "cut" => %{"calls" => [1], "whole" => "command: a\\nb"}}
@@ -553,6 +562,7 @@ defmodule CodingAgentFramework.Sessions.Menu do
         withholding(field) ++ ["It shows:\n" <> Enum.join(field["detail"], "\n")],
       " "
     )
+    |> seeable()
   end
 
   def text(field) do
@@ -562,6 +572,7 @@ defmodule CodingAgentFramework.Sessions.Menu do
       [field["title"] | count] ++ (field["detail"] || []) ++ refusing(field) ++ withholding(field),
       " "
     )
+    |> seeable()
   end
 
   defp refusing(%{"options" => ["Stay in auto mode"]}),

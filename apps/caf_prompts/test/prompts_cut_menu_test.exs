@@ -109,11 +109,16 @@ defmodule CodingAgentFramework.PromptsCutMenuTest do
     assert {:refused, {:screen, _}} = Prompts.answer(ctx.prompts, card.id, "Yes", "sam")
     assert ScreenStandIn.menu_answer(ctx.dir) == nil
 
-    # The same call's menu, so the same card.
-    looked(ctx)
-    assert [%{id: id}] = cards(ctx)
-    assert id == card.id
-    assert {:ok, :sent} = Prompts.answer(ctx.prompts, id, "Yes", "sam")
+    # The same call's menu, so the same card. A look that finds the store busy leaves the old rows,
+    # and a press of those sends no key, so the next look is awaited.
+    pressed = fn ->
+      looked(ctx)
+      assert [%{id: id}] = cards(ctx)
+      assert id == card.id
+      Prompts.answer(ctx.prompts, id, "Yes", "sam")
+    end
+
+    assert {:ok, :sent} = await(pressed)
   end
 
   test "of two calls that may be the menu's none takes a Yes, and a No goes", ctx do
