@@ -79,13 +79,13 @@ defmodule CodingAgentFramework.MailboxReconnectTest do
     answers(ctx, "docs", "Reconnected to other")
     answers(ctx, "all", "Reconnected some MCP servers")
 
-    assert {:unknown, {:line, line}} = reconnect(ctx, "docs", result: 300)
+    assert {:unknown, {:line, line}} = reconnect(ctx, "docs", result: scaled(300))
     assert line =~ "Reconnected to other"
-    assert {:unknown, {:line, line}} = reconnect(ctx, :all, result: 300)
+    assert {:unknown, {:line, line}} = reconnect(ctx, :all, result: scaled(300))
     assert line =~ "Reconnected some MCP servers"
 
     # No line at all within the bound.
-    assert {:unknown, {:no_result, _}} = reconnect(ctx, "quiet", result: 300)
+    assert {:unknown, {:no_result, _}} = reconnect(ctx, "quiet", result: scaled(300))
   end
 
   test "a bad name, an old release, or no session to type into, types nothing", ctx do

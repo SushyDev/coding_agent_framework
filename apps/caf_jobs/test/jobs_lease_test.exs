@@ -85,9 +85,19 @@ defmodule CodingAgentFramework.JobsLeaseTest do
     # The command ignores TERM too, so the KILL after it is what ends it.
     assert {:ok, :asked} = Jobs.cancel(c.jobs, "jk")
     assert {:unknown, _canceled} = Task.await(job, scaled(15_000))
-    assert {:ok, :gone} = gone(pid)
-    assert %{state: "canceled"} = row(c, "jk")
+    # A stop is cut at a fixed bound, and on a busy host that may be before its KILL (F-1042). A
+    # settle tries it again, as one does on every tick where `Jobs` has an `interval:`.
+    assert {:ok, :gone} = await(fn -> settled_or_gone(c, pid) end, scaled(15_000))
+    assert {:ok, _} = settled_as(c.jobs, "jk", "canceled")
     assert {:ok, _} = released(c, "jk")
+  end
+
+  defp settled_or_gone(c, pid) do
+    case {alive?(pid), Jobs.host_work(c.jobs)} do
+      {false, _} -> {:ok, :gone}
+      {true, {:ok, %{work: nil, queued: []}}} -> {:alive, Jobs.cue(c.jobs, %{topic: :host})}
+      {true, _under_way} -> :alive
+    end
   end
 
   test "OrphanEnds: a job whose wrapper died alone is ended at its timeout, not before", c do

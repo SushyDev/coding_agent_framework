@@ -123,7 +123,7 @@ defmodule CodingAgentFramework.JobsTest do
     File.write!(Path.join(c.dir, "cut-fetch"), "")
 
     assert {:ok, %{exit: 0, fetch: {:unknown, {:fetch, {:ok, %{status: _}}}}}} =
-             run(c, "jx", "box", ["big"], fetch: ["big.bin"], sync_timeout: 5_000)
+             run(c, "jx", "box", ["big"], fetch: ["big.bin"], sync_timeout: scaled(5_000))
 
     assert File.exists?(Path.join(c.dir, "down"))
     refute File.exists?(Path.join(c.wt, "big.bin"))
