@@ -121,7 +121,7 @@ defmodule CodingAgentFramework.StreamTest do
     assert File.exists?(Path.join([dir, "out", "u1.0.json"]))
     assert HeadlessStandIn.taken(ctx.dir) == []
 
-    File.write!(gate, "go\n")
+    write_pipe!(gate, "go\n")
 
     {:ok, _} =
       await(fn ->
@@ -566,7 +566,7 @@ defmodule CodingAgentFramework.StreamTest do
 
     {:ok, %{uuid: u}} = Stream.write(s, "w1", {:message, "bg go"})
     row!(ctx, s, &(&1.messages[u].state == :delivered and &1.idle and &1.tasks != %{}))
-    File.write!(fifo, "end\n")
+    write_pipe!(fifo, "end\n")
 
     assert %{idle: true, waking: nil, unwoken: 1, tasks: %{}} =
              row!(ctx, s, &(&1.background.changes == 2))

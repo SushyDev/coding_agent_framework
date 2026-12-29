@@ -1568,7 +1568,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       assert turn_notices(ctx) == []
 
       if unquote(restart?), do: restart(ctx)
-      for line <- ["end\n", "init\n", "end\n"], do: File.write!(fifo, line)
+      for line <- ["end\n", "init\n", "end\n"], do: write_pipe!(fifo, line)
 
       {:ok, [word]} =
         await(fn ->
@@ -1609,21 +1609,21 @@ defmodule CodingAgentFramework.DelegatesTest do
     # A parent's message waits while the command runs, and through the turn its end begins:
     # read between the end and that turn's init, the delegate is busy (F-196's new-6).
     {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", name, "Later.")
-    File.write!(fifo, "end\n")
+    write_pipe!(fifo, "end\n")
     ended = stream_row(ctx, id, &(&1.background.changes == 2))
     cue(ctx, current(ctx))
     assert %{status: "queued"} = Mailbox.Table.get(ctx.mtable, m)
     assert {ended.tasks, ended.waking != nil, SessionsTurn.stream(ended)} == {%{}, true, :running}
 
     # The init: the turn of its own begins, and the message still waits.
-    File.write!(fifo, "init\n")
+    write_pipe!(fifo, "init\n")
     own = stream_row(ctx, id, &(&1.waking == nil and not &1.idle))
     assert {own.unwoken, SessionsTurn.stream(own)} == {0, :running}
     cue(ctx, current(ctx))
     assert %{status: "queued"} = Mailbox.Table.get(ctx.mtable, m)
 
     # Its result names no message and closes the brief's work: it is the report, told once.
-    File.write!(fifo, "end\n")
+    write_pipe!(fifo, "end\n")
     assert {:ok, %{text: report}} = cue_until(ctx, id, &(&1.report == "taken"))
     assert report == "the command ended"
     {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
@@ -1655,12 +1655,12 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert woke_main(ctx) == []
 
     # The command has ended, and the turn its end begins has not: still no report.
-    for line <- ["end\n", "init\n"], do: File.write!(fifo, line)
+    for line <- ["end\n", "init\n"], do: write_pipe!(fifo, line)
     stream_row(ctx, id, &(&1.tasks == %{} and &1.waking == nil and not &1.idle))
     cue(ctx, restart(ctx))
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
 
-    File.write!(fifo, "end\n")
+    write_pipe!(fifo, "end\n")
     assert {:ok, %{taken_by: "result"}} = cue_until(ctx, id, &(&1.report == "taken"))
     {:ok, _} = mailbox_until(ctx, m, &(&1.status == "delivered"))
     cue(ctx, restart(ctx))
@@ -1699,7 +1699,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert text =~ "within 14400 s (wait)"
     assert text =~ "Its last reply, which is not a report:\n\ndone #{u}"
 
-    for line <- ["end\n", "init\n", "end\n"], do: File.write!(fifo, line)
+    for line <- ["end\n", "init\n", "end\n"], do: write_pipe!(fifo, line)
 
     {:ok, [notice]} =
       await(fn ->
@@ -1720,7 +1720,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       ] do
     test "a headless process gone while the report waits, after #{length(lines)} lines", ctx do
       {%{id: id, name: name, brief_uuid: u}, fifo} = background(ctx)
-      for line <- unquote(lines), do: File.write!(fifo, line)
+      for line <- unquote(lines), do: write_pipe!(fifo, line)
 
       if unquote(lines) != [],
         do: stream_row(ctx, id, &(&1.tasks == %{} and &1.waking == nil and not &1.idle))
@@ -1759,7 +1759,7 @@ defmodule CodingAgentFramework.DelegatesTest do
              {:ok, %{open: ["wait"], reply: "done #{u}", gone: false}}
 
     assert {:refused, {:no_delegate, ^name}} = Delegates.open_work(current(ctx), "other", name)
-    for line <- ["end\n", "init\n", "end\n"], do: File.write!(fifo, line)
+    for line <- ["end\n", "init\n", "end\n"], do: write_pipe!(fifo, line)
     assert {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
     assert Delegates.open_work(current(ctx), "main", name) == {:ok, nil}
   end
@@ -1768,7 +1768,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   for {lines, open} <- [{[], ["wait"]}, {["end\n", "init\n"], []}] do
     test "open_work says the process is gone, with #{inspect(open)} left, until a settle", ctx do
       {%{id: id, name: name, brief_uuid: u}, fifo} = background(ctx)
-      for line <- unquote(lines), do: File.write!(fifo, line)
+      for line <- unquote(lines), do: write_pipe!(fifo, line)
 
       if unquote(lines) != [],
         do: stream_row(ctx, id, &(&1.tasks == %{} and &1.waking == nil and not &1.idle))
@@ -1793,7 +1793,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     for fix <- [:end, {:end, :force}],
         do: assert({:refused, _} = Delegates.fix(current(ctx), "main", name, fix, state))
 
-    for line <- ["end\n", "init\n", "end\n"], do: File.write!(fifo, line)
+    for line <- ["end\n", "init\n", "end\n"], do: write_pipe!(fifo, line)
     assert {:ok, %{text: "the command ended"}} = cue_until(ctx, id, &(&1.report == "taken"))
   end
 
@@ -1816,7 +1816,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     assert {:ok, %{text: progress}} = cue_until(ctx, id, &(&1.report == "taken"))
     assert progress == "done #{u}"
-    for line <- ["end\n", "init\n", "end\n"], do: File.write!(fifo, line)
+    for line <- ["end\n", "init\n", "end\n"], do: write_pipe!(fifo, line)
 
     {:ok, [%{wake: 0, text: text}]} =
       await(fn ->
@@ -1847,7 +1847,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     test "is answered once by a turn of the delegate's own", ctx do
       {name, m, fifo} = own_turn(ctx)
       %{id: two, uuid: uuid} = hook_in(ctx, "main", name, "And the docs?")
-      File.write!(fifo, "end\n")
+      write_pipe!(fifo, "end\n")
       assert %{kind: "reply", text: "the command ended", to_agent: "main"} = answer(ctx, uuid)
       {:ok, _} = mailbox_until(ctx, two, &(&1.word_due == 0))
       cue(ctx, current(ctx))
@@ -1863,7 +1863,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       {name, m, fifo} = own_turn(ctx)
       [%{id: id}] = Table.latest_among(ctx.dtable, "test", [name])
       %{id: two, uuid: uuid} = hook_in(ctx, "main", name, "And the docs?")
-      File.write!(fifo, "end\n")
+      write_pipe!(fifo, "end\n")
       %{id: reply} = answer(ctx, uuid)
       mailbox_cued(ctx)
       {:ok, _} = mailbox_until(ctx, two, &(&1.word_due == 0))
@@ -1891,7 +1891,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       ctx = with_operator(ctx)
       {name, m, fifo} = own_turn(ctx)
       %{uuid: uuid} = hook_in(ctx, "operator", name, "And now?")
-      File.write!(fifo, "end\n")
+      write_pipe!(fifo, "end\n")
       assert %{kind: "reply", to_agent: "operator"} = answer(ctx, uuid)
       {:ok, _} = mailbox_until(ctx, m, &(&1.word_due == 0))
       cue(ctx, current(ctx))
@@ -1968,12 +1968,12 @@ defmodule CodingAgentFramework.DelegatesTest do
 
       stream_row(ctx, id, &(&1.background.tasks != [] and not &1.idle))
       %{id: m, uuid: uuid} = hook_in(ctx, "main", name, "And the docs?")
-      File.write!(fifo, "turn\n")
+      write_pipe!(fifo, "turn\n")
       progress = "done #{u}"
       assert %{text: ^progress} = answer(ctx, uuid)
       assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
 
-      for line <- ["end\n", "init\n", "end\n"], do: File.write!(fifo, line)
+      for line <- ["end\n", "init\n", "end\n"], do: write_pipe!(fifo, line)
       assert {:ok, %{taken_by: "result"}} = cue_until(ctx, id, &(&1.report == "taken"))
       {:ok, _} = mailbox_until(ctx, m, &(&1.word_due == 0))
       cue(ctx, restart(ctx))
@@ -1993,9 +1993,9 @@ defmodule CodingAgentFramework.DelegatesTest do
 
       stream_row(ctx, id, &(&1.background.tasks != [] and not &1.idle))
       %{id: m, uuid: uuid} = hook_take(ctx, "main", name, "And the docs?")
-      File.write!(fifo, "turn\n")
+      write_pipe!(fifo, "turn\n")
       stream_row(ctx, id, & &1.idle)
-      for line <- ["end\n", "init\n", "end\n"], do: File.write!(fifo, line)
+      for line <- ["end\n", "init\n", "end\n"], do: write_pipe!(fifo, line)
       assert {:ok, %{taken_by: "result"}} = cue_until(ctx, id, &(&1.report == "taken"))
       for _ <- 1..3, do: cue(ctx, current(ctx))
       assert %{word_due: 1, status: "sending"} = Mailbox.Table.get(ctx.mtable, m)
@@ -2023,7 +2023,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", name, "bg land it")
       {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
       answer(ctx, mu)
-      for line <- ["end\n", "init\n"], do: File.write!(fifo, line)
+      for line <- ["end\n", "init\n"], do: write_pipe!(fifo, line)
       stream_row(ctx, id, &(&1.tasks == %{} and &1.waking == nil and not &1.idle))
       {name, m, fifo}
     end
@@ -4442,7 +4442,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     delegates = restart(ctx)
     assert %{status: "starting"} = Table.get(ctx.dtable, id)
 
-    File.write!(ctx.fifo, "go\n")
+    write_pipe!(ctx.fifo, "go\n")
 
     {:ok, _} =
       await(
@@ -4517,7 +4517,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, %{id: ^id, starting: ^deadline, again: true}} = start(ctx, "slow", "unit/slow")
     assert [_one] = Table.rows(ctx.dtable, "test")
 
-    File.write!(ctx.fifo, "go\n")
+    write_pipe!(ctx.fifo, "go\n")
 
     {:ok, _} =
       await(
@@ -5146,7 +5146,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert state_of(current(ctx)).quiet[id] == nil
     assert %{status: "running"} = session_row(ctx, name)
 
-    for line <- ["end\n", "init\n", "end\n"], do: File.write!(fifo, line)
+    for line <- ["end\n", "init\n", "end\n"], do: write_pipe!(fifo, line)
     stream_row(ctx, id, &(&1.idle and &1.background.changes == 2 and &1.waking == nil))
     quiet_seen(ctx, id)
     tick(ctx, 600_000)
@@ -6904,7 +6904,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert by < deadline
 
     assert {:ok, held} = await(fn -> Store.hold(Path.join(ctx.dir, "caf.db")) end, scaled(10_000))
-    File.write!(gate, "")
+    write_pipe!(gate, "")
     tick(ctx, deadline - Agent.get(ctx.clock, & &1))
     assert {:ok, _} = await(fn -> owed_check(sessions, name) end, scaled(20_000))
     send(sessions, :look)

@@ -191,7 +191,7 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
     for _ <- 1..2, do: looked()
     assert facts(ctx, "run_over") == []
 
-    File.write!(gate, "go\n")
+    write_pipe!(gate, "go\n")
     assert ended(run) == {0, "#{asked.body["pid"]}\ngo\n"}
     fact(ctx, "run_over", "toolu_1")
     looked()
@@ -239,7 +239,7 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
 
     fact(ctx, "run_over", "toolu_2")
     assert [_only] = facts(ctx, "run_over")
-    File.write!(gate, "go\n")
+    write_pipe!(gate, "go\n")
     assert ended(first) == {0, "go\n"}
     fact(ctx, "run_over", "toolu_1")
   end

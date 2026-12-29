@@ -94,7 +94,7 @@ defmodule CodingAgentFramework.HostGitTest do
   # Lets the late command go, and answers what it printed on its host once it ended.
   defp late_end(at) do
     dir = Path.dirname(at.dir)
-    File.write!(Path.join(dir, "go"), "go\n")
+    write_pipe!(Path.join(dir, "go"), "go\n")
     out = Path.join(dir, "late-out")
 
     {:ok, text} =

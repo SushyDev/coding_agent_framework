@@ -329,7 +329,7 @@ defmodule CodingAgentFramework.Copies.EvictTest do
     assert is_integer(until)
     assert {:refused, {:turn_held, "copies:remove", _}} = Copies.take(c.copies, a, "r2")
 
-    File.write!(go, "go\n")
+    write_pipe!(go, "go\n")
     assert {:ok, %{evicted: [{"p", "a"}], stop: :within}} = Task.await(eviction, scaled(30_000))
     refute on_host?(a)
     assert {:ok, :taken} = Copies.take(c.copies, b, "r2")

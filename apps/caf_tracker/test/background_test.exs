@@ -168,7 +168,7 @@ defmodule CodingAgentFramework.Tracker.BackgroundTest do
     end
 
     # The command ends between turns: the fold empties it before the turn of its own begins.
-    File.write!(fifo, "end\n")
+    write_pipe!(fifo, "end\n")
 
     assert %{background: %{count: 0, source: "stream", since: nil}} =
              streamed(ctx, sid, &(&1.tasks == %{}))

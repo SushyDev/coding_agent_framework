@@ -215,7 +215,7 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     assert File.read!(err) =~ "not followed to its end (stopping)"
 
     tree(c, port)
-    File.write!(gate, "go\n")
+    write_pipe!(gate, "go\n")
     jobs = part(c.tab, :jobs)
     ended = &match?(%{id: "run-toolu_r3-1", state: "exited"}, &1)
     assert {:ok, _} = await(fn -> Jobs.result(jobs, "run-toolu_r3") end, ended, scaled(20_000))

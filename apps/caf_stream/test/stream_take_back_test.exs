@@ -48,7 +48,7 @@ defmodule CodingAgentFramework.StreamTakeBackTest do
     assert {"open\n", 0} = System.cmd(program!(:cat), [at])
 
     assert {"", 0} = sh(Spool.take_back(ctx.p, ctx.spool, :spooled))
-    File.write!(go, "go\n")
+    write_pipe!(go, "go\n")
     assert {_, status} = Task.await(claim, scaled(5_000))
     refute status in [0, 9, 10]
     assert written(ctx.pipe) == ""
