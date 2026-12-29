@@ -119,9 +119,12 @@ defmodule CodingAgentFramework.IntakeOwedCallsTest do
        %{start: start, owed: file, quiet: quiet} do
     kept = OwedCalls.entry("work", row("s1"), 1, 0)
     gone = OwedCalls.entry("work", row("s2"), 1, 0)
-    :ok = OwedCalls.write(file, [kept, gone])
-    start.([live: fn "work", session -> session == "s1" end] ++ quiet)
-    assert {:ok, [%{"session" => "s1", "state" => "lost"}]} = OwedCalls.read(file)
+    unknown = OwedCalls.entry("work", row("s3"), 1, 0)
+    :ok = OwedCalls.write(file, [kept, gone, unknown])
+    live = %{"s1" => true, "s2" => false}
+    start.([live: fn "work", session -> live[session] end] ++ quiet)
+    assert {:ok, [_, _] = left} = OwedCalls.read(file)
+    assert ["s1", "s3"] = left |> Enum.map(& &1["session"]) |> Enum.sort()
   end
 
   test "a file that is none of Intake's is put aside at the start, with an error",

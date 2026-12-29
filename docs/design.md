@@ -10004,7 +10004,8 @@ then the table. A row not written when the menu was drawn is then still in the f
 table. The other orders fail `OnRead` (`Break_Menu_FileFirst`, `Break_Menu_TableFirst`). Liveness:
 `OwedCard` (the card comes once each call's row is written or its call has ended). `Menu_Owed` checks
 two equal calls. `slow/Menu_OwedThree` checks the invariants with three, and not `OwedCard` or
-`LeavesWhenGone`. The code follows in F-1031's next units.
+`LeavesWhenGone`. `Intake.OwedCalls` is the file, and `Sessions.Calls.stored/2` the read
+of it. A press is refused `:store_busy` while a row is owed and `:call_not_stored` once it is lost.
 
 F-1014 adds menus that show only a part of their call's text (`Tall`): one taller than its pane,
 or one Claude Code cuts. Calls of different text may show the same part, so the lines do not say

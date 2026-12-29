@@ -74,6 +74,10 @@ defmodule CodingAgentFramework.Sessions.FilteredReadsTest do
     assert Agents.not_free(ctx.agents) == pick(all, &(not Agents.free?(&1)))
     assert Agents.by_session(ctx.agents, "main", "s-main-ended") == "main-ended"
     assert Agents.by_session(ctx.agents, "delegate", "s-main-ended") == nil
+
+    live = Enum.filter(Table.statuses(), &Agents.live?(ctx.agents, "main", "s-main-#{&1}"))
+    assert live == ~w(starting dialog running stopping unknown orphan)
+    refute Agents.live?(ctx.agents, "main", "s-delegate-running")
     assert Agents.named(ctx.agents, []) == [] and Agents.in_sessions(ctx.agents, [nil]) == []
   end
 

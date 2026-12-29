@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.Sessions.CallsTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.Intake.{Event, Table}
+  alias CodingAgentFramework.Intake.{Event, OwedCalls, Table}
   alias CodingAgentFramework.Sessions.Calls
 
   @session {"laptop", "work", "s1"}
@@ -30,6 +30,30 @@ defmodule CodingAgentFramework.Sessions.CallsTest do
     # Up to a row before it, it is not there yet; another session's posts say nothing.
     assert {:ok, false} = Calls.another(ctx.path, @session, place, other)
     assert {:ok, false} = Calls.another(ctx.path, {"laptop", "work", "s2"}, place)
+  end
+
+  # F-1031: the file that says which calls have no row.
+  test "a call whose row is owed or lost is told for its own session alone", ctx do
+    file = OwedCalls.path(ctx.path, "laptop")
+    row = %{event: "PreToolUse", session_id: "s1", key: "PreToolUse:s1:x", prompt_id: "p1"}
+    owed = OwedCalls.entry("work", row, 5, Table.last_id(ctx.db))
+    lost = %{owed | "state" => "lost"}
+    assert :ok = Calls.stored(ctx.path, @session)
+
+    :ok = OwedCalls.write(file, [lost, owed])
+    assert {:unread, :store_busy} = Calls.stored(ctx.path, @session)
+
+    for other <- [{"laptop", "work", "s2"}, {"laptop", "home", "s1"}, {"pc", "work", "s1"}],
+        do: assert(:ok = Calls.stored(ctx.path, other))
+
+    :ok = OwedCalls.write(file, [lost])
+    assert {:unread, :call_not_stored} = Calls.stored(ctx.path, @session)
+    stop = %{"hook_event_name" => "Stop", "session_id" => "s1", "prompt_id" => "p1"}
+    {:new, _id} = Table.insert(ctx.db, "laptop", "work", Event.parse(JSON.encode!(stop)), 9)
+    assert :ok = Calls.stored(ctx.path, @session)
+
+    File.write!(file, "[{")
+    assert {:unread, {:owed_calls, _reason}} = Calls.stored(ctx.path, @session)
   end
 
   # The post came after the look read the last id and before it read the pane.

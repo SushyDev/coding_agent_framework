@@ -9,15 +9,52 @@ defmodule CodingAgentFramework.Sessions.Calls do
   It reads `Intake`'s rows read-only, in the caller's process, and starts none. Without the app's
   `pre_tool_use:` callback those posts are not kept, and no call says anything.
 
+  A call's menu may stand though its row is not in the table: a busy store has it written later, or
+  never (F-1031, `Intake.OwedCalls`). `stored/2` says whether the table has every call. Ask it after
+  the pane is read and before the table is, or a row written between the two is missed.
+
   Not every call posted counts. A subagent posts its own under the same session's id, so a menu's
   every press would be refused while a subagent works.
   """
 
-  alias CodingAgentFramework.Intake.{MenuHash, Table}
+  alias CodingAgentFramework.Intake.{MenuHash, OwedCalls, Table}
   alias CodingAgentFramework.Store
 
   @typedoc "The host, the account and the session whose calls they are."
   @type session :: {String.t(), String.t(), String.t() | nil}
+
+  @doc """
+  Whether the table has every call and request of `session` that may have a menu. `{:unread,
+  :store_busy}` while `Intake` still owes the row of one, and `{:unread, :call_not_stored}` when
+  the row of one that has not ended was dropped. No other session's owed row counts. A file that
+  can't be read answers `{:unread, {:owed_calls, reason}}`.
+  """
+  @spec stored(String.t(), session) :: :ok | {:unread, term}
+  def stored(path, {host, account, id}) do
+    with {:ok, [_ | _] = entries} <- OwedCalls.read(OwedCalls.path(path, host)),
+         [_ | _] = own <-
+           Enum.filter(entries, &(&1["account"] == account and &1["session"] == id)) do
+      unstored(path, host, own)
+    else
+      {:unknown, reason} -> {:unread, {:owed_calls, reason}}
+      _none -> :ok
+    end
+  end
+
+  defp unstored(path, host, entries) do
+    over = fn db ->
+      upto = Table.last_id(db)
+      Enum.all?(entries, &Table.entry_over?(db, host, &1, upto))
+    end
+
+    with false <- Enum.any?(entries, &(&1["state"] == "owed")),
+         {:ok, ended?} <- read(path, false, over) do
+      if ended?, do: :ok, else: {:unread, :call_not_stored}
+    else
+      true -> {:unread, :store_busy}
+      unread -> unread
+    end
+  end
 
   @doc "The id of the last row in the file at `path`: a place among the posts."
   @spec last(String.t()) :: {:ok, non_neg_integer} | {:unread, term}

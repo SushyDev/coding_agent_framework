@@ -379,7 +379,9 @@ defmodule CodingAgentFramework.Intake do
   one still owed when this process ended, says `lost`, and goes once the call has ended
   (`Intake.Table.entry_over?/4`), or its session has no live agent (`live:`,
   `fun(account, session_id) -> boolean`; without it, only the call's end counts). It goes at the
-  start and at each prune.
+  start and at each prune. `live:` runs in this process, also at its start. So it reads a table, and
+  calls no process that may call this one or that starts after it. An agent whose state is not known
+  counts as live: the entry goes at `false` alone.
 
   With `closed: true` (F-891, `Intake.tla`'s closed tool hook) a `PreToolUse` runs only by the
   rules' word. No hook waits for a person there, since nobody on a node can ask one: a
