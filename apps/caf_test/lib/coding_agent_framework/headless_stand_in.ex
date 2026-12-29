@@ -236,6 +236,13 @@ defmodule CodingAgentFramework.HeadlessStandIn do
             exit 1
           fi
           [ -e "DIR/hold" ] && line='"content":"ask'
+          use='"tool_name":"Bash","input":{"command":"true"}'
+          # A line that names a file is read, which asks for one outside the start's directories.
+          if [[ $line =~ is\ in\ \`([^\`]*)\` ]] &&
+             [[ " ${args[*]} " != *" ${BASH_REMATCH[1]%/*} "* ]]; then
+            use='"tool_name":"Read","input":{"file_path":"'"${BASH_REMATCH[1]}"'"}'
+            line='"content":"ask'
+          fi
           case $line in
             *'"content":"ask'*|*'"content":"From '*'): ask'*)
               # As the pinned Claude Code does: with no stdio prompt tool, what would prompt is
@@ -245,7 +252,7 @@ defmodule CodingAgentFramework.HeadlessStandIn do
                 turn_end "$u"; continue
               fi
               pending="req-$u" asker=$u
-              ev '{"type":"control_request","request_id":"'"$pending"'","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"true"},"tool_use_id":"tu-'"$u"'"}}' ;;
+              ev '{"type":"control_request","request_id":"'"$pending"'","request":{"subtype":"can_use_tool",'"$use"',"tool_use_id":"tu-'"$u"'"}}' ;;
             *'"content":"self'*|*'"content":"From '*'): self'*)
               turn_end "$u"
               ev '{"type":"result","subtype":"success","is_error":false,"result":"on its own","session_id":"'"$sid"'","uuid":"r-self-'"$u"'","user_message_uuids":[]}' ;;

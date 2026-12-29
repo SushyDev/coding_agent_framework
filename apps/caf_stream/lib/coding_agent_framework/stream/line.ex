@@ -27,6 +27,10 @@ defmodule CodingAgentFramework.Stream.Line do
   @doc "The pipe's atomic size: the most a line other than a message may take."
   def atomic, do: @atomic
 
+  @doc "The most bytes a message's line takes, its JSON and newline included."
+  @spec max_message :: pos_integer
+  def max_message, do: @max_message
+
   @doc """
   Encodes one line, newline included. Answers `{:ok, line}` or `{:refused, reason}`: `:not_utf8`,
   `:too_long`, or `:bad_line`.

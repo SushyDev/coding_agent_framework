@@ -28,8 +28,11 @@ defmodule CodingAgentFramework.SessionsOptionsTest do
     assert JSON.decode!(File.read!(own))["permissions"] ==
              Map.put(deny["permissions"], "allow", ["Artifact", "mcp__caf__screen"])
 
-    flags = ["--settings", own, "--add-dir", "/srv/docs", "--append-system-prompt=Be brief."]
-    assert Enum.chunk_every(HeadlessStandIn.argv(ctx.dir, id), 5, 1) |> Enum.member?(flags)
+    # The due directory comes after the launch's own, at the start and the resume (F-1026).
+    due = Sessions.due_dir(ctx.dir, "o1")
+    flags = ["--settings", own, "--add-dir", "/srv/docs", due]
+    flags = flags ++ ["--append-system-prompt=Be brief."]
+    assert Enum.chunk_every(HeadlessStandIn.argv(ctx.dir, id), 6, 1) |> Enum.member?(flags)
     kept = Table.get(ctx.table, "test", "o1").options
     assert CodingAgentFramework.ClaudeCLI.Options.decode(kept) == {:ok, options}
 
@@ -48,7 +51,7 @@ defmodule CodingAgentFramework.SessionsOptionsTest do
     assert {:ok, _} = Sessions.resume(ctx.sessions, "o1", ctx.account, id, launch)
 
     {:ok, again} = await(fn -> if a = HeadlessStandIn.argv(ctx.dir, id), do: {:ok, a} end)
-    assert Enum.chunk_every(again, 5, 1) |> Enum.member?(flags)
+    assert Enum.chunk_every(again, 6, 1) |> Enum.member?(flags)
     assert Enum.chunk_every(again, 2, 1) |> Enum.member?(["--model", "opus"])
     assert %{options: ^kept, model: "opus"} = Table.get(ctx.table, "test", "o1")
   end

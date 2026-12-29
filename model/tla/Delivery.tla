@@ -17,6 +17,9 @@
 (*           which is final, and the row is due again first. A restart     *)
 (*           leaves the claim on disk; a line not yet claimed is claimed   *)
 (*           again (Reclaim).                                              *)
+(*           A row in Long (its line past `Stream.Line`'s bound) goes as a *)
+(*           line naming its file, as a typed one does; one in Wide ends   *)
+(*           by WaitBound at once (F-1026).                                *)
 (*   waiter  the answer to an interactive session's waiting Stop hook      *)
 (*           (Hold.tla's waiter kind in Intake). Claude Code queues it and *)
 (*           takes it: into a turn of its own once its turn has ended, or  *)
@@ -354,8 +357,8 @@ CONSTANTS
     MaxEnds,       \* alone: processes that end by themselves (a crash, a kill)
     MaxPrompts,    \* alone: a person's prompts
     MaxStops,      \* alone: stops by SIGTERM
-    Long,          \* rows past the bound of the typed write's paste (F-279)
-    Wide,          \* the Long rows with no pointer line to paste (F-240)
+    Long,          \* rows past the bound of the typed write's paste (F-279) or of a stream line
+    Wide,          \* the Long rows with no pointer line to send (F-240, F-1026)
     Launched,      \* alone: sessions with no process at first, started with their first row
     Shells,        \* alone: interactive sessions with no waiter whose turn may end with a
                    \* background command still running (F-406)
@@ -388,7 +391,7 @@ Breaks == {
     "SelfReply",             \* a reply is the last result since the row, whatever it names
     "NoNotice",              \* a row whose turn ended with no result gets no notice
     "ResumeOwnKey",          \* a resumed process's row is keyed by itself, not the brief
-    "NoPointer",             \* a long row is not typed: it waits for a waiter (F-132)
+    "NoPointer",             \* a long row gets no pointer line: it waits for ever (F-132, F-1026)
     "BriefAfterInit",        \* a headless start waits for its init before its first row
     "LaunchBound",           \* a launch with no line is due again while its process lives (F-153)
     "OldWindow",             \* a launch's line is read in the session before its start (F-282)
@@ -573,7 +576,8 @@ InPick(S) ==
 \* What the transport needs to reach i's addressee, a, at its process p now.
 Reaches(i, t) ==
     LET a == row[i].to IN
-    CASE t = "stream" -> a \in Headless
+    CASE t = "stream" -> /\ a \in Headless
+                         /\ (i \notin Long \/ Break # "NoPointer") /\ i \notin Wide
       [] t = "waiter" -> a \notin Headless /\ waiter[a] = pr[a]
       [] t = "typed"  -> a \notin Headless /\ waiter[a] # pr[a]
                          /\ (i \notin Long \/ Break # "NoPointer") /\ i \notin Wide
@@ -889,11 +893,16 @@ Wake(i) ==
 \* when the table has room for one, and the rows behind it go on. A waiter
 \* that connects first takes it, as any row. Under WaitForever it waits
 \* with no bound.
+\* A headless session has no waiter to wait for, so there the row is
+\* undelivered as soon as it is first and its session is ready (F-1026).
 WaitBound(i) ==
     LET r == [row EXCEPT ![i].st = "undelivered"]
         to == row[i].from
+        a == row[i].to
     IN
-    /\ Stuck(i) /\ Break # "WaitForever"
+    /\ \/ Stuck(i)
+       \/ up /\ i \in Wide /\ First(i) /\ a \in Headless /\ pr[a] # 0 /\ Ready(a) /\ Ended(a)
+    /\ Break # "WaitForever"
     /\ row' = IF NextId \in Ids
                 THEN [r EXCEPT ![NextId] =
                         [NoRow EXCEPT !.from = Framework, !.to = to, !.kind = "notice",

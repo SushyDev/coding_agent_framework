@@ -6984,6 +6984,15 @@ reading for delegates:
   Each read of `Stream` tries again, until the line goes in, is taken back, its request is canceled or the
   process ends. No other part tries again, so `Mailbox` keeps its row `sending`. The log says once that
   the line waits, and once that it went in.
+- **A message longer than a line goes in as a pointer** (F-1026). `Mailbox` measures the line, since JSON makes
+  a text longer, with the texts of the rows riding it. Past `Stream.Line.max_message/0` it writes the whole text
+  to `<home>/due/<agent>/<row id>.md`, as for a typed row, and the line names that file. A start's first line goes
+  the same way. While the file can't be written, the row stays `queued`, and only `Mailbox`'s 5 s timer tries
+  again. With no home, the row goes without the rows riding it. If it is too long by itself it is
+  `undelivered` at once (`["too_long", "no_home"]`), its sender is told the size and the bound, and the rows
+  behind it go (`Delivery.tla`'s `WaitBound`, `Break_Delivery_NoStreamPointer`,
+  `Break_Delivery_StreamWaitForever`). A node still refuses an order with such a text. The row
+  then waits, with the rows of its mode behind it, for as long as that run lives (F-1036).
 - **Turns are events.** A turn ends with exactly one `result`, whose `user_message_uuids` name
   the messages it took. A message goes in only after its delegate's turn has ended: one written
   during a turn joins it. A delegate can start a turn by itself (a background task that ends
@@ -7235,7 +7244,7 @@ and a pane that attaches under dtach after the program started never sees it. A 
 (`Transport.Typed.bound/0`, 8 000 bytes, set low and not measured) goes as a pointer (F-142):
 `Mailbox` writes its whole text to `<home>/due/<agent>/<row id>.md` (`Sessions.due_dir/2`), and
 pastes one line, "A message for you is in <path>; read it.", with the row's uuid at its end.
-Each interactive start of the agent passes that directory by `--add-dir`, so reading the file
+Each start of the agent passes that directory by `--add-dir`, so reading the file
 never asks permission, and it holds only the agent's due texts. The file stays after its row
 is delivered: the line is taken before the agent reads the file, in the turn it starts, and
 the framework keeps its data. The transcript's user line settles it as any typed row, and its

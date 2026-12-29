@@ -5041,6 +5041,7 @@ defmodule CodingAgentFramework.Sessions do
     with {:ok, stream} <- if(state.stream && state.home, do: {:ok, state.stream}, else: :error),
          true <- id =~ ~r/\A[A-Za-z0-9_-]{1,64}\z/ or {:refused, {:bad, :session_id}},
          {:ok, options, own, live} <- own(state, :delegate, account, name, resume, launch),
+         {:ok, own} <- due(state, name, own),
          {:ok, cli} <- ClaudeCLI.headless(account, Keyword.take(launch, keys) ++ start ++ own),
          {:ok, transcript} <- Transcripts.path(account.config_dir, cwd, id),
          {:ok, first} <- first(launch[:first]) do
@@ -5122,8 +5123,8 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
-  # The session's due directory, granted by `--add-dir` at every interactive start, so reading
-  # a long row the typed write points to never asks permission (F-142). The agent row keeps
+  # The session's due directory, granted by `--add-dir` at every start, so reading a long row
+  # that a line points to never asks permission (F-142, F-1026). The agent row keeps
   # only its own options; this one is added again at each start.
   defp due(%{home: nil}, _name, own), do: {:ok, own}
 
@@ -5145,7 +5146,7 @@ defmodule CodingAgentFramework.Sessions do
 
   @doc """
   The directory of agent `name`'s due texts under the framework home: `Mailbox` writes a row too
-  long to type there, and each interactive start of the agent may read it (`--add-dir`).
+  long for its transport there, and each start of the agent may read it (`--add-dir`).
 
       iex> CodingAgentFramework.Sessions.due_dir("/srv/caf/home", "app-main")
       "/srv/caf/home/due/app-main"
