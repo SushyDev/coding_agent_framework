@@ -284,6 +284,17 @@ defmodule CodingAgentFramework.Sessions do
   # (its requests reach the inbox). The `permission_modes:` option replaces any of them.
   @permission_modes %{main: "auto", interactive: "auto", headless: "manual"}
 
+  @doc """
+  The `--permission-mode` of a `role`, with the ones an app's config gives over the defaults.
+
+      iex> CodingAgentFramework.Sessions.permission_mode(:headless, %{})
+      "manual"
+      iex> CodingAgentFramework.Sessions.permission_mode(:headless, %{headless: "auto"})
+      "auto"
+  """
+  @spec permission_mode(:main | :interactive | :headless, map) :: String.t()
+  def permission_mode(role, given), do: Map.merge(@permission_modes, given)[role]
+
   @type outcome(ok) :: {:ok, ok} | {:refused, term} | {:unknown, term}
 
   @doc """

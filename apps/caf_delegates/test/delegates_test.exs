@@ -936,7 +936,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   # A Delegates that knows the host `mac`, which is as `more` says.
   defp with_host(ctx, more \\ %{}, base \\ nil) do
-    mac = %{cap: 2, lend: ["work"], logged_in: ["work"], held: nil, quiet: nil}
+    mac = %{cap: 2, lend: ["work"], logged_in: ["work"], closed: nil}
     mac = Map.merge(mac, %{permission_mode: "manual", viewer: {200, 50}})
     mac = Map.merge(mac, more)
     test = self()
@@ -1295,14 +1295,27 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     for {more, why} <- [
           {%{cap: nil}, {:no_cap, "mac"}},
-          {%{held: "power off"}, {:host_held, "mac", "power off"}},
-          {%{quiet: {:until, 9_000}}, {:host_quiet, "mac", 9_000}},
           {%{lend: []}, :no_account},
           {%{logged_in: []}, {:none_usable, %{"work" => {:refused, {:not_logged_in, "mac"}}}}}
         ] do
       with_host(ctx, more)
       assert {:refused, ^why} = start_with(ctx, host: "mac")
     end
+  end
+
+  @tag :on_host
+  test "a start on a host that is closed now is stored, and its answer says why it waits", ctx do
+    for why <- [{:held, "power off"}, {:quiet, 9_000}, {:unknown, :busy}] do
+      db = with_host(ctx, %{closed: why})
+      assert {:ok, %{host: "mac", waits: ^why, start_id: id}} = start_with(ctx, host: "mac")
+      assert_received {:asked, "mac"}
+      assert %{state: "waiting", id: ^id} = HostSeats.newest(db, "mac", "app-unit-one")
+      over(db, id)
+    end
+
+    with_host(ctx)
+    assert {:ok, started} = start_with(ctx, host: "mac")
+    refute is_map_key(started, :waits)
   end
 
   @tag :on_host

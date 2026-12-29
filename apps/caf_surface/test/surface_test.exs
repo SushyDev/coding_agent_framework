@@ -1841,7 +1841,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     "jobs" => [:scheduler, :waits, :node_build],
     "runs" => [:runs_results, :waits],
     # A lease's end takes back the weight of its run (F-1004).
-    "scheduler" => [:runs_weights],
+    "scheduler" => [:host_moves, :runs_weights],
     # An allow once message's delivery starts its grant's window (F-691).
     "mailbox" => [:delegates, :mover, :prompts, :refusals],
     # The inbox reads every hook row's cue: a held request opens a prompt (F-179).

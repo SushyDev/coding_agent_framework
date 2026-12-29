@@ -1166,6 +1166,22 @@ ran out.
 One test makes its start through `HostSeats` and not through the tool: `node_test`, "an agent on a node is ended by the
 tool of the instance". It runs a real instance and a real node.
 
+## 7f, sixteenth commit. What brings a start to its host
+
+- `HostSeats.Moves` runs in the instance's tree, as its last part. Its end restarts no other part, and the others find
+  it at each look.
+- `HostStarts` is a module with no process: what is known of a host for the tool's answer (`asked/4`), for a step that
+  goes there (`now/3`), and the commit that a branch begins at (`base/4`).
+- A held or quiet host delays a start. `OnHost.host/2` refused it before, as `host_held` and `host_quiet`. `Moves` has
+  `closed:` now, a function of its own, asked before `host:`. So a start on a host that is off says that it is held, and
+  not that its programs were not read. The steps after a turn or an end never ask it.
+- An answer of the `Scheduler` that is `unknown` makes the start wait with `["open","unknown",…]`. The beat of
+  `Moves` asks again.
+- `MCP.HostCaller` gets the real `commit:`. It reads this host's repository alone, so a commit that is here already is
+  found with the host off.
+- A host whose config lost its `cap` has the cap 0 for `Moves`: its starts wait, and the ends of its agents go on.
+- No tool starts an agent there yet. The next commit does, with the test from the start to the end.
+
 ## What was checked
 
 `bin/check-model LinkReturn`: 5 of 5. `LinkReturn_Twice` has 138,896 states and takes 2 seconds. Of its breaks,
@@ -1248,6 +1264,24 @@ Of the fifteenth, each of these was taken out, and a test failed:
 A test of `delegates_test` failed once in a run of five apps, "a call of Sessions answered store_busy is made again,
 and the start runs". It read `finished` where it expects `running`: the stand-in had answered 83 ms after the row was
 stored, before the test read it. The stand-in now holds its answer in that test.
+
+Of the sixteenth, each of these was taken out, and a test failed:
+
+| Guard | The test that fails |
+|---|---|
+| `closed:` is asked before `host:` | `moves_test`, nothing goes to a host for a start that could not be ordered |
+| a `Scheduler` that does not answer makes the start wait | the same |
+| the cue of the `Scheduler` begins a pass | `moves_test`, a start goes on once its host is released |
+| only a hold and quiet hours are passed on as they are | `host_starts_test`, a host is closed by what the Scheduler answers |
+| only the logins of that host count | `host_starts_test`, a start is answered from the config |
+| the cap is 0 with none in the config; a commit only from a link that is `up` | `host_starts_test`, a host that is not heard |
+| the trunk is fetched before the branch begins | `host_starts_test`, a branch begins at the remote's trunk |
+| `Delegates` has the hosts' functions; `MCP.HostCaller` has the real `commit:` | `node_test`, a start on a held host |
+| the surface hands `Moves` the `Scheduler`'s cues | `surface_test`, hands each part every cue it needs |
+| the answer has `waits:` | `delegates_test`, a start on a host that is closed now |
+
+At first no test failed without the check for `up`. A link that disagrees with its node after the hello knows the
+node's commit too, and carries nothing. The test has that state now.
 
 ## Findings
 

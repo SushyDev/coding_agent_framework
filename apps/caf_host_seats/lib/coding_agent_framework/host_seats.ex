@@ -395,8 +395,8 @@ defmodule CodingAgentFramework.HostSeats do
   end
 
   @doc """
-  Says what a waiting start waits for: a commit that is not on the host yet, quiet hours, or what
-  `order/3` was refused with. `since` stays while the reason does (`same_wait?/2`).
+  Says what a waiting start waits for: a commit that is not on the host yet, `{:held, why}` or
+  `{:quiet, until}` of the host, or what `order/3` was refused with. `since` stays while the reason does (`same_wait?/2`).
   """
   @spec waits(db, pos_integer, term) :: {:ok, row} | {:refused, term}
   def waits(db, id, reason) do

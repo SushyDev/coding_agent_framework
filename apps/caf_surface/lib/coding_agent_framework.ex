@@ -110,6 +110,7 @@ defmodule CodingAgentFramework do
     Host,
     HostGit,
     HostSeats,
+    HostStarts,
     Hosts,
     Inlet,
     Interventions,
@@ -2169,6 +2170,7 @@ defmodule CodingAgentFramework do
       host_caller: MCP.HostCaller.reads(),
       host_asker: Runs.HostAsker.reads(),
       host_reports: Delegates.HostReports.reads(),
+      host_moves: HostSeats.Moves.reads(),
       interventions: Interventions.reads(),
       login_events: LoginEvents.reads(),
       login_facts: Logins.Facts.reads(),
@@ -3492,6 +3494,7 @@ defmodule CodingAgentFramework do
            lease: c.lease,
            usable: usable(c, w, pid),
            logged_out: &Logins.lost(pid.(:logins), &1, &2, timeout: 5_000),
+           on_host: starts_there(c, w, pid),
            notify: notify
          }
        end},
@@ -3968,9 +3971,13 @@ defmodule CodingAgentFramework do
   # other part's restart starts it again, and its rows are in the store. Each host has the config's
   # `restarts` for itself, and its end is counted nowhere.
   defp links(c, w, notify) do
-    told = fn event -> if cue = HostLinks.cue(event), do: notify.(cue), else: :ok end
-
     links = fn pid ->
+      told = fn event ->
+        if cue = HostLinks.cue(event), do: notify.(cue)
+        if host = HostLinks.moves(event), do: host_look(pid, host)
+        :ok
+      end
+
       # The app's own rule: a move's drain and a heavy command's lease are not that host's.
       rule = ToolHooks.callbacks(c.tool_hooks, pid)[:pre_tool_use]
       answers = &HostRules.answers(rule, fn name -> HostLinks.fence(w.host_agents, &1, name) end)
@@ -3982,9 +3989,6 @@ defmodule CodingAgentFramework do
       links = pid.(:links)
       {StuckLinks, read: fn -> HostLinks.read(links) end, watch: pid.(:watch)}
     end
-
-    # No start on a host has a seat here yet, so nothing is fetched of one.
-    no_seat = fn _host, _agent, _commit, asked? -> {:waits, :no_start, asked?} end
 
     write = fn links ->
       fn host, fun -> HostLinks.ask(links, host, &Link.write(&1, fun)) end
@@ -4014,7 +4018,7 @@ defmodule CodingAgentFramework do
         mailbox: {Mailbox, pid.(:mailbox)},
         write: write.(pid.(:links)),
         fence: &HostLinks.fence/3,
-        commit: no_seat
+        commit: &commit_here(c, w, pid, &1, &2, &3, &4)
       }
     end
 
@@ -4025,8 +4029,63 @@ defmodule CodingAgentFramework do
         {:host_caller, caller},
         {:host_asker, asker},
         {:host_reports, &host_reports(c, w, &1)},
-        {:stuck_links, stuck}
+        {:stuck_links, stuck},
+        # Last, so its end restarts none of them. The others find it at each look.
+        {:host_moves, &host_moves(c, w, notify, &1)}
       ]
+  end
+
+  # The bound of a find of a host's programs, for one step of a start or of a run there.
+  @run_reach 15_000
+
+  # F-891, unit 7f: what brings a start to its host, and what an agent there committed back here.
+  defp host_moves(c, w, notify, pid) do
+    parts = %{
+      link: &Link.Hosts.part(pid.(:links), &1, :link),
+      reach: &Hosts.reach(pid.(:hosts), &1, :reach, @run_reach),
+      local: w.programs
+    }
+
+    {
+      HostSeats.Moves,
+      path: w.db,
+      commit: c.commit,
+      every: 30_000,
+      timeout: 300_000,
+      watch: pid.(:watch),
+      closed: &HostStarts.closed(pid.(:scheduler), &1),
+      host: &HostStarts.now(c, parts, &1),
+      first: &Delegates.HostReports.Rules.word(&1.id),
+      notify: notify
+    }
+  end
+
+  # A pass over the starts of `host`. A `Moves` that has not started yet begins with one of its own.
+  defp host_look(pid, host) do
+    if moves = pid.(:host_moves), do: HostSeats.Moves.look(moves, host)
+    :ok
+  end
+
+  # What a start on another host needs (`Delegates`' `on_host:`), or nil when no host has a node.
+  defp starts_there(c, w, pid) do
+    if HostLinks.hosts(c.hosts) != [] do
+      %{
+        host: &HostStarts.asked(c, w.host_seats, pid.(:scheduler), &1),
+        base: &HostStarts.base(c, w.programs, pid.(:reaper), &1),
+        asked: &host_look(pid, &1)
+      }
+    end
+  end
+
+  # Whether the commit that a call from another host is about is here (`MCP.HostCaller`'s `commit:`).
+  defp commit_here(c, w, pid, host, agent, commit, asked?) do
+    place = fn _host, name ->
+      with {:ok, project} <- HostStarts.project(c, name),
+           do: {:ok, %{local: w.programs, project: project}}
+    end
+
+    opts = [place: place, look: &host_look(pid, &1), timeout: 10_000]
+    HostSeats.Commits.look(w.host_seats, host, agent, commit, asked?, opts)
   end
 
   # F-891, unit 7f: the reports of the agents there, and their ends once they are finished. Both bounds are those of
@@ -4071,9 +4130,6 @@ defmodule CodingAgentFramework do
       told: &Delegates.HostEnds.told(db, &1, &2)
     }
   end
-
-  # The bound of a find of a host's programs, for one step of a run elsewhere.
-  @run_reach 15_000
 
   # What a run of an agent on another host needs to go to any host of the pool (`Runs.Elsewhere`). Each host's
   # programs are read when a run needs them, as `Hosts` finds them again.

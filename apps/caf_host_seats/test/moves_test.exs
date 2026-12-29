@@ -87,7 +87,7 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     calls = [apply: none, lost: none, passed: none, notify: fn _ -> :ok end]
     opts = [host: name, path: c.path, commit: "c1"] ++ calls
     link = start_supervised!(%{id: name, start: {Link, :start_link, [opts]}})
-    %{cap: 9, node: "c1", quiet: false, link: link, projects: %{"app" => at}}
+    %{cap: 9, node: "c1", closed: nil, link: link, projects: %{"app" => at}}
   end
 
   defp git(dir, args) do
@@ -124,6 +124,7 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
       timeout: scaled(20_000),
       first: fn row -> %{"uuid" => "go-on-" <> row.agent, "text" => "Go on."} end,
       host: fn name -> Agent.get(c.known, &{:ok, Map.fetch!(&1, name)}) end,
+      closed: fn name -> Agent.get(c.known, & &1[name].closed) end,
       notify: &send(test, {:cue, &1})
     ]
 
@@ -162,8 +163,10 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     for {changes, reason} <- [
           {%{node: nil}, ~s(["commit",null])},
           {%{node: "c0"}, ~s(["commit","c0"])},
-          {%{node: "c1", quiet: true}, "quiet"},
-          {%{quiet: false, projects: %{}}, ~s(["no_project","app"])}
+          {%{node: "c1", closed: {:quiet, 9_000}}, ~s(["quiet",9000])},
+          {%{closed: {:held, "power off"}}, ~s(["held","power off"])},
+          {%{closed: {:unknown, :no_answer}}, ~s(["open","unknown","no_answer"])},
+          {%{closed: nil, projects: %{}}, ~s(["no_project","app"])}
         ] do
       now(c, "mac", changes)
       Moves.look(moves, "mac")
@@ -173,6 +176,21 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
 
     refute File.exists?(Path.join(c.dir, "mac/caf"))
     assert orders(c, "mac") == []
+  end
+
+  test "a start goes on once its host is released, at the cue of that", c do
+    now(c, "mac", %{closed: {:held, "power off"}})
+    id = asked(c, "a")
+    moves = moves(c)
+    changed("mac", "a")
+    assert %{state: "waiting"} = HostSeats.get(c.db, id)
+    now(c, "mac", %{closed: nil})
+    %{topics: ["scheduler"], cue: cue} = Moves.reads()
+    # Most cues of the Scheduler name no host.
+    cue.(moves, %{topic: "scheduler:ws", ids: [1]})
+    cue.(moves, %{topic: "scheduler:ws", host: "mac", ids: []})
+    changed("mac", "a")
+    assert %{state: "ordered", reason: nil} = HostSeats.get(c.db, id)
   end
 
   test "Cap: the next start waits without a worktree until a seat is free", c do
@@ -261,7 +279,7 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
 
   test "a store that can't be opened yet leaves the process alive, and its starts owed", c do
     path = Path.join(c.dir, "later/store.db")
-    now(c, "mac", %{quiet: true})
+    now(c, "mac", %{closed: {:quiet, nil}})
 
     log =
       capture_log(fn ->
@@ -463,8 +481,8 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     pass(moves)
     assert %{got: nil} = Starts.get(c.db, id)
     turn(c, 1)
-    # No quiet hour and no other build of the node holds it up.
-    now(c, "mac", %{quiet: true, node: "c0"})
+    # Neither a hold nor another build of the node holds it up.
+    now(c, "mac", %{closed: {:held, "power off"}, node: "c0"})
     pass(moves)
     assert %{got: ^tip, ended: nil, holds: true, removal: nil} = Starts.get(c.db, id)
     assert git(c.repo, ["cat-file", "-t", tip]) == "commit"

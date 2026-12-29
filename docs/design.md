@@ -6544,14 +6544,25 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   and the `Link.Carrier` waits and dials again (`Carrier.tla`), so no restart is spent.
   The text has the part's name and the crash's name (`Hushed.tag/1`), never what the crash held.
 - **Where the links stand in the instance's tree** (F-891, `HostLinks`). `Link.Hosts` is the last
-  part but for `MCP.HostCaller`, `Runs.HostAsker` and `StuckLinks`, there only when a host has a node. The tree is
-  `rest_for_one`, so the end of `Link.Hosts` itself restarts no part but these three, though it uses one
-  of the tree's own restarts. When an earlier part
+  part but for `MCP.HostCaller`, `Runs.HostAsker`, `Delegates.HostReports`, `StuckLinks` and `HostSeats.Moves`, there
+  only when a host has a node. The tree is `rest_for_one`, so the end of `Link.Hosts` itself restarts no part but
+  these five, though it uses one of the tree's own restarts. When an earlier part
   ends, the links start again and go on from the store. What a node tells is written in the process
   of that host's `Link`, so a slow write holds up one host. That process calls no other part: the
   cue goes out after the commit. A fact that is refused makes the link of its host `stuck`: no later
   fact is taken, and the agents there run on. `host_links/1` shows for each host whether its
   processes run and, beside that, whether the host is heard. The first says nothing of the second.
+- **A start on another host** (F-891, `HostSeat.tla`, `Delegates.OnHost`, `HostSeats.Moves`, `HostStarts`). The
+  ask stores the start and answers at once. The branch begins at the remote's trunk, fetched here just before, as
+  for a start on this host. `HostSeats.Moves` then brings it to the host: the commit, the worktree, the seat and
+  the order. It is the last part of the instance's tree, there only when a host has a node. It looks when a start
+  is asked, when the host's node tells something of an agent or says hello, when a person releases the host or lifts
+  its quiet hours, and every 30 s.
+  A host that a person holds, that has quiet hours, or whose state the `Scheduler` does not tell, delays a start
+  and never refuses it. The tool's answer has the reason under `waits`: `{:held, why}`, `{:quiet, until}` or
+  `{:unknown, why}`. The start's row has it too, and nothing goes to the host meanwhile. Only this moment
+  counts (`Scheduler.open/4` with 0 ms), since an agent has no known length and quiet hours end none. What an agent
+  committed is fetched, and its worktree removed, also while the host is held or quiet.
 - **A person removes a host** (F-891, `HostSeat.tla`, rule 9, `HostSeats.Removals`). They are shown
   what it closes, and it is refused when that has changed. It changes the instance's records alone:
   nothing on the host is called or deleted, and the host may go on with each order it has stored. Its
