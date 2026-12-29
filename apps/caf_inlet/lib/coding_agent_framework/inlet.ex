@@ -277,6 +277,12 @@ defmodule CodingAgentFramework.Inlet do
   place of a choice, checked the same way: the pane shows that dialog and settles, Escape goes as its own
   command, and the dialog leaves; unknown `{:escape, reason}` or `{:still_shown, reading}`.
 
+  A menu whose box holds a person's text takes no key on a release that says so (F-1025): the
+  press is refused `:text_in_box` before its first key. Text read after the keys that move the
+  marker gets no Enter, `{:unknown, {:not_selected, :text_in_box}}`. Text typed between that
+  read and the Enter is not seen: the Enter then sends it, and the answer is `{:unknown,
+  {:still_shown, reading}}`.
+
   Two calls one after another may draw menus that read the same (F-1011). `another:` is a
   function of the caller's that tells them apart: `{:ok, true}` once the menu it named has given
   way to another, `{:ok, false}`, or `{:unread, reason}`. It runs in the press's process, so it
@@ -1097,9 +1103,11 @@ defmodule CodingAgentFramework.Inlet do
     with {:ok, %{text: screen, width: width}} <- Tmux.capture(tmux, pane, session) do
       case Screen.read(screen, release) do
         {:ok, screen} ->
-          if shows?(screen, kind, release),
-            do: {:ok, Map.put(screen, :width, width)},
-            else: refused(screen)
+          cond do
+            not shows?(screen, kind, release) -> refused(screen)
+            screen[:text_in_box] -> {:refused, :text_in_box}
+            true -> {:ok, Map.put(screen, :width, width)}
+          end
 
         {:unknown, {:unrecognized, _}} ->
           {:refused, {:screen, :unrecognized}}
@@ -1141,6 +1149,10 @@ defmodule CodingAgentFramework.Inlet do
     cond do
       match?({:ok, %{selected: ^label}}, reading) and shows?(elem(reading, 1), kind, release) ->
         :selected
+
+      # An Enter now would send the person's text (F-1025).
+      match?({:ok, %{text_in_box: true}}, reading) ->
+        {:not_selected, :text_in_box}
 
       now() >= deadline ->
         {:not_selected, reading}

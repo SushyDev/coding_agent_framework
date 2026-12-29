@@ -93,6 +93,8 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
             "enter to stay in auto mode · shift+tab to leave for accept edits mode and stop · esc to cancel",
           option: "Stay in auto mode"
         },
+        # Drawn in place of the hints while the box holds a person's text (F-1025's recording).
+        behind_text: ["Send or clear your message to answer", "ctrl+s to stash"],
         # The sentences are 2.1.322's, and the hints are this release's own (F-1014's recordings).
         withheld: Map.put(old.menu.withheld, :hints, @withheld_hints),
         # One question has one header; a form of several is not read, as on 2.1.322.

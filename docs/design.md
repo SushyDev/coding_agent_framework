@@ -2016,6 +2016,15 @@ the marker (the marker never read back on the label, so no Enter went: the row's
 very menu (title, detail and options) with the marker on its first option; the answer's act
 names the unknown act it follows, so each try is claimed once.
 
+While the box under a numbered menu holds a person's text, 2.1.354 marks no option and takes no
+key for the menu: Enter sends the text, and the menu stands (F-1025). `Screen` reads it as that
+menu, with `selected: nil` and `text_in_box: true`, by the menu's last line and the text in the
+box. Its card stays and says so in its field. A press is refused `:text_in_box` before any key,
+from the pane the press itself settled on. Text read after the marker moved gets no Enter. Nobody
+waits for the box or clears it. Text typed between the last read and the key is not seen. An Enter
+then sends that text, and the answer is unknown (`:still_shown`). 2.1.322 shows nothing of the
+text, and its menu takes the keys.
+
 Two calls may draw menus that read the same, and a press answers only the menu its card was read
 from (F-1011). Calls that run side by side carry a count ("1 of 2"), which the card keeps and the
 press compares. For calls one after another, the card keeps its `place`: the ids of `Intake`'s last

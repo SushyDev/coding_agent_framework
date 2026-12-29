@@ -680,7 +680,8 @@ defmodule CodingAgentFramework.Sessions do
   read (`Sessions.Calls`) says that the menu is another one: the press is refused
   `:another_menu`, its card leaves the row at once, and the pane is read again, so a card of the
   menu that stands comes. When those posts could not be read it is refused `{:unread_calls,
-  reason}`, and the card stays.
+  reason}`, and the card stays. So does the card of a menu whose box holds a person's text: the
+  press is refused `:text_in_box` until the person sends or clears it (F-1025).
 
   Answers `{:ok, :sent}` once the menu has left the pane. Refused, with nothing pressed:
   `:no_session`, `{:not_running, status}`, `:settled` (the row shows no menu now, or another

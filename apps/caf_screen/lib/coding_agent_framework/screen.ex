@@ -96,7 +96,10 @@ defmodule CodingAgentFramework.Screen do
       A permission menu that says itself that it does not show all of the call's text has
       `withheld:` too (F-1014): `:all` when a sentence of Claude Code's stands in place of a text,
       `:part` when a line of it is cut. WebFetch's menu says nothing, so a line of its call that
-      ends in `…` is only `:maybe`. The sentence stays a line of `detail`;
+      ends in `…` is only `:maybe`. The sentence stays a line of `detail`.
+      While a person's text is in the box, 2.1.354's numbered menu marks no option and takes no
+      key: `selected` is nil, and it has `text_in_box: true` (F-1025), without the text. 2.1.322
+      draws nothing of it, and its menu takes the keys;
     * `%{state: :exited}`: Claude Code has exited.
 
   A screen the release's reading cannot place, or places only by a guess, is unrecognized: a
@@ -394,7 +397,11 @@ defmodule CodingAgentFramework.Screen do
       {:refused, {:no_option, "Maybe"}}
   """
   @spec option_keys(t, String.t()) ::
-          {:ok, [String.t()]} | {:refused, {:no_option, String.t()} | :no_dialog}
+          {:ok, [String.t()]}
+          | {:refused, {:no_option, String.t()} | :no_dialog | :text_in_box}
+  # Its box holds a person's text, so it takes no key (F-1025).
+  def option_keys(%{state: :dialog, text_in_box: true}, _label), do: {:refused, :text_in_box}
+
   # A dialog that leaves an option out (Claude Code's own question, F-230) counts by the numbers
   # drawn, since the marker crosses the option left out.
   def option_keys(
@@ -727,7 +734,8 @@ defmodule CodingAgentFramework.Screen do
     with :error <- exited(lines, reading),
          :error <- dialog(lines, reading),
          :error <- first_run(lines, reading),
-         :none <- menu(lines, reading) do
+         :none <- menu(lines, reading),
+         :none <- menu_behind_text(lines, typed, reading) do
       boxed(lines, typed, reading)
     end
   end
@@ -1074,6 +1082,38 @@ defmodule CodingAgentFramework.Screen do
     end
   end
 
+  # A numbered menu that stands while the box under it holds a person's text (F-1025): no option
+  # is marked, and its last line says that no key answers it. It is no such menu when the box is
+  # empty: that line is then the agent's own output. With text in the box and any other shape
+  # above that line, the screen is unrecognized.
+  defp menu_behind_text(lines, typed, %{menu: %{behind_text: words}} = reading) do
+    with top when is_integer(top) <- box_top(lines, reading),
+         {over, [last]} <- lines |> Enum.take(top) |> drop_trailing_blanks() |> Enum.split(-1),
+         true <- behind_text?(last, words),
+         {:ok, boxed, _} <- split_at_last_rule(lines),
+         [first | more] = Enum.drop(boxed, top + 1),
+         true <- more != [] or box_text(Enum.at(typed, top + 1, first), reading) != :empty do
+      with {:ok, _, region} <- split_at_last_rule(over),
+           {:ok, read} <-
+             region |> menu_options(:unmarked) |> withheld(region, last, reading.menu),
+           do: {:ok, Map.put(read, :text_in_box, true)}
+    else
+      _ -> :none
+    end
+  end
+
+  defp menu_behind_text(_lines, _typed, _reading), do: :none
+
+  # The line's parts, the first of them always drawn, and one of them cut by the pane's width.
+  defp behind_text?(line, [first | _] = words) do
+    parts = line |> String.trim() |> String.split(" · ")
+    {cut, whole} = Enum.split_with(parts, &String.ends_with?(&1, "…"))
+    said? = hd(parts) == first or (hd(parts) in cut and cut_of?(hd(parts), [first]))
+
+    said? and parts == Enum.uniq(parts) and Enum.all?(whole, &(&1 in words)) and
+      length(cut) <= 1 and Enum.all?(cut, &cut_of?(&1, words))
+  end
+
   # A menu with no footer (F-1007): its last option is the one the release's reading names, and
   # under it is nothing, or the box's named rule as the screen's last line. With a box under it,
   # it may be the agent's own output, so it is no menu.
@@ -1161,7 +1201,8 @@ defmodule CodingAgentFramework.Screen do
     end
   end
 
-  defp menu_options(region) do
+  # `marker` is `:marked` for a menu with one option marked, `:unmarked` for one with none.
+  defp menu_options(region, marker \\ :marked) do
     body = region |> Enum.drop_while(&(&1 == "")) |> drop_trailing_blanks() |> fold_wraps()
     numbered = for {line, i} <- Enum.with_index(body), m = Regex.run(@option, line), do: {i, m}
 
@@ -1176,12 +1217,16 @@ defmodule CodingAgentFramework.Screen do
          true <- Enum.map(parsed, &elem(&1, 2)) == Enum.map(1..length(parsed), &to_string/1),
          labels = Enum.map(parsed, &elem(&1, 3)),
          true <- Enum.uniq(labels) == labels,
-         [selected] <- for({_, "❯", _, label} <- parsed, do: label) do
+         {:ok, selected} <- marked(for({_, "❯", _, label} <- parsed, do: label), marker) do
       {:ok, menu_reading(title, detail, labels, selected)}
     else
       _ -> :error
     end
   end
+
+  defp marked([label], :marked), do: {:ok, label}
+  defp marked([], :unmarked), do: {:ok, nil}
+  defp marked(_labels, _marker), do: :error
 
   @unnumbered ~r/\A( *)([❯ ]) (\S.*)\z/u
 
