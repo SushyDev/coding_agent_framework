@@ -145,6 +145,15 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
     end
   end
 
+  test "a start whose host was not looked at yet has no word on why it waits", ctx do
+    id = ask(ctx)
+    said = %{brief: @brief, word: nil}
+    assert HostEnds.told(ctx.db, "mac", "a") == said
+
+    {:ok, _} = HostSeats.waits(ctx.db, id, {:held, "power off"})
+    assert HostEnds.told(ctx.db, "mac", "a") == Map.put(said, :waits, ["held", "power off"])
+  end
+
   test "rule 2: the first turn of a first message is the report, a later one is a reply of its own",
        ctx do
     id = runs(ctx)
