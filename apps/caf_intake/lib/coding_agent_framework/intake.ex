@@ -1499,17 +1499,17 @@ defmodule CodingAgentFramework.Intake do
       # A session starts again at each resume, clear and compact, with the same session and
       # often the same source: each start is a hold of its own, as a Stop is.
       %{event: "SessionStart", problem: nil} = row when state.session_start != nil ->
-        store(%{row | hold: true, key: "#{row.key}:#{now()}:#{unique()}"}, account, from, state)
+        store(%{row | hold: true, key: own_key(row)}, account, from, state)
 
       %{event: "Stop", problem: nil} = row when state.stop != nil ->
         # Claude Code never posts one Stop twice, and two Stops may carry the same body: each
         # is a hold of its own, under a key no other post repeats.
-        store(%{row | hold: true, key: "#{row.key}:#{now()}:#{unique()}"}, account, from, state)
+        store(%{row | hold: true, key: own_key(row)}, account, from, state)
 
       # Intake.tla's Changes (F-385): each post is a change of the file, and two changes in one
       # turn post the same body, so the key holds the time it was received and is never deduped.
       %{event: "ConfigChange", problem: nil} = row ->
-        store(%{row | key: "#{row.key}:#{now()}:#{unique()}"}, account, from, state)
+        store(%{row | key: own_key(row)}, account, from, state)
 
       # AllowOnce.tla's Request with no id (F-994).
       %{problem: {:bad, "tool_use_id"}} = row ->
@@ -3289,14 +3289,21 @@ defmodule CodingAgentFramework.Intake do
   # stays a problem row that nobody holds: Bandit does not tell a held request that its menu was
   # answered in the terminal (F-121), so its card would stay open until the hold's deadline.
   defp once_request(state, account, row) do
-    with {:ok, event, request} <- Event.unnamed(row.data),
-         key = grant_key(account, request.session_id, event),
-         {:ok, grant_id} <- asked_grant(state, key, fn _call -> true end) do
-      Map.merge(request, %{key: "#{request.key}:#{now()}:#{unique()}", grant: grant_id})
+    with {:ok, event, request} <- Event.unnamed(row.data) do
+      key = grant_key(account, request.session_id, event)
+
+      case asked_grant(state, key, fn _call -> true end) do
+        {:ok, grant_id} -> Map.merge(request, %{key: own_key(request), grant: grant_id})
+        :none -> %{row | key: own_key(row)}
+      end
     else
-      _ -> row
+      :error -> row
     end
   end
+
+  # A row for each post, also of equal bodies: two equal calls of one turn post equal requests, and
+  # each one's menu has its own (F-1014). Claude Code posts a request once (F-24).
+  defp own_key(row), do: "#{row.key}:#{now()}:#{unique()}"
 
   # The oldest grant of `key` that was asked for a call `call?` takes, not spent, in its window.
   defp asked_grant(state, key, call?) do
