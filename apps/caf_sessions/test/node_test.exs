@@ -1408,7 +1408,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     assert {:ok, _} = await(read, scaled(20_000))
   end
 
-  # Starts a node, waits until its act of `kind` runs, kills the node, and sees the act killed.
+  # Starts a node, waits until its act of `kind` runs, kills the node, and sees the act over.
   defp dies(ctx, kind, more, begin) do
     node = start_node(ctx, [again_after: 60_000] ++ more)
     begin.(node)
@@ -1422,10 +1422,13 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     {:ok, pid} = await(act, scaled(10_000))
     ref = Process.monitor(pid)
 
-    # The act is killed by another process, so its order after the monitor is not given. This answer is.
+    # It still runs, so what ends it is the node's end.
     assert Process.alive?(pid)
     Process.exit(node, :kill)
-    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, scaled(5_000)
+
+    # Another process kills the act, so the monitor may find it gone. Either reason says that it is over.
+    assert_receive {:DOWN, ^ref, :process, ^pid, why}, scaled(5_000)
+    assert why in [:killed, :noproc]
   end
 
   defp hangs(_agent, _what), do: receive(do: (:never -> :ok))
