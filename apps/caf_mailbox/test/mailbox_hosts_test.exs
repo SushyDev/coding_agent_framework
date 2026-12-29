@@ -9,6 +9,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
 
   import CodingAgentFramework.TestHost, only: [scaled: 1]
   alias CodingAgentFramework.{Grants, Mailbox, SessionsSetup, Store}
+  alias CodingAgentFramework.Link.Wire
   alias CodingAgentFramework.Mailbox.{Table, Transport}
   alias CodingAgentFramework.Sessions.{Facts, Hosts}
 
@@ -101,7 +102,13 @@ defmodule CodingAgentFramework.MailboxHostsTest do
 
   defp written(ctx, host, order) do
     {:ok, db} = Hosts.open(ctx.db)
-    Store.transaction(db, fn -> {:ok, Hosts.orders(db, host, [order])} end)
+
+    Store.transaction(db, fn ->
+      stored = Hosts.orders(db, host, [order])
+      # As `Link.write/2` measures each order in its commit.
+      for o <- stored, {:refused, _} = no <- [Wire.fits(1, o)], do: throw(no)
+      {:ok, stored}
+    end)
   catch
     :throw, refused -> refused
   end
