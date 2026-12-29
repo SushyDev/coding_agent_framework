@@ -26,6 +26,7 @@ defmodule CodingAgentFramework.SurfaceTest do
   # The whole line a waiting wrapper prints once the drain answers it `retry`.
   @stopping ~r/^caf-run: not granted yet \(stopping\); asking again for up to \d+ s\n/m
   alias CodingAgentFramework.Config
+  alias CodingAgentFramework.Intake.OwedCalls
   alias CodingAgentFramework.Sessions.{Agents, Table}
 
   setup do
@@ -2530,6 +2531,20 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert took < 20_000, "the stop took #{took} ms: the listener waited out its bound"
     start_supervised!({CodingAgentFramework, config})
     assert [%{hold: "passed"}] = CodingAgentFramework.Intake.Table.rows_by_id(intake, [id])
+  end
+
+  # F-1031: the tree tells `Intake` which sessions have an agent that may run. An entry whose answer
+  # is not known stays, so this one goes only as the tree gave that answer.
+  test "a lost call of an ended agent's session is forgotten as the tree starts", ctx do
+    id = Table.declare(ctx.sessions, "ws", "app-old", "app")
+    ended = [status: "stopped", account: "work", session_id: "s-old"]
+    :ok = Table.update(ctx.sessions, id, ended)
+    row = %{event: "PreToolUse", session_id: "s-old", key: "PreToolUse:s-old:t", prompt_id: "p"}
+    file = OwedCalls.path(Path.join(ctx.home, "caf.db"), "ws")
+    :ok = OwedCalls.write(file, [OwedCalls.entry("work", row, 1, 0)])
+
+    start_supervised!({CodingAgentFramework, ctx.config})
+    assert {:ok, []} = OwedCalls.read(file)
   end
 
   # F-335, F-340: a stop with no hook held and no wrapper queued drains nothing and changes no

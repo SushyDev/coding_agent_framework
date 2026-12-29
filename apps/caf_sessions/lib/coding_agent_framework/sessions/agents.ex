@@ -717,6 +717,17 @@ defmodule CodingAgentFramework.Sessions.Agents do
   def since?(%{started_at: started}, at) when is_integer(started), do: started >= at
   def since?(_, _), do: false
 
+  @doc """
+  Whether an agent that may run has session `session_id` on `account`: one whose status is
+  `unknown` counts. `by_session/3` names the agent of an ended one too. Reads the table alone.
+  """
+  @spec live?(t, String.t(), String.t()) :: boolean
+  def live?(agents, account, session_id) do
+    Enum.any?(in_sessions(agents, [session_id]), fn row ->
+      row.account == account and row.session_id == session_id and not free?(row)
+    end)
+  end
+
   @doc "The name of the agent whose session on `account` is `session_id`, or nil."
   @spec by_session(t, String.t(), String.t()) :: String.t() | nil
   def by_session(agents, account, session_id) do

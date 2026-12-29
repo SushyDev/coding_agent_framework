@@ -3367,7 +3367,9 @@ defmodule CodingAgentFramework do
            settle: &Sessions.Node.settle_tool_context(pid.(:orders), &1, &2)
          }
 
-         opts = [db: db, host: host, notify: notify, agent: agent, project: project]
+         # A call whose row is lost is forgotten once its session's agent has ended (F-1031).
+         live = &Sessions.Agents.live?(w.agents, &1, &2)
+         opts = [db: db, host: host, notify: notify, agent: agent, project: project, live: live]
          # On a node a tool call with no word is refused.
          own =
            if c.role == :node,

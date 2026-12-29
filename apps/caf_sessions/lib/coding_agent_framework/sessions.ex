@@ -694,6 +694,11 @@ defmodule CodingAgentFramework.Sessions do
   reason}`, and the card stays. So does the card of a menu whose box holds a person's text: the
   press is refused `:text_in_box` until the person sends or clears it (F-1025).
 
+  A call of the session may have no row yet, though its menu stands (F-1031). Then no key goes and
+  the card stays: refused `:store_busy` while the row is still to be written, so the answer may be
+  given again in a second, or `:call_not_stored` when it never will be, so a person answers at the
+  terminal until that call has ended.
+
   Answers `{:ok, :sent}` once the menu has left the pane. Refused, with nothing pressed:
   `:no_session`, `{:not_running, status}`, `:settled` (the row shows no menu now, or another
   one), `{:answered, mark}`, `{:no_option, choice}`, `:no_inlet`, `{:acts, answer}`, for an
@@ -1334,6 +1339,8 @@ defmodule CodingAgentFramework.Sessions do
         rereading: %{},
         # name -> the ref of the read of a running row's pane for a menu under way (F-198).
         menus: %{},
+        # why the file of owed calls could not be read, so that it is logged once (F-1031)
+        owed_unread: nil,
         worktrees: root(host, holder.sh, programs, Keyword.get(opts, :home)),
         # F-311: what uses a worktree besides its agent, and the sweeps asked and under way.
         uses: Keyword.get(opts, :uses),
@@ -1635,12 +1642,17 @@ defmodule CodingAgentFramework.Sessions do
       menu = {:menu, field["title"], field["detail"], field["options"], field["count"]}
       key = if choice == "esc", do: :esc, else: choice
       {path, place, session} = {state.db_path, Menu.place(field), calls_of(state, row)}
-      another = fn -> Calls.another(path, session, place) end
+      # The `Inlet` asks right after it read the pane: then what is owed, then the table (F-1031).
+      another = fn ->
+        with :ok <- Calls.stored(path, session), do: Calls.another(path, session, place)
+      end
 
       Task.async(fn ->
         answer =
           try do
-            Inlet.choose(inlet, name, menu, key, [release: release, another: another] ++ press)
+            inlet
+            |> Inlet.choose(name, menu, key, [release: release, another: another] ++ press)
+            |> not_stored()
           catch
             how, _ -> {:unknown, {how, :press}}
           end
@@ -3492,6 +3504,12 @@ defmodule CodingAgentFramework.Sessions do
 
   defp settle_menu(acts, act, answer), do: Acts.answered(acts, act, answer)
 
+  # F-1031: a press refused as the row of one of the session's calls is owed, or never written.
+  defp not_stored({:refused, {:unread_calls, :call_not_stored}}), do: {:refused, :call_not_stored}
+  defp not_stored({:refused, {:unread_calls, :store_busy}}), do: {:refused, :store_busy}
+  defp not_stored({:refused, {:unread_calls, {:owed_calls, _}}}), do: {:refused, :store_busy}
+  defp not_stored(answer), do: answer
+
   # Nil for a first answer; for an answer again, what the field had of the unknown answer it
   # follows, which a refusal of the press puts back (`Menu.mark/3`).
   defp menu_try(state, row, field, at, choice) do
@@ -3639,11 +3657,22 @@ defmodule CodingAgentFramework.Sessions do
       if not Map.has_key?(state.pending, name),
         do: menu_write(state, name, started, answer, marked)
 
-      %{state | menus: Map.delete(state.menus, name)}
+      owed_unread(%{state | menus: Map.delete(state.menus, name)}, answer)
     else
       state
     end
   end
+
+  # F-1031: no card opens or changes while the file can't be read, so a person must hear of it.
+  defp owed_unread(state, {:ok, %{calls: {:unread, {:owed_calls, reason}}}}) do
+    if state.owed_unread != reason,
+      do: Logger.error("Sessions can't read the calls whose rows are owed: #{inspect(reason)}")
+
+    %{state | owed_unread: reason}
+  end
+
+  defp owed_unread(state, {:ok, %{calls: %{}}}), do: %{state | owed_unread: nil}
+  defp owed_unread(state, _answer), do: state
 
   defp menu_write(state, name, started, answer, marked) do
     with %{status: "running", started_at: ^started} = row <-
@@ -3729,6 +3758,7 @@ defmodule CodingAgentFramework.Sessions do
 
     with {:ok, %{state: :dialog, kind: :menu} = screen} <- pane.() do
       with {:ok, from} <- from,
+           :ok <- Calls.stored(path, session),
            {:ok, read} <- Calls.last(path),
            {:ok, another?} <- Calls.another(path, session, place, from),
            {:ok, met?} <- Calls.another(path, session, {from, read}, read) do

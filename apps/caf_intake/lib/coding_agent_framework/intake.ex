@@ -145,7 +145,7 @@ defmodule CodingAgentFramework.Intake do
 
   @before_compile Hushed
 
-  alias CodingAgentFramework.Intake.{Background, Event, MenuHash, Once, RefusedPosts}
+  alias CodingAgentFramework.Intake.{Background, Event, MenuHash, Once, OwedCalls, RefusedPosts}
   alias CodingAgentFramework.Intake.{SecretPosts, Secrets, Table}
 
   @deadline 570_000
@@ -234,6 +234,9 @@ defmodule CodingAgentFramework.Intake do
   # most this many are kept. Neither is measured.
   @repay 1_000
   @owed_cap 1_000
+
+  # A place in the table past any row's (F-1031).
+  @no_row_yet 9_223_372_036_854_775_807
   # The kinds of a tool call's hook, whose post waits for a busy store rather than pass: the
   # app's policy may deny the call there (F-805).
   @waits [:tool, :post_tool, :permission, :denied]
@@ -369,6 +372,16 @@ defmodule CodingAgentFramework.Intake do
   transaction as its row. The settle of the last start's holds runs after `init/1`, and a busy
   store owes it like any write; the new holds are never settled, since it covers only the rows
   there when the process started.
+
+  A call whose row is owed, or was dropped, is in a file beside the store (F-1031,
+  `Intake.OwedCalls`): its menu may stand while no row says that it exists. Its entry is on disk
+  before its hook is answered, and goes once its row is written. The entry of a dropped row, or of
+  one still owed when this process ended, says `lost`, and goes once the call has ended
+  (`Intake.Table.entry_over?/4`), or its session has no live agent (`live:`,
+  `fun(account, session_id) -> boolean`; without it, only the call's end counts). It goes at the
+  start and at each prune. `live:` runs in this process, also at its start. So it reads a table, and
+  calls no process that may call this one or that starts after it. An agent whose state is not known
+  counts as live: the entry goes at `false` alone.
 
   With `closed: true` (F-891, `Intake.tla`'s closed tool hook) a `PreToolUse` runs only by the
   rules' word. No hook waits for a person there, since nobody on a node can ask one: a
@@ -1400,6 +1413,12 @@ defmodule CodingAgentFramework.Intake do
           # writes dropped past the cap, and whether the last one to owe was: one error a streak
           dropped: 0,
           dropping: false,
+          # F-1031: {account, key} -> a call whose row is not in the table, as the file has them,
+          # and whether the file's last write failed: one error a streak
+          noted: %{},
+          noted_path: OwedCalls.path(Keyword.fetch!(opts, :db), host),
+          unwritten: false,
+          live: Keyword.get(opts, :live),
           # ref -> a tool call's post waiting for its row: %{account, row, stored, kind, pid, at,
           # timer}
           posts: %{}
@@ -1407,7 +1426,7 @@ defmodule CodingAgentFramework.Intake do
 
         Process.send_after(self(), :prune, state.prune.every)
         # The settle of the last start's holds, bounded to the rows there now (a read).
-        {:ok, state, {:continue, {:start, Table.last_id(db)}}}
+        {:ok, noted_before(state), {:continue, {:start, Table.last_id(db)}}}
 
       {:refused, reason} ->
         {:stop, reason}
@@ -1417,7 +1436,10 @@ defmodule CodingAgentFramework.Intake do
   # F-808: the start's settle runs once `init/1` has returned, so the tree goes on. A busy store
   # owes it, as any write (rule E); its bound keeps it off the holds made meanwhile.
   @impl true
-  def handle_continue({:start, upto}, state), do: {:noreply, write(state, {:start, upto})}
+  def handle_continue({:start, upto}, state) do
+    state = write(state, {:start, upto})
+    {:noreply, Skip.tick(__MODULE__, state, &noted_ended/1)}
+  end
 
   # HookSecret.tla's PostHttp: noted before the row, so a busy store never loses it.
   @impl true
@@ -1787,7 +1809,7 @@ defmodule CodingAgentFramework.Intake do
 
     case insert(state, post) do
       {:ok, inserted} ->
-        case inserted(state, post, inserted, make_ref()) do
+        case inserted(unnote(state, post), post, inserted, make_ref()) do
           {:held, id, ref, wait, state} ->
             {:reply, {:ok, as_closed(state, kind, {:held, id, ref, wait})}, state}
 
@@ -1796,7 +1818,7 @@ defmodule CodingAgentFramework.Intake do
         end
 
       {:busy, state} ->
-        busy_post(state, post)
+        state |> note(post) |> busy_post(post)
     end
   end
 
@@ -2686,7 +2708,7 @@ defmodule CodingAgentFramework.Intake do
   # One bounded batch per tick, in this process, which owns the table: a batch is one bounded
   # read and, with candidates, one statement, so a post waits at most that long (F-341, F-811).
   def handle_info(:prune, state) do
-    state = Skip.tick(__MODULE__, state, &prune/1)
+    state = Skip.tick(__MODULE__, state, &(&1 |> prune() |> noted_ended()))
     Process.send_after(self(), :prune, state.prune.every)
     {:noreply, state}
   end
@@ -2726,7 +2748,7 @@ defmodule CodingAgentFramework.Intake do
 
         # A closed hook got no word, and asks again: a row would say that its ask had ended.
         if state.closed and post.kind == :tool,
-          do: {:noreply, state},
+          do: {:noreply, unnote(state, post)},
           else: {:noreply, write(state, {:insert, post, "expired"})}
     end
   end
@@ -3381,7 +3403,7 @@ defmodule CodingAgentFramework.Intake do
   # busy store, it is owed, and the callback goes on.
   defp write(state, write) do
     case try_now(state, key(write), fn -> run(state, write) end) do
-      {:ok, :ok} -> state
+      {:ok, :ok} -> written(state, write)
       {:busy, state} -> owe_write(state, write)
     end
   end
@@ -3416,8 +3438,112 @@ defmodule CodingAgentFramework.Intake do
             "Intake dropped a write past #{state.owed_cap} owed: #{inspect(key(write))}"
           )
 
-      %{state | dropped: state.dropped + 1, dropping: true}
+      state = %{state | dropped: state.dropped + 1, dropping: true}
+      with {:insert, post, _end} <- write, do: lose(state, post), else: (_ -> state)
     end
+  end
+
+  # F-1031 (`Menu.tla`'s `Owes`): the call's entry is in the file before its hook is answered. A
+  # post of the same call again keeps its first entry's time.
+  defp note(state, %{account: account, stored: stored, at: at}) do
+    case OwedCalls.entry(account, stored, at, last_row(state)) do
+      nil ->
+        state
+
+      entry ->
+        before = Map.get(state.noted, {account, stored.key}, entry)
+        put_noted(state, {account, stored.key}, %{before | "state" => "owed"})
+    end
+  end
+
+  # With no answer the place is after every row: then nothing says that the call has ended.
+  defp last_row(state) do
+    case Skip.write(__MODULE__, state, fn -> Table.last_id(state.db) end) do
+      {:ok, id} -> id
+      {:busy, _state} -> @no_row_yet
+    end
+  end
+
+  # The row never will be written: the entry stays until the call has ended.
+  defp lose(state, %{account: account, stored: %{key: key}}) do
+    case state.noted do
+      %{{^account, ^key} => entry} ->
+        put_noted(state, {account, key}, %{entry | "state" => "lost"})
+
+      _none ->
+        state
+    end
+  end
+
+  # The row is written, or the call does not run.
+  defp unnote(state, %{account: account, stored: %{key: key}}),
+    do: keep_noted(state, Map.delete(state.noted, {account, key}))
+
+  defp written(state, {:insert, post, _end}), do: unnote(state, post)
+  defp written(state, _write), do: state
+
+  defp put_noted(state, key, entry), do: keep_noted(state, Map.put(state.noted, key, entry))
+
+  # An answer never waits for the file: one that can't be written is an error in the log, and the
+  # next change or prune writes the whole again.
+  defp keep_noted(%{noted: noted, unwritten: false} = state, noted), do: state
+
+  defp keep_noted(state, noted) do
+    case OwedCalls.write(state.noted_path, Map.values(noted)) do
+      :ok ->
+        %{state | noted: noted, unwritten: false}
+
+      {:unknown, reason} ->
+        unless state.unwritten,
+          do: Logger.error("Intake can't write the calls whose rows it owes: #{inspect(reason)}")
+
+        %{state | noted: noted, unwritten: true}
+    end
+  end
+
+  # What the last process here owed is lost, but for a row it wrote before it could take the entry
+  # out. A file that can't be read is put aside: else its session's cards would stay dead.
+  defp noted_before(state) do
+    case OwedCalls.read(state.noted_path) do
+      {:ok, []} ->
+        state
+
+      {:ok, entries} ->
+        lost =
+          for %{"account" => account, "key" => key} = entry <- entries,
+              not Table.stored?(state.db, state.host, account, key),
+              into: %{},
+              do: {{account, key}, %{entry | "state" => "lost"}}
+
+        # The file has them as owed, so it is written also when no entry went.
+        keep_noted(%{state | noted: nil}, lost)
+
+      {:unknown, reason} ->
+        aside = OwedCalls.set_aside(state.noted_path)
+
+        Logger.error(
+          "Intake can't read the calls whose rows were owed (#{inspect(reason)}) and goes on " <>
+            "with none; the file was put aside: #{inspect(aside)}"
+        )
+
+        state
+    end
+  end
+
+  # A file whose last write failed is written again, also when no entry is left: it may still have one.
+  defp noted_ended(%{noted: noted} = state) when noted == %{}, do: keep_noted(state, noted)
+
+  defp noted_ended(state) do
+    upto = Table.last_id(state.db)
+
+    keep_noted(
+      state,
+      Map.reject(state.noted, fn {_key, entry} ->
+        entry["state"] == "lost" and
+          (Table.entry_over?(state.db, state.host, entry, upto) or
+             (state.live != nil and state.live.(entry["account"], entry["session"]) == false))
+      end)
+    )
   end
 
   defp owe(state, message) do
@@ -3521,7 +3647,7 @@ defmodule CodingAgentFramework.Intake do
   defp repaid(state, write) do
     :ok = run(state, write)
     with {:move, id, _from, _to, _opts} <- write, do: cue_row(state, id)
-    %{state | busy_until: nil, dropping: false}
+    written(%{state | busy_until: nil, dropping: false}, write)
   end
 
   # A tool call's post whose row is now written, as `store/4` would have it: the plug, waiting
@@ -3535,7 +3661,7 @@ defmodule CodingAgentFramework.Intake do
       post ->
         inserted = Table.insert(state.db, state.host, post.account, post.stored, post.at)
         Process.cancel_timer(post.timer)
-        state = %{state | posts: Map.delete(state.posts, ref), busy_until: nil}
+        state = %{unnote(state, post) | posts: Map.delete(state.posts, ref), busy_until: nil}
 
         case inserted(state, post, inserted, ref) do
           {:held, id, ^ref, wait, state} ->

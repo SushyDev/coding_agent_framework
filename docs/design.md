@@ -9992,6 +9992,21 @@ no subagent, which it takes for both reads to meet such a call,
 `slow/Menu_EqualAgain` with an answer given again, `slow/Menu_EqualRestart` with a restart, and
 `slow/Menu_EqualThree` with three menus.
 
+F-1031 adds a call whose row is not in the table (`Owes`). `Intake` answers a call's hook though its
+store is busy, and writes the row later. The call's menu is drawn, and no read of the table finds the
+call. So `Intake` keeps a file beside the store, with an entry for each such call. The entry is there
+before the hook is answered, and goes after the row is written (`Break_Menu_NoteFirst`,
+`Break_Menu_NoteStays`). A row may also never be written: it was given up, or was still owed when
+`Intake` ended. Then its entry stays until the call has ended (`Break_Menu_LostForgotten`,
+`Break_Menu_LostStays`). While there is an entry, nothing is known of the session's calls. No card
+opens or changes, and no key goes (`Break_Menu_OwedUnseen`). A read looks at the pane, then the file,
+then the table. A row not written when the menu was drawn is then still in the file, or already in the
+table. The other orders fail `OnRead` (`Break_Menu_FileFirst`, `Break_Menu_TableFirst`). Liveness:
+`OwedCard` (the card comes once each call's row is written or its call has ended). `Menu_Owed` checks
+two equal calls. `slow/Menu_OwedThree` checks the invariants with three, and not `OwedCard` or
+`LeavesWhenGone`. `Intake.OwedCalls` is the file, and `Sessions.Calls.stored/2` the read
+of it. A press is refused `:store_busy` while a row is owed and `:call_not_stored` once it is lost.
+
 F-1014 adds menus that show only a part of their call's text (`Tall`): one taller than its pane,
 or one Claude Code cuts. Calls of different text may show the same part, so the lines do not say
 whose menu it is. The calls do. A call fits when it is posted, is not known to have ended, and is
