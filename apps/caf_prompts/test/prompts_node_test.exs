@@ -117,6 +117,17 @@ defmodule CodingAgentFramework.Prompts.NodeTest do
 
   defp request(%{body: %{"request" => "s1:" <> id}}), do: id
 
+  # F-1050: each quote is two bytes of the JSON, so this is the longest input of the largest card.
+  test "an input that a card can show crosses whole by default", c do
+    part = part(c, bound: Prompts.Node.input_bound())
+    input = %{"command" => String.duplicate(~s("), 65_536 - byte_size("command: "))}
+    held = %{state: :held, tool_name: "Bash", tool_use_id: "t", input: input}
+    cue(part, write_fold(c, %{"r1" => held}))
+    assert_received {:told, %{kind: "asked", body: %{"input" => text, "cut" => false}}}
+    assert JSON.decode!(text) == input
+    assert {:whole, _} = CodingAgentFramework.Sessions.Menu.input(input)
+  end
+
   test "a request is told once, cut for the eye, and so is its end", c do
     part = part(c, bound: 14)
     input = %{"command" => "aé"}

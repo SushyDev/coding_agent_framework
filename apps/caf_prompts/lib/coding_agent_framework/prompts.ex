@@ -1769,7 +1769,7 @@ defmodule CodingAgentFramework.Prompts do
 
   # An allow rests on this text, so one that has not all of the input takes none (F-1049).
   defp hold_text(kind, data) when kind in ["permission", "denied"] do
-    {how, input} = held_input(data["tool_input"])
+    {how, input} = Menu.input(data["tool_input"])
     text = "#{Menu.seeable(data["tool_name"] || "A tool that is not named")}. #{input}"
     allows = if kind == "denied", do: ~w(allow allow_once), else: ~w(allow)
 
@@ -1791,11 +1791,6 @@ defmodule CodingAgentFramework.Prompts do
 
     %{text: text, options: ~w(go_on end)}
   end
-
-  defp held_input(nil), do: {:part, "Its input is not known, so nobody can allow it here."}
-  defp held_input(%{} = input), do: Menu.input(input)
-  defp held_input({:cut, _text} = cut), do: Menu.input(cut)
-  defp held_input(other), do: Menu.input(%{"input" => other})
 
   defp choices(:whole),
     do:

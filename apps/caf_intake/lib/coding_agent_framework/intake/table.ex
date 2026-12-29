@@ -1140,6 +1140,29 @@ defmodule CodingAgentFramework.Intake.Table do
   def rows_by_id(db, ids), do: Store.rows_by_id(db, "intake_events", @columns, ids)
 
   @doc """
+  The input of each held call of `ids`, the ids as an answer names them: `{id, input}`, `input` nil for one
+  whose row or input is not there (F-1050).
+
+      Table.inputs(db, ["41"])
+      #=> [{"41", %{"command" => "ls"}}]
+  """
+  @spec inputs(db, [String.t()]) :: [{String.t(), term}]
+  def inputs(_db, []), do: []
+
+  def inputs(db, ids) do
+    rows = Map.new(rows_by_id(db, Enum.map(ids, &String.to_integer/1)), &{&1.id, &1.data})
+
+    for id <- ids do
+      data = rows[String.to_integer(id)]
+
+      case is_binary(data) && JSON.decode(data) do
+        {:ok, %{"tool_input" => input}} -> {id, input}
+        _ -> {id, nil}
+      end
+    end
+  end
+
+  @doc """
   The calls of `account`'s session `session_id`, of these `tool_use_ids`, that a hold of ours
   refused (F-381): a `PreToolUse` row whose decision is the app's `deny`, or a
   `PermissionRequest` row whose decision is a `deny` an answer gave. The decision is the row's

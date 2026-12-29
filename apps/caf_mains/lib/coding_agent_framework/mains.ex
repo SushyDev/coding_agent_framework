@@ -115,7 +115,7 @@ defmodule CodingAgentFramework.Mains do
   alias CodingAgentFramework.{Sessions, Shell, Store, Stream, Transcripts, Usage}
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
   alias CodingAgentFramework.Mains.{Checkout, Import, Rename, Starts, Table, Work}
-  alias CodingAgentFramework.Sessions.{Agents, Worktree}
+  alias CodingAgentFramework.Sessions.{Agents, Menu, Worktree}
   require Logger
 
   # Sessions' own timeout for a start; its hold's and its viewer's bounds come on top.
@@ -317,7 +317,9 @@ defmodule CodingAgentFramework.Mains do
   given, from the row's `resume` column, and `resume_main/3` checks that its transcript is on
   the row's account. A start under way or a move is the resume's to meet when it acts. An
   `:interrupt` is refused `:gone` unless its agent row is `running`, as a delegate's whose
-  process is gone. An answer's request is checked against `held` by its caller.
+  process is gone. An answer's request is checked against `held` by its caller. An `allow` of a request
+  that the state's `withheld` names, since no card has all of its input, is `{:refused, {:withheld, why}}`
+  (F-1050), so its caller takes no claim and may still deny it.
 
       Mains.fix_check(:resume, %{status: "declared", session_id: nil})
       #=> {:refused, {:not_stopped, "declared"}}
@@ -337,6 +339,10 @@ defmodule CodingAgentFramework.Mains do
 
   def fix_check(:resume, %{status: status}), do: {:refused, {:not_stopped, status}}
   def fix_check(:interrupt, %{status: status}) when status != "running", do: {:refused, :gone}
+
+  def fix_check({:answer, request, "allow"}, %{withheld: held}) when is_map_key(held, request),
+    do: {:refused, {:withheld, held[request]}}
+
   def fix_check(_fix, _state), do: :ok
 
   # F-692: the reasons of a refused start or resume that leave its conversation to take up.
@@ -365,6 +371,7 @@ defmodule CodingAgentFramework.Mains do
   the operator's act, since a main session has no parent. Only while `state:` (the state the
   caller claimed, `fix_state/3`'s) is still the session's; else `{:refused, {:moved, now}}`
   and nothing is sent. Refused `{:not_held, request}` for a request it does not hold,
+  `{:withheld, why}` for an `allow` of one whose card has not all of its input (F-1050),
   `:no_intake` without `intake:`, and as `fix_state/3`. Answers `Intake.answer/4`'s answer:
   `{:ok, :sent}`; the dialog may have taken a person's answer first.
 
@@ -817,8 +824,9 @@ defmodule CodingAgentFramework.Mains do
            true <- s.intake != nil or {:refused, :no_intake},
            {:ok, agent} <- main_agent(s, name),
            :ok <- claimed(s, agent, claimed),
-           {:ok, %{held: held}} <- fix_state_of(s, agent),
-           true <- request in held or {:refused, {:not_held, request}} do
+           {:ok, %{held: held} = state} <- fix_state_of(s, agent),
+           true <- request in held or {:refused, {:not_held, request}},
+           :ok <- fix_check({:answer, request, label}, state) do
         decision = if label == "allow", do: :allow, else: {:deny, "Denied by the operator."}
         Intake.answer(s.intake.pid, String.to_integer(request), decision, timeout: @step)
       end
@@ -898,6 +906,8 @@ defmodule CodingAgentFramework.Mains do
     state = Map.put(state, :session_id, session_of(agent))
     {held, offset} = hooked(s, agent)
     state = Map.put(state, :held, held)
+    calls = if held == [], do: [], else: IntakeTable.inputs(s.intake.db, held)
+    state = Map.merge(state, Menu.deny_only(calls))
 
     if fix == :interrupt do
       with {:ok, last} <- interrupted(s, agent.name),

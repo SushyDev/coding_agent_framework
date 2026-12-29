@@ -50,7 +50,9 @@ defmodule CodingAgentFramework.Prompts.Node do
   alias CodingAgentFramework.Store.{Queued, Skip}
 
   @again 5_000
-  @input_bound 16_384
+  # The most JSON that an input takes which a card shows whole (`Sessions.Menu.input/1`): twice the card's
+  # 65,536 bytes, for quotes, and the braces.
+  @input_bound 131_074
   @waits [:held, :answering]
   @schema """
   CREATE TABLE IF NOT EXISTS node_asked (session TEXT NOT NULL, request TEXT NOT NULL, agent TEXT NOT NULL,
@@ -69,6 +71,10 @@ defmodule CodingAgentFramework.Prompts.Node do
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+
+  @doc "The bytes of a request's input that a node sends by default: each input that a card shows whole."
+  @spec input_bound() :: pos_integer
+  def input_bound, do: @input_bound
 
   @doc "What it reads, for `Cues`: `stream:<host>`."
   @spec reads() :: %{topics: [String.t()], cue: (pid, map -> :ok)}
