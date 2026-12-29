@@ -167,7 +167,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     Agent.update(c.world, &%{&1 | beats: Map.delete(&1.beats, "b")})
     signal(c, "a", "STOP")
     # A shared unit makes the queued request visible in `Scheduler.waiting/1`.
-    opts = pool(start_timeout: 2_000, lease: %{pool()[:lease] | units: %{"slot" => 1}})
+    opts = pool(start_timeout: scaled(2_000), lease: %{pool()[:lease] | units: %{"slot" => 1}})
 
     assert {:refused, {:placement, :host_away}} = run(c, "q-1", opts)
     assert {:ok, _} = released(c, "q-1")

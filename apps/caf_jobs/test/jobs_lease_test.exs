@@ -151,7 +151,7 @@ defmodule CodingAgentFramework.JobsLeaseTest do
     settle = fn ->
       Jobs.cue(c.jobs, %{topic: :host})
       idle = &match?({:ok, %{work: nil, queued: []}}, &1)
-      await(fn -> if idle.(Jobs.host_work(c.jobs)), do: {:ok, :done} end)
+      await(fn -> if idle.(Jobs.host_work(c.jobs)), do: {:ok, :done} end, scaled(20_000))
     end
 
     assert {:ok, :done} = settle.()

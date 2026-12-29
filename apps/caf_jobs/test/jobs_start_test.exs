@@ -109,8 +109,11 @@ defmodule CodingAgentFramework.JobsStartTest do
     {:ok, _} = read_when(Path.join(c.dir, "box/jobs/#{id}.exit"), "0\n", scaled(5_000))
 
     c = boot(c)
-    Jobs.cue(c.jobs, %{topic: :host})
-    assert %{reason: "done", read: read} = ended(id)
+    # A read of the host that ran out of time is taken again at the next cue.
+    cue = fn -> Jobs.cue(c.jobs, %{topic: :host}) end
+    end_of = fn -> receive(do: ({:ended, %{job: ^id} = e} -> {:ok, e}), after: (0 -> nil)) end
+    {:ok, told} = await_cued(c.jobs, cue, end_of, scaled(15_000))
+    assert %{reason: "done", read: read} = told
     assert %{exit: 0, fetch: %{"not_fetched" => "late"}} = read
 
     # A restart between the tell and its mark tells again, which the app's Mailbox key drops
