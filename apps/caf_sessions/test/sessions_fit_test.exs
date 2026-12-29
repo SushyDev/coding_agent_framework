@@ -34,6 +34,19 @@ defmodule CodingAgentFramework.SessionsFitTest do
     assert one(command(@long), [call(1, a), call(2, other)], [request(3, a)]) == :several
   end
 
+  test "when not all was read, no request is surely the menu's, and no end is trusted" do
+    a = bash("echo " <> @long)
+
+    {menu, calls, requests} =
+      {command(@long), [call(1, a), call(2, bash("ls b"))], [request(3, a)]}
+
+    assert %{requests: [%{id: 3}], unsure: []} = Fit.of(menu, calls, requests)
+    unread = Fit.of(menu, calls, requests, false)
+    assert %{requests: [%{id: 3}], unsure: unsure} = unread
+    assert 2 in unsure and :not_read in unsure
+    assert Fit.one(unread) == :several
+  end
+
   # `Menu.tla`'s OldEnd: call 2 draws "echo a…", as the first does, and was posted with another
   # text. A request that has no call's input says that a hook unseen corrects inputs.
   test "once a hook unseen corrected an input, that agent's ends rule nothing out" do

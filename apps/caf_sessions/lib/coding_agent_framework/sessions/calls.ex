@@ -18,6 +18,7 @@ defmodule CodingAgentFramework.Sessions.Calls do
   """
 
   alias CodingAgentFramework.Intake.{MenuHash, OwedCalls, Table}
+  alias CodingAgentFramework.Sessions.{Fit, Shown}
   alias CodingAgentFramework.Store
 
   @typedoc "The host, the account and the session whose calls they are."
@@ -82,6 +83,19 @@ defmodule CodingAgentFramework.Sessions.Calls do
       Enum.any?(posted, fn {n, post} ->
         asked == [] or Enum.any?(asked, fn {m, call} -> m < n and MenuHash.equal?(call, post) end)
       end)
+    end)
+  end
+
+  @doc """
+  Which calls and stored requests of `session` fit a menu that shows only `shown` of its text
+  (`Sessions.Fit`; F-1014, `Menu.tla`'s `Tall`). Ask it only for such a menu: it reads the requests'
+  whole text, which a menu that shows all does not need. As `another/4`, ask `stored/2` before it.
+  """
+  @spec fit(String.t(), session, Shown.t()) :: {:ok, Fit.t()} | {:unread, term}
+  def fit(path, {host, account, id}, shown) do
+    read(path, Fit.of(shown, [], []), fn db ->
+      read = Table.menu_calls(db, host, account, id, Table.last_id(db))
+      Fit.of(shown, read.calls, read.requests, read.all?)
     end)
   end
 

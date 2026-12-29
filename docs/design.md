@@ -8768,7 +8768,10 @@ section.
   kept. A tool with no recording, each MCP tool included, counts by its name alone, so two of its
   calls are equal. A decision that gives the call another input writes that input's hash with it.
   When nobody knows whether that answer was read, the row loses its hash and is equal to any. No
-  view or log shows it, since a short command can be guessed from it. Each row also has its post's
+  view or log shows it, since a short command can be guessed from it. `menu_end` is written and lost
+  with it (F-1014, `Intake.MenuEnd`): hashes of what a menu that shows only a part of its text still
+  shows. Each post of a `PermissionRequest` with no `tool_use_id` is a row, also of equal bodies, since
+  two equal calls of one turn post equal requests. Each row also has its post's
   `prompt_id`, `agent_id` and `tool_name`, which tell which calls have ended. `PostToolUse` and
   `PostToolUseFailure` are always written (F-253), and their rows keep only `tool_name`,
   `tool_use_id`, `duration_ms` (the call's own time), the `agent_id` of a subagent's call, and
@@ -10035,7 +10038,9 @@ text has that of the menu it was read from) and `OnRead` (a press goes only on a
 had read). Liveness: `CardShown`, and `TextComes` (once the request is stored and no other call
 may be the menu's, the card has the text). `Menu_Tall`, `Menu_TallEnds`, `Menu_TallPairs` and
 `Menu_TallCorrected` check the invariants with two calls, and `Menu_TallText` the liveness with
-one menu. `slow/Menu_Tall*` check both. The code follows in F-1014's next units.
+one menu. `slow/Menu_Tall*` check both. `Intake.Table.menu_calls/5` reads the calls and requests,
+`Sessions.Shown` compares a menu with a text, and `Sessions.Fit` is the rule. The card and the press
+follow in F-1014's next units.
 
 With `Turns`, calls that never ran end with their turn or their subagent (`TurnEnds`, `SubEnds`), and
 an end may be stored after a later call (`LateEnds`). Invariants: `RefusedLive` (once every call but

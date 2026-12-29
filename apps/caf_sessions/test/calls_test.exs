@@ -7,7 +7,7 @@ defmodule CodingAgentFramework.Sessions.CallsTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.Intake.{Event, OwedCalls, Table}
-  alias CodingAgentFramework.Sessions.Calls
+  alias CodingAgentFramework.Sessions.{Calls, Fit}
 
   @session {"laptop", "work", "s1"}
 
@@ -30,6 +30,28 @@ defmodule CodingAgentFramework.Sessions.CallsTest do
     # Up to a row before it, it is not there yet; another session's posts say nothing.
     assert {:ok, false} = Calls.another(ctx.path, @session, place, other)
     assert {:ok, false} = Calls.another(ctx.path, {"laptop", "work", "s2"}, place)
+  end
+
+  # F-1014: a menu taller than its pane, over the rows that Claude Code's own posts make.
+  test "a cut menu's request is found by the end that shows, for its own session", ctx do
+    long = String.duplicate("a", 90)
+    post(ctx, "a", "echo " <> long)
+    post(ctx, "b", "ls b")
+
+    body = %{
+      "hook_event_name" => "PermissionRequest",
+      "session_id" => "s1",
+      "tool_name" => "Bash",
+      "tool_input" => %{"command" => "echo " <> long}
+    }
+
+    {:new, id} = Table.insert(ctx.db, "laptop", "work", Event.parse(JSON.encode!(body)), 9)
+    menu = %{rows: [" │ " <> long], question: "Do you want to proceed?"}
+    assert {:ok, fit} = Calls.fit(ctx.path, @session, menu)
+    assert {:ok, %{id: ^id, input: %{"command" => "echo " <> ^long}}} = Fit.one(fit)
+
+    assert {:ok, none} = Calls.fit(ctx.path, {"laptop", "work", "s2"}, menu)
+    assert none == Fit.of(menu, [], [])
   end
 
   # F-1031: the file that says which calls have no row.

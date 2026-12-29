@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.IntakeCallsMeasureTest do
   use ExUnit.Case, async: false
 
   alias CodingAgentFramework.{Store, TestHost}
-  alias CodingAgentFramework.Intake.Table
+  alias CodingAgentFramework.Intake.{Event, Table}
 
   @moduletag :measure
   @moduletag timeout: 3_600_000
@@ -34,6 +34,29 @@ defmodule CodingAgentFramework.IntakeCallsMeasureTest do
         end
 
       IO.puts("#{name}: calls asks #{length(asked)} in #{median(calls)} us; #{not_ended}")
+    end
+  end
+
+  # F-1014: only a look at a menu taller than its pane reads this. The day's requests are of 20
+  # other sessions, each with 2 KB of text; the last 20 are of the session with the menu.
+  test "a cut menu's calls and requests, with 5,000 requests of the day" do
+    for turn <- [50, 10_000] do
+      {:ok, db} = Table.open(Path.join(TestHost.test_dir(), "menu_#{turn}.db"))
+
+      Store.transaction(db, fn ->
+        for n <- 1..4_980, do: request(db, n, "o#{rem(n, 20)}")
+        fill(db, 20, turn)
+        for n <- 4_981..5_000, do: request(db, n, "s")
+      end)
+
+      last = Table.last_id(db)
+      read = fn -> Table.menu_calls(db, "h", "work", "s", last) end
+      %{calls: calls, requests: requests, all?: all?} = read.()
+
+      IO.puts(
+        "turns of #{turn}: #{length(calls)} calls, #{length(requests)} requests, " <>
+          "all #{all?}, in #{median(read)} us"
+      )
     end
   end
 
@@ -79,6 +102,17 @@ defmodule CodingAgentFramework.IntakeCallsMeasureTest do
     end
 
     put(db, "PreToolUse", "PreToolUse:s:last", nil, "p#{div(4_999, turn)}", 60_000)
+  end
+
+  defp request(db, n, session) do
+    body = %{
+      "hook_event_name" => "PermissionRequest",
+      "session_id" => session,
+      "tool_name" => "Bash",
+      "tool_input" => %{"command" => "echo #{n} " <> String.duplicate("x", 2_000)}
+    }
+
+    {:new, _} = Table.insert(db, "h", "work", Event.parse(JSON.encode!(body)), 70_000 + n)
   end
 
   defp put(db, event, key, data, prompt, at) do

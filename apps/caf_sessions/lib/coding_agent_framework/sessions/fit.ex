@@ -28,15 +28,19 @@ defmodule CodingAgentFramework.Sessions.Fit do
 
   @typedoc """
   What fits: `requests`, those whose text the menu shows, and `unsure`, the rows of the calls and
-  requests that may be the menu's with a text that is not known, or not known to be shown.
+  requests that may be the menu's with a text that is not known, or not known to be shown. It has
+  `:not_read` when not all of them were read.
   """
-  @type t :: %{requests: [request], unsure: [integer]}
+  @type t :: %{requests: [request], unsure: [integer | :not_read]}
 
   @doc """
   What fits the menu that shows `shown`, of `calls` and `requests`. Both have the ended calls too:
   a request names no call, so it is a call's for certain only when no other call of its agent and
   tool, posted before it, has its input (`Break_Menu_PairLive`). One that is not certain stays until
   every call it could be of has ended (`Break_Menu_DropOne`).
+
+  With `all?` false there are more of them than were read (`Intake.Table.menu_calls/5`). One of those
+  may be the menu's, so no request is surely it, and no end rules a call out.
 
       iex> alias CodingAgentFramework.Intake.MenuEnd
       iex> alias CodingAgentFramework.Sessions.Fit
@@ -63,20 +67,33 @@ defmodule CodingAgentFramework.Sessions.Fit do
       iex> Fit.one(Fit.of(menu, both, []))
       :none
   """
-  @spec of(Shown.t(), [call], [request]) :: t
-  def of(shown, calls, requests) do
-    pairs = pairs(calls, requests)
-    known = for {_request, id} <- pairs, id != nil, into: MapSet.new(), do: id
-    may = for {r, _id} <- pairs, not over?(calls, r), do: {r, compare(shown, r)}
-    fits = for {request, :fits} <- may, do: request
+  @spec of(Shown.t(), [call], [request], boolean) :: t
+  def of(shown, calls, requests, all? \\ true) do
+    # Each request with its end and the calls it may be of, made once: a text is long to hash.
+    requests =
+      for request <- Enum.sort_by(requests, & &1.id) do
+        made = MenuEnd.of(%{"tool_name" => request.tool, "tool_input" => request.input})
+        %{request: request, end: made, calls: likely(calls, request, made)}
+      end
+
+    known = known(requests)
+
+    may =
+      for one <- requests, not over?(one.calls) do
+        {one, Shown.compare(shown, one.request.tool, one.request.input)}
+      end
+
+    fits = for {one, :fits} <- may, do: one
 
     unsure =
       for call <- calls,
           not call.ended and call.id not in known,
-          not ruled?(shown, call, fits, calls, requests),
+          not (all? and ruled?(shown, call, fits, calls, requests)),
           do: call.id
 
-    %{requests: fits, unsure: unsure ++ for({request, :unknown} <- may, do: request.id)}
+    unread = if all?, do: [], else: [:not_read]
+    unknown = for {one, :unknown} <- may, do: one.request.id
+    %{requests: Enum.map(fits, & &1.request), unsure: unsure ++ unknown ++ unread}
   end
 
   @doc """
@@ -92,41 +109,28 @@ defmodule CodingAgentFramework.Sessions.Fit do
   def one(%{requests: []}), do: :none
   def one(_fit), do: :several
 
-  defp compare(shown, request), do: Shown.compare(shown, request.tool, request.input)
-
-  # Each request with the call it is surely of, or nil. One call has one request, so a call that has
-  # its request is no later one's.
-  defp pairs(calls, requests) do
-    {pairs, _taken} =
-      requests
-      |> Enum.sort_by(& &1.id)
-      |> Enum.map_reduce([], fn request, taken ->
-        case for call <- likely(calls, request), call.id not in taken, do: call.id do
-          [id] -> {{request, id}, [id | taken]}
-          _ -> {{request, nil}, taken}
-        end
-      end)
-
-    pairs
+  # The calls that a request is surely of. One call has one request, so a call that has its request
+  # is no later one's.
+  defp known(requests) do
+    Enum.reduce(requests, MapSet.new(), fn one, taken ->
+      case Enum.reject(one.calls, &(&1.id in taken)) do
+        [call] -> MapSet.put(taken, call.id)
+        _ -> taken
+      end
+    end)
   end
 
   # The calls that the request may be of: posted before it, with its input.
-  defp likely(calls, request) do
-    made = MenuEnd.of(body(request))
-    for call <- before(calls, request), MenuEnd.input?(call.end, made), do: call
+  defp likely(calls, %{id: id, agent: agent, tool: tool}, made) do
+    for call <- calls,
+        call.id < id and call.agent == agent and call.tool == tool,
+        MenuEnd.input?(call.end, made),
+        do: call
   end
-
-  defp before(calls, %{id: id, agent: agent, tool: tool}),
-    do: Enum.filter(calls, &(&1.id < id and &1.agent == agent and &1.tool == tool))
 
   # Every call it may be of has ended. One whose input no call has is never dropped, since its call
   # is not known (`Break_Menu_DropUnmatched`).
-  defp over?(calls, request) do
-    may = likely(calls, request)
-    may != [] and Enum.all?(may, & &1.ended)
-  end
-
-  defp body(request), do: %{"tool_name" => request.tool, "tool_input" => request.input}
+  defp over?(calls), do: calls != [] and Enum.all?(calls, & &1.ended)
 
   # `Menu.tla`'s Ruled: the call's end is not that of a request whose text the menu shows. A request
   # whose input no post of its agent has says that a hook unseen rewrote it, so that agent's ends may
@@ -135,9 +139,9 @@ defmodule CodingAgentFramework.Sessions.Fit do
   defp ruled?(shown, call, fits, calls, requests) do
     trusted? =
       Enum.all?(calls, &(&1.agent != call.agent or MenuEnd.known?(&1.end))) and
-        not Enum.any?(requests, &(&1.agent == call.agent and likely(calls, &1) == []))
+        not Enum.any?(requests, &(&1.request.agent == call.agent and &1.calls == []))
 
     trusted? and
-      Enum.any?(fits, &MenuEnd.other?(MenuEnd.of(body(&1)), call.end, Shown.end?(shown)))
+      Enum.any?(fits, &MenuEnd.other?(&1.end, call.end, Shown.end?(shown)))
   end
 end
