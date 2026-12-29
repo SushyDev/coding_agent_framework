@@ -401,6 +401,20 @@ defmodule CodingAgentFramework.IntakeBusyTest do
     assert {:ok, [%{event: "Notification"}]} = await(one, scaled(10_000))
   end
 
+  test "a mark that a press refused a call is written or told as not written",
+       %{db: db, start: start} do
+    intake = start.(pre_tool_use: fn _event -> :pass end)
+    mark = &Intake.refused_by_press(intake, "work", "s1", &1, timeout: scaled(30_000))
+    assert %{status: 200} = post(intake, tool("t1"))
+    assert {:refused, :no_call} = mark.("t2")
+
+    held = hold(db)
+    assert {:unknown, :store_busy} = mark.("t1")
+    :ok = Store.let_go(held)
+    assert {:ok, :marked} = mark.("t1")
+    assert {:ok, :marked} = mark.("t1")
+  end
+
   # F-1011: a post may be stored after one that came later, so `Table.not_ended/5` takes a post for a
   # call's end only when both its row and its arrival are later than the call's.
   describe "a post stored after a later turn's call does not end that call:" do

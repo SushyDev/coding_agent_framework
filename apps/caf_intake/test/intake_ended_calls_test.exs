@@ -147,6 +147,32 @@ defmodule CodingAgentFramework.IntakeEndedCallsTest do
     assert ["may"] = open(db)
   end
 
+  # `Menu.tla`'s MarkRefused, and its EndAfter: a read that began before the mark counts the call.
+  test "a call a press refused has ended for a read that began at a later row", %{db: db} do
+    call(db, 1, "p1", "t1")
+    other = call(db, 2, "p1", "t2")
+    refute Table.refused(db, "h", "work", "s1", "none")
+    refute Table.refused(db, "h", "work", "s2", "t1")
+    assert Table.refused(db, "h", "work", "s1", "t1")
+    assert ["t1", "t2"] = open(db)
+
+    # An equal call comes: its menu's read begins at its row or later.
+    last = call(db, 3, "p1", "t3")
+    assert ["t2", "t3"] = open(db)
+    assert [_, _] = Table.not_ended(db, "h", "work", "s1", other)
+    assert %{posted: [{^last, _}], asked: [_, _]} = calls(db, {other, other}, last)
+    fourth = call(db, 4, "p1", "t4")
+
+    assert %{posted: [{^fourth, _}], asked: [{^other, _}, {^last, _}]} =
+             calls(db, {last, last}, fourth)
+
+    # Marked again, the first mark stays.
+    assert Table.refused(db, "h", "work", "s1", "t1")
+    assert ["t2", "t3", "t4"] = open(db)
+  end
+
+  defp calls(db, place, upto), do: Table.calls(db, "h", "work", "s1", place, upto)
+
   defp call(db, at, prompt, id, agent \\ nil) do
     extra = if agent, do: %{"agent_id" => agent}, else: %{}
     put(db, at, "PreToolUse", prompt, Map.put(extra, "tool_use_id", id))

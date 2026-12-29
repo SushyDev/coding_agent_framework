@@ -40,7 +40,8 @@ defmodule CodingAgentFramework.Intake.Table do
   Each row has its post's `prompt_id` (the turn), `agent_id` (the subagent; none for the main agent)
   and `tool_name`, when the post carries them. They tell which calls have ended (`not_ended/5`). A
   row written before these columns has none, and no `prompt_id` means that nothing is known of its
-  turn: such a call has not ended.
+  turn: such a call has not ended. A call whose menu a press refused has `refused_after`, the id of
+  the newest row at that time (`refused/5`).
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "intake.db")
       iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
@@ -145,7 +146,8 @@ defmodule CodingAgentFramework.Intake.Table do
       intake_events:
         ["actor TEXT", "prompt TEXT", "deadline INTEGER", "held_at INTEGER"] ++
           ["tool_use_id TEXT", {"duration_ms INTEGER", @durations}, {"shells INTEGER", @shells}] ++
-          ["menu_hash TEXT", "prompt_id TEXT", "agent_id TEXT", "tool_name TEXT"]
+          ["menu_hash TEXT", "prompt_id TEXT", "agent_id TEXT", "tool_name TEXT"] ++
+          ["refused_after INTEGER"]
     ],
     then: @then
   ]
@@ -895,6 +897,7 @@ defmodule CodingAgentFramework.Intake.Table do
   more, so another post says that it has ended (`model/tla/Menu.tla`):
 
     - the `pre_tool_use:` callback denied it, so its menu is never drawn;
+    - a press of the framework's refused it at its menu (`refused/5`), before row `upto` was written;
     - a subagent's call: that subagent's `SubagentStop`;
     - the main agent's call: a `Stop` that was not blocked, the `SessionEnd`, or a `PreToolUse` or
       `UserPromptSubmit` of the main agent with another `prompt_id`, when every post stored with
@@ -913,6 +916,24 @@ defmodule CodingAgentFramework.Intake.Table do
     for [id, tool_use_id, agent, tool, hash] <-
           Store.query(db, not_ended_statement(), [host, account, session_id, upto]),
         do: %{id: id, tool_use_id: tool_use_id, agent: agent, tool_name: tool, menu_hash: hash}
+  end
+
+  @doc """
+  Marks the call `tool_use_id` as refused by a press at its menu (`Menu.tla`'s MarkRefused), with the
+  id of the newest row, in one statement. False when no such call is stored. The first mark stays.
+
+  The mark counts for a read that began at a later row alone. One under way may have had the menu on
+  its pane still (`Menu.tla`'s EndAfter), and an equal call posted since has a later row.
+  """
+  @spec refused(db, String.t(), String.t(), String.t(), String.t()) :: boolean
+  def refused(db, host, account, session_id, tool_use_id) do
+    Store.query(
+      db,
+      "UPDATE intake_events SET refused_after = " <>
+        "coalesce(refused_after, (SELECT max(id) FROM intake_events)) " <>
+        "WHERE host = ?1 AND account = ?2 AND key = ?3 RETURNING id",
+      [host, account, "PreToolUse:#{session_id}:#{tool_use_id}"]
+    ) != []
   end
 
   @doc "The statement `not_ended/5` runs: what a test reads the plan of."
@@ -968,6 +989,7 @@ defmodule CodingAgentFramework.Intake.Table do
 
     "EXISTS (#{ran}) " <>
       "OR (e.hold = 'answered' AND #{@denies}) " <>
+      "OR (e.refused_after IS NOT NULL AND e.refused_after < #{upto}) " <>
       "OR (e.agent_id IS NOT NULL AND EXISTS (#{subagent})) " <>
       "OR (e.agent_id IS NULL AND e.prompt_id IS NOT NULL AND " <>
       "(EXISTS (#{turn}) OR EXISTS (#{next})))"
@@ -988,7 +1010,8 @@ defmodule CodingAgentFramework.Intake.Table do
   def entry_over?(db, host, entry, upto) do
     call =
       "SELECT ?1 AS host, ?2 AS account, ?3 AS session_id, ?4 AS key, ?5 AS agent_id, " <>
-        "?6 AS prompt_id, ?7 AS id, ?8 AS held_at, NULL AS written_at, NULL AS hold, NULL AS decision"
+        "?6 AS prompt_id, ?7 AS id, ?8 AS held_at, NULL AS written_at, NULL AS hold, " <>
+        "NULL AS decision, NULL AS refused_after"
 
     of = for field <- ~w(account session key agent prompt after at), do: entry[field]
 

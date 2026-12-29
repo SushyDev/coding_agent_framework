@@ -238,6 +238,12 @@ defmodule CodingAgentFramework.IntakeTableIndexTest do
 
     assert [%{id: 1, tool_use_id: "t1", agent: nil}] = Table.not_ended(db, "h", "work", "s1", 4)
     assert [_, %{id: 3, agent: "main"}] = Table.not_ended(db, "h", "work", "s1", 3)
+
+    # A press can refuse an old call too, and the mark ends it for a read that begins later.
+    assert Table.refused(db, "h", "work", "s1", "t1")
+    assert [%{id: 1}] = Table.not_ended(db, "h", "work", "s1", 4)
+    assert {:new, 5} = Table.insert(db, "h", "work", %{row | key: "PreToolUse:s1:t3"}, 11)
+    assert [%{id: 5}] = Table.not_ended(db, "h", "work", "s1", 5)
   end
 
   # A step that scans `t` scans the session's turns or their ends. Both are read once, not once a
