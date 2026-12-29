@@ -6593,6 +6593,18 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   `{:unknown, why}`. The start's row has it too, and nothing goes to the host meanwhile. Only this moment
   counts (`Scheduler.open/4` with 0 ms), since an agent has no known length and quiet hours end none. What an agent
   committed is fetched, and its worktree removed, also while the host is held or quiet.
+  `start_delegate` and `run_delegate` take `host`. The answer's `waits` says in words why the start waits, and for
+  quiet hours until when, and `look` says it for as long as it waits. `run_delegate` answers such a start at once,
+  since its report may be days away. The tool `end` takes a waiting start back: nothing went to the host, and the name
+  and the branch are free. A git there that is older than 2.43 is one of the reasons.
+- **Which builds a node and an instance may go back to** (F-891). The setup of a worktree on a host leaves the ref
+  `refs/caf/starts/<start>/setting` while it runs. A build that does not know it can't tell such a worktree from one
+  with an agent's files. So every build that a node, or its instance, may go back to has to know that ref. A host first
+  takes agents once this holds. From the first start on a host, a new column of `host_seats` needs a step of its own
+  (`Store.open/3`'s `added:`), since the table has rows by then.
+  Deploy in this order. First the instance, with no `cap` in the host's entry: no start can go there. Then the node, of
+  the same build, since a start waits while the two run different ones. Then the `cap` and the `lend`. To stop
+  new starts, a person holds the host. That ends no agent.
 - **A person removes a host** (F-891, `HostSeat.tla`, rule 9, `HostSeats.Removals`). They are shown
   what it closes, and it is refused when that has changed. It changes the instance's records alone:
   nothing on the host is called or deleted, and the host may go on with each order it has stored. Its

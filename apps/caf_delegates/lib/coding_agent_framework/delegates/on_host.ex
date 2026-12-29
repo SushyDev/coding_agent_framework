@@ -185,7 +185,8 @@ defmodule CodingAgentFramework.Delegates.OnHost do
     if HostSeats.taken_by(db, name) == host do
       case HostSeats.newest(db, host, name) do
         %{parent: ^parent, id: id} ->
-          {:ok, %{name: name, host: host, start_id: id, already: true}}
+          uuid = HostSeats.first(db, id)["uuid"]
+          {:ok, %{name: name, host: host, start_id: id, brief_uuid: uuid, already: true}}
 
         %{} ->
           {:refused, {:other_parent, name}}

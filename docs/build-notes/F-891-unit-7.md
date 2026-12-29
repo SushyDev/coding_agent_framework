@@ -1182,6 +1182,19 @@ tool of the instance". It runs a real instance and a real node.
 - A host whose config lost its `cap` has the cap 0 for `Moves`: its starts wait, and the ends of its agents go on.
 - No tool starts an agent there yet. The next commit does, with the test from the start to the end.
 
+## 7f, seventeenth commit. The tool that starts an agent on a host
+
+- `start_delegate` and `run_delegate` take `host`, and `Delegates` checks it. The reply `not_yet` is gone.
+- `MCP.HostWaits` has the words for why a start waits, for the start's answer and for `look`. It has no process.
+- `run_delegate` waits for the report as for an agent here, since `HostReports` stores it as the answer to the brief.
+  It answers at once for a start that waits for a host that is closed. At its timeout it does not ask `Delegates` for
+  the open work, as that has no row of such an agent.
+- A repeated start is answered with its `brief_uuid` too. Without it `run_delegate` had no clause for that answer.
+- `host_start_test` runs a real instance and a real node, from the start to the end. Claude Code and ssh are
+  played. The ssh runs each command here, with the host's fixed folders put under the test's own.
+- Not in this commit: a person's functions for hosts' starts and removals (`HostSeats.Acts`, `Removals`, with
+  `calls: &HostLinks.removed/2`). The surface has no caller of either.
+
 ## What was checked
 
 `bin/check-model LinkReturn`: 5 of 5. `LinkReturn_Twice` has 138,896 states and takes 2 seconds. Of its breaks,
@@ -1282,6 +1295,15 @@ Of the sixteenth, each of these was taken out, and a test failed:
 
 At first no test failed without the check for `up`. A link that disagrees with its node after the hello knows the
 node's commit too, and carries nothing. The test has that state now.
+
+Of the seventeenth, each of these was taken out, and a test failed:
+
+| Guard | The test that fails |
+|---|---|
+| `host` goes on to `Delegates`; one that is no text is refused | `mcp_delegates_test`, a host goes to Delegates |
+| the answer has `waits`, in words; `run_delegate` answers a waiting start at once; `look` has the reason | `host_start_test`, on a held host |
+| no read of open work here for an agent there | `host_start_test`, a call that wants the report |
+| a repeated start has its `brief_uuid` | `delegates_test`, a start on another host waits there |
 
 ## Findings
 
@@ -1389,3 +1411,11 @@ finished one that nobody ends. It keeps its seat, and no symptom names it.
 `undelivered` or not sent has a key of its own (`key:host-out:`, `key:host-unknown:` and others), or none at the deliver
 bound. So `reply/2` says `no_answer`, and the person sees the status alone. This unit repaired it for `ended`. The
 design should say which of the others stand in the place of an answer.
+
+### new-13. A parent is not told where the commit of its agent on a host is
+
+What happened: the end-to-end test looked for the agent's branch in the project's checkout here, and there is none.
+The commit is at `refs/caf/hosts/<host>/<start>/<branch>`. Why: a name under `refs/heads` could meet a branch of
+this host, so 7 gave each fetched commit a ref of its own. No answer, report or `look` names it. What I did: the test
+reads that ref, and nothing else changed. What the design should change: `look` and the notice of the report name the
+ref, or the commit's id, once it was fetched.

@@ -214,11 +214,12 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     assert JSON.decode!(agent(ctx, name).options) == options
   end
 
-  test "a start that names a host is refused by that name, and begins nowhere", ctx do
+  test "a host goes to Delegates, and one with no node is refused by its name", ctx do
     args = Map.put(start_args("unit/one"), "host", "mac")
-    refused = %{"refused" => ["bad_option", "host", "not_yet"]}
+    refused = %{"refused" => ["no_node", "mac"]}
     assert started(ctx, "main", args) == refused
     assert tool(ctx, "main", "run_delegate", Map.put(args, "timeout", 60_000)) == refused
+    assert started(ctx, "main", Map.put(args, "host", 7)) == %{"refused" => ["bad", "args"]}
     assert Table.rows(ctx.dtable, "test") == []
   end
 
