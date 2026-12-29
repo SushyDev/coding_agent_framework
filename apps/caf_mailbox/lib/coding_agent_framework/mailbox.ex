@@ -1038,8 +1038,9 @@ defmodule CodingAgentFramework.Mailbox do
       woke the parent in that last turn, it is not woken again: the row is `carried` by a message
       with the same text, and one in other words makes it a quiet row. When such a message came
       earlier, but since the request went in, the row is news (F-1033). With `text` nil it wakes.
-      A row to the parent since the request that holds `text`, as the report may, is named by its
-      delivery mark, and `text` is left out.
+      A row delivered to the parent since the request that holds `text`, as the report may, is
+      named by its delivery mark, and `text` is left out; with the report the row is news. One
+      still on its way carries the row, which goes with its text when that one does not.
     * `{:notice, text}`: the framework's word in its place, as for a process that is gone.
     * `:none`: nothing came after the reply, or its parent ended it, so nothing is told.
 
@@ -2365,27 +2366,39 @@ defmodule CodingAgentFramework.Mailbox do
 
       {:reply, reply} ->
         lead = "Delegate #{name} has ended the work your message #{m.id} asked for"
-        said = said(s, name, m, reply, opts[:since])
-        # A `carried` row may go after all, once its carrier did not (F-965): it keeps its text.
-        held = if reply && said[:status] != "carried", do: held_text(s, name, m, reply)
-
-        text =
-          cond do
-            held -> ". Its last reply is the text of delivery #{held}."
-            reply -> ":\n\n" <> reply
-            true -> ", with no reply in its last turn."
-          end
-
-        row |> Map.put(:text, lead <> text) |> Map.merge(said)
+        text = if reply, do: ":\n\n" <> reply, else: ", with no reply in its last turn."
+        row = Map.merge(Map.put(row, :text, lead <> text), said(s, name, m, reply, opts[:since]))
+        if reply && row[:status] == nil, do: held(s, row, name, m, reply, lead), else: row
     end
   end
 
-  # The uuid of the row by which the parent has `reply` already, or gets it, since its message `m`
-  # went in: the report, a reply or a message of the delegate's own (F-1033). Nil for none.
-  defp held_text(s, name, m, reply) do
+  # `Owed.tla`'s NamedIsHeld (F-1033): the parent has `reply` by another row since its message `m`
+  # went in, such as the report. The word names that row, and news is enough when it is the report.
+  # One still on its way may end undelivered or superseded: it carries the word, which then goes
+  # itself, with its text (F-965). The reply to `m` does not carry it: that one says no end.
+  defp held(s, row, name, m, reply, lead) do
     id = Table.carrier(s.db, name, m.from, reply, m.given)
-    if id, do: Table.get(s.db, id).uuid
+
+    case id && Table.get(s.db, id) do
+      nil ->
+        row
+
+      %{status: "delivered"} = held ->
+        row = %{row | text: lead <> ". Its last reply is the text of delivery #{held.uuid}."}
+        if report?(s, held), do: Map.put_new(row, :wake, :news), else: row
+
+      %{reply_to: to} when to == m.uuid ->
+        row
+
+      _on_its_way ->
+        Map.merge(row, %{status: "carried", replaced_by: id})
+    end
   end
+
+  defp report?(s, %{kind: "reply", reply_to: uuid}) when is_binary(uuid),
+    do: match?(%{kind: kind} when kind in ["brief", "resume"], Table.by_uuid(s.db, uuid))
+
+  defp report?(_s, _row), do: false
 
   # `Owed.tla`'s OneCopy and OneWake: what the delegate told its parent itself in its last turn,
   # begun at `since` (nil: not known), and its SilentEndWakes: what it told it since it was asked.

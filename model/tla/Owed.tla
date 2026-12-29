@@ -32,6 +32,13 @@
 (* other words it is stored quiet (`hushed`). A message that did not wake *)
 (* counts for neither, so `said` leaves it out.                           *)
 (*                                                                         *)
+(* The report may hold the last turn's text too (F-1033). One that has    *)
+(* gone in is `held`: the word names it, without the text, and is news.   *)
+(* One still on its way is `due`: it may yet end undelivered or           *)
+(* superseded, and a word that names it would leave the parent no text.   *)
+(* So it carries the word, whose own row is made due again then           *)
+(* (Carried.tla's Free).                                                  *)
+(*                                                                         *)
 (* While a debt is open, the last turn is not told as a quiet notice: the *)
 (* word will hold it. A turn that somebody else began is told only so.    *)
 (*                                                                         *)
@@ -100,6 +107,7 @@
 (*   ReplyWaits   a reply with no work open is news: ReplyNewsHasEnd      *)
 (*   WordWaits    a word is news to a parent that heard nothing since it  *)
 (*                asked: SilentEndWakes                                   *)
+(*   NameDue      a word names a row that has not gone in: NamedIsHeld    *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -110,7 +118,8 @@ CONSTANTS
     MaxOthers,    \* messages somebody else sends it
     MaxRestarts,  \* restarts of the framework
     Says,         \* what a turn may send the parent itself, waking it: "no" message, its reply's
-                  \* "same" text, or "other" words
+                  \* "same" text, or "other" words; or it sends none, and the report with its
+                  \* reply's text is "held" by the parent, or "due" to it
     Mutes,        \* the parent's messages sent with `wake: false`
     Early,        \* message 1 joined the brief's turn, which ended with work open; then the report came
     Break
@@ -119,9 +128,9 @@ ASSUME Break \in {"none", "AnswerWaits", "OverTurn", "OverWork", "OverRun", "Ove
                   "LastQuiet", "PersonWakes", "DebtStays", "KeepOlder", "SendBoth", "MemoryDebt",
                   "ClearLater", "ExitSilent", "NoBound", "OverUntold", "MuteOwes", "EndWakes",
                   "WakeTwice", "JoinedQuiet", "JoinUnread", "ReportAgain", "ReportCloses",
-                  "FailureWaits", "ReplyWaits", "WordWaits"}
+                  "FailureWaits", "ReplyWaits", "WordWaits", "NameDue"}
 ASSUME Early \in BOOLEAN /\ (Early => 1 \in Msgs \ Mutes)
-ASSUME Says \subseteq {"no", "same", "other"} /\ Says # {} /\ Mutes \subseteq Msgs
+ASSUME Says \subseteq {"no", "same", "other", "held", "due"} /\ Says # {} /\ Mutes \subseteq Msgs
 
 VARIABLES
     log,      \* the turns after the report, in order: who began it, the parent's messages in it,
@@ -274,7 +283,7 @@ Answer(m) ==
     /\ paid' = 0
     /\ UNCHANGED <<delegate, past, restarts, words, closed>>
 
-ToldOf(i) == {r \in rows : r.i = i /\ r.k \in {"quiet", "word", "hushed", "notice", "carried"}}
+ToldOf(i) == {r \in rows : r.i = i /\ r.k \in {"quiet", "word", "named", "hushed", "notice", "carried"}}
 
 \* Nothing came after what the parent heard for m: the last turn answered it, or is the report.
 Done(m) ==
@@ -324,15 +333,18 @@ Close(m) ==
     /\ UNCHANGED <<delegate, rows, memory, restarts, words, debts>>
 
 \* A message of the delegate's own woke the parent since m went in.
-SaidSince(m) == \E i \in TurnOf(m)..Last : log[i].said # "no"
+SaidSince(m) == \E i \in TurnOf(m)..Last : log[i].said \in {"same", "other"}
 
 Word(m) ==
     /\ m \in owed /\ paid # m /\ AtRest /\ ~Done(m)
     /\ ~(Break = "OwnOnly" /\ log[Last].by = "other")
     /\ LET said == log[Final].said
            k == IF said = "same" /\ Break # "SendBoth" THEN "carried"
-                ELSE IF said = "other" /\ Break # "WakeTwice" THEN "hushed" ELSE "word"
-       IN Pay(m, As(Row(k, m, Final), k = "word" /\ (SaidSince(m) \/ Break = "WordWaits")))
+                ELSE IF said = "other" /\ Break # "WakeTwice" THEN "hushed"
+                ELSE IF said = "held" \/ (said = "due" /\ Break = "NameDue") THEN "named"
+                ELSE IF said = "due" THEN "carried" ELSE "word"
+           news == k = "named" \/ (k = "word" /\ (SaidSince(m) \/ Break = "WordWaits"))
+       IN Pay(m, As(Row(k, m, Final), news))
 
 \* The notice in the word's place, with the last reply, or none (0) when that turn was told
 \* quietly before: a turn that somebody else began closed it, and then the process ended.
@@ -408,7 +420,7 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 -----------------------------------------------------------------------------
 (* What must hold *)
 
-Kinds == {"reply", "gone", "quiet", "word", "hushed", "notice", "carried", "report"}
+Kinds == {"reply", "gone", "quiet", "word", "named", "hushed", "notice", "carried", "report"}
 TypeOK ==
     /\ \A r \in rows : r.k \in Kinds /\ r.m \in Msgs \cup {0} /\ r.i \in 0..Last
                         /\ r.w \in {"now", "news"}
@@ -420,7 +432,7 @@ AnswerNow == Unanswered # {} => \E m \in Msgs : CanAnswer(m)
 
 New(k) == {r \in rows' \ rows : r.k = k}
 
-Words == New("word") \cup New("hushed") \cup New("carried")
+Words == New("word") \cup New("named") \cup New("hushed") \cup New("carried")
 
 \* The debt of a delegate that lives ends only at rest, by a word or with none.
 Rests == Words # {} \/ (alive /\ closed' # closed)
@@ -445,7 +457,7 @@ JoinedToldOnce == \A r \in rows : r.k = "quiet" => log[r.i].ms = {}
 
 \* A word is not the answer the parent has already, nor the report. The notice in the word's place
 \* names what came last, whatever that was.
-WordKinds == {"word", "hushed", "carried"}
+WordKinds == {"word", "named", "hushed", "carried"}
 WordIsNews == \A r \in rows : r.k \in WordKinds => r.m \notin log[r.i].ms
 ReportToldOnce == \A r \in rows : r.k \in WordKinds \cup {"quiet"} => ~Reported(r.i)
 
@@ -455,8 +467,11 @@ WakesOnlyOwed == [][\A r \in New("word") \cup New("notice") : r.m \in owed]_vars
 \* Once read at rest with nothing after the reply, a message brings no later word.
 SettledStays == \A m \in closed : words[m] = 0
 
-\* A text the delegate sent itself is not sent again.
-OneCopy == \A r \in rows : r.k \in {"word", "hushed"} => log[r.i].said # "same"
+\* A text the delegate sent itself, or that the report holds, is not sent again.
+OneCopy == \A r \in rows : r.k \in {"word", "hushed"} => log[r.i].said \notin {"same", "held", "due"}
+
+\* A word names only a row that has gone in, so its text is never lost (F-1033).
+NamedIsHeld == \A r \in rows : r.k = "named" => log[r.i].said = "held"
 
 \* The last turn's own message woke the parent: the word does not wake it again.
 OneWake == \A r \in rows : r.k = "word" => log[r.i].said # "other"
@@ -469,7 +484,8 @@ ReplyNewsHasEnd == [][\A r \in New("reply") : r.w = "news" => alive /\ work /\ r
 
 \* The end of the work wakes a parent that no message of the delegate's own woke since it asked.
 SilentEndWakes ==
-    \A r \in rows : r.k = "word" /\ r.w = "news" => \E i \in TurnOf(r.m)..r.i : log[i].said # "no"
+    \A r \in rows : r.k = "word" /\ r.w = "news" =>
+        \E i \in TurnOf(r.m)..r.i : log[i].said \in {"same", "other"}
 
 \* A message that asks for no reply makes no debt.
 MuteNoDebt == debts \cap Mutes = {}

@@ -7519,9 +7519,13 @@ Two rows are news, by `Owed.tla`'s rules ("Agents working together" tells of the
 A notice that a process is gone, that work is open past its bound, or that no answer will come always
 wakes (FailureWakes, `Break_Owed_FailureWaits`). So does the end of the work with no reply in it.
 
-The end of the work never repeats a text that the parent has or is getting. When the report, a reply
-or a message of the delegate's since the request holds the same text, the word names that row by its
-delivery mark, with no text of its own.
+The end of the work never repeats a text that the parent has (`Owed.tla`'s NamedIsHeld). When the
+report, a reply or a message of the delegate's since the request holds the same text and is
+delivered, the word names that row by its delivery mark, with no text of its own. A word that names
+the report is news. A row still on its way may end undelivered or superseded, and its name would
+leave the parent no text (`Break_Owed_NameDue`). So that row carries the word, which is made due
+with its full text when the row does not go in (F-965). The reply to the request itself does not
+carry it, since it does not say that the work ended.
 
 **Every row due rides one mark** (F-638, `Delivery.tla`'s `AllInOneTurn`;
 `Break_Delivery_OnePerTurn`). A waking row's mark carries every other row due to its addressee,

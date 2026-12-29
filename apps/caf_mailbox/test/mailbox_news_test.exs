@@ -59,18 +59,48 @@ defmodule CodingAgentFramework.MailboxNewsTest do
       assert %{wake: 2, status: "queued"} = row(ctx, word(ctx, m, {:reply, "All is well."}))
     end
 
-    test "names the row that holds its text, and does not repeat it", ctx do
+    test "names the delivered report that holds its text, and is news", ctx do
       m = asked(ctx)
       {:ok, _} = answered(ctx, m, {:reply, "It runs."}, [])
-      %{uuid: uuid} = row(ctx, report(ctx, "Built at 9f3c, all green.", []))
-      told = row(ctx, word(ctx, m, {:reply, "Built at 9f3c, all green.\n"}))
+      report = report(ctx, "Built at 9f3c.", [])
+      :ok = Table.update(ctx.mtable, report, status: "delivered")
+      told = row(ctx, word(ctx, m, {:reply, "Built at 9f3c.\n"}))
+      assert %{status: "queued", wake: 2} = told
 
       assert told.text ==
                "Delegate d1 has ended the work your message #{m.id} asked for. " <>
-                 "Its last reply is the text of delivery #{uuid}."
+                 "Its last reply is the text of delivery #{row(ctx, report).uuid}."
+    end
 
-      # It heard no message of the delegate's own, so it is told at once.
-      assert told.wake == 1
+    # `Break_Owed_NameDue`: the parent would have the name of a row it never gets.
+    for how <- [:undelivered, :superseded] do
+      test "goes with its text when the report that carried it ends #{how}", ctx do
+        m = asked(ctx)
+        {:ok, _} = answered(ctx, m, {:reply, "It runs."}, [])
+        report = report(ctx, "Built at 9f3c.", head: "a1")
+        told = word(ctx, m, {:reply, "Built at 9f3c."})
+        assert %{status: "carried", replaced_by: ^report} = row(ctx, told)
+
+        ends(ctx, report, unquote(how))
+        assert %{status: "queued", wake: 1, text: text} = row(ctx, told)
+        assert text =~ "asked for:\n\nBuilt at 9f3c."
+      end
+    end
+
+    test "is not carried by the reply to its own request, which says no end", ctx do
+      m = asked(ctx)
+      {:ok, {:queued, reply}} = answered(ctx, m, {:reply, "Green."}, open: true)
+      told = word(ctx, m, {:reply, "Green."})
+      assert %{status: "queued", wake: 1, text: text} = row(ctx, told)
+      assert text =~ "asked for:\n\nGreen."
+
+      # Delivered, it is named, and the end still wakes.
+      m = asked(ctx)
+      :ok = Table.update(ctx.mtable, reply, created_at: 0)
+      {:ok, {:queued, reply}} = answered(ctx, m, {:reply, "Green."}, open: true)
+      :ok = Table.update(ctx.mtable, reply, status: "delivered")
+      assert %{wake: 1, text: text} = row(ctx, word(ctx, m, {:reply, "Green."}))
+      assert text =~ "the text of delivery #{row(ctx, reply).uuid}"
     end
 
     # `Break_Owed_WordWaits` and `Break_Owed_FailureWaits`.
@@ -188,6 +218,19 @@ defmodule CodingAgentFramework.MailboxNewsTest do
     reply = {:reply, text, %{}}
     {:ok, {:queued, id}} = Mailbox.report(ctx.mailbox, "d1", "main", ctx.brief, reply, opts)
     id
+  end
+
+  # No process of the parent's runs here, so the deliver bound gives its row up.
+  defp ends(ctx, id, :undelivered) do
+    :ok = Table.update(ctx.mtable, id, created_at: 0)
+    cue(ctx)
+    {:ok, _} = await(fn -> if row(ctx, id).status == "undelivered", do: {:ok, id} end)
+    state_of(ctx.mailbox)
+  end
+
+  defp ends(ctx, id, :superseded) do
+    reply(ctx, "Rebased.", head: "b2")
+    assert %{status: "superseded"} = row(ctx, id)
   end
 
   # The last turn began after everything the delegate said.
