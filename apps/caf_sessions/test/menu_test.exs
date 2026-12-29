@@ -130,6 +130,26 @@ defmodule CodingAgentFramework.Sessions.MenuTest do
     assert Menu.status(unknown) == "unknown"
   end
 
+  # F-1025: such a menu marks no option and takes no key.
+  test "a menu whose box holds a person's text keeps its card, which says so" do
+    {:write, field} = Menu.seen(nil, @screen, 7, 100)
+    text = Map.merge(@screen, %{selected: nil, text_in_box: true})
+    assert {:write, typed} = Menu.seen(field, text, 7, 200)
+    assert typed == Map.put(field, "text_in_box", true)
+    assert Menu.seen(typed, text, 7, 300) == :same
+    assert Menu.check(typed, 100, "Yes") == :ok
+    assert Menu.seen(typed, @screen, 7, 400) == {:write, field}
+
+    # A menu first read so opens a card too, and its marker is read once the text has gone.
+    assert {:write, %{"selected" => nil, "text_in_box" => true} = first} =
+             Menu.seen(nil, text, 7, 100)
+
+    assert Menu.seen(first, @screen, 7, 200) == {:write, field}
+
+    unknown = Menu.mark(field, "unknown", %{"act" => 3, "keys" => "marker"})
+    assert Menu.again(unknown, text) == {:refused, :text_in_box}
+  end
+
   test "an unknown answer is not given again over another call's menu" do
     {:write, field} = Menu.seen(nil, @screen, 7, 100)
     unknown = Menu.mark(field, "unknown", %{"act" => 3, "keys" => "marker"})

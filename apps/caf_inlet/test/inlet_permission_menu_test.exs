@@ -352,6 +352,84 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
     assert Agent.get(ctx.state, & &1.answered) == nil
   end
 
+  # F-1025: 2.1.354's menu takes no key while the box under it holds a person's text.
+  describe "a menu while the box holds a person's text" do
+    setup ctx do
+      # The recorded session had no name; each the framework starts has one, in the box's rule.
+      name =
+        fixture("permission-read-outside.txt") |> String.split("\n", trim: true) |> List.last()
+
+      drawn = fixture("permission-menu-text-after-enter.txt", "2.1.354")
+      drawn = String.trim_trailing(drawn) <> "\n" <> name <> "\n"
+      text = fixture("permission-menu-text-before-enter.txt", "2.1.354")
+      off = String.replace(drawn, " ❯ 1. ", "   1. ")
+      marked = for n <- 1..4, do: String.replace(off, "   #{n}. ", " ❯ #{n}. ")
+      idle = fixture("idle-empty.txt", "2.1.354")
+      Agent.update(ctx.state, &%{&1 | screens: List.to_tuple(marked), idle: idle, width: 200})
+      {:ok, text: text, menu: menu(drawn, "2.1.354"), press: press(ctx.inlet, "2.1.354")}
+    end
+
+    test "no press sends a key", ctx do
+      Agent.update(ctx.state, &%{&1 | screens: {ctx.text}})
+
+      for choice <- ["Yes", "No", :esc] do
+        assert {:refused, :text_in_box} =
+                 Inlet.choose(ctx.inlet, "alpha", ctx.menu, choice, ctx.press)
+      end
+
+      # Another call's menu is told as that, whatever its box holds.
+      other = put_elem(ctx.menu, 2, ["ls"])
+
+      assert {:refused, {:screen, %{text_in_box: true}}} =
+               Inlet.choose(ctx.inlet, "alpha", other, "Yes", ctx.press)
+
+      refute_received {:write, _}
+    end
+
+    test "text that comes after the marker moved gets no Enter", ctx do
+      Agent.update(ctx.state, &%{&1 | next: {"Down", {ctx.text}}})
+
+      assert {:unknown, {:not_selected, :text_in_box}} =
+               Inlet.choose(ctx.inlet, "alpha", ctx.menu, "No", ctx.press)
+
+      assert_received {:write, {:keys, ["Down", "Down", "Down"]}}
+      refute_received {:write, _}
+    end
+
+    # The text came between the last read before the key and the key: the menu has not left.
+    test "a menu that stands with text after the key is not told as sent", ctx do
+      for {choice, key} <- [{"Yes", "Enter"}, {:esc, "Escape"}] do
+        drawn = Agent.get(ctx.state, & &1.screens)
+        Agent.update(ctx.state, &%{&1 | next: {key, {ctx.text}}})
+
+        assert {:unknown, {:still_shown, {:ok, %{text_in_box: true}}}} =
+                 Inlet.choose(ctx.inlet, "alpha", ctx.menu, choice, ctx.press)
+
+        assert_received {:write, {:keys, [^key]}}
+        refute_received {:write, _}
+        Agent.update(ctx.state, &%{&1 | screens: drawn})
+      end
+    end
+
+    test "nothing is typed into that box", ctx do
+      Agent.update(ctx.state, &%{&1 | screens: {ctx.text}})
+      opts = [release: "2.1.354", buffer: "caf-t", turn: fn -> :ok end]
+
+      assert {:refused, {:screen, %{kind: :menu, text_in_box: true}}} =
+               Inlet.type(ctx.inlet, "alpha", "hello", opts)
+
+      refute_received {:write, _}
+    end
+
+    test "2.1.322 shows nothing of the text, and its menu takes the Enter", ctx do
+      drawn = made(1)
+      after_enter = fixture("permission-menu-text-after-enter.txt")
+      Agent.update(ctx.state, &%{&1 | screens: {drawn}, idle: after_enter})
+      assert {:ok, :sent} = Inlet.choose(ctx.inlet, "alpha", menu(drawn), "Yes", press(ctx.inlet))
+      assert_received {:write, {:keys, ["Enter"]}}
+    end
+  end
+
   # The capture, its marker on No, and the same with the marker on Yes.
   defp unnumbered do
     no = fixture("permission-menu-unnumbered-marker-1.txt", "2.1.354")

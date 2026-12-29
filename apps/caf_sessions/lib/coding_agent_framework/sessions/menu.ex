@@ -65,6 +65,9 @@ defmodule CodingAgentFramework.Sessions.Menu do
   A menu's screen carries `calls`, what the look read of `Intake`'s rows (F-1011): `%{place:
   place, another: another?}`, or `{:unread, reason}`, which leaves the field as it is until the
   next look. With `another` true the menu is a new one, though it reads the same.
+
+  While the box under the menu holds a person's text (F-1025), the field stays, with
+  `"text_in_box" => true` and the option marked before.
   """
   @spec seen(map | nil, map, integer, integer) :: {:write, map | nil} | :same
   def seen(%{"mark" => "pressing"}, _screen, _start, _now), do: :same
@@ -78,8 +81,8 @@ defmodule CodingAgentFramework.Sessions.Menu do
         screen.calls.another or unplaced?(field) ->
         {:write, fresh(screen, start, now)}
 
-      field["selected"] != screen.selected or unmarked?(field, screen) ->
-        {:write, field |> Map.put("selected", screen.selected) |> Map.merge(withheld(screen))}
+      again = read_again(field, screen) ->
+        {:write, again}
 
       true ->
         :same
@@ -89,9 +92,22 @@ defmodule CodingAgentFramework.Sessions.Menu do
   def seen(nil, _screen, _start, _now), do: :same
   def seen(_field, _screen, _start, _now), do: {:write, nil}
 
-  # A field written before `withheld` was read has none (F-1014). It stays once read, since a
-  # release may draw its hint only with the marker on some options.
-  defp unmarked?(field, screen), do: Map.merge(field, withheld(screen)) != field
+  # The field with what this read of the same menu changes, or nil for nothing. `withheld` stays
+  # once read, since a release may draw its hint only with the marker on some options (F-1014). A
+  # menu with text in its box marks no option, so the one read before stays (F-1025).
+  defp read_again(field, screen) do
+    again =
+      field
+      |> Map.put("selected", screen.selected || field["selected"])
+      |> Map.delete("text_in_box")
+      |> Map.merge(withheld(screen))
+      |> Map.merge(text_in_box(screen))
+
+    if again != field, do: again
+  end
+
+  defp text_in_box(%{text_in_box: true}), do: %{"text_in_box" => true}
+  defp text_in_box(_screen), do: %{}
 
   defp withheld(%{withheld: how}), do: %{"withheld" => Atom.to_string(how)}
   defp withheld(_screen), do: %{}
@@ -113,6 +129,7 @@ defmodule CodingAgentFramework.Sessions.Menu do
       "place" => Tuple.to_list(screen.calls.place)
     }
     |> Map.merge(withheld(screen))
+    |> Map.merge(text_in_box(screen))
   end
 
   # A field written before its place was kept, and not answered: no menu shown.
@@ -207,7 +224,8 @@ defmodule CodingAgentFramework.Sessions.Menu do
   (title, detail, options and count) with the marker on its first option. Answers
   `{:ok, act}`, the unknown answer's act, which the answer again's claim names. Refusals: `{:answered,
   "unknown"}` when an Enter or Escape may have gone, `{:shown, screen}` for another screen or
-  menu, `{:moved, label}` for the marker off the first option.
+  menu, `{:moved, label}` for the marker off the first option, `:text_in_box` for a menu that takes
+  no key while its box holds a person's text (F-1025).
 
       iex> alias CodingAgentFramework.Sessions.Menu
       iex> field = %{"at" => 1, "title" => "Bash command", "detail" => ["ls"],
@@ -230,9 +248,11 @@ defmodule CodingAgentFramework.Sessions.Menu do
     with true <- shown?(field, screen) or {:refused, {:shown, screen}} do
       [first | _] = field["options"]
 
-      if screen.selected == first,
-        do: {:ok, field["act"]},
-        else: {:refused, {:moved, screen.selected}}
+      cond do
+        screen[:text_in_box] -> {:refused, :text_in_box}
+        screen.selected == first -> {:ok, field["act"]}
+        true -> {:refused, {:moved, screen.selected}}
+      end
     end
   end
 

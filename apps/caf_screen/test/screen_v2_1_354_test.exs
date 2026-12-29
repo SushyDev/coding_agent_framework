@@ -19,7 +19,31 @@ defmodule CodingAgentFramework.Screen.V2_1_354Test do
     Enum.map_join(30..40, " ", &"word#{&1}") <> " wrapend"
   ]
 
+  # F-1025: one Bash call's menu, first with a person's text in the box, then as Enter sent it.
+  @typed_menu %{
+    state: :dialog,
+    kind: :menu,
+    title: "Bash command",
+    detail: [
+      "Touch a file",
+      "touch '/dev/shm/caf-1012916/t29378/work/typed-ran'",
+      "Do you want to proceed?"
+    ],
+    options: [
+      "Yes",
+      "Yes, and always allow access to /dev/shm/caf-1012916/t29378/work from this project",
+      "Yes, and switch to auto mode · auto mode handles these prompts for you",
+      "No"
+    ],
+    selected: "Yes"
+  }
+
   @expected %{
+    "permission-menu-text-before-enter" =>
+      Map.merge(@typed_menu, %{selected: nil, text_in_box: true}),
+    # With no name to the session, a menu in the box's place is of the kind its question names.
+    "permission-menu-text-after-enter" =>
+      @typed_menu |> Map.drop([:title, :detail]) |> Map.put(:kind, :permission),
     "trust-dialog" => %{
       state: :dialog,
       kind: :trust,
@@ -226,6 +250,58 @@ defmodule CodingAgentFramework.Screen.V2_1_354Test do
   test "2.1.322's question, with its rule inside the dialog, is not read by 2.1.354's reading" do
     old = File.read!(Path.expand("fixtures/2.1.322/ask-question.txt", __DIR__))
     refute match?({:ok, %{kind: :menu}}, Screen.read(old, @release))
+  end
+
+  describe "a menu while the box holds a person's text (F-1025)" do
+    @said "Send or clear your message to answer · ctrl+s to stash"
+    @typed_pane "permission-menu-text-before-enter.txt"
+
+    defp typed(from, to) do
+      text = fixture(@typed_pane)
+      assert text =~ from
+      String.replace(text, from, to)
+    end
+
+    # The framework names every session it starts, and the box's upper rule then holds the name.
+    test "in a session with a name the menu reads the same with the text and without" do
+      named = String.duplicate("─", 180) <> " app-main ─"
+      after_enter = fixture("permission-menu-text-after-enter.txt")
+      alone = String.trim_trailing(after_enter) <> "\n" <> named <> "\n"
+      assert Screen.read(alone, @release) == {:ok, @typed_menu}
+
+      rule = String.duplicate("─", 200)
+      over = typed(rule <> "\n❯ and then", named <> "\n❯ and then")
+      assert Screen.read(over, @release) == {:ok, @expected["permission-menu-text-before-enter"]}
+    end
+
+    test "text of more than one line, and a last line cut by the pane, read as the same menu" do
+      for screen <- [
+            typed("❯ and then\n", "❯ and then\n  one more\n"),
+            typed(@said, "Send or clear your message to answer"),
+            typed(@said, "Send or clear your message to answer · ctrl+s…"),
+            typed(@said, "Send or clear your mess…")
+          ] do
+        assert Screen.read(screen, @release) ==
+                 {:ok, @expected["permission-menu-text-before-enter"]}
+      end
+    end
+
+    test "with an empty box the line is the agent's own, and no menu" do
+      empty = typed("❯ and then", "❯ ")
+      assert {:ok, %{state: :idle, box: :empty}} = Screen.read(empty, @release)
+    end
+
+    test "a marked option, or a line that says more, is not taken for that menu" do
+      assert {:unknown, _} = Screen.read(typed("   1. Yes\n", " ❯ 1. Yes\n"), @release)
+
+      more = typed(@said, @said <> " · or not")
+      assert {:ok, %{state: :idle, box: {:text, "and then"}}} = Screen.read(more, @release)
+    end
+
+    test "no option has keys" do
+      {:ok, menu} = Screen.read(fixture(@typed_pane), @release)
+      assert Screen.option_keys(menu, "Yes") == {:refused, :text_in_box}
+    end
   end
 
   # F-781: the result lines of `/mcp reconnect` as the CLI tier measured them

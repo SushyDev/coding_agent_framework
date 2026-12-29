@@ -59,7 +59,9 @@ defmodule CodingAgentFramework.Screen.Reading do
       `part`, what ends a line it cut, matched with no white space and only under one of the
       `titles`; and `hints`, each
       hint of a menu with a line cut, on a release that draws one; and `maybe`, the title of the
-      menu that ends a cut text in `…` and says nothing;
+      menu that ends a cut text in `…` and says nothing. Its `behind_text` is the parts of a
+      menu's last line while the box holds a person's text (F-1025), the first always drawn, on
+      a release that then takes no key;
     * `countdown`: a clock a dialog's detail line counts down on, drawn again every second
       (F-664): its first capture is what comes before the clock, its second the clock.
       `Screen.still/2` leaves the clock out, so a settle does not count its draw as a change;
@@ -152,6 +154,7 @@ defmodule CodingAgentFramework.Screen.Reading do
             optional(:unnumbered) => [String.t()],
             optional(:notice) => %{title: String.t(), footer: String.t(), option: String.t()},
             optional(:bare) => String.t(),
+            optional(:behind_text) => [String.t()],
             optional(:withheld) => %{
               required(:maybe) => String.t(),
               required(:none) => [String.t()],
