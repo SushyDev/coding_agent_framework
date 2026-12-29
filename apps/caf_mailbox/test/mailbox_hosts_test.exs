@@ -466,24 +466,10 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     assert text =~ "not delivered: message #{m.id} to d1: its session ended (exit 0)"
   end
 
-  # An end that went out before the message came to the node. No agent reads a person's mail: the app does.
+  # An end that went out before the message came to the node.
   test "a person reads by their message's id that its agent ended without it", ctx do
-    :ok = stop_supervised(:mailbox)
-
-    grants =
-      Grants.new(
-        fn ->
-          [
-            %{name: "main", project: "app", parent: nil},
-            %{name: "d1", project: "app", parent: "main"}
-          ]
-        end,
-        operator: "operator"
-      )
-
-    mailbox = start(ctx, grants: grants)
-    ctx = Map.put(ctx, :mailbox, mailbox)
-    {:ok, {:queued, id}} = Mailbox.message(mailbox, "operator", "d1", "hi")
+    ctx = %{mailbox: mailbox} = with_person(ctx)
+    %{id: id} = asks(ctx, "hi")
     said(ctx, ordered(), "refused", "ended")
     becomes(ctx, %{id: id}, "queued")
     assert Mailbox.reply(mailbox, id) == {:refused, :no_answer}
@@ -498,6 +484,92 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     # One that was read after all waits for its reply.
     Table.update(ctx.table, id, status: "delivered")
     assert Mailbox.reply(mailbox, id) == {:refused, :no_answer}
+  end
+
+  test "a person reads by their message's id what became of it on the host, by what it is now",
+       ctx do
+    ctx = with_person(ctx)
+    m = %{id: id, uuid: uuid} = asks(ctx, "one")
+    order = ordered()
+    assert Mailbox.reply(ctx.mailbox, id) == {:refused, :no_answer}
+    said(ctx, order, "unknown", "power_lost")
+    becomes(ctx, m, "unknown")
+    assert told(ctx, id) =~ "not known whether message #{id} to d1 was read"
+
+    fact(ctx, "late", %{"message" => uuid})
+    becomes(ctx, m, "delivered")
+    assert Mailbox.reply(ctx.mailbox, id) == {:refused, :no_answer}
+
+    # Its run is over with no answer told.
+    fact(ctx, "gone", %{"exited" => []})
+    until(ctx, id, &(&1.owed == nil))
+    assert told(ctx, id) =~ "no reply came to message #{id}: d1 read it"
+
+    # A reply that comes after all is the answer.
+    turn(ctx, 1, [uuid])
+    assert_reply(ctx, id, "r1")
+  end
+
+  test "a person reads that the host did not give their message to its agent", ctx do
+    ctx = with_person(ctx)
+    m = asks(ctx, "one")
+    order = ordered()
+    said(ctx, order, "unknown", "no_replay")
+    becomes(ctx, m, "unknown")
+    said(ctx, order, "refused", "no_process")
+    becomes(ctx, m, "undelivered")
+    assert told(ctx, m.id) =~ "message #{m.id} to d1 was not read. Send it again"
+  end
+
+  test "a person reads for each of their messages that the deliver bound gave up on it", ctx do
+    ctx = with_person(ctx, deliver_bound: 500)
+    one = asks(ctx, "one")
+    order = ordered()
+    two = asks(ctx, "two")
+    said(ctx, order, "refused", "a_reason_of_a_later_node")
+    said(ctx, ordered(), "refused", "a_reason_of_a_later_node")
+
+    for m <- [one, two] do
+      becomes(ctx, m, "undelivered")
+      assert told(ctx, m.id) == "undelivered after 0 s: message #{m.id} to d1"
+    end
+  end
+
+  # No agent reads a person's mail: the app does, by the message's id.
+  defp with_person(ctx, more \\ []) do
+    :ok = stop_supervised(:mailbox)
+
+    tree = [
+      %{name: "main", project: "app", parent: nil},
+      %{name: "d1", project: "app", parent: "main"}
+    ]
+
+    grants = Grants.new(fn -> tree end, operator: "operator")
+    Map.put(ctx, :mailbox, start(ctx, [grants: grants] ++ more))
+  end
+
+  defp asks(ctx, text) do
+    {:ok, {:queued, id}} = Mailbox.message(ctx.mailbox, "operator", "d1", text)
+    Table.get(ctx.table, id)
+  end
+
+  # A notice is stored a step before or after its row, so the pass is over once the mailbox answers.
+  defp told(ctx, id) do
+    assert {:ok, %{kind: "notice", to: "operator", status: "kept", text: text}} =
+             Mailbox.reply(ctx.mailbox, id)
+
+    text
+  end
+
+  defp assert_reply(ctx, id, text) do
+    case Mailbox.reply(ctx.mailbox, id) do
+      {:ok, %{kind: "reply"} = reply} ->
+        assert %{from: "d1", text: ^text} = reply
+
+      other ->
+        assert_receive {:cue, %{topic: "mailbox"}}, scaled(10_000), "only #{inspect(other)}"
+        assert_reply(ctx, id, text)
+    end
   end
 
   test "a refusal of a run that lives on has the deliver bound", ctx do

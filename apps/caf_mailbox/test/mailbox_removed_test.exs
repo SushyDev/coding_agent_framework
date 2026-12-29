@@ -35,7 +35,7 @@ defmodule CodingAgentFramework.MailboxRemovedTest do
     opts = [
       db: path,
       sessions_db: path,
-      grants: Grants.new(fn -> tree end),
+      grants: Grants.new(fn -> tree end, operator: "operator"),
       stream: ctx.stream,
       host: "test",
       notify: &send(test, {:cue, &1}),
@@ -153,5 +153,14 @@ defmodule CodingAgentFramework.MailboxRemovedTest do
     assert [unknown, last] = notices(ctx)
     assert unknown =~ "not known whether message #{id} to d1 was read: host box was removed"
     assert last == not_sent(later)
+  end
+
+  test "a person reads by their message's id that it was not sent to a removed host", ctx do
+    ordered(ctx)
+    {:ok, {:queued, id}} = Mailbox.message(ctx.mailbox, "operator", "d1", "one")
+    remove(ctx)
+    becomes(ctx, id, "ended")
+    assert {:ok, %{kind: "notice", text: text}} = Mailbox.reply(ctx.mailbox, id)
+    assert text == not_sent(id)
   end
 end
