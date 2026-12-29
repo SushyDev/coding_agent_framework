@@ -4729,7 +4729,11 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   background keeps the copy's lock after the push has answered. It leaves each pack over 256 MB
   as it is (`gc.bigPackThreshold=256m`), since git 2.44 and 2.51 rewrite the whole copy, 20 s
   for 2.4 GB, and a cut rewrite begins again at the next push. A copy is a throwaway, so what
-  such a pack no longer needs costs only disk. The seed's fetch starts no upkeep. The sync then
+  such a pack no longer needs costs only disk. The seed's fetch starts no upkeep. A cut upkeep
+  leaves `objects/pack/tmp_pack_*` and a cut transfer `objects/tmp_objdir-incoming-*`. Before it
+  takes a pack, the push lists those it sees in the copy's `.git/caf-left`, with the host's
+  second. Once the list is a day old, a push removes what it names and lists what is there then.
+  The day is for a job's own git, which takes no lock. The sync then
   resets the copy's HEAD, detached, and its
   index to that commit, leaving its
   files alone; the rsync then lays the worktree's files over them, and its list never names
