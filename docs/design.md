@@ -10045,7 +10045,7 @@ menu nobody read, so these fail `OnRead`: `EndAfter` (an end read after the pane
 `PromptEnds` (a prompt queued into the turn ends it), `AnyId` (a late post of an older turn does),
 `LateEnd` (an end is judged by its row's id alone) and `TurnEndsAll` (the main agent's turn ends a
 subagent's calls). `MarkRefused` marks a call whose menu a press refused; `MarkLast` marks the last
-call instead, and fails `OnRead`. The code of that mark follows in a later unit. `Menu_EqualEnds`
+call instead, and fails `OnRead`. The code is `Intake.refused_by_press/5`. `Menu_EqualEnds`
 checks them with two menus, and `slow/Menu_EndsThree` with three. No configuration has `Turns` with
 `Tall`.
 

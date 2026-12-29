@@ -1282,6 +1282,25 @@ defmodule CodingAgentFramework.Intake do
   def place(_intake, reader, event, place, _opts),
     do: {:refused, {:bad_place, reader, event, place}}
 
+  @doc """
+  Marks the call `tool_use_id` of `account`'s session as refused by a press at its menu (F-1011): it
+  never runs and posts nothing more, so an equal call posted later is told apart from it
+  (`Intake.Table.not_ended/5`). Give it only once the press was read as sent, and only when its card
+  could be of that one call (`model/tla/Menu.tla`'s MarkRefused): a wrong mark lets a press go to a
+  menu nobody read. A lost one costs a press at most.
+
+  Returns `{:ok, :marked}`, also when the call was marked before, `{:refused, :no_call}` when none
+  is stored, or `{:unknown, :store_busy}`, which wrote nothing.
+
+      Intake.refused_by_press(intake, "work", session_id, "toolu_01")
+      #=> {:ok, :marked}
+  """
+  @spec refused_by_press(GenServer.server(), String.t(), String.t(), String.t(), keyword) ::
+          {:ok, :marked} | {:refused, term} | {:unknown, term}
+  def refused_by_press(intake, account, session_id, tool_use_id, opts \\ [])
+      when is_binary(account) and is_binary(session_id) and is_binary(tool_use_id),
+      do: call(intake, {:refused_by_press, account, session_id, tool_use_id}, opts)
+
   @doc "Tells the `Intake` that the drain's pass for hold `id` went out as the response."
   @spec drained(GenServer.server(), term, reference) :: :ok
   def drained(intake, id, ref) do
@@ -1745,6 +1764,12 @@ defmodule CodingAgentFramework.Intake do
   defp handle_request({:place, reader, event, place}, _from, state) do
     Table.put_place(state.db, state.host, reader, event, place, now())
     {:reply, {:ok, Table.place(state.db, state.host, reader)}, state}
+  end
+
+  defp handle_request({:refused_by_press, account, session_id, tool_use_id}, _from, state) do
+    if Table.refused(state.db, state.host, account, session_id, tool_use_id),
+      do: {:reply, {:ok, :marked}, state},
+      else: {:reply, {:refused, :no_call}, state}
   end
 
   # Built in the callback's own process, unlinked, so neither a slow `agent` lookup nor a crash
