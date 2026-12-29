@@ -44,7 +44,7 @@ defmodule CodingAgentFramework.Delegates.HostReports do
   alias CodingAgentFramework.Delegates.HostIdle
   alias CodingAgentFramework.Delegates.HostReports.Rules
   alias CodingAgentFramework.Delegates.Turn
-  alias CodingAgentFramework.HostSeats.Interrupts
+  alias CodingAgentFramework.HostSeats.{Commits, Interrupts}
   alias CodingAgentFramework.Mailbox.Transport
   alias CodingAgentFramework.Sessions.Hosts
 
@@ -237,7 +237,8 @@ defmodule CodingAgentFramework.Delegates.HostReports do
     with {:ok, kept} <- turns(s, row, firsts, kept(s.db, id)),
          {:ok, kept} <- settle(s, row, firsts, kept, true),
          {how, key, text} <- Rules.over(kept, row, first["text"]),
-         :ok <- tell(s, row, {:notice, key, text}) do
+         said = Enum.join([text | List.wrap(commit(s.db, row))], "\n\n"),
+         :ok <- tell(s, row, {:notice, key, said}) do
       keep(s.db, id, %{kept | told: how})
     end
   end
@@ -386,6 +387,7 @@ defmodule CodingAgentFramework.Delegates.HostReports do
       row,
       Mailbox.report(s.mailbox, row.agent, row.parent, key, answer,
         since: row.began,
+        tail: commit(s.db, row),
         timeout: s.timeout
       )
     )
@@ -395,6 +397,8 @@ defmodule CodingAgentFramework.Delegates.HostReports do
     opts = [key: key, kind: :notice, timeout: s.timeout]
     stored(row, Mailbox.notify(s.mailbox, row.parent, text, opts))
   end
+
+  defp commit(db, row), do: Rules.commit(row.host, Commits.newest(db, row.id))
 
   defp stored(_row, {:ok, _}), do: :ok
   defp stored(row, {_, why}), do: later("the report of #{row.agent} on #{row.host}", why)

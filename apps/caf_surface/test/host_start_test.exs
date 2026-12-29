@@ -138,7 +138,9 @@ defmodule CodingAgentFramework.HostStartTest do
     told = fn -> {:ok, Mailbox.Table.answer(c.db, brief)} end
     {:ok, report} = await(told, &(&1 != nil), scaled(30_000))
     assert %{to_agent: "app-main", kind: "reply", text: text} = report
-    assert text == "done " <> brief
+
+    assert text =~
+             ~r/\Adone #{brief}\n\nIts commit (is still on host mac|[0-9a-f]{12} is on this host)/
   end
 
   test "the tool starts it, its parent gets the report, and its end brings the commit home", c do
@@ -164,6 +166,8 @@ defmodule CodingAgentFramework.HostStartTest do
     # Its branch there is no branch here: the commit has a ref of its own.
     ref = "refs/caf/hosts/mac/#{row(c).id}/unit/one"
     assert git(checkout, ["rev-parse", ref]) == commit
+    assert {:ok, %{commit: said}} = operate(c, "look", %{"agent" => "app-unit-one"})
+    assert said == "Its commit #{String.slice(commit, 0, 12)} is on this host, at #{ref}."
   end
 
   test "a call that wants the report gets it from there, or the name alone at its timeout", c do

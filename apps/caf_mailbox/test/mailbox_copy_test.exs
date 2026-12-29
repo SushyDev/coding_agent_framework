@@ -34,6 +34,15 @@ defmodule CodingAgentFramework.MailboxCopyTest do
     {:ok, mailbox: mailbox, mtable: mtable, brief: brief}
   end
 
+  test "a line that the framework adds below a reply does not hide that the parent has it", ctx do
+    m = ctx.mailbox
+    {:ok, {:queued, said}} = Mailbox.message(m, "d1", "main", "Built.")
+    reply = {:reply, "Built.", %{}}
+    {:ok, {:queued, id}} = Mailbox.report(m, "d1", "main", ctx.brief, reply, tail: "It is here.")
+    text = "Built.\n\nIt is here."
+    assert %{status: "carried", replaced_by: ^said, text: ^text} = Table.get(ctx.mtable, id)
+  end
+
   test "a report whose text the delegate's own message holds is carried, never delivered", ctx do
     m = ctx.mailbox
     {:ok, {:queued, said}} = Mailbox.message(m, "d1", "main", "Built at 9f3c.\n")

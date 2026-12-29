@@ -803,6 +803,7 @@ defmodule CodingAgentFramework.MCP do
           "log_cuts: its event log lost its end, so some of its events may be lost, and while " <>
           "open nothing of it is read; " <>
           "row_unreadable: what the framework stored of it can't be read, so nothing of it is; " <>
+          "commit: for a delegate on another host, whether its commit is on this host, and at which ref; " <>
           "pending: the framework's rows not yet in; one with wake false waits for the next that wakes. " <>
           "a cut entry has its offset, for transcript(raw: true, from: offset). " <>
           "events: true adds its event log's end, raw: true its transcript's last bytes. " <>

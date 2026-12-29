@@ -252,6 +252,15 @@ defmodule CodingAgentFramework.HostSeats do
     "#{turn || 0}:#{start.ended || "-"}:#{start.words}"
   end
 
+  @doc """
+  Whether the newest work of the start in `row` was fetched: the end that was told is here, or the host answered a
+  fetch that was for the newest turn, end and word. Read `row` before `start`, as a pass writes them the
+  other way round.
+  """
+  @spec fetched?(db, row, Starts.row()) :: boolean
+  def fetched?(db, row, start),
+    do: Starts.here(start) == :ok or asked(db, row, start) == row.asked
+
   @doc "The value of `asked` that makes a fetch due once more (`HostSeats.Acts.ask_again/3`)."
   @spec asked_again() :: String.t()
   def asked_again, do: @again

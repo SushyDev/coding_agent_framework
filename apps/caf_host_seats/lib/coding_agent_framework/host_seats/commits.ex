@@ -17,6 +17,34 @@ defmodule CodingAgentFramework.HostSeats.Commits do
   """
   @type answer :: :here | {:waits, term, boolean} | {:rewritten, String.t()}
 
+  @typedoc """
+  Where the newest commit of a start is. `:here` has the ref in this host's repository. `:there`: it was not
+  fetched yet, and `stuck` is the row's word on the last try that failed, or nil. `:lost`: the host answered and
+  does not have it. `before` is the commit fetched before that, which is still at `ref`, or nil.
+  """
+  @type where ::
+          {:here, %{commit: String.t(), ref: String.t()}}
+          | {:there, stuck :: String.t() | nil}
+          | {:lost, %{before: String.t() | nil, ref: String.t()}}
+
+  @doc "Where the newest commit of start `id` is, or nil when no agent ever ran for it. It asks no host and runs no git."
+  @spec newest(Store.db(), pos_integer) :: where | nil
+  def newest(db, id) do
+    with %{run_n: n} = row when n != nil <- HostSeats.get(db, id) do
+      start = Starts.get(db, id)
+      ref = HostGit.ref(start)
+
+      cond do
+        not HostSeats.fetched?(db, row, start) -> {:there, row.stuck}
+        start.lost -> {:lost, %{before: start.tip, ref: ref}}
+        start.tip == nil -> {:there, row.stuck}
+        true -> {:here, %{commit: start.tip, ref: ref}}
+      end
+    else
+      _never_ran -> nil
+    end
+  end
+
   @doc """
   Looks for `commit` of `agent`'s branch on `host`. A branch that went on still has it.
 

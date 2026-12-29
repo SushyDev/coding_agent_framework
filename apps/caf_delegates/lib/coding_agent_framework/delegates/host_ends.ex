@@ -14,7 +14,7 @@ defmodule CodingAgentFramework.Delegates.HostEnds do
   """
 
   alias CodingAgentFramework.HostSeats
-  alias CodingAgentFramework.HostSeats.Acts
+  alias CodingAgentFramework.HostSeats.{Acts, Commits}
   alias CodingAgentFramework.Delegates.{HostIdle, HostReports}
   alias CodingAgentFramework.Mailbox.Table
   alias CodingAgentFramework.Sessions.Hosts
@@ -47,13 +47,14 @@ defmodule CodingAgentFramework.Delegates.HostEnds do
 
   @doc """
   What `agent`'s newest start on `host` was told first: `brief`, and `word`, the one its resume begins with, or
-  nil while it was not resumed; and `waits`, only while the start waits, why (`HostSeats.waits/3`). Nil for an agent
+  nil while it was not resumed; `commit`, where its commit is (`Rules.commit/2`), once it ran; and `waits`, only while the start waits, why (`HostSeats.waits/3`). Nil for an agent
   with no start there.
   """
   @spec told(HostSeats.db(), String.t(), String.t()) ::
           %{
             required(:brief) => String.t(),
             required(:word) => String.t() | nil,
+            optional(:commit) => String.t(),
             optional(:waits) => list
           }
           | nil
@@ -61,6 +62,8 @@ defmodule CodingAgentFramework.Delegates.HostEnds do
     with %{id: id} = row <- HostSeats.newest(db, host, agent) do
       word = if row.resumed, do: HostReports.Rules.word(id)["text"]
       said = %{brief: HostSeats.first(db, id)["text"], word: word}
+      commit = HostReports.Rules.commit(host, Commits.newest(db, id))
+      said = if commit, do: Map.put(said, :commit, commit), else: said
 
       # A plain word, as `new`, says only that no pass looked yet.
       case row.state == "waiting" and JSON.decode(row.reason || "") do

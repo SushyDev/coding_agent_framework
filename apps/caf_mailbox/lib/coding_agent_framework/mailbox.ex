@@ -661,6 +661,7 @@ defmodule CodingAgentFramework.Mailbox do
   it (F-891).
 
   Option `:since` (wall-clock ms): when the brief was given, for one that is no row here, as on another host.
+  Option `:tail`: a line that the framework adds below a reply. Whether `to` has the reply already is judged without it.
 
   Option `:drops` (F-644, `Progress.tla`): the keys of the chain's progress notices, which the
   report replaces. In the step that stores the report, each row from `framework` to `to` under
@@ -681,7 +682,7 @@ defmodule CodingAgentFramework.Mailbox do
         {:reply, text, result} ->
           %{from: from, kind: "reply", text: text, subtype: result[:subtype]}
           |> Map.merge(%{is_error: result[:is_error], head: opts[:head], turn: result[:turn]})
-          |> Map.merge(%{host_turn: result[:host_turn], since: opts[:since]})
+          |> Map.merge(%{host_turn: result[:host_turn], since: opts[:since], tail: opts[:tail]})
 
         {:notice, text} ->
           %{from: @framework, kind: "notice", text: text}
@@ -2300,11 +2301,14 @@ defmodule CodingAgentFramework.Mailbox do
   # delegate's to it since `since` that holds the same text carries it; a reply naming a head
   # supersedes the earlier ones not yet delivered. A row to the operator is kept as before.
   defp walk_put(s, %{kind: "reply"} = row, since) do
+    {tail, row} = Map.pop(row, :tail)
     operator = Grants.operator(s.grants)
 
     carrier =
       row.to != operator &&
         Table.carrier(s.db, row.from, row.to, row.text, since, row[:turn])
+
+    row = if tail, do: %{row | text: row.text <> "\n\n" <> tail}, else: row
 
     row = if carrier, do: Map.merge(row, %{status: "carried", replaced_by: carrier}), else: row
 

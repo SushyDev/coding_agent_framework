@@ -132,10 +132,18 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
   defp pass(ctx), do: :passed = HostReports.pass(ctx.given)
 
   # What the parent has, the oldest first.
-  defp told(ctx) do
+  defp whole(ctx) do
     sql = "SELECT id FROM messages WHERE to_agent = 'main' ORDER BY id"
     for [id] <- Store.query(ctx.table, sql, []), do: Table.get(ctx.table, id)
   end
+
+  # Without the line on where the commit is, which has tests of its own.
+  defp told(ctx),
+    do:
+      for(
+        m <- whole(ctx),
+        do: %{m | text: String.replace(m.text, ~r/\n\nIts commit [^\n]*\z/, "")}
+      )
 
   # The same, once there are `count` of them.
   defp told(ctx, count) do
@@ -143,6 +151,66 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
       assert_receive {:cue, %{topic: "mailbox"}}, scaled(5_000)
       told(ctx, count)
     end
+  end
+
+  @still "Its commit is still on host mac"
+  @once "`look` names it once it is fetched."
+
+  # As `HostSeats.Moves` does after the host answered a fetch.
+  defp fetched(ctx, id, commit) do
+    Store.query(ctx.db, "UPDATE host_seats SET prepared = 1 WHERE id = ?1", [id])
+    {:fetch, start, asked} = HostSeats.due(ctx.db, id)
+    {:ok, _} = Starts.fetched(ctx.db, id, commit, start)
+    {:ok, _} = HostSeats.fetched(ctx.db, id, asked, nil)
+  end
+
+  defp where(ctx), do: HostEnds.told(ctx.db, "mac", "a")[:commit]
+
+  test "the report and `look` say where the commit is, and name it once it was fetched", ctx do
+    id = ask(ctx)
+    assert where(ctx) == nil
+
+    start = order(ctx, id)
+    fact(ctx, "agent", %{"status" => "running", "run" => "5f:1:1", "session" => "s1"})
+    fact(ctx, "done", %{}, start)
+    turn(ctx, 1, ["brief"])
+    pass(ctx)
+    assert [%{kind: "reply", text: "Report 1.\n\n" <> said}] = whole(ctx)
+    assert said == "#{@still}. #{@once}"
+    assert where(ctx) == said
+
+    {:ok, _} = HostSeats.stuck(ctx.db, id, {:fetch, :unknown, "/home/x: a program's words"})
+    assert where(ctx) == "#{@still}: the last try to get it failed (fetch, unknown). #{@once}"
+
+    ref = "refs/caf/hosts/mac/#{id}/fix/a"
+    fetched(ctx, id, String.duplicate("b", 40))
+    assert where(ctx) == "Its commit bbbbbbbbbbbb is on this host, at #{ref}."
+
+    # What a later turn committed is not here by that.
+    turn(ctx, 2, ["m2"])
+    assert where(ctx) == "#{@still}. #{@once}"
+
+    fetched(ctx, id, :lost)
+    assert "Host mac does not have its commit. An earlier one, bbbbbbbbbbbb," <> _ = where(ctx)
+  end
+
+  test "the notice of an end with no report says where the commit is", ctx do
+    id = runs(ctx)
+    gone(ctx)
+    gone_again(ctx, id)
+    pass(ctx)
+    assert [%{kind: "notice", text: text}] = whole(ctx)
+    assert text =~ "has not reported"
+    assert text =~ "\n\n#{@still}. #{@once}"
+  end
+
+  test "a report told after the fetch names the commit", ctx do
+    id = runs(ctx)
+    turn(ctx, 1, ["brief"])
+    fetched(ctx, id, String.duplicate("b", 40))
+    pass(ctx)
+    assert [%{text: text}] = whole(ctx)
+    assert text =~ "Report 1.\n\nIts commit bbbbbbbbbbbb is on this host, at refs/caf/hosts/mac/"
   end
 
   test "a start whose host was not looked at yet has no word on why it waits", ctx do
@@ -1204,14 +1272,14 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
 
     test "what it was told first: its brief, and the word of its resume", ctx do
       id = runs(ctx)
-      assert HostEnds.told(ctx.db, "mac", "a") == %{brief: @brief, word: nil}
+      assert %{brief: @brief, word: nil} = HostEnds.told(ctx.db, "mac", "a")
       assert HostEnds.told(ctx.db, "mac", "b") == nil
       gone(ctx)
       {:ok, %{use: use}} = Starts.again(ctx.db, id)
       {:ok, _} = Starts.marked(ctx.db, id, {use, :marked})
       order(ctx, id)
       word = Rules.word(id)["text"]
-      assert HostEnds.told(ctx.db, "mac", "a") == %{brief: @brief, word: word}
+      assert %{brief: @brief, word: ^word} = HostEnds.told(ctx.db, "mac", "a")
     end
 
     test "the refusal at a parent's cap names the finished ones on a host", ctx do
