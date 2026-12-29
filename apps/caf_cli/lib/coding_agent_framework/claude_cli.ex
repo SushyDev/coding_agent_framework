@@ -139,16 +139,31 @@ defmodule CodingAgentFramework.ClaudeCLI do
   lower case alike. A part ends at each character that is no letter and no digit, so a variant such
   as `[1m]` hides nothing. No model (nil) is not refused: its caller names none.
 
+  `replaced` is its `replaced_models` (F-1054), the old ids to the ones to use. It is read first: a
+  model it has is refused with the id to use, `newest/2`'s. A stored name is not refused for it: its
+  caller judges what `newest/2` answers.
+
       iex> alias CodingAgentFramework.ClaudeCLI
-      iex> for m <- ["fable", "claude-fable-5-2", "Fable[1m]"], do: ClaudeCLI.allowed(m, ["fable"])
+      iex> for m <- ["fable", "claude-fable-5-2", "Fable[1m]"],
+      ...>   do: ClaudeCLI.allowed(m, ["fable"], %{})
       [refused: {:model_refused, "fable"}, refused: {:model_refused, "claude-fable-5-2"},
        refused: {:model_refused, "Fable[1m]"}]
-      iex> for m <- ["claude-opus-5-6", "fables", nil], do: ClaudeCLI.allowed(m, ["fable"])
+      iex> for m <- ["claude-opus-5-6", "fables", nil], do: ClaudeCLI.allowed(m, ["fable"], %{})
       [:ok, :ok, :ok]
+      iex> ClaudeCLI.allowed("claude-opus-5-5", [], %{"claude-opus-5-5" => "claude-opus-5-6"})
+      {:refused, {:model_replaced, "claude-opus-5-5", "claude-opus-5-6"}}
   """
-  @spec allowed(String.t() | nil, [String.t()]) ::
-          :ok | {:refused, {:model_refused, String.t()}}
-  def allowed(model, refused) when is_binary(model) and refused != [] do
+  @spec allowed(String.t() | nil, [String.t()], %{String.t() => String.t()}) ::
+          :ok
+          | {:refused, {:model_refused, String.t()} | {:model_replaced, String.t(), String.t()}}
+  def allowed(model, refused, replaced) do
+    case newest(model, replaced) do
+      ^model -> unrefused(model, refused)
+      new -> {:refused, {:model_replaced, model, new}}
+    end
+  end
+
+  defp unrefused(model, refused) when is_binary(model) and refused != [] do
     parts = model |> String.downcase() |> String.split(~r/[^\p{L}\p{N}]+/u)
 
     if Enum.any?(refused, &(String.downcase(&1) in parts)),
@@ -156,10 +171,86 @@ defmodule CodingAgentFramework.ClaudeCLI do
       else: :ok
   end
 
-  def allowed(_model, _refused), do: :ok
+  defp unrefused(_model, _refused), do: :ok
 
   @doc """
-  Why `words` is no list `allowed/2` can use, or nil. A part of a model's name holds only letters
+  The model a stored name launches on (F-1054): the id `replaced` has for it, else the name itself.
+
+  Whole ids are compared, upper and lower case alike, without what may follow an id: a release date
+  (`-` or `@` and eight digits), then a variant in brackets. The variant is kept on the new id, the
+  date is not, since it is the old model's.
+
+      iex> alias CodingAgentFramework.ClaudeCLI
+      iex> map = %{"claude-opus-5-5" => "claude-opus-5-6"}
+      iex> for m <- ["Claude-Opus-5-5", "claude-opus-5-5-20261101", "claude-opus-5-5[1m]"],
+      ...>   do: ClaudeCLI.newest(m, map)
+      ["claude-opus-5-6", "claude-opus-5-6", "claude-opus-5-6[1m]"]
+      iex> for m <- ["claude-opus-5-50", "claude-opus-5", "opus", nil], do: ClaudeCLI.newest(m, map)
+      ["claude-opus-5-50", "claude-opus-5", "opus", nil]
+  """
+  @spec newest(String.t() | nil, %{String.t() => String.t()}) :: String.t() | nil
+  def newest(model, replaced) when is_binary(model) and replaced != %{} do
+    {id, variant} = id(model)
+
+    case Enum.find(replaced, fn {old, _new} -> elem(id(old), 0) == id end) do
+      {_old, new} -> new <> variant
+      nil -> model
+    end
+  end
+
+  def newest(model, _replaced), do: model
+
+  # A model's id to compare, without its release date, and its variant as written. No `u`: a name
+  # given may be no UTF-8.
+  defp id(model) do
+    case Regex.run(~r/\A(.+?)(?:[-@]\d{8})?(\[[^\[\]]*\])?\z/s, model) do
+      [_, id, variant] -> {String.downcase(id), variant}
+      [_, id] -> {String.downcase(id), ""}
+      nil -> {model, ""}
+    end
+  end
+
+  @doc """
+  Why `replaced` is no map `newest/2` can use with the words `refused`, or nil. Each entry is two
+  names of models with no variant. No two entries name one old model. The new model is another one
+  than the old, is not replaced itself (a chain or a cycle), and is not refused.
+
+      iex> alias CodingAgentFramework.ClaudeCLI
+      iex> bad = &ClaudeCLI.bad_replaced_models(&1, ["fable"])
+      iex> for m <- [%{}, %{"m-1" => "m-2"}, ["m-1"], %{"m-1" => nil}, %{"m-1[1m]" => "m-2"}],
+      ...>   do: bad.(m)
+      [nil, nil, :not_a_map, {:not_two_ids, "m-1", nil}, {:not_two_ids, "m-1[1m]", "m-2"}]
+      iex> for m <- [%{"m-1" => "M-1"}, %{"M-1" => "m-2", "m-1" => "m-3"},
+      ...>           %{"m-1" => "m-2", "m-2" => "m-3"}, %{"m-1" => "fable-2"}], do: bad.(m)
+      [{:same, "m-1"}, {:twice, "M-1"}, {:chain, "m-1", "m-2"}, {:model_refused, "fable-2"}]
+  """
+  @spec bad_replaced_models(term, [String.t()]) :: nil | :not_a_map | tuple
+  def bad_replaced_models(replaced, refused) when is_map(replaced) and not is_struct(replaced) do
+    olds = for {old, _new} <- replaced, is_binary(old), do: elem(id(old), 0)
+
+    Enum.find_value(Enum.sort(replaced), fn {old, new} ->
+      if bare_id?(old) and bare_id?(new),
+        do: bad_replacement({old, elem(id(old), 0)}, {new, elem(id(new), 0)}, olds, refused),
+        else: {:not_two_ids, old, new}
+    end)
+  end
+
+  def bad_replaced_models(_replaced, _refused), do: :not_a_map
+
+  defp bare_id?(name), do: model?(name) and elem(id(name), 1) == ""
+
+  defp bad_replacement({old, id}, {_new, id}, _olds, _refused), do: {:same, old}
+
+  defp bad_replacement({old, id}, {new, new_id}, olds, refused) do
+    cond do
+      Enum.count(olds, &(&1 == id)) > 1 -> {:twice, old}
+      new_id in olds -> {:chain, old, new}
+      true -> with {:refused, why} <- unrefused(new, refused), do: why, else: (_ -> nil)
+    end
+  end
+
+  @doc """
+  Why `words` is no list `allowed/3` can use, or nil. A part of a model's name holds only letters
   and digits, so a word with any other character, such as `opus-5`, would never refuse a model,
   and its app would believe that it does.
 

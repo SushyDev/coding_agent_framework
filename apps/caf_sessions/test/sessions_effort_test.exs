@@ -13,6 +13,7 @@ defmodule CodingAgentFramework.SessionsEffortTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{
+    Acts,
     ClaudeStandIn,
     HeadlessStandIn,
     Holder,
@@ -75,6 +76,37 @@ defmodule CodingAgentFramework.SessionsEffortTest do
     assert {:ok, _} = Sessions.resume(sessions, "m-kept", ctx.account, sid, other)
     assert %{status: "running", model: "sonnet"} = Table.get(ctx.table, "test", "m-kept")
     assert {:ok, :stopped} = Sessions.stop(sessions, "m-kept", press: @press)
+  end
+
+  # F-1054: a stored name launches as the id that replaces it. The row keeps the new one, and the
+  # resume's act names both, once.
+  test "a stored model that is replaced resumes on the new one, on its row and its act", ctx do
+    {_dir, launch} = own_dir(ctx, "m-old", :at_start)
+    launch = Keyword.put(launch, :model, "claude-opus-5-5[1m]")
+    assert {:ok, %{session_id: sid}} = Sessions.start(ctx.sessions, "m-old", ctx.account, launch)
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "m-old", press: @press)
+    GenServer.stop(ctx.sessions)
+
+    db = Path.join(ctx.dir, "acts.db")
+    acts = start_supervised!({Acts, db: db, start_id: "t", host: "test", instance: "a"})
+    replaced = %{"claude-opus-5-5" => "claude-opus-5-6"}
+    opts = Keyword.merge(ctx.opts, replaced_models: replaced, acts: acts)
+    sessions = start_supervised!(Supervisor.child_spec({Sessions, opts}, id: :replacing))
+
+    # The second caller names the old id still, as a delegate's kept row does.
+    for launch <- [Keyword.delete(launch, :model), launch] do
+      assert {:ok, _} = Sessions.resume(sessions, "m-old", ctx.account, sid, launch)
+
+      assert %{status: "running", model: "claude-opus-5-6[1m]"} =
+               Table.get(ctx.table, "test", "m-old")
+
+      assert {:ok, :stopped} = Sessions.stop(sessions, "m-old", press: @press)
+    end
+
+    assert {:ok, rows} = Acts.rows(acts, target: "m-old", act: "resume")
+    both = %{"from" => "claude-opus-5-5[1m]", "to" => "claude-opus-5-6[1m]"}
+    assert [%{detail: detail}, %{detail: nil}] = Enum.sort_by(rows, & &1.id)
+    assert JSON.decode!(detail) == %{"model" => both}
   end
 
   test "a delegate's effort is on its row; a resume keeps it or writes the one it names", ctx do

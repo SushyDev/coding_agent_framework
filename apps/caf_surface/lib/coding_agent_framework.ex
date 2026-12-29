@@ -3336,12 +3336,16 @@ defmodule CodingAgentFramework do
          pre =
            if c.role == :node do
              rules = NodeRules.pre_tool_use(c.tool_hooks, pid, w.runs, ask_instance(c, w, pid))
-             AgentModel.pre_tool_use(c.refused_models, rules)
+             AgentModel.pre_tool_use(c.refused_models, c.replaced_models, rules)
            else
              # Outside `Background`, which turns a raise of the app's callback into a pass.
              heavy = Runs.pre_tool_use(w.runs, hooks[:pre_tool_use])
              closed = Intake.Background.pre_tool_use(heavy)
-             Mover.pre_tool_use(w.agents, AgentModel.pre_tool_use(c.refused_models, closed))
+
+             Mover.pre_tool_use(
+               w.agents,
+               AgentModel.pre_tool_use(c.refused_models, c.replaced_models, closed)
+             )
            end
 
          others = Map.take(hooks, [:post_tool_use, :stop, :session_start])
@@ -3427,6 +3431,7 @@ defmodule CodingAgentFramework do
              notify: notify,
              permission_modes: c.permission_modes,
              refused_models: c.refused_models,
+             replaced_models: c.replaced_models,
              nice: %{main: Config.nice(c, :main), delegate: Config.nice(c, :delegate)},
              acts: pid.(:acts),
              size: c.viewer,
@@ -3565,6 +3570,7 @@ defmodule CodingAgentFramework do
          {Mailbox,
           db: db,
           refused_models: c.refused_models,
+          replaced_models: c.replaced_models,
           grants: grants,
           stream: pid.(:stream),
           sessions_db: db,
@@ -3606,6 +3612,7 @@ defmodule CodingAgentFramework do
            mailbox: pid.(:mailbox),
            launch: [claude: c.claude, env: c.env, tool_timeout: c.tool_timeout],
            refused_models: c.refused_models,
+           replaced_models: c.replaced_models,
            projects: c.projects,
            mcp: &issue(pid.(:mcp), &1),
            head: &worktree_head(w, &1, &2),
@@ -3640,6 +3647,7 @@ defmodule CodingAgentFramework do
            launch: &launch(c, w, pid, &1, &2),
            programs: &launchable(c, &1),
            refused_models: c.refused_models,
+           replaced_models: c.replaced_models,
            facts: &refresh_facts(w, pid, &1),
            groups: drain_groups(w),
            commands: &commands(c.instance, &1),
@@ -3682,6 +3690,7 @@ defmodule CodingAgentFramework do
              model: c.main_model
            ],
            refused_models: c.refused_models,
+           replaced_models: c.replaced_models,
            mcp: &issue(pid.(:mcp), &1),
            scheduler: pid.(:scheduler),
            lease: c.lease,

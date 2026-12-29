@@ -961,6 +961,7 @@ defmodule CodingAgentFramework.Delegates do
           check_wait: Keyword.get(opts, :check_wait, @check_wait),
           default_effort: Keyword.get(opts, :default_effort, @default_effort),
           refused_models: Keyword.get(opts, :refused_models, []),
+          replaced_models: Keyword.get(opts, :replaced_models, %{}),
           registry: Keyword.get(opts, :registry),
           logged_out: Keyword.get(opts, :logged_out),
           # An interactive delegate's fixes: Escape through the Inlet, and its held
@@ -1937,7 +1938,7 @@ defmodule CodingAgentFramework.Delegates do
   # The checks of a start that are the same on every host.
   defp filled(s, parent, model, brief) do
     if Enum.all?([parent, model, brief], &(is_binary(&1) and &1 != "")),
-      do: ClaudeCLI.allowed(model, s.refused_models),
+      do: ClaudeCLI.allowed(model, s.refused_models, s.replaced_models),
       else: {:refused, {:bad, :start}}
   end
 
@@ -2163,6 +2164,10 @@ defmodule CodingAgentFramework.Delegates do
     [role: role, kind: :delegate, worktree: tree, model: row.model] ++ effort ++ s.launch
   end
 
+  # The model the row's launches on. `launch/4` gives the row's own name: `Sessions` replaces it and
+  # records the change.
+  defp newest(s, row), do: ClaudeCLI.newest(row.model, s.replaced_models)
+
   # F-757 (`StartQueue.tla`'s Send, `Break_StartQueue_BusyUnknown`): a call whose first write met
   # a busy store made nothing, as `Sessions` writes its row first. Read as unknown, the start
   # waited for its row's deadline and was refused `interrupted`, with nothing in the log. The
@@ -2230,7 +2235,8 @@ defmodule CodingAgentFramework.Delegates do
   # refused start is refused, and the rows to it end; a refused resume is the report. An
   # unknown answer leaves the row as it is, for Settled to decide.
   defp answered(s, row, {:ok, %{session_id: sid}}) do
-    write(s, row, status: "running", reason: nil)
+    # The model `Sessions` launched, so the row no longer asks for one that is replaced (F-1054).
+    write(s, row, status: "running", reason: nil, model: newest(s, row))
     # F-620 (`Delegate.tla`'s Wakes): a turn that ended before this answer had its cue spent
     # on a row still starting or busy with its call, and no part may write again. A cue to
     # this process makes the next settle read the row as running.
@@ -2915,14 +2921,14 @@ defmodule CodingAgentFramework.Delegates do
     now = s.clock.()
     {due, early} = Enum.split_with(waiting, &(&1.deadline <= now))
 
-    room? = fn row -> match?({:ok, _}, pick(s, nil, model: row.model)) end
+    room? = fn row -> match?({:ok, _}, pick(s, nil, model: newest(s, row))) end
     due ++ Enum.filter(early, room?)
   end
 
   defp repick(s, row) do
     with {:ok, start} <- request(row),
          {:ok, p} <- Map.fetch(s.projects, start.project) |> known(start.project),
-         {:ok, account} <- pick(s, nil, model: row.model) do
+         {:ok, account} <- pick(s, nil, model: newest(s, row)) do
       # The call's time as `Table.starting/2` stamps it, which the agent row's start is read by.
       now = System.os_time(:millisecond)
 

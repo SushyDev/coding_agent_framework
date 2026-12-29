@@ -1057,6 +1057,37 @@ defmodule CodingAgentFramework.MainsTest do
     assert Mains.start_main(mains, "app", "app-two", "Go.") == refused
   end
 
+  # F-1054: an old id that is given is refused with the one to use; the row's own goes on, and
+  # `Sessions` launches the new one.
+  test "a replaced model is refused when given, and a stored one resumes on the new", ctx do
+    mains = mains(ctx)
+    assert {:ok, _} = level(ctx, mains)
+    assert {:ok, _} = Mains.start_main(mains, "app", "app-epic", "Plan.", model: "m-old-1")
+    assert {:ok, _} = await(fn -> running(ctx, "app-epic") end)
+    assert {:ok, _} = await(fn -> settled(ctx, mains) end)
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "app-epic", press: @press)
+    free = fn -> if leases(ctx, &is_nil(&1.released_at)) == :none, do: {:ok, :free} end
+    assert {:ok, :free} = await(free)
+    GenServer.stop(mains)
+
+    # The new id is no refused word, though the old one's is.
+    replaced = %{"m-old-1" => "m-new-2"}
+    :sys.replace_state(ctx.sessions, &%{&1 | replaced_models: replaced}, scaled(5_000))
+    more = [refused_models: ["old"], replaced_models: replaced]
+    mains = mains(%{ctx | mains_opts: Keyword.merge(ctx.mains_opts, more)})
+    assert {:ok, _} = level(ctx, mains)
+
+    refused = {:refused, {:model_replaced, "M-old-1", "m-new-2"}}
+    assert Mains.start_main(mains, "app", "app-two", "Go.", model: "M-old-1") == refused
+    assert Agents.get(ctx.agents, "app-two") == nil
+    assert Mains.resume_main(mains, "app-epic", model: "M-old-1") == refused
+    assert %{status: "stopped", model: "m-old-1"} = Agents.get(ctx.agents, "app-epic")
+
+    assert {:ok, _} = Mains.resume_main(mains, "app-epic")
+    assert {:ok, %{model: "m-new-2"}} = await(fn -> running(ctx, "app-epic") end)
+    assert {:ok, _} = await(fn -> settled(ctx, mains) end)
+  end
+
   defp flag(argv, name), do: argv |> Enum.drop_while(&(&1 != name)) |> Enum.at(1)
 
   # F-146's new-5: the operator answers a main session's held PermissionRequest through

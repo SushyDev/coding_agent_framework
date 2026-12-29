@@ -1225,7 +1225,8 @@ defmodule CodingAgentFramework.Mailbox do
   The checks answer at once: `{:refused, :unknown_model}` for a name a start's model check
   refuses or one with a space (`ClaudeCLI.model?/1`; no list of models is kept, so a model
   Claude Code does not know ends `{:unknown, :no_read_back}`), `{:model_refused, model}` for one
-  the instance refuses (F-915), `{:no_agent, name}`, `:headless`
+  the instance refuses (F-915), `{:model_replaced, model, new}` for one it replaces (F-1054),
+  `{:no_agent, name}`, `:headless`
   (no screen, no status line), `:ended` (the row is not running, or its process was replaced),
   `{:not_running, status}` (a start under way), `:no_inlet`, `:no_sessions`,
   `:no_status_line` (the session drew none, so nothing could read it back), and `{:registry,
@@ -1368,6 +1369,7 @@ defmodule CodingAgentFramework.Mailbox do
       s = Map.put(s, :frame, Keyword.get(opts, :frame, &frame/1))
       s = Map.put(s, :acts, opts[:acts])
       s = Map.put(s, :refused_models, Keyword.get(opts, :refused_models, []))
+      s = Map.put(s, :replaced_models, Keyword.get(opts, :replaced_models, %{}))
       s = Map.put(s, :sessions, opts[:sessions])
       # `marks`: each account's mark as the last pass read it, with when (F-881).
       s = Map.merge(s, %{marked: opts[:marked], marks: %{}})
@@ -2044,7 +2046,10 @@ defmodule CodingAgentFramework.Mailbox do
   # answers the caller itself, each pass back in this process's step (`switch_pass`).
   defp handle_request({:switch, name, change, bounds}, from, s) do
     row = s.agents |> Agents.get(name) |> Agents.unheld(div(now(), 1000))
-    allowed = with {:model, model} <- change, do: ClaudeCLI.allowed(model, s.refused_models)
+
+    allowed =
+      with {:model, model} <- change,
+           do: ClaudeCLI.allowed(model, s.refused_models, s.replaced_models)
 
     cond do
       match?({:refused, _}, allowed) ->

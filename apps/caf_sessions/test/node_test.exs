@@ -216,6 +216,17 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     end
   end
 
+  # F-1054: the order is stored on the instance, so the node's own map decides, and it tells the id.
+  test "an order that names a replaced model starts on the new one", ctx do
+    replaced = %{"opus" => "claude-opus-5-6"}
+    :sys.replace_state(ctx.sessions, &%{&1 | replaced_models: replaced}, scaled(5_000))
+    node = start_node(ctx)
+    order(ctx, 1, "start", start(Stream.uuid()))
+    facts = facts_until(ctx, node, &told?(&1, "turn", 1))
+    assert %{outcome: {1, "done"}} = fact(facts, 1)
+    assert row(ctx).model == "claude-opus-5-6"
+  end
+
   test "a run is told gone before the next one starts", ctx do
     node = start_node(ctx)
     order(ctx, 1, "start", start(Stream.uuid()))

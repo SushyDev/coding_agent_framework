@@ -330,6 +330,36 @@ defmodule CodingAgentFramework.ConfigTest do
         do: assert(new(permission_modes: bad) == {:refused, {:bad, :permission_modes}})
   end
 
+  # F-1054: `ClaudeCLI`'s doctests have each shape that is refused.
+  test "replaced_models are whole ids, and the config's own models are none of the old ones" do
+    assert {:ok, %Config{replaced_models: map}} = new([])
+    assert map == %{}
+    replaced = %{"claude-opus-5-5" => "claude-opus-5-6"}
+    assert {:ok, %Config{replaced_models: ^replaced}} = new(replaced_models: replaced)
+
+    for {bad, why} <- [
+          {nil, :not_a_map},
+          {%{"m-1" => "m-1"}, {:same, "m-1"}},
+          {%{"m-1" => "m-2", "m-2" => "m-1"}, {:chain, "m-1", "m-2"}},
+          {%{"m-1" => "fable-2"}, {:model_refused, "fable-2"}}
+        ],
+        do:
+          assert(
+            new(refused_models: ["fable"], replaced_models: bad) ==
+              {:refused, {:bad, :replaced_models, why}}
+          )
+
+    {old, new} = {"claude-opus-5-5", "claude-opus-5-6"}
+
+    assert new(replaced_models: replaced, main_model: old) ==
+             {:refused, {:bad, :main_model, {:model_replaced, old, new}}}
+
+    handover = %{release: "2.1.322", agents: %{"app-main" => %{model: old}}}
+
+    assert new(replaced_models: replaced, handover: handover) ==
+             {:refused, {:bad, :handover, {:model_replaced, old, new}}}
+  end
+
   # F-915: words, none by default; a model the config itself names is judged with them.
   test "refused_models are words, and the config's own models are none of them" do
     assert {:ok, %Config{refused_models: []}} = new([])

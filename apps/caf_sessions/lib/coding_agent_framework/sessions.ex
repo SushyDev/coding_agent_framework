@@ -1306,6 +1306,7 @@ defmodule CodingAgentFramework.Sessions do
         permission_modes: Map.merge(@permission_modes, Keyword.get(opts, :permission_modes, %{})),
         nice: Keyword.get(opts, :nice, %{}),
         refused_models: Keyword.get(opts, :refused_models, []),
+        replaced_models: Keyword.get(opts, :replaced_models, %{}),
         clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
         reaper: Keyword.get(opts, :reaper),
         open_to: Keyword.get(opts, :open_to),
@@ -1508,8 +1509,10 @@ defmodule CodingAgentFramework.Sessions do
          :ok <- free(state, name),
          :ok <- in_time(state, name, by),
          launch = model(state, name, resume, launch),
-         # Every start and resume comes here, the row's own model included (F-915).
-         :ok <- ClaudeCLI.allowed(launch[:model], state.refused_models),
+         # Every start and resume comes here, the row's own model included (F-915). The parts
+         # before it refused a replaced name that was given, so one here was stored (F-1054).
+         {launch, replaced} = newest(state, name, resume, launch),
+         :ok <- ClaudeCLI.allowed(launch[:model], state.refused_models, state.replaced_models),
          launch = title(state, name, launch),
          {:ok, place} <- place(state, name, launch),
          # Read before the row is written over: what the name's last row left at the path.
@@ -1536,7 +1539,7 @@ defmodule CodingAgentFramework.Sessions do
          row = Map.put(row, :mcp, JSON.encode!(mcp)),
          row = Map.put(row, :expects, expects(way, mcp)),
          {:ok, viewer} <- viewer_command(state, row),
-         {:ok, act} <- claim(state, name, resume, by),
+         {:ok, act} <- claim(state, name, resume, replaced, by),
          {:ok, id} <- written(state, row, act, by) do
       # RowWritten: the row first, as starting, with the start's wall-clock deadline.
       row = Map.put(row, :id, id)
@@ -2440,12 +2443,13 @@ defmodule CodingAgentFramework.Sessions do
   # A start's or a resume's row in `Acts`, written before the agent row, with no state to claim:
   # each call is an act of its own. A row that cannot be written starts nothing. A claim `Acts`
   # reads past the caller's deadline writes nothing (F-828), and the start answers `caller_gone`.
-  defp claim(%{acts: nil}, _name, _resume, _by), do: {:ok, nil}
+  defp claim(%{acts: nil}, _name, _resume, _replaced, _by), do: {:ok, nil}
 
-  defp claim(state, name, resume, by) do
+  defp claim(state, name, resume, replaced, by) do
     act = if(resume, do: :resume, else: :start)
+    opts = [caller_deadline: by] ++ if(replaced, do: [detail: replaced], else: [])
 
-    case Acts.claim(state.acts, actor(state), name, nil, act, caller_deadline: by) do
+    case Acts.claim(state.acts, actor(state), name, nil, act, opts) do
       {:refused, :caller_gone} = gone -> gone
       answer -> claim_answer(answer)
     end
@@ -4965,6 +4969,22 @@ defmodule CodingAgentFramework.Sessions do
           {nil, %{^key => kept}} when is_binary(kept) -> Keyword.put(launch, key, kept)
           _ -> launch
         end
+    end
+  end
+
+  # A replaced model launches as the new one, and the act's detail names both (F-1054). A resume
+  # whose row runs the new one already changes nothing: its caller kept the old name.
+  defp newest(state, name, resume, launch) do
+    old = launch[:model]
+
+    case ClaudeCLI.newest(old, state.replaced_models) do
+      ^old ->
+        {launch, nil}
+
+      new ->
+        kept = if resume != nil, do: Table.get(state.db, state.host.name, name)
+        same? = match?(%{model: ^new}, kept)
+        {Keyword.put(launch, :model, new), if(not same?, do: %{model: %{from: old, to: new}})}
     end
   end
 

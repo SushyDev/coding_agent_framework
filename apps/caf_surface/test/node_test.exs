@@ -251,12 +251,16 @@ defmodule CodingAgentFramework.NodeTest do
   test "a node answers its agents' tool calls by the app's rules, and fails closed", ctx do
     rules = [tool_hooks: {Rules, []}, heavy: [%{match: "^make", class: :heavy, pool: true}]]
     rules = put_in(rules[:heavy], rules[:heavy] ++ [%{match: "^ship", class: :landing}])
-    rules = rules ++ [refused_models: ["fable"]]
+    rules = rules ++ [refused_models: ["fable"], replaced_models: %{"m-1" => "m-2"}]
     %{c: c, sid: sid, parts: parts} = delegate(ctx.dir, "mac", rules)
 
     # F-915: a subagent's model is judged on the node as on the instance.
     agent = %{"tool" => "Agent", "model" => "fable"}
     assert {"deny", "The model fable" <> _} = ask(c, sid, "ls", agent)
+
+    assert {"deny", "The model m-1 is replaced here by m-2" <> _} =
+             ask(c, sid, "ls", %{agent | "model" => "m-1"})
+
     assert ask(c, sid, "ls", %{agent | "model" => "opus"}) == %{}
 
     # A pass: Claude Code's own rules decide.

@@ -288,6 +288,24 @@ defmodule CodingAgentFramework.MoverTest do
     assert %{move: nil, status: "running", pid: ^pid} = Agents.get(ctx.agents, "main")
   end
 
+  # F-1054: the row's model is stored, so the move goes on, and its resume runs the new one.
+  test "a move of a session on a replaced model resumes on the new one", ctx do
+    main(ctx)
+    replaced = %{"opus" => "claude-opus-5-6"}
+    GenServer.stop(mover(), :shutdown)
+
+    MoverSetup.restart(%{
+      ctx
+      | mover_opts: Keyword.put(ctx.mover_opts, :replaced_models, replaced)
+    })
+
+    :sys.replace_state(ctx.sessions, &%{&1 | replaced_models: replaced}, scaled(5_000))
+
+    assert {:ok, %{act: act}} = Mover.move(mover(), "web-main", "main", to: "spare")
+    assert {:ok, %{model: "claude-opus-5-6"}} = row_when(ctx, "main", &moved?(&1, "spare"))
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+  end
+
   # StopWhileSending, MarkWhileEnding, OnceAcrossMove, RowsArrive (NoResumeLaunch): a row
   # sending holds the end; no row is marked while the move is under way; each goes once, to the
   # new process, first the one made due again, as the resume's prompt, since the resumed
