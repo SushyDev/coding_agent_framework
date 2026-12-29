@@ -2,8 +2,9 @@ defmodule CodingAgentFramework.ShellTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
+  import ExUnit.CaptureLog
 
-  alias CodingAgentFramework.{Host, Programs, Shell}
+  alias CodingAgentFramework.{Host, InputGate, Programs, Shell}
 
   doctest Shell
   doctest Host
@@ -34,6 +35,105 @@ defmodule CodingAgentFramework.ShellTest do
 
     assert {:refused, {:input, :too_long}} =
              Shell.run(host(), program!(:head), ["-c", "1"], timeout: scaled(5_000), input: long)
+  end
+
+  # F-1023: the write to an input nobody reads any more fails, and with it the port.
+  describe "input the program leaves unread" do
+    # What `run/4` answers a caller of its own, and what is left in that caller's mailbox. The
+    # write waits for `wait`.
+    defp fed(script, args, wait, trap) do
+      call = fn ->
+        Process.flag(:trap_exit, trap)
+        opts = [timeout: scaled(5_000), input: "the input\n", reaper: {:via, InputGate, wait}]
+        answer = Shell.run(host(), program!(:sh), ["-c", script | args], opts)
+        exit({:answered, answer, Process.info(self(), :messages)})
+      end
+
+      {pid, ref} = spawn_monitor(call)
+      assert_receive {:DOWN, ^ref, :process, ^pid, why}, scaled(10_000)
+      why
+    end
+
+    # The program closes its input and lives on, so the end of its group is seen too.
+    test "is told to a caller that lives on, and leaves it no message and no program" do
+      for trap <- [false, true] do
+        pidfile = Path.join(test_dir(), "pid-#{trap}")
+        script = ~s(echo no way in; exec <&-; echo $$ > "$0"; exec "$1" 60)
+
+        closed = fn ->
+          with {:ok, <<_, _::binary>> = pid} <- File.read(pidfile),
+               {:messages, [_ | _]} <- Process.info(self(), :messages),
+               do: {:ok, pid}
+        end
+
+        wait = fn -> {:ok, _} = await(closed) end
+
+        log =
+          capture_log(fn ->
+            assert fed(script, [pidfile, program!(:sleep)], wait, trap) ==
+                     {:answered, {:unknown, :input_left}, {:messages, []}}
+          end)
+
+        # Why it read nothing, and never what it did not read.
+        assert log =~ ~S(left its input unread; it had printed "no way in\n")
+        refute log =~ "the input"
+        pid = pidfile |> File.read!() |> String.trim()
+        gone = fn -> if alive?(pid), do: :alive, else: {:ok, :gone} end
+        assert {:ok, :gone} = await(gone)
+      end
+    end
+
+    test "does not hide a status that came before the write" do
+      wait = fn ->
+        ended = fn ->
+          {:links, links} = Process.info(self(), :links)
+          if links == [], do: {:ok, :ended}, else: {:not_yet, links}
+        end
+
+        {:ok, :ended} = await(ended)
+      end
+
+      assert fed("echo up; exit 3", [], wait, false) ==
+               {:answered, {:ok, %{status: 3, output: "up\n"}}, {:messages, []}}
+    end
+  end
+
+  test "input leaves the caller no message of the port, by an exit or a timeout" do
+    Process.flag(:trap_exit, true)
+    script = ["-c", "read a; echo $a; exit 3"]
+
+    assert {:ok, %{status: 3, output: "go\n"}} =
+             Shell.run(host(), program!(:sh), script, timeout: scaled(5_000), input: "go\n")
+
+    refute_received _
+
+    # Without the flag: at a timeout the ports of the two `kill` runs leave their exits.
+    Process.flag(:trap_exit, false)
+
+    assert {:unknown, {:timeout, 100}} =
+             Shell.run(host(), program!(:cat), [], timeout: 100, input: "go\n")
+
+    refute_received _
+  end
+
+  # The port is the caller's again after the write: it closes with the caller, and `cat` ends.
+  test "a program given input meets the end of it when its caller is killed" do
+    dir = test_dir()
+    script = ~s(read a; : > "$0/read"; "$1" > "$0/rest"; : > "$0/ended")
+    args = ["-c", script, dir, program!(:cat)]
+    opts = [timeout: scaled(30_000), input: "go\n"]
+    caller = spawn(fn -> Shell.run(host(), program!(:sh), args, opts) end)
+    assert {:ok, _} = await(fn -> File.read(Path.join(dir, "read")) end)
+
+    linked = fn ->
+      {:links, links} = Process.info(caller, :links)
+      if links == [], do: {:not_yet, links}, else: {:ok, :linked}
+    end
+
+    assert {:ok, :linked} = await(linked)
+    refute File.exists?(Path.join(dir, "ended"))
+    Process.exit(caller, :kill)
+    assert {:ok, _} = await(fn -> File.read(Path.join(dir, "ended")) end)
   end
 
   test "nothing runs from a relative path or a missing one" do

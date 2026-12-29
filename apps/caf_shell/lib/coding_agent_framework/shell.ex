@@ -41,8 +41,14 @@ defmodule CodingAgentFramework.Shell do
       into `output`;
     * `{:refused, reason}`: nothing ran (`{:not_absolute, path}`, `{:cannot_start, path,
       reason}`);
-    * `{:unknown, {:timeout, ms}}`: the program did not exit in time, and its group was ended.
+    * `{:unknown, {:timeout, ms}}`: the program did not exit in time, and its group was ended;
+    * `{:unknown, :input_left}`: the program ended, or closed its input, before `:input` was
+      written, and its group was ended. The VM closes the port then and never tells the status.
+      What the program printed before the write, such as why ssh could not connect, is in one
+      logged line. It is from before the write, so none of the input can be in it.
   """
+
+  require Logger
 
   alias CodingAgentFramework.{Host, Shell.Reaper}
 
@@ -50,6 +56,8 @@ defmodule CodingAgentFramework.Shell do
   @grace 500
   # How long a killed program's exit status is awaited before its port is closed.
   @close 1_000
+  # The most of a program's own words in a logged line.
+  @said 500
 
   # The smallest pipe buffer of the hosts the framework runs on: macOS starts a pipe at 16 KiB.
   @input_max 16_384
@@ -81,8 +89,10 @@ defmodule CodingAgentFramework.Shell do
       {:refused, {:cd, :not_dir}}
 
   The stdin stays open until the program exits: a program that reads to its end must be told
-  the length, as `head -c <n>` is. Input is at most `input_max/0` bytes, which every pipe holds
-  whole, so the write never waits on the reader and never fails once the program has exited.
+  the length, as `head -c <n>` is. Input is at most `input_max/0` bytes, which a pipe of the
+  usual size holds whole, so the write does not wait on the reader. It fails when no one can
+  read it any more: `{:unknown, :input_left}`, unless the status came first. The caller lives
+  on, whether it traps exits or not. With input, nothing of the port is left in its mailbox.
   """
   @spec run(Host.t(), String.t(), [String.t()], keyword) :: outcome
   def run(%Host{} = host, path, args, opts) do
@@ -354,9 +364,12 @@ defmodule CodingAgentFramework.Shell do
       end
 
     if reaper && pgid, do: Reaper.hold(reaper, pgid)
-    if input, do: send_input(port, input)
+    said = if input, do: said(port, []), else: []
+    watch = if input, do: send_input(port, input)
     deadline = System.monotonic_time(:millisecond) + timeout
-    outcome = collect(host, port, pgid, {deadline, timeout, most}, [])
+    outcome = collect(host, port, pgid, {deadline, timeout, most, watch}, said)
+    if outcome == {:unknown, :input_left}, do: left_unread(host, exe, pgid, said)
+    if watch, do: forget(port, watch)
     # Dropped only once the exit was taken or the KILL sent: the reaper never aims at an ended
     # command's id.
     if reaper && pgid, do: Reaper.drop(reaper, pgid)
@@ -365,14 +378,72 @@ defmodule CodingAgentFramework.Shell do
     e in ErlangError -> {:refused, {:cannot_start, exe, e.original}}
   end
 
-  # A program that already exited has closed its port: what it would have read is moot.
+  # A write no one can read ends the port with `:epipe`, which would end a linked caller too. So
+  # the port is watched by a monitor, and the link, which closes it when the caller dies, is off
+  # for the write alone. A write the pipe did not take whole can fail later: then the link stays
+  # off, and the program ends with its caller by the reaper alone.
   defp send_input(port, input) do
-    Port.command(port, input)
-  rescue
-    ArgumentError -> :ok
+    watch = Port.monitor(port)
+    Process.unlink(port)
+
+    try do
+      Port.command(port, input)
+      if Port.info(port, :queue_size) == {:queue_size, 0}, do: Process.link(port)
+    rescue
+      # The port is closed, before the write or since: its last messages say why.
+      _ in [ArgumentError, ErlangError] -> :ok
+    end
+
+    watch
   end
 
-  defp collect(host, port, pgid, {deadline, timeout, most} = bounds, acc) do
+  # What the program printed so far.
+  defp said(port, acc) do
+    receive do
+      {^port, {:data, data}} -> said(port, [acc | data])
+    after
+      0 -> acc
+    end
+  end
+
+  # The program may live on with its input closed, and its exit can't be heard. So its group is
+  # ended as at a timeout, unless TERM finds no group: then nothing is left to end. The id is not
+  # reused within the grace, as the reaper's kills rely on too.
+  defp left_unread(host, exe, pgid, said) do
+    text = said |> tail(@said) |> inspect()
+    Logger.warning("#{exe}, for #{host.name}, left its input unread; it had printed #{text}")
+
+    if pgid && kill_run(host, "TERM", pgid) != :no_group do
+      receive do
+      after
+        @grace -> kill_run(host, "KILL", pgid)
+      end
+    end
+  end
+
+  # A run with input, though an empty one, leaves the caller no message (`forget/2`).
+  defp kill_run(host, name, pgid) do
+    args = ["-s", name, "--", "-#{pgid}"]
+
+    case spawn_and_wait(host, host.kill, args, @close, {nil, "", nil, nil}) do
+      {:ok, %{status: 1}} -> :no_group
+      _ -> :sent
+    end
+  end
+
+  # Nothing of a port that was given input comes to the caller from here on.
+  defp forget(port, watch) do
+    Process.demonitor(watch, [:flush])
+    Process.unlink(port)
+
+    receive do
+      {:EXIT, ^port, _} -> :ok
+    after
+      0 -> :ok
+    end
+  end
+
+  defp collect(host, port, pgid, {deadline, timeout, most, watch} = bounds, acc) do
     left = max(deadline - System.monotonic_time(:millisecond), 0)
 
     receive do
@@ -381,9 +452,13 @@ defmodule CodingAgentFramework.Shell do
 
       {^port, {:exit_status, status}} ->
         {:ok, %{status: status, output: tail(acc, most)}}
+
+      # A port tells a status before its end, so none comes any more.
+      {:DOWN, ^watch, :port, _, _} ->
+        {:unknown, :input_left}
     after
       left ->
-        if pgid, do: end_group(host.kill, port, pgid), else: close(port)
+        if pgid, do: end_group(host.kill, port, pgid, watch), else: close(port, watch)
         {:unknown, {:timeout, timeout}}
     end
   end
@@ -406,7 +481,7 @@ defmodule CodingAgentFramework.Shell do
 
   # The port is open and its exit not taken, so the program's pid, the group's id, is still its.
   # Once the exit comes, no KILL follows: the id may be free.
-  defp end_group(kill, port, pgid) do
+  defp end_group(kill, port, pgid, watch \\ nil) do
     signal(kill, "TERM", pgid)
 
     receive do
@@ -415,7 +490,7 @@ defmodule CodingAgentFramework.Shell do
     after
       @grace ->
         signal(kill, "KILL", pgid)
-        close(port)
+        close(port, watch)
     end
   end
 
@@ -431,9 +506,10 @@ defmodule CodingAgentFramework.Shell do
   # A killed program's exit status could arrive after a `Port.close/1`, in the caller's mailbox,
   # which a GenServer does not expect. So the status of the program just killed is awaited, for
   # a bounded time, and the port is closed only when it does not come.
-  defp close(port) do
+  defp close(port, watch) do
     receive do
       {^port, {:exit_status, _}} -> :ok
+      {:DOWN, ^watch, :port, _, _} -> :ok
     after
       @close -> Port.close(port)
     end

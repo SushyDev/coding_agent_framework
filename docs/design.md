@@ -11034,6 +11034,11 @@ without it.
 - A child that ignores TERM and outlives its command (one that exited on its own, or on TERM
   within the grace) keeps running: once the exit is taken, nothing may signal the group. A
   program that must not leave such children is held as a service, not run.
+- A program can end, or close its input, before `Shell.run/4` has written `:input`. The write then
+  fails, and the VM closes the port and never tells the status: the answer is
+  `{:unknown, :input_left}` (F-1023). A program that only closed its input still runs, so its group
+  is ended as at a timeout. Its exit can't be heard, so the KILL comes a half second after the
+  TERM, unless the TERM found no group. What it printed before the write is logged, never input.
 - The embedding app starts each host's reaper before every process that runs commands with it, under
   one supervisor that restarts them together: the reaper's death ends every group it holds.
 - A command that must outlive the framework but is not held, such as a delegate's claim
