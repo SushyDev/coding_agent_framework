@@ -234,9 +234,9 @@ defmodule CodingAgentFramework.Extension do
   with the caller's too.
 
       iex> tool = %{call: fn caller, args -> {:ok, {caller, args["n"]}} end}
-      iex> CodingAgentFramework.Extension.run(tool, "app-fix", %{"n" => 1}, 1_000)
+      iex> CodingAgentFramework.Extension.run(tool, "app-fix", %{"n" => 1}, 5_000)
       {:ok, {"app-fix", 1}}
-      iex> CodingAgentFramework.Extension.run(%{call: fn _, _ -> raise "no board" end}, "a", %{}, 1_000)
+      iex> CodingAgentFramework.Extension.run(%{call: fn _, _ -> raise "no board" end}, "a", %{}, 5_000)
       {:unknown, {:crashed, "no board"}}
   """
   @spec run(%{call: function}, String.t(), map, pos_integer) ::

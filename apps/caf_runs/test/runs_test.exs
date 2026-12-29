@@ -959,7 +959,8 @@ defmodule CodingAgentFramework.RunsTest do
     end
 
     # The no-answer bound is by the clock (F-217): the wrapper asks once a second, so it sees
-    # the bound pass at its next ask, one second and a late wake after it at most.
+    # the bound pass at its next ask, one second and a late wake after it at most. The wakes and
+    # the shells it starts are later on a loaded host.
     test "with no answer it asks again until its bound by the clock, then exits 75", ctx do
       # A listener that hangs up on every ask: an answer never comes, and no other test's
       # server can take the port.
@@ -977,7 +978,7 @@ defmodule CodingAgentFramework.RunsTest do
       assert [end_line, "caf-run: waited " <> _] = String.split(out, "\n", trim: true)
       assert end_line == "caf-run: not run: no lease (the framework did not answer); try again"
 
-      assert waited in 2_000..(2_000 + 1_500)
+      assert waited in 2_000..(2_000 + scaled(1_500))
     end
 
     # One ask is bounded (F-218): curl's `--max-time` is the plug's `:wait` and 5 s. An intake

@@ -46,7 +46,7 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
     transcripts =
       start_supervised!({Transcripts, programs: programs(), accounts: ["work"], db: db})
 
-    inlet = start_supervised!({Inlet, tmux: ctx.server})
+    inlet = start_supervised!({Inlet, tmux: ctx.server, see: scaled(2_000)})
 
     mopts = [
       db: db,

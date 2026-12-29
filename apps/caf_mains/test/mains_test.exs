@@ -89,7 +89,7 @@ defmodule CodingAgentFramework.MainsTest do
       start_supervised!({Transcripts, programs: programs(), accounts: ["work"], db: db})
 
     # A Sessions that reads a start's pane for its startup dialogs, and answers none itself.
-    inlet = start_supervised!({Inlet, tmux: ctx.server})
+    inlet = start_supervised!({Inlet, tmux: ctx.server, see: scaled(2_000)})
     reading = ctx.opts ++ [inlet: inlet, look: 50]
     sessions = start_supervised!(Supervisor.child_spec({Sessions, reading}, id: :reading))
 
@@ -303,7 +303,12 @@ defmodule CodingAgentFramework.MainsTest do
     wrapper = Path.join(ctx.dir, "claude-running")
     File.write!(wrapper, "#!#{program!(:bash)}\nexec #{claude} --screen running \"$@\"\n")
     File.chmod!(wrapper, 0o755)
-    inlet = start_supervised!(Supervisor.child_spec({Inlet, tmux: ctx.server}, id: :press))
+
+    inlet =
+      start_supervised!(
+        Supervisor.child_spec({Inlet, tmux: ctx.server, see: scaled(2_000)}, id: :press)
+      )
+
     launch = Keyword.put(ctx.mains_opts[:launch], :claude, wrapper)
     opts = Keyword.merge(ctx.mains_opts, launch: launch, inlet: inlet)
     mains = mains(%{ctx | mains_opts: opts})
@@ -347,7 +352,11 @@ defmodule CodingAgentFramework.MainsTest do
     run = "exec #{claude} --screen running --ignore-escapes 1 \"$@\"\n"
     File.write!(wrapper, "#!#{program!(:bash)}\n" <> run)
     File.chmod!(wrapper, 0o755)
-    inlet = start_supervised!(Supervisor.child_spec({Inlet, tmux: ctx.server}, id: :press))
+
+    inlet =
+      start_supervised!(
+        Supervisor.child_spec({Inlet, tmux: ctx.server, see: scaled(2_000)}, id: :press)
+      )
 
     acts =
       start_supervised!(

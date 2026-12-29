@@ -219,7 +219,7 @@ defmodule CodingAgentFramework.InletTest do
   test "two pastes to two sessions at once each land whole in their own pane", ctx do
     open(ctx, "alpha")
     open(ctx, "beta")
-    other = start_supervised!({Inlet, tmux: ctx.server}, id: :other)
+    other = start_supervised!({Inlet, tmux: ctx.server, see: scaled(2_000)}, id: :other)
     a = Enum.map_join(1..40, "\n", &"alpha line #{&1}")
     b = Enum.map_join(1..40, "\n", &"beta line #{&1}")
     ok = fn -> :ok end

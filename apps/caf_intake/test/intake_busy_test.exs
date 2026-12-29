@@ -220,7 +220,7 @@ defmodule CodingAgentFramework.IntakeBusyTest do
 
   test "an owed allow at its deadline is dropped and said: the call goes unjudged",
        %{db: db, start: start} do
-    intake = start.(pre_tool_use: waiting(self()), tool_deadline: 3_000, repay: 100)
+    intake = start.(pre_tool_use: waiting(self()), tool_deadline: scaled(3_000), repay: 100)
     task = Task.async(fn -> post(intake, tool("t1")) end)
     assert_receive {:asked, callback, _event}, scaled(5_000)
     assert_receive %{ids: [id]}, scaled(5_000)
@@ -244,7 +244,7 @@ defmodule CodingAgentFramework.IntakeBusyTest do
 
   test "an owed deny at its deadline goes out as the deny, and its row follows",
        %{db: db, start: start} do
-    intake = start.(pre_tool_use: waiting(self()), tool_deadline: 3_000, repay: 100)
+    intake = start.(pre_tool_use: waiting(self()), tool_deadline: scaled(3_000), repay: 100)
     task = Task.async(fn -> post(intake, tool("t1")) end)
     assert_receive {:asked, callback, _event}, scaled(5_000)
     assert_receive %{ids: [_id]}, scaled(5_000)

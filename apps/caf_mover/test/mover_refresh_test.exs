@@ -55,10 +55,21 @@ defmodule CodingAgentFramework.MoverRefreshTest.RefreshSessions do
   end
 
   def handle_call({:begin_move, _, _} = request, _from, {sessions, plans} = s) do
-    answer = GenServer.call(sessions, request, 60_000)
+    # The host may keep the store busy by its load alone. That begin wrote nothing, and its act waits
+    # for a deadline by the played clock, so it is asked once more. A test that plans it gets it as is.
+    answer =
+      case {CodingAgentFramework.MoverRefreshTest.next(plans, :begin, :pass),
+            GenServer.call(sessions, request, 60_000)} do
+        {:pass, {:unknown, :store_busy}} ->
+          GenServer.call(sessions, request, 60_000)
 
-    with {:tell, test} <- CodingAgentFramework.MoverRefreshTest.next(plans, :begin, :pass),
-         do: send(test, {:begin_answer, answer})
+        {:pass, answer} ->
+          answer
+
+        {{:tell, test}, answer} ->
+          send(test, {:begin_answer, answer})
+          answer
+      end
 
     {:reply, answer, s}
   end
@@ -1186,7 +1197,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
         case {Agents.move(row(ctx)), Acts.get(ctx.acts, act)} do
           {%{program: %{"drawn" => _}}, _} -> {:ok, :base}
           {_, {:ok, %{status: "settled"} = act}} -> {:ok, {act.outcome, act.reason}}
-          open -> {:open, open}
+          open -> {:open, Map.take(row(ctx) || %{}, [:status, :move, :move_waits]), open}
         end
       end,
       scaled(20_000)

@@ -238,7 +238,7 @@ defmodule CodingAgentFramework.MailboxLaunchTest do
 
     assert {:ok, %{id: ^one, uuid: uuid, text: text}} = Mailbox.launch(m, "main", deadline)
 
-    inlet = start_supervised!({Inlet, tmux: ctx.server})
+    inlet = start_supervised!({Inlet, tmux: ctx.server, see: scaled(2_000)})
     spec = {Sessions, ctx.opts ++ [inlet: inlet]}
     sessions = start_supervised!(Supervisor.child_spec(spec, id: make_ref()))
 

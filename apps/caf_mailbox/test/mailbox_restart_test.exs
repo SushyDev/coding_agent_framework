@@ -199,7 +199,9 @@ defmodule CodingAgentFramework.MailboxRestartTest do
 
   defp start_mailbox(ctx, id, opts \\ []) do
     inlet =
-      start_supervised!(Supervisor.child_spec({Inlet, tmux: ctx.server}, id: :"#{id}_inlet"))
+      start_supervised!(
+        Supervisor.child_spec({Inlet, tmux: ctx.server, see: scaled(2_000)}, id: :"#{id}_inlet")
+      )
 
     start_supervised!(
       Supervisor.child_spec({Mailbox, [inlet: inlet] ++ Keyword.merge(ctx.mopts, opts)}, id: id)
