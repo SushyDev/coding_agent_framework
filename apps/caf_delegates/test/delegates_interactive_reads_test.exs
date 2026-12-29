@@ -347,7 +347,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveReadsTest do
     test "are one a part, for 30 rows that decide nothing", ctx do
       ctx = restart_with(ctx, ctx.dopts ++ [end_bound: 86_400_000])
       made = made_rows(ctx, 30)
-      still!(ctx)
+      rested!(ctx)
       {asked, walked} = one_settle(ctx, fn -> move_rows(ctx, made) end)
       assert length(walked) == 30
 
@@ -362,7 +362,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveReadsTest do
       {id, sid} = idle_delegate(ctx, "unit/one")
       ctx = restart_with(ctx, ctx.dopts ++ [end_bound: 86_400_000])
       made = made_rows(ctx, 30)
-      still!(ctx)
+      rested!(ctx)
 
       {asked, walked} =
         one_settle(ctx, fn ->
@@ -382,7 +382,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveReadsTest do
     test "leave owed only the row whose transcript was not read", ctx do
       ctx = restart_with(ctx, ctx.dopts ++ [end_bound: 86_400_000])
       [bad | _] = made = made_rows(ctx, 3)
-      still!(ctx)
+      rested!(ctx)
       File.chmod!(bad.path, 0)
       on_exit(fn -> File.chmod(bad.path, 0o644) end)
       {_asked, walked} = one_settle(ctx, fn -> move_rows(ctx, made) end)

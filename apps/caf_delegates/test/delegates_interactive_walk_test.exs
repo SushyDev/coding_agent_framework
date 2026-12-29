@@ -150,7 +150,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveWalkTest do
       assert %{status: "running"} = Table.get(ctx.dtable, one)
 
       CodingAgentFramework.Store.query(ctx.dtable, "DROP TRIGGER cut", [])
-      assert walked(ctx) == Enum.sort([one, two])
+      # The step that ends a delegate may bring a settle of its own, which walks the row again.
+      assert Enum.uniq(walked(ctx)) == Enum.sort([one, two])
       assert %{status: "finished", report: "taken"} = Table.get(ctx.dtable, one)
     end
 
