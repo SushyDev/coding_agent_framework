@@ -161,7 +161,13 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
         "class" => "delegate",
         "host" => ["mac", "box"],
         "name" => "dialyzer",
-        "needs" => %{"os" => "darwin", "whole" => true, "cores" => 2, "mem_per_core" => 1024}
+        "needs" => %{
+          "os" => "darwin",
+          "whole" => true,
+          "cores" => 2,
+          "mem_per_core" => 1024,
+          "share" => %{"cores" => 1, "mem_per_core" => 1024}
+        }
       }
     ]
 
@@ -202,7 +208,13 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
                class: :delegate,
                host: ["mac", "box"],
                name: "dialyzer",
-               needs: %{os: "darwin", whole: true, cores: 2, mem_per_core: 1024}
+               needs: %{
+                 os: "darwin",
+                 whole: true,
+                 cores: 2,
+                 mem_per_core: 1024,
+                 share: %{cores: 1, mem_per_core: 1024}
+               }
              }
            ]
 
@@ -239,6 +251,10 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
       {with.(%{"match" => "mix test"}), {:bad, :heavy, {:unanchored, 0}}},
       {with.(%{"needs" => %{"gpu" => 1}}), {at <> ".needs.gpu", :unknown_key}},
       {with.(%{"needs" => []}), {at <> ".needs", :not_an_object}},
+      {with.(%{"needs" => %{"share" => %{"gpu" => 1}}}),
+       {at <> ".needs.share.gpu", :unknown_key}},
+      {with.(%{"needs" => %{"share" => %{"cores" => 1, "mem_per_core" => 0}}}),
+       {:bad, :heavy, {:share, 0}}},
       {with.(%{"needs" => %{"os" => "windows"}}), {:bad, :heavy, {:needs, 0}}},
       {with.(%{"name" => ""}), {:bad, :heavy, {:name, 0}}}
     ]

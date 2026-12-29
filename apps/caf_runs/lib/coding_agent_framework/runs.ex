@@ -250,6 +250,7 @@ defmodule CodingAgentFramework.Runs do
           | :host
           | :forwards
           | :needs
+          | :share
           | :name
           | :pool
           | :pool_and_host
@@ -785,7 +786,9 @@ defmodule CodingAgentFramework.Runs do
   "linux" | "darwin", host: name, whole: boolean, cores: n, mem_per_core: bytes, has:
   [label]}`, each optional: by default any OS, any host, not whole, one core, no memory and no
   label (`CodingAgentFramework.Pool.Place.needs/1`, the check the pool's ranking reads them
-  by). A label is a non-empty string a pool host declares in its `has:` (F-613). A
+  by). A `whole` run may add `share: %{cores: n, mem_per_core: bytes}`, what it takes instead
+  while no host can be closed to the other runs (F-1030); a bad one is refused `:share`.
+  A label is a non-empty string a pool host declares in its `has:` (F-613). A
   `needs.host` stands beside the entry's `host:`, which works as before. And it may carry
   `name:`, the key its runs' history goes by; without one the key is its pattern's source.
 
@@ -845,7 +848,7 @@ defmodule CodingAgentFramework.Runs do
       iex> {Regex.match?(r, "mix test"), Regex.match?(r, "grep 'mix test' f")}
       {true, false}
       iex> {suite.key, suite.needs}
-      {"dialyzer", %{os: "linux", host: nil, whole: false, cores: 4, mem_per_core: 0, has: []}}
+      {"dialyzer", %{os: "linux", host: nil, whole: false, cores: 4, mem_per_core: 0, has: [], share: nil}}
       iex> CodingAgentFramework.Runs.heavy([%{match: "^x", class: :heavy, needs: %{cores: 0}}])
       {:refused, {:bad, :heavy, {:needs, 0}}}
       iex> CodingAgentFramework.Runs.heavy([%{match: "^x", class: :heavy, needs: %{has: "pg"}}])
@@ -900,6 +903,9 @@ defmodule CodingAgentFramework.Runs do
 
       {_, :bad, _, _} ->
         {:refused, {:bad, :heavy, {:needs, i}}}
+
+      {_, {:bad, :share}, _, _} ->
+        {:refused, {:bad, :heavy, {:share, i}}}
 
       {_, _, :bad, _} ->
         {:refused, {:bad, :heavy, {:name, i}}}

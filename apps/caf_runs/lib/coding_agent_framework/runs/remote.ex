@@ -611,7 +611,8 @@ defmodule CodingAgentFramework.Runs.Remote do
   defp waits(%{queued: %{position: n} = queued}),
     do: "the queue read its request at position #{n}#{Runs.Plug.why_queued(queued[:barred])}"
 
-  # F-969: a host is kept for a whole run, this one or another. The queue's last pass worked the
+  # F-969: a host is kept for a whole run, this one or another. F-1030: or for a run that has no
+  # other, or this one waits for its share there. The queue's last pass worked the
   # reason out, so this reads no table. An answer that did not come says nothing.
   defp kept(%{pool: %{}, queued: %{}} = st, opts) do
     with scheduler when scheduler != nil <- opts.scheduler.(),
@@ -625,7 +626,8 @@ defmodule CodingAgentFramework.Runs.Remote do
 
   defp kept(_st, _opts), do: ""
 
-  defp kept?({_host, why}), do: match?({:full, _}, why) or match?({:kept, _id}, why)
+  defp kept?({_host, why}),
+    do: match?({:full, _}, why) or match?({:kept, _id}, why) or why in [:needed, :last]
 
   # F-913, `LostJob.tla`'s `Say`: the run's own lost job holds a unit its request waits for, which
   # nobody else will give back, so the line names it. A read with no answer says nothing.

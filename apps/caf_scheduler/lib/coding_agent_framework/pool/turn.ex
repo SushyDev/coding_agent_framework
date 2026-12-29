@@ -23,7 +23,22 @@ defmodule CodingAgentFramework.Pool.Turn do
   **A host with load from outside the pool.** A host that has had no lease for longer than
   `outside/0` and is still `:full` is so by its measure alone. No lease's end makes room there, so
   it is passed over.
+
+  **A run that accepts a share** (F-1030, the shapes "share" and "shares"). A whole run closes its
+  host to every other run. One that accepts a share may do that only while the others have
+  somewhere to go (`stays/4`): another host takes runs (`takers/4`), and each other waiting
+  request that fits the host fits such another one too. One waiting run with nowhere else to go
+  is enough for the share. A host counts as one that takes runs unless:
+
+    * it is out: no fresh beat, away, held, quiet, or kept for another request;
+    * its veto names a revision, as only an update of that host ends that;
+    * a whole run has it;
+    * it is full or under pressure, and has had no lease for `outside/0`. With a lease that load is
+      most likely the pool's own and ends with it, and one busy beat must not cost a run its
+      whole host. Without one the load is from outside, and nothing the pool does ends it.
   """
+
+  alias CodingAgentFramework.Pool.Place
 
   # Longer than a beat's period, so the measure no longer shows the last run that ended there.
   @outside 600_000
@@ -66,8 +81,7 @@ defmodule CodingAgentFramework.Pool.Turn do
     Enum.find_value(requests, fn %{id: id, whys: whys} ->
       hosts =
         for {host, why} <- whys,
-            why in [nil, :full],
-            why == nil or is_map_key(on, host) or recent?(last[host].ended, now),
+            open?(host, why, on, last, now),
             do: {newest(on[host] || [], last[host].id), host}
 
       if hosts != [] do
@@ -76,6 +90,81 @@ defmodule CodingAgentFramework.Pool.Turn do
       end
     end)
   end
+
+  @doc """
+  Whether a host may be waited for, `why` being its reason for the run: it is free, or full with
+  the pool's own work. `on` is the unreleased leases by host.
+
+      iex> last = %{"a" => %{id: 1, ended: 0}}
+      iex> for now <- [1_000, 600_000], do: CodingAgentFramework.Pool.Turn.open?("a", :full, %{}, last, now)
+      [true, false]
+  """
+  @spec open?(String.t(), term, map, map, integer) :: boolean
+  def open?(_host, nil, _on, _last, _now), do: true
+  def open?(host, :full, on, last, now), do: own_work?(host, on, last, now)
+  def open?(_host, _why, _on, _last, _now), do: false
+
+  @doc """
+  The `members` (`Pool.Place`'s hosts, each `out` where the grant passes it over for any run) that
+  take runs, as "A run that accepts a share" above counts them. `leases`, `last` and `now` are
+  `of/4`'s.
+
+      iex> a = %{name: "a", os: "linux", cores: 2, mem: 8, free_cores: 0, free_mem: 8, veto: nil}
+      iex> b = %{a | name: "b", veto: [{:revision, "x", "y"}]}
+      iex> names = &Enum.map(&1, fn m -> m.name end)
+      iex> CodingAgentFramework.Pool.Turn.takers([a, b], [%{host: "a"}], %{}, 0) |> names.()
+      ["a"]
+      iex> CodingAgentFramework.Pool.Turn.takers([a, b], [], %{}, 0) |> names.()
+      []
+  """
+  @spec takers([Place.host()], [map], map, integer) :: [Place.host()]
+  def takers(members, leases, last, now) do
+    on = Enum.group_by(leases, & &1.host)
+    {:ok, any} = Place.needs(nil)
+
+    Enum.filter(members, fn m ->
+      case Place.why_not(any, m) do
+        nil ->
+          true
+
+        :full ->
+          not match?(%{granted: %{whole: true}}, m) and own_work?(m.name, on, last, now)
+
+        {:pressure, _} ->
+          not match?(%{granted: %{whole: true}}, m) and own_work?(m.name, on, last, now)
+
+        _out ->
+          false
+      end
+    end)
+  end
+
+  @doc """
+  Why `host` stays open to the others, or nil when a run that accepts a share may close it.
+  `:needed`: one of the `waiting` needs fits it and no other of the `takers`. `:last`: fewer than
+  `least` of the `takers` are other hosts.
+
+      iex> [a, b] = for n <- ["a", "b"], do: %{name: n, os: "linux", cores: 2, mem: 8}
+      iex> {:ok, on_a} = CodingAgentFramework.Pool.Place.needs(%{host: "a"})
+      iex> for h <- [a, b], do: CodingAgentFramework.Pool.Turn.stays(h, [a, b], [on_a], 1)
+      [:needed, nil]
+      iex> CodingAgentFramework.Pool.Turn.stays(a, [a], [], 1)
+      :last
+  """
+  @spec stays(Place.host(), [Place.host()], [Place.needs()], pos_integer) :: nil | :needed | :last
+  def stays(host, takers, waiting, least) do
+    others = Enum.reject(takers, &(&1.name == host.name))
+    only = &(Place.fits?(&1, host) and not Enum.any?(others, fn m -> Place.fits?(&1, m) end))
+
+    cond do
+      Enum.any?(waiting, only) -> :needed
+      length(others) < least -> :last
+      true -> nil
+    end
+  end
+
+  defp own_work?(host, on, last, now),
+    do: is_map_key(on, host) or recent?(last[host][:ended], now)
 
   defp recent?(ended, now), do: ended != nil and now - ended < @outside
 

@@ -152,6 +152,10 @@ defmodule CodingAgentFramework.Scheduler.Pool do
       "host_a refused this run; ws no reply"
       iex> CodingAgentFramework.Scheduler.Pool.line([{"host_a", {:full, :kept_landing}}])
       "host_a full: takes no new run until this one starts, but a landing runs there"
+      iex> CodingAgentFramework.Scheduler.Pool.line([{"host_a", {:full, :share}}, {"b", :needed}])
+      "host_a full: this run waits for its share there; b is kept for a run that no other host takes"
+      iex> CodingAgentFramework.Scheduler.Pool.line([{"host_b", :last}])
+      "host_b stays open, as too few other hosts take runs"
   """
   @spec line([{String.t(), term}]) :: String.t()
   def line(whys), do: Enum.map_join(whys, "; ", fn {name, why} -> name <> " " <> said(why) end)
@@ -180,6 +184,9 @@ defmodule CodingAgentFramework.Scheduler.Pool do
 
   defp said({:full, :kept}), do: "full: takes no new run until this one starts"
   defp said({:full, :kept_landing}), do: said({:full, :kept}) <> ", but a landing runs there"
+  defp said({:full, :share}), do: "full: this run waits for its share there"
+  defp said(:needed), do: "is kept for a run that no other host takes"
+  defp said(:last), do: "stays open, as too few other hosts take runs"
   defp said({:kept, id}), do: "kept for #{id}, which needs the whole host"
   defp said({:held, why}), do: "held: #{why}"
   defp said({:lacks, what}), do: "lacks " <> Enum.map_join(what, ", ", &to_string/1)

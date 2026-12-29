@@ -45,6 +45,59 @@ defmodule CodingAgentFramework.Runs.RemotePoolWaitTest do
     for t <- [whole, small], do: assert({:ok, %{status: 0}} = Task.await(t, scaled(60_000)))
   end
 
+  # F-1030: a run that accepts a share hears why it does not start. First host a is another run's
+  # only one. Then host b is gone, and it waits for its share. The last case is the next test's.
+  @tag say: 200
+  test "the waiting lines of a run that accepts a share", c do
+    for h <- ["a", "b"], do: beat(c, h, free_cores: 8)
+
+    other = fn id, needs ->
+      holder = {"until_go", id}
+      base = %{id: id, class: :heavy, module: "m", units: %{}, holder: holder, where: :pool}
+      Scheduler.request(c.scheduler, Map.merge(base, %{needs: needs, key: nil}))
+    end
+
+    for h <- ["a", "b"], do: assert({:ok, %{host: ^h}} = other.("on_" <> h, %{host: h}))
+    assert {:queued, _} = other.("only_a", %{host: "a", cores: 8})
+
+    said = Path.join(c.dir, "said")
+    run = fn -> wrapped(c, "toolu_t4", ": either; echo ran", "exec >'#{said}' 2>&1;") end
+    run = Task.async(run)
+
+    hears = fn why ->
+      line = ~r/waited \d+ s: the queue read its request at position \d+; #{why}\n/
+      assert {:ok, _} = TestHost.await(fn -> File.read(said) end, &(&1 =~ line), scaled(20_000))
+    end
+
+    hears.("a is kept for a run that no other host takes")
+    no_beat(c, "b")
+    Scheduler.cue(c.scheduler, %{topic: "jobs"})
+    hears.("a full: this run waits for its share there")
+
+    File.write!(Path.join(c.dir, "go"), "")
+    assert {:ok, %{status: 0}} = Task.await(run, scaled(60_000))
+  end
+
+  # F-1030: a whole run has host a, so host b is the only one that takes runs and stays open. The
+  # run that accepts a share waits for host a, and hears why it does not take b.
+  @tag say: 200
+  test "the waiting line names the last host that takes runs", c do
+    for h <- ["a", "b"], do: beat(c, h, free_cores: 8)
+    base = %{class: :heavy, module: "m", units: %{}, where: :pool, key: nil}
+    whole = %{id: "whole", holder: {"until_go", "x"}, needs: %{whole: true, host: "a"}}
+    assert {:ok, %{host: "a"}} = Scheduler.request(c.scheduler, Map.merge(base, whole))
+
+    said = Path.join(c.dir, "said")
+    run = fn -> wrapped(c, "toolu_t5", ": either; echo ran", "exec >'#{said}' 2>&1;") end
+    run = Task.async(run)
+
+    line = ~r/position \d+; b stays open, as too few other hosts take runs\n/
+    assert {:ok, _} = TestHost.await(fn -> File.read(said) end, &(&1 =~ line), scaled(20_000))
+
+    File.write!(Path.join(c.dir, "go"), "")
+    assert {:ok, %{status: 0}} = Task.await(run, scaled(60_000))
+  end
+
   # F-653, `Schedule.tla`'s shape "Pool" and `PooledKeepsPlace`: a pool run under a place key
   # whose wait ends keeps its place, as a local run does, and one with no key says it kept none.
   # No member beats, so each request waits for its lease; the clock moves between the asks, so

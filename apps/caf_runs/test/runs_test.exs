@@ -239,7 +239,16 @@ defmodule CodingAgentFramework.RunsTest do
         entry.needs
       end
 
-      default = %{os: nil, host: nil, whole: false, cores: 1, mem_per_core: 0, has: []}
+      default = %{
+        os: nil,
+        host: nil,
+        whole: false,
+        cores: 1,
+        mem_per_core: 0,
+        has: [],
+        share: nil
+      }
+
       {:ok, [plain]} = Runs.heavy([%{match: "^mix test", class: :heavy}])
       assert plain.needs == default
 
@@ -255,6 +264,7 @@ defmodule CodingAgentFramework.RunsTest do
           do: assert(read.(%{field => value}) == Map.put(default, field, value))
 
       all = %{os: "darwin", host: "mac", whole: true, cores: 4, mem_per_core: 1024, has: ["pg"]}
+      all = Map.put(all, :share, %{cores: 2, mem_per_core: 1024})
       assert read.(all) == all
     end
 
@@ -280,6 +290,9 @@ defmodule CodingAgentFramework.RunsTest do
             "linux"
           ],
           do: assert(at.(bad) == {:refused, {:bad, :heavy, {:needs, 2}}}, inspect(bad))
+
+      share = %{cores: 2, mem_per_core: 0}
+      assert at.(%{whole: true, share: share}) == {:refused, {:bad, :heavy, {:share, 2}}}
     end
 
     test "an entry with a host keeps working beside a named host in its needs" do

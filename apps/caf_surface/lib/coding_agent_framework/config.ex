@@ -379,7 +379,7 @@ defmodule CodingAgentFramework.Config do
     {reason, i}}`, `i` its index from 0 and `reason` `:entry`, `:regex`, `:unanchored`,
     `:host`, `:forwards`, `:needs` or `:name`, as that function says; a list that is not a
     list is `{:bad, :heavy}`. An entry may carry `needs:`, what its run needs of a pool host
-    (`%{os:, host:, whole:, cores:, mem_per_core:, has:}`, each optional), and `name:`, the key
+    (`%{os:, host:, whole:, cores:, mem_per_core:, has:, share:}`, each optional), and `name:`, the key
     its runs' history goes by (F-369); both pass through to `Runs`. A label in `needs.has` that
     no pool host declares in its `has:` is `{:bad, :heavy, {:unmet, label, i}}` (F-613): no
     run of the entry could be granted. A pool entry whose `needs.host` and `needs.has` no one

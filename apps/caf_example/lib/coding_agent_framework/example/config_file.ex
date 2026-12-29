@@ -56,7 +56,8 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     the leading anchor, `:host`, `:forwards` or `:needs` for those keys out of shape, `:name`
     for a `name` that is not a non-empty string. An entry may carry `needs`, what its run needs
     of a pool host (F-369), `{"os": "linux" | "darwin", "host": <name>, "whole": <boolean>,
-    "cores": <n>, "mem_per_core": <bytes>, "has": [<label>]}`, each optional, and `name`, the
+    "cores": <n>, "mem_per_core": <bytes>, "has": [<label>]}`, each optional. A whole one may
+    add `"share": {"cores": <n>, "mem_per_core": <bytes>}` (F-1030, else `:share`). And `name`, the
     key its runs'
     history goes by (its expression by default). A
     landing's lock `land:<project>` is the app's, so no resource may take that name.
@@ -188,7 +189,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   # A pool entry's database (F-372, F-388).
   @db ~w(template migrate when)
   # A run's needs (F-369): each key's atom.
-  @needs Map.new(~w(os host whole cores mem_per_core has)a, &{Atom.to_string(&1), &1})
+  @needs Map.new(~w(os host whole cores mem_per_core has share)a, &{Atom.to_string(&1), &1})
   @forward ~w(unix tcp env)
   # A forward's `env` value: one of these words is its atom, any other string is itself.
   @words %{"dir" => :dir, "path" => :path, "host" => :host, "port" => :port}
@@ -552,7 +553,18 @@ defmodule CodingAgentFramework.Example.ConfigFile do
 
   defp needs(needs, at) do
     with :ok <- known(needs, Map.keys(@needs), at <> "."),
-         do: {:ok, Map.new(needs, fn {k, v} -> {@needs[k], v} end)}
+         {:ok, share} <- share(needs["share"], at <> ".share") do
+      needs = Map.new(needs, fn {k, v} -> {@needs[k], v} end)
+      {:ok, if(share, do: %{needs | share: share}, else: needs)}
+    end
+  end
+
+  # F-1030: what a whole run takes instead.
+  defp share(nil, _at), do: {:ok, nil}
+
+  defp share(share, at) do
+    with :ok <- known(share, ["cores", "mem_per_core"], at <> "."),
+         do: {:ok, Map.new(share, fn {k, v} -> {@needs[k], v} end)}
   end
 
   # F-388: whether the entry's runs go to the pool; `Runs.heavy/1` refuses one with a host.
