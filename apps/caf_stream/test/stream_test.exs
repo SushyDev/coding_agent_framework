@@ -196,7 +196,7 @@ defmodule CodingAgentFramework.StreamTest do
     File.chmod!(out, 0o500)
     assert Stream.write(s, "f7", {:message, "u1", "hi"}) == {:unknown, {:spool, :eacces}}
     assert {:unknown, {:sh, _, _}} = Stream.take_back(s, "f7", "u1")
-    assert row!(ctx, s, & &1.messages["u1"]).messages["u1"].state == :writing
+    row!(ctx, s, &(&1.messages["u1"].state == :writing))
 
     File.chmod!(out, 0o700)
     assert Stream.take_back(s, "f7", "u1") == {:ok, :back}

@@ -71,37 +71,38 @@ defmodule CodingAgentFramework.SessionsStopNowTest do
     refute alive?(pid)
   end
 
-  # F-1024: its `end_session` line has no file yet, as on a full disk.
-  test "a stop whose line can't be written yet ends the delegate later, and a stop now at once",
-       ctx do
-    [{pid1, id1}, {pid2, _}] =
-      for name <- ["d1", "d2"] do
-        launch = headless(ctx, :on_message)
+  # F-1024: a session's folder that takes no file, as on a full disk.
+  test "a stop now ends a delegate whose message waits for its file", ctx do
+    {pid, id, out} = full(ctx, "d1")
+    assert Stream.write(ctx.stream, id, {:message, "hi"}) == {:unknown, {:spool, :eacces}}
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "d1", press: @press, for: :now)
+    refute alive?(pid)
+    File.chmod!(out, 0o700)
+  end
 
-        {:ok, %{pid: pid, session_id: id}} =
-          Sessions.start(ctx.sessions, name, ctx.account, launch)
+  test "a stop whose line waits for its file answers no_exit, and its line goes in later", ctx do
+    {pid, id, out} = full(ctx, "d1")
+    stop = Task.async(fn -> Sessions.stop(ctx.sessions, "d1", press: @press) end)
+    stream_until(ctx, id, & &1.ending)
+    # The stop's deadline is on the clock of `Sessions`, which only a test moves.
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    sent = {:unknown, {:spool, :eacces}}
+    assert Task.await(stop, scaled(10_000)) == {:unknown, {:no_exit, sent}}
+    assert %{status: "stopping", reason: "no_exit"} = Table.get(ctx.table, "test", "d1")
+    assert alive?(pid)
 
-        turn_ended(ctx, id)
-        File.chmod!(Path.join(Stream.dir(ctx.dir, id), "out"), 0o500)
-        {pid, id}
-      end
+    File.chmod!(out, 0o700)
+    stream_until(ctx, id, & &1.gone)
+    refute alive?(pid)
+  end
 
-    stops =
-      for name <- ["d1", "d2"] do
-        opts = [press: @press, timeout: scaled(2_000)]
-        Task.async(fn -> Sessions.stop(ctx.sessions, name, opts) end)
-      end
-
-    for answer <- Task.await_many(stops, scaled(30_000)),
-        do: assert({:unknown, {:no_exit, _}} = answer)
-
-    assert alive?(pid1) and alive?(pid2)
-    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "d2", press: @press, for: :now)
-    refute alive?(pid2)
-
-    File.chmod!(Path.join(Stream.dir(ctx.dir, id1), "out"), 0o700)
-    stream_until(ctx, id1, & &1.gone)
-    refute alive?(pid1)
+  defp full(ctx, name) do
+    launch = headless(ctx, :on_message)
+    {:ok, %{pid: pid, session_id: id}} = Sessions.start(ctx.sessions, name, ctx.account, launch)
+    turn_ended(ctx, id)
+    out = Path.join(Stream.dir(ctx.dir, id), "out")
+    File.chmod!(out, 0o500)
+    {pid, id, out}
   end
 
   test "a stop now signals no process but the one its row names by pid and start time", ctx do
