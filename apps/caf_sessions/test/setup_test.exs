@@ -190,6 +190,23 @@ defmodule CodingAgentFramework.Sessions.SetupTest do
     assert gone?(group)
   end
 
+  # F-1042: the kernel finds a group that `ps` lists no more a moment later.
+  test "rule 11: a group that can't be read once is read again", ctx do
+    path = Path.join(ctx.dir, "ps")
+
+    File.write!(path, """
+    #!#{ctx.sh}
+    [ -e "#{ctx.dir}/up" ] && [ ! -e "#{ctx.dir}/once" ] && { : > "#{ctx.dir}/once"; exit 0; }
+    exec "#{program!(:ps)}" "$@"
+    """)
+
+    File.chmod!(path, 0o755)
+    once = %{programs() | paths: Map.put(programs().paths, :ps, path)}
+    leaves = sh(ctx, "sleep 180 >/dev/null 2>&1 & : > up")
+    assert run(ctx, [leaves], programs: once, grace: scaled(5_000)) == :ok
+    assert File.exists?(Path.join(ctx.dir, "once"))
+  end
+
   test "rule 11: a group that lives after KILL is told with its processes", ctx do
     # This host's `kill` reaches nothing, as for a process that can't die.
     deaf = put_in(programs().host.kill, program!(true))
