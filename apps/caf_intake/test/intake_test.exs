@@ -13,6 +13,7 @@ defmodule CodingAgentFramework.IntakeTest do
   doctest Table
   doctest Intake.Once
   doctest Intake.MenuHash
+  doctest Intake.MenuEnd
   doctest Intake.Plug
 
   @secret IntakeSetup.secret()
