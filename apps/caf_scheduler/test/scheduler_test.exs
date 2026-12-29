@@ -708,6 +708,73 @@ defmodule CodingAgentFramework.SchedulerTest do
            }
   end
 
+  # F-1027: `/proc/pressure/memory` counts another program's group at its own limit.
+  test "a stall outside the group its runs are in bars nothing, one inside it does", ctx do
+    dir = test_dir()
+    own = Path.join(dir, "own.pressure")
+
+    # Renamed into place, so a sample never reads half a file and loses the growth.
+    write = fn path, total ->
+      File.write!(path <> ".new", "some total=#{total}\nfull total=#{total}\n")
+      File.rename!(path <> ".new", path)
+    end
+
+    for f <- ~w(cpu memory io), do: write.(Path.join(dir, f), 0)
+    write.(own, 0)
+    meminfo = Path.join(dir, "meminfo")
+    File.write!(meminfo, "MemTotal: 1000 kB\nMemAvailable: 900 kB\n")
+
+    # The window never ends here, so a level once taken stays to be seen.
+    s =
+      start(ctx.opts,
+        pressure: [
+          source: :psi,
+          dir: dir,
+          files: %{memory: own},
+          meminfo: meminfo,
+          interval: 5,
+          window: 86_400_000
+        ]
+      )
+
+    sampled = fn after_ms ->
+      await(fn ->
+        case Scheduler.pressure(s) do
+          %{shares: [_ | _], at: at} = p when at > after_ms -> {:ok, p}
+          p -> {:no, p}
+        end
+      end)
+    end
+
+    {:ok, %{level: :ok}} = sampled.(0)
+    write.(Path.join(dir, "memory"), 900_000_000_000)
+    {:ok, %{at: at}} = sampled.(System.os_time(:millisecond))
+    assert {:ok, %{level: :ok, unread: nil}} = sampled.(at)
+    assert {:ok, _} = Scheduler.request(s, req("h1", :heavy, %{"slot" => 1}))
+
+    write.(own, 900_000_000_000)
+
+    {:ok, p} =
+      await(fn ->
+        case Scheduler.pressure(s) do
+          %{level: :severe} = p -> {:ok, p}
+          p -> {:no, p}
+        end
+      end)
+
+    assert %{file: :memory, line: :full} = p.reading
+    assert {:queued, _} = Scheduler.request(s, req("d1", :delegate, %{"seat" => 1}))
+  end
+
+  test "`files:` out of shape stops the start", ctx do
+    Process.flag(:trap_exit, true)
+
+    for bad <- [%{swap: "/x"}, %{memory: nil}, %{memory: "own"}, ["/x"]] do
+      assert {:error, {:bad, :pressure}} =
+               Scheduler.start_link(Keyword.put(ctx.opts, :pressure, source: :psi, files: bad))
+    end
+  end
+
   test "each queue's length: a full resource with two waiting reads 2, the others 0", ctx do
     s = start(ctx.opts)
     assert Scheduler.waiting(s) == %{"seat" => 0, "slot" => 0, "lock" => 0}

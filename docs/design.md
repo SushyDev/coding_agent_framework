@@ -3255,6 +3255,12 @@ any reply does (new-4).
     (warn) `high`, 4 (critical) `severe`, and any other value unknown, never `ok`: a sample
     that cannot be read changes nothing and is named in `Scheduler.pressure/2`, beside the
     level's source and its last sample's time; each change of the level is cued (F-171).
+    **Whose stalls count** (F-1027). The kernel's host-wide memory figure counts every group that
+    thrashes at its own limit, so one small container of another program held it over the threshold
+    for hours with half of the memory free, and no run started. `pressure:`'s `files:` names the
+    path one figure is read from, such as `memory.pressure` of the group the instance's runs are
+    in. A host that runs out of memory stalls that group too. Nothing is guessed: a figure not
+    named is the host's, and free memory is always the host's.
     `Scheduler.pressure/2` answers `%{level, reading, source, at, unread, shares, aged, free,
     hosts}` (F-300; `aged`, the heavy run's own level and reading, and `free`, the last reading
     of free memory, F-648). `shares` are the numbers behind the level at every level, `ok` included, from the

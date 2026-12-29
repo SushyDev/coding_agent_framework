@@ -10,6 +10,12 @@ defmodule CodingAgentFramework.Scheduler.Pressure do
   above its threshold (`cpu:`, `memory:`, `io:`) asks for `high`; a memory `full` share above
   `full:` asks for `severe`.
 
+  **Whose stalls** (F-1027). `/proc/pressure/memory` counts every group that thrashes at its own
+  limit, so one small container of another program can hold it over the threshold with half of the
+  host's memory free. The `Scheduler`'s `files:` names the path of one of the three, `%{memory:
+  "/sys/fs/cgroup/user.slice/memory.pressure"}`: the group this host's runs are in, which stalls
+  too when the host itself runs out. A file not named is `<dir>`'s.
+
   **macOS** (`source: {:level, read}`): no stall times; `read` is a function the embedding app
   gives that answers `{:ok, level}`, the kernel's memory-pressure level as an integer. A level
   at or above `level_severe:` asks for `severe`, at or above `level_high:` for `high`. Heavy
@@ -395,14 +401,15 @@ defmodule CodingAgentFramework.Scheduler.Pressure do
   @doc """
   Reads `<dir>/{cpu,memory,io}` once: `{:ok, {:psi, sample}}`, each file's lines by kind with
   their `total`, or `{:unknown, reason}` when a file cannot be read.
+  `files` names another path for a file, such as a cgroup's `memory.pressure` (F-1027).
 
       iex> CodingAgentFramework.Scheduler.Pressure.parse("some avg10=0.00 avg60=0.00 avg300=0.00 total=42\\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=7\\n")
       %{some: 42, full: 7}
   """
-  @spec psi(String.t()) :: {:ok, sample} | {:unknown, term}
-  def psi(dir \\ "/proc/pressure") do
+  @spec psi(String.t(), %{optional(atom) => String.t()}) :: {:ok, sample} | {:unknown, term}
+  def psi(dir \\ "/proc/pressure", files \\ %{}) do
     Enum.reduce_while([:cpu, :memory, :io], {:ok, %{}}, fn file, {:ok, acc} ->
-      case File.read(Path.join(dir, Atom.to_string(file))) do
+      case File.read(Map.get(files, file) || Path.join(dir, Atom.to_string(file))) do
         {:ok, text} -> {:cont, {:ok, Map.put(acc, file, parse(text))}}
         {:error, reason} -> {:halt, {:unknown, {:psi, file, reason}}}
       end

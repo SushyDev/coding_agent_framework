@@ -428,7 +428,8 @@ defmodule CodingAgentFramework.Scheduler do
   of a list of its keys, answering a map of each key to `:live`, `:ended` or `{:unknown,
   reason}`, or one `{:unknown, reason}` for all), `allowance:` (a function of
   an account answering `:room` or `{:spent, retry_at}`; without it every account has room),
-  `pressure:` (`source: :psi | {:level, read} | :none`, `dir:` for `:psi`, `meminfo:` (the
+  `pressure:` (`source: :psi | {:level, read} | :none`, `dir:` for `:psi`, `files:` (a map of
+  `cpu`, `memory` or `io` to that file's own path, F-1027; out of shape, it stops the start `{:bad, :pressure}`), `meminfo:` (the
   free memory's file, `/proc/meminfo` for `:psi` and none otherwise, F-648), `name:` for a
   `{:level, read}` source as `pressure/2` names it (`level` by default), `interval:` ms, and
   `Scheduler.Pressure`'s thresholds; `:none` by default), `queue_bound:` (requests one class's
@@ -954,6 +955,7 @@ defmodule CodingAgentFramework.Scheduler do
          {:ok, hold_grace} <- positive(opts, :hold_grace, @hold_grace),
          {:ok, landing_run} <- positive(opts, :landing_run, 2),
          {:ok, heal} <- heal(Keyword.get(opts, :heal, @heal)),
+         {:ok, files} <- stall_files(Keyword.get(opts, :pressure, [])[:files] || %{}),
          {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)) do
       pressure = Keyword.get(opts, :pressure, source: :none)
 
@@ -978,6 +980,7 @@ defmodule CodingAgentFramework.Scheduler do
         sampled_at: nil,
         unread: nil,
         psi: Keyword.get(pressure, :dir, "/proc/pressure"),
+        psi_files: files,
         # F-648: free memory, the host's own, read beside the stall times on Linux.
         meminfo: Keyword.get(pressure, :meminfo, meminfo_default(pressure)),
         every: Keyword.get(pressure, :interval, 2_000),
@@ -3209,6 +3212,17 @@ defmodule CodingAgentFramework.Scheduler do
   defp heal(ms) when is_integer(ms) and ms >= 0, do: {:ok, ms}
   defp heal(_bad), do: {:stop, {:bad, :heal}}
 
+  # F-1027: a name of no pressure file, or a path from nowhere, would be a figure never read.
+  defp stall_files(files) when is_map(files) do
+    ok? = fn {file, path} ->
+      file in [:cpu, :memory, :io] and is_binary(path) and Path.type(path) == :absolute
+    end
+
+    if Enum.all?(files, ok?), do: {:ok, files}, else: {:stop, {:bad, :pressure}}
+  end
+
+  defp stall_files(_bad), do: {:stop, {:bad, :pressure}}
+
   # A grace of 0 would keep a place nobody can take; `place_keeps: 0` turns keeping off.
   defp place_grace(ms) when is_integer(ms) and ms > 0, do: {:ok, ms}
   defp place_grace(_bad), do: {:stop, {:bad, :place_grace}}
@@ -3694,7 +3708,7 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp position(s, e), do: Queue.position(s.entries, e, s.rot, now(s), s.age)
 
-  defp sample(%{source: :psi, psi: dir}), do: Pressure.psi(dir)
+  defp sample(%{source: :psi, psi: dir, psi_files: files}), do: Pressure.psi(dir, files)
   defp sample(%{source: {:level, read}}), do: with({:ok, n} <- read.(), do: {:ok, {:level, n}})
 
   defp window(s), do: s.pressure.opts[:window]
