@@ -1171,7 +1171,8 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
       later(ctx)
       pass(ctx)
       assert %{ending: "own"} = HostSeats.get(ctx.db, id)
-      before = told(ctx)
+      # Ids alone: the Mailbox writes its own try on a row at any time.
+      before = Enum.map(told(ctx), & &1.id)
       assert {:ok, %{end: :ordered}} = judged(ctx, :end)
       assert judged(ctx, :end) == {:ok, {:on_its_way, "mac"}}
       assert ["now"] = for(%{"how" => "now"} <- ends(ctx), do: "now")
@@ -1180,7 +1181,7 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
       assert %{state: "over"} = HostSeats.get(ctx.db, id)
       fact(ctx, "done", %{}, %{agent: "a", kind: "end", fence: 1, body: %{"how" => "now"}})
       pass(ctx)
-      assert told(ctx) == before
+      assert Enum.map(told(ctx), & &1.id) == before
       assert judged(ctx, :end) == {:ok, :already_stopped}
     end
 
