@@ -113,7 +113,7 @@ defmodule CodingAgentFramework.ElsewhereSetup do
            hosts: ["mac", "a"],
            beats: fn -> world |> Agent.get(& &1.on) |> Enum.map(&beat/1) end,
            links: fn -> if up?(world), do: ["mac"], else: [] end,
-           lost: 600_000,
+           lost: scaled(600_000),
            workstation: workstation
          ]}
       )
@@ -125,6 +125,7 @@ defmodule CodingAgentFramework.ElsewhereSetup do
 
     ws = %{programs: programs(), dir: Path.join(dir, "ws"), env: [{"PATH", c.bin}]}
 
+    # `pool_lost` grows as `pool_timeout` does: `Jobs` refuses a job whose bound is longer (F-1037).
     jobs =
       start_supervised!(
         {Jobs,
@@ -135,7 +136,7 @@ defmodule CodingAgentFramework.ElsewhereSetup do
          scheduler: scheduler,
          notify: &Scheduler.cue(scheduler, &1),
          interval: 200,
-         pool_lost: 600_000}
+         pool_lost: scaled(600_000)}
       )
 
     follow =
