@@ -1769,7 +1769,8 @@ and a crash is healed by its supervisor, deterministically, from the rows.
   linked to it, one work at a time in the order asked. The work writes rows through `Jobs`,
   which takes a write only from the work it runs now, and an end only on a row that holds
   none. Until the start's sweep ended, a run is refused `:sweeping` (class `wait`), so the
-  sweep never drops what a run makes. `Jobs.host_work/1` shows the work and its queue.
+  sweep never drops what a run makes. `Jobs.host_work/1` shows the work, its queue and the hosts
+  whose database server the sweep left.
 - **The top.** The instance's supervisor is `:rest_for_one` in the order each box needs, the
   base first. Escalation goes up the tree as OTP's does; a restart of the whole instance is the
   restart every spec already models, and past the top's intensity the app's own supervisor
@@ -4562,7 +4563,12 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   week unless set) that is not the one last used of its migrations (its project and `paths`).
   A template's comment holds that family and the time it was last put in place or cloned
   from. Only that sweep retires a template: before it, no run of the instance is between its
-  template and its clone. The names of before F-386, of no instance, are swept the same way
+  template and its clone. A host whose server did not answer that sweep in time is named in the
+  log, and each later settle tries it (F-1048): it lists the databases, reads the rows after, and
+  drops the clones and the prefixes that no row names. While it drops a prefix, a run with the
+  same prefix is refused `{:prefix_taken, :sweep}`. Cut builds and old templates wait for the next
+  start, since a run may be at work on one.
+  The names of before F-386, of no instance, are swept the same way
   once and never made again;
 - another host may be away (asleep, off the network) and may lack programs, so nothing of it is
   read at the tree's start (F-280, `Host.tla`). Each placement of new work there finds its
@@ -10410,7 +10416,12 @@ server or one without, and run j1's `db:` is conditional (`when: :host_has_serve
 run whose `db:` is not conditional starts only on a host with one), with `CloneBeforeStart` now
 for a run on a host with a server. Breaks: `CloneWithoutServer` (a conditional run takes the
 database steps whatever its host) and `SkipWithServer` (a read of the server not answered is
-taken as no server, so a run on a host with one starts without its clone).
+taken as no server, so a run on a host with one starts without its clone). With `Late` (F-1048) a
+restart's sweep may go unanswered, and a later settle sweeps beside the runs: `SweptLater` (the
+server is swept with no restart) and `LateDropsOrphans` (it leaves nothing that no row names).
+Breaks: `RowsFirst` (the rows are read before the databases are listed, so a new run's clone is
+dropped) and `LateUnasked` (a prefix is dropped without asking `Jobs` for it, so a run that got it
+meanwhile loses its databases).
 
 `HomeMove.tla` (F-470) models `mix caf.move`'s run over its journal (`HomeMove`,
 `HomeMove.Journal`, `HomeMove.Files`): two trees, each on the same filesystem as its new place

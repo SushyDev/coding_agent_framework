@@ -174,4 +174,78 @@ defmodule CodingAgentFramework.Jobs.DatabaseSweepTest do
 
     assert TestPostgres.databases(c.pg, job(c, "e3")) == []
   end
+
+  # F-1048: the host's server as one too busy: its `psql` fails while the file `busy` is there. Its
+  # drop of a prefix, the one step that hands `psql` no `-c`, waits while `hold-drop` is.
+  defp busy_server(c) do
+    psql = Path.join(c.dir, "psql")
+
+    File.write!(psql, """
+    #!#{program!(:sh)}
+    [ -e "#{c.dir}/busy" ] && exit 2
+    case " $* " in *" -c "*) ;; *) #{shell_while_file("#{c.dir}/hold-drop")} ;; esac
+    exec #{program!(:psql)} "$@"
+    """)
+
+    File.chmod!(psql, 0o755)
+    [dir, port, _psql] = String.split(File.read!(c.pg.published), "\t")
+    File.write!(c.pg.published, Enum.join([dir, port, psql], "\t") <> "\n")
+    File.write!(Path.join(c.dir, "busy"), "")
+  end
+
+  defp unswept(jobs) do
+    {:ok, %{unswept: hosts}} = Jobs.host_work(jobs)
+    hosts
+  end
+
+  defp late_swept(c) do
+    cue = fn -> Jobs.cue(c.jobs, %{topic: :f1048}) end
+    check = fn -> if unswept(c.jobs) == [], do: {:ok, :swept} end
+    assert {:ok, :swept} = await_cued(c.jobs, cue, check, scaled(20_000))
+  end
+
+  test "SweptLater: a server too busy at the start is named in the log, and swept at a later settle beside a run",
+       c do
+    ghost = Database.prefix(c.inst, "ghost")
+    build = "caf_#{c.inst}_tpl_0123abcd_build"
+    for name <- [job(c, "ghost"), ghost <> "a", build], do: create(c, name)
+    busy_server(c)
+
+    {c, log} = ExUnit.CaptureLog.with_log(fn -> restart(c, c.opts) end)
+    assert log =~ "the start's sweep left databases on box:"
+    assert unswept(c.jobs) == ["box"]
+
+    # A run of this life goes on, and keeps its clone and its own databases.
+    File.write!(Path.join(c.dir, "hold-r1"), "")
+    File.rm!(Path.join(c.dir, "busy"))
+    first = Task.async(fn -> run(c, "r1", script: extras(c, "r1")) end)
+    assert {:ok, prefix} = await_seen(c, "r1")
+    late_swept(c)
+
+    assert TestPostgres.databases(c.pg, job(c, "")) == [job(c, "r1")]
+    assert TestPostgres.databases(c.pg, "caf_#{c.inst}_x") == [prefix <> "a", prefix <> "b"]
+    # A build may be a run's at work, so it waits for a start.
+    assert TestPostgres.databases(c.pg, build) == [build]
+
+    File.rm!(Path.join(c.dir, "hold-r1"))
+    assert {:ok, %{exit: 0}} = Task.await(first, scaled(40_000))
+  end
+
+  test "ExtrasKeptWhileRunning: a run is refused the prefix a late sweep drops now", c do
+    # Two ids whose SHA-256 begin alike, c51deb06.
+    create(c, Database.prefix(c.inst, "c17439") <> "a")
+    busy_server(c)
+    c = restart(c, c.opts)
+    File.write!(Path.join(c.dir, "hold-drop"), "")
+    File.rm!(Path.join(c.dir, "busy"))
+    Jobs.cue(c.jobs, %{topic: :f1048})
+    taking? = fn -> match?(%{work: %{taking: _}}, state_of(c.jobs)) end
+    assert {:ok, true} = await(fn -> {:ok, taking?.()} end, & &1, scaled(20_000))
+
+    assert {:refused, {:db, {:prefix_taken, :sweep}}} = run(c, "c24164")
+    File.rm!(Path.join(c.dir, "hold-drop"))
+    late_swept(c)
+    assert TestPostgres.databases(c.pg, "caf_#{c.inst}_x") == []
+    assert {:ok, %{exit: 0}} = run(c, "c17439")
+  end
 end

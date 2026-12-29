@@ -203,6 +203,7 @@ defmodule CodingAgentFramework.Jobs do
   """
 
   use GenServer
+  require Logger
 
   alias CodingAgentFramework.Store.{Places, Skip}
   alias CodingAgentFramework.{Acts, Copies, Holder, Programs, Reader, Scheduler, Shell, Store}
@@ -486,7 +487,8 @@ defmodule CodingAgentFramework.Jobs do
   that ends sessions should end only those of its own database, `WHERE datname =
   current_database()`, as another run's are on the same server. Two ids may hash alike: a
   job whose prefix another row naming a clone has is refused `{:refused, {:db,
-  {:prefix_taken, other_id}}}` before its clone, nothing having run.
+  {:prefix_taken, other_id}}}` before its clone, nothing having run. `other_id` is `:sweep` while
+  a late sweep drops what an earlier job of that prefix left.
 
   The clone, and every database whose name begins with the prefix, are dropped once the row
   holds the job's end, whatever ended it, and tried again at each settle. At its start `Jobs`
@@ -494,9 +496,10 @@ defmodule CodingAgentFramework.Jobs do
   open, every cut build, and every template no clone was made from for `:template_keep` that
   is not the one
   last used of its project's `paths`. Until that sweep ended, a run is refused `{:refused,
-  :sweeping}` before anything of it is written, so the sweep never drops what a run makes. A new digest makes a new template and leaves the old one
-  to that sweep. The names of before F-386 (`caf_job_<id>`, `caf_tpl_<digest>`) are swept the
-  same way, by the job's id for a clone, and none is made again. Before any row, a shape it
+  :sweeping}` before anything of it is written, so the sweep never drops what a run makes. A new
+  digest makes a new template and leaves the old one to that sweep. A server too busy to answer the start's sweep is named in the log, and a later
+  settle drops there each clone and prefix that no row names (F-1048). The names of before F-386
+  (`caf_job_<id>`, `caf_tpl_<digest>`) are swept at a start the same way, by the job's id for a clone, and none is made again. Before any row, a shape it
   cannot read is `{:refused, {:bad, :db}}` and a path not there `{:refused, {:db, {:no_files,
   paths}}}`. After the sync, nothing having run: `{:refused, {:db, :no_server}}` (the entry
   names no file, or the host has none; never for `when: :host_has_server`), `{:refused, {:db, :template_busy}}` (another run builds
@@ -1011,12 +1014,13 @@ defmodule CodingAgentFramework.Jobs do
 
   @doc """
   `Jobs`' host work (F-728, `Job.tla`'s work): the one under way (`:sweep`, `:settle`, `{:drop,
-  id}`, or nil), those asked after it in order, and whether the start's sweep has ended. The
+  id}`, or nil), those asked after it in order, whether the start's sweep has ended, and the
+  hosts whose database server it left, which a later settle sweeps (F-1048). The
   work reads and drops on the hosts in a process of its own, one at a time, and writes rows
   through `Jobs`, so `Jobs` answers every read while a host is slow.
 
       Jobs.host_work(jobs)
-      #=> {:ok, %{work: :settle, queued: [{:drop, "job-1f"}], swept: true}}
+      #=> {:ok, %{work: :settle, queued: [{:drop, "job-1f"}], swept: true, unswept: []}}
   """
   @spec host_work(GenServer.server()) :: {:ok, map} | {:unknown, term}
   def host_work(jobs), do: call(jobs, :host_work)
@@ -2164,7 +2168,8 @@ defmodule CodingAgentFramework.Jobs do
 
       # Only a host with a server is swept: with none, runs go on at once.
       swept = not Enum.any?(config.hosts, fn {_, host} -> is_map_key(host, :postgres) end)
-      s = Map.merge(s, %{work: nil, queued: [], swept: swept})
+      unswept = for {host, %{postgres: _}} <- config.hosts, do: host
+      s = Map.merge(s, %{work: nil, queued: [], swept: swept, unswept: unswept})
       {:ok, Map.merge(s, Reader.loop(opts)), {:continue, :start}}
     else
       {:error, reason} -> {:stop, {:dir, reason}}
@@ -2216,6 +2221,7 @@ defmodule CodingAgentFramework.Jobs do
 
   # The host work ended, whatever it read (Job.tla's WorkLive and WorkRead): the next one starts.
   def handle_info({:DOWN, ref, :process, _, _}, %{work: %{ref: ref, item: item}} = s) do
+    if item == :sweep, do: left(s.unswept)
     {:noreply, next_work(%{s | work: nil, swept: s.swept or item == :sweep})}
   end
 
@@ -2350,7 +2356,22 @@ defmodule CodingAgentFramework.Jobs do
 
   defp handle_request(:host_work, _from, s) do
     work = s.work && s.work.item
-    {:reply, {:ok, %{work: work, queued: s.queued, swept: s.swept}}, s}
+    {:reply, {:ok, %{work: work, queued: s.queued, swept: s.swept, unswept: s.unswept}}, s}
+  end
+
+  defp handle_request(:unswept, _from, s), do: {:reply, s.unswept, s}
+
+  defp handle_request({:swept, host}, {pid, _}, %{work: %{pid: pid}} = s) do
+    if s.swept, do: Logger.info("caf jobs: the database server of host #{host} is swept now")
+    {:reply, :ok, %{s | unswept: List.delete(s.unswept, host)}}
+  end
+
+  # Clone.tla's LateTake (F-1048): the late sweep may drop `prefix` when no row that names a
+  # clone has it. Until the next one, or the work's end, no row gets a clone of that prefix.
+  defp handle_request({:take, prefix}, {pid, _}, %{work: %{pid: pid}} = s) do
+    if prefix in Enum.map(Table.cloned(s.db), &Database.prefix(s.config.instance, &1.id)),
+      do: {:reply, {:refused, :named}, s},
+      else: {:reply, :ok, put_in(s.work[:taking], prefix)}
   end
 
   # A write of the host work (Job.tla's Record): taken only from the work this process runs now,
@@ -2379,6 +2400,8 @@ defmodule CodingAgentFramework.Jobs do
   # From a work this process no longer runs: stale, dropped.
   defp handle_request({:worked, _id, _fields}, _from, s), do: {:reply, {:refused, :stale}, s}
   defp handle_request({:dropped, _id}, _from, s), do: {:reply, {:refused, :stale}, s}
+  defp handle_request({:swept, _host}, _from, s), do: {:reply, {:refused, :stale}, s}
+  defp handle_request({:take, _prefix}, _from, s), do: {:reply, {:refused, :stale}, s}
   defp handle_request(:rows, _from, s), do: {:reply, Table.all(s.db), s}
   defp handle_request(:owed, _from, s), do: {:reply, Table.owed(s.db), s}
   defp handle_request(:cloned, _from, s), do: {:reply, Table.cloned(s.db), s}
@@ -2765,6 +2788,7 @@ defmodule CodingAgentFramework.Jobs do
       end
 
       with rows when is_list(rows) <- call(jobs, :cloned), do: drop_clones(jobs, config, rows)
+      late_sweep(jobs, config)
     end
   end
 
@@ -2772,13 +2796,18 @@ defmodule CodingAgentFramework.Jobs do
     with {:ok, row} <- row_of(jobs, id), do: drop_clones(jobs, config, [row])
   end
 
-  # The other row that names a clone and has the prefix of `id`, when `fields` name its clone.
+  # The other row that names a clone and has the prefix of `id`, when `fields` name its clone;
+  # `:sweep` while the late sweep drops that prefix.
   defp prefix_taken(s, id, %{clone: name}) when is_binary(name) do
     prefix = Database.prefix(s.config.instance, id)
 
-    Enum.find_value(Table.cloned(s.db), fn row ->
-      if row.id != id and Database.prefix(s.config.instance, row.id) == prefix, do: row.id
-    end)
+    if s.work[:taking] == prefix do
+      :sweep
+    else
+      Enum.find_value(Table.cloned(s.db), fn row ->
+        if row.id != id and Database.prefix(s.config.instance, row.id) == prefix, do: row.id
+      end)
+    end
   end
 
   defp prefix_taken(_s, _id, _fields), do: nil
@@ -2805,14 +2834,19 @@ defmodule CodingAgentFramework.Jobs do
   # run of this `Jobs` is between its template and its clone yet, as each first asks `Jobs` for
   # its config and is refused `:sweeping` until this ended, and one of the process a restart
   # ended writes its clone's name to a process that is gone (Clone.tla's
-  # TemplateKeptWhileUsed). A host that does not answer is swept at the next start.
+  # TemplateKeptWhileUsed). A host whose server did not answer, or not each drop, is swept by
+  # `late_sweep/2`.
   defp sweep(jobs, config) do
-    with all when is_list(all) <- call(jobs, :rows), do: sweep_hosts(config, all)
+    with all when is_list(all) <- call(jobs, :rows) do
+      for {host, %{postgres: _}} <- config.hosts,
+          sweep_host(config, host, all),
+          do: call(jobs, {:swept, host})
+    end
   end
 
-  defp sweep_hosts(config, all) do
+  # Whether the host is swept.
+  defp sweep_host(config, host, all) do
     rows = Map.new(all, &{&1.id, &1.state})
-    now = System.os_time(:millisecond)
 
     # F-713: only a row that names a clone was given its prefix, so only it keeps the prefix.
     open =
@@ -2821,28 +2855,86 @@ defmodule CodingAgentFramework.Jobs do
           into: MapSet.new(),
           do: Database.prefix(config.instance, id)
 
-    for {host, %{postgres: _}} <- config.hosts,
-        {:ok, {server, ctx}} <- [server(config, host, @settle_read)],
-        {:ok, found} <- [Database.orphans(ctx, server, config.instance, @database)] do
+    on_server(config, host, fn ctx, server, found ->
       old = found.legacy
+      now = System.os_time(:millisecond)
 
-      for build <- found.builds ++ old.builds, do: Database.drop(ctx, server, build, @database)
+      builds =
+        for build <- found.builds ++ old.builds, do: Database.drop(ctx, server, build, @database)
 
-      for {prefix, ids} <- [
-            {"caf_#{config.instance}_job_", found.clones},
-            {"caf_job_", old.clones}
-          ],
-          id <- ids,
-          rows[id] not in @open,
-          do: Database.drop(ctx, server, prefix <> id, @database)
+      clones =
+        for {prefix, ids} <- [
+              {"caf_#{config.instance}_job_", found.clones},
+              {"caf_job_", old.clones}
+            ],
+            id <- ids,
+            rows[id] not in @open,
+            do: Database.drop(ctx, server, prefix <> id, @database)
 
-      for prefix <- found.prefixes,
-          not MapSet.member?(open, prefix),
-          do: Database.drop_prefix(ctx, server, prefix, @database)
+      prefixes =
+        for prefix <- found.prefixes,
+            not MapSet.member?(open, prefix),
+            do: Database.drop_prefix(ctx, server, prefix, @database)
 
-      for t <- Database.retire(found.templates, config.template_keep, now) ++ old.templates,
-          do: Database.drop_template(ctx, server, t, @database)
+      templates =
+        for t <- Database.retire(found.templates, config.template_keep, now) ++ old.templates,
+            do: Database.drop_template(ctx, server, t, @database)
+
+      Enum.all?(builds ++ clones ++ prefixes ++ templates, &(&1 == :ok))
+    end)
+  end
+
+  # What `fun` says of the databases a sweep may drop on the host. A host with no server has
+  # none, so it is swept. One that did not answer is not.
+  defp on_server(config, host, fun) do
+    with {:ok, {server, ctx}} <- server(config, host, @settle_read),
+         {:ok, found} <- Database.orphans(ctx, server, config.instance, @database) do
+      fun.(ctx, server, found)
+    else
+      answer -> answer == {:refused, {:db, :no_server}}
     end
+  end
+
+  # Clone.tla's late sweep (F-1048): each host the start's sweep left is swept beside the runs of
+  # this life. So the databases are listed first and the rows read after: a run writes its row
+  # before it makes a clone. Only what no row names is dropped. A cut build and an old template
+  # wait for the next start, since a run may be at work on one. The first drop not answered ends
+  # it until the next settle.
+  defp late_sweep(jobs, config) do
+    with hosts when is_list(hosts) <- call(jobs, :unswept) do
+      for host <- hosts,
+          on_server(config, host, &late_drops(jobs, config, &1, &2, &3)),
+          do: call(jobs, {:swept, host})
+    end
+  end
+
+  defp late_drops(jobs, config, ctx, server, found) do
+    with rows when is_list(rows) <- call(jobs, :cloned) do
+      named = MapSet.new(rows, & &1.id)
+
+      Enum.all?(found.prefixes, fn prefix ->
+        case call(jobs, {:take, prefix}) do
+          :ok -> Database.drop_prefix(ctx, server, prefix, @database) == :ok
+          answer -> answer == {:refused, :named}
+        end
+      end) and
+        Enum.all?(found.clones, fn id ->
+          id in named or
+            Database.drop(ctx, server, "caf_#{config.instance}_job_#{id}", @database) == :ok
+        end)
+    else
+      _unread -> false
+    end
+  end
+
+  defp left([]), do: :ok
+
+  defp left(hosts) do
+    Logger.warning(
+      "caf jobs: the start's sweep left databases on #{Enum.join(hosts, ", ")}: the server did " <>
+        "not answer in time. A later settle drops the clones that no job names. Cut builds and " <>
+        "old templates wait for the next start"
+    )
   end
 
   # A running row whose cancel is asked: its job is ended on its host, then waited for there, and
