@@ -187,7 +187,18 @@ defmodule CodingAgentFramework.ElsewhereSetup do
         {:ok, %{url: RunTree.repo(trees, row.run), upload_pack: git, env: []}}
       end,
       trees: fn "mac" ->
-        if Agent.get(world, & &1.back), do: {:ok, trees}, else: {:unknown, :no_link}
+        case Agent.get(world, & &1.back) do
+          true ->
+            {:ok, trees}
+
+          false ->
+            {:unknown, :no_link}
+
+          # The files are about to come, and the test says when.
+          {:held, test} ->
+            send(test, {:bringing, self()})
+            receive(do: (:go -> {:ok, trees}))
+        end
       end,
       log: fn "mac" -> if up?(world), do: {:ok, log}, else: {:unknown, :no_link} end,
       out: out,
@@ -277,7 +288,7 @@ defmodule CodingAgentFramework.ElsewhereSetup do
 
   defp up?(world), do: Agent.get(world, & &1.link)
 
-  @doc "Sets `on` (the hosts that beat), `link` or `fetch` of the test's world."
+  @doc "Sets `on` (the hosts that beat), `link`, `fetch` or `back` of the test's world."
   def set(c, key, value), do: Agent.update(c.world, &Map.put(&1, key, value))
 
   @doc "Starts the instance's asker."
@@ -331,6 +342,13 @@ defmodule CodingAgentFramework.ElsewhereSetup do
   def ended(run) do
     assert_receive {:order, %{"run" => ^run, "line" => "ended " <> _} = body}, scaled(60_000)
     body
+  end
+
+  @doc "Waits until the instance is through with `run`, whose wrapper is gone."
+  def over(c, run) do
+    said = "ended unknown caller_gone"
+    said? = fn -> if row(c, run).line == said, do: {:ok, :said}, else: :not_yet end
+    assert {:ok, _} = await(said?)
   end
 
   @doc "The leases on a host that are not released."

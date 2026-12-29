@@ -10,6 +10,7 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
   import CodingAgentFramework.TestHost
   import ExUnit.CaptureLog
 
+  alias CodingAgentFramework.{Jobs, Scheduler}
   alias CodingAgentFramework.Runs.{Follow, HostAsker, HostRuns, RunLog}
 
   @subject_late late()
@@ -101,19 +102,38 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
     assert {:ok, %{state: "ended"}} = Follow.wait(c.follow, "run-r1", scaled(60_000))
     refute File.exists?(Path.join(c.dir, "go"))
     refute_received {:order, %{"line" => "ended" <> _}}
-
-    assert {:ok, _} =
-             await(fn ->
-               if row(c, "r1").line == "ended unknown caller_gone",
-                 do: {:ok, :said},
-                 else: :not_yet
-             end)
+    over(c, "r1")
 
     # The other host's lease goes once the job reads ended there.
     assert {:ok, _} =
              await(fn ->
                if open(c) == [], do: {:ok, :free}, else: :not_yet
              end)
+  end
+
+  # HostLog.tla's CancelFirst: the ask ends before the cancel, so no job starts after it.
+  test "a stop while the run waits for the pool ends its ask, and no job comes later", c do
+    set(c, :on, [])
+    ask(c, "r1", held(c))
+    asker = asker!(c)
+
+    waits? = fn ->
+      {:ok, view} = Scheduler.view(c.scheduler)
+      if view.waiting == [], do: :not_yet, else: {:ok, :waits}
+    end
+
+    assert {:ok, _} = await(waits?)
+    fact(c, "run_over", "r1")
+    HostAsker.cue(asker)
+    over(c, "r1")
+    set(c, :on, ["mac", "a"])
+    # The next run starts, so the pool gave what it had to give.
+    ask(c, "r2", held(c))
+    HostAsker.cue(asker)
+    started("r2")
+    assert Enum.all?(Jobs.of_run(c.jobs, "run-r1"), &(&1.state in ~w(interrupted refused)))
+    # Only an order that names a job has the key.
+    refute_received {:order, %{"run" => "r1", "job" => _}}
   end
 
   test "a host that a person removed has its runs' jobs ended", c do

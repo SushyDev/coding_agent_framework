@@ -83,6 +83,14 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
   @spec follow(pid, String.t(), String.t()) :: {:ok, said} | {:refused, term} | {:unknown, term}
   def follow(asker, id, process), do: call(asker, {:follow, id, process})
 
+  @doc """
+  The open run that `id` names (`NodeRuns.named/2`), and whether the link is up. `{:refused, {:no_run, id}}` for one that
+  is over, or whose process is gone and that is over at the next look.
+  """
+  @spec open(pid, String.t()) ::
+          {:ok, NodeRuns.row(), boolean} | {:refused, term} | {:unknown, term}
+  def open(asker, id), do: call(asker, {:open, id})
+
   defp call(asker, request) do
     GenServer.call(asker, request, @call)
   catch
@@ -156,6 +164,18 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
 
   def handle_call({:follow, id, process}, {pid, _}, s) do
     joined(s, NodeRuns.get(s.db, id), pid, process)
+  rescue
+    e in Store.Busy -> {:reply, {:unknown, e}, s}
+  end
+
+  def handle_call({:open, id}, _from, s) do
+    with %{} = row <- NodeRuns.named(s.db, id),
+         process = NodeRuns.process(row),
+         false <- s.states.([process])[process] == :ended do
+      {:reply, {:ok, row, s.up?.()}, s}
+    else
+      _none_or_gone -> {:reply, {:refused, {:no_run, id}}, s}
+    end
   rescue
     e in Store.Busy -> {:reply, {:unknown, e}, s}
   end
