@@ -12,7 +12,7 @@ defmodule CodingAgentFramework.Intake.Event do
       iex> body = ~s({"hook_event_name": "UserPromptSubmit", "session_id": "s", "prompt_id": "p"})
       iex> CodingAgentFramework.Intake.Event.parse(body)
       %{event: "UserPromptSubmit", session_id: "s", key: "UserPromptSubmit:s:p",
-        data: body, problem: nil, hold: false}
+        data: body, problem: nil, hold: false, prompt_id: "p"}
       iex> CodingAgentFramework.Intake.Event.parse("{").problem
       :not_json
 
@@ -21,6 +21,7 @@ defmodule CodingAgentFramework.Intake.Event do
   an allow once's grant answers it.
 
   A `PreToolUse`'s row also has `menu_hash`, by `CodingAgentFramework.Intake.MenuHash` (F-1011).
+  Any row has its post's `prompt_id`, `agent_id` and `tool_name`, when the post carries them.
   """
 
   alias CodingAgentFramework.Intake.MenuHash
