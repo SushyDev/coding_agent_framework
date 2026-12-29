@@ -242,10 +242,14 @@ defmodule CodingAgentFramework.Jobs.DatabaseSweepTest do
     taking? = fn -> match?(%{work: %{taking: _}}, state_of(c.jobs)) end
     assert {:ok, true} = await(fn -> {:ok, taking?.()} end, & &1, scaled(20_000))
 
-    assert {:refused, {:db, {:prefix_taken, :sweep}}} = run(c, "c24164")
+    assert {:refused, {:db, {:prefix_taken, :sweep}} = why} = run(c, "c24164")
+    assert Jobs.refusal_class(why) == :wait
+    assert Jobs.refusal_class({:db, {:prefix_taken, "c17439"}}) == :final
     File.rm!(Path.join(c.dir, "hold-drop"))
     late_swept(c)
     assert TestPostgres.databases(c.pg, "caf_#{c.inst}_x") == []
+    # The refused job keeps its row, so what waited asks again under a new id.
+    assert {:refused, {:job_exists, "c24164"}} = run(c, "c24164")
     assert {:ok, %{exit: 0}} = run(c, "c17439")
   end
 end

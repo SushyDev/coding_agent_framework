@@ -627,6 +627,7 @@ framework's hooks deciding:
     | a sibling's `{:beside, name, why}` | as its `why` |
     | a sync step's own failure: `{:sync, {:git, step, status, _}}`, `{:sync, {:status, status, _}}`, `{:sync, {:git_config, …}}` | final |
     | a setup step's: `{:setup, tree, {:exit \| :status, status, _}}`, `{:no_key, path}`, `{:marker, _}` | final |
+    | a late sweep drops the prefix now: `{:db, {:prefix_taken, :sweep}}` (F-1048) | wait |
     | the start's own steps (`{:host, …}`, `{:forward, …}`, `{:db, …}`), the worktree's git (`{:index, …}`, `{:git, …}`), `{:run_ended, job}`, any other | final |
   - **light runs** (F-894, `RemotePlace.tla`'s `Here`, `RemoteRun.tla`'s `LightSaysChange`): an
     entry of class `light` is a small command that changes no tracked file, such as a model check.
@@ -10077,7 +10078,9 @@ once a newer job was sent), `LastIsKept` (no job is stopped for one not sent), `
 `RunningHoldsRoom` hold in each state. `LostIsFollowed` and `OldStops` hold in time. A job may
 also leave no end, or lose its wrapper alone (F-920, F-921): `LostIsDead` (nothing runs of a job
 read lost), `LostWaits`, `LostIsGiven`, `GoneIsTold` and `OrphanEnds` (a job with no wrapper ends
-at its timeout). `TermFirst` (F-1042): such a job is sent TERM before its KILL. Its twenty-four Breaks each remove one rule. `GroupEnd.tla` (F-1048) models the end of a held program that is its whole group, as a service is:
+at its timeout). `TermFirst` (F-1042): such a job is sent TERM before its KILL. Its twenty-four
+Breaks each remove one rule.
+`GroupEnd.tla` (F-1048) models the end of a held program that is its whole group, as a service is:
 `EndedIsGone` (nothing of the group runs once the end is written), `OwnOnly` (no signal to another's
 group), `GoneIsGone` (`gone` is said only of a group that is gone) and `Ends`. Its Breaks read or
 signal the leader alone, skip the boot, or take a `ps` that failed for a pid that is gone.

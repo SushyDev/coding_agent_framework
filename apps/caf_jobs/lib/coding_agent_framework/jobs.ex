@@ -497,10 +497,11 @@ defmodule CodingAgentFramework.Jobs do
   is not the one
   last used of its project's `paths`. Until that sweep ended, a run is refused `{:refused,
   :sweeping}` before anything of it is written, so the sweep never drops what a run makes. A new
-  digest makes a new template and leaves the old one to that sweep. A server too busy to answer the start's sweep is named in the log, and a later
-  settle drops there each clone and prefix that no row names (F-1048). The names of before F-386
-  (`caf_job_<id>`, `caf_tpl_<digest>`) are swept at a start the same way, by the job's id for a clone, and none is made again. Before any row, a shape it
-  cannot read is `{:refused, {:bad, :db}}` and a path not there `{:refused, {:db, {:no_files,
+  digest makes a new template and leaves the old one to that sweep. A server too busy to answer
+  the start's sweep is named in the log, and a later settle drops there each clone and prefix that
+  no row names (F-1048). The names of before F-386 (`caf_job_<id>`, `caf_tpl_<digest>`) are swept
+  at a start the same way, by the job's id for a clone, and none is made again. Before any row, a
+  shape it cannot read is `{:refused, {:bad, :db}}` and a path not there `{:refused, {:db, {:no_files,
   paths}}}`. After the sync, nothing having run: `{:refused, {:db, :no_server}}` (the entry
   names no file, or the host has none; never for `when: :host_has_server`), `{:refused, {:db, :template_busy}}` (another run builds
   the template now: decided, it is refused at once, not waited for), `{:refused, {:db,
@@ -801,6 +802,7 @@ defmodule CodingAgentFramework.Jobs do
   Says whether a job refused before its command ran may pass when asked again unchanged
   (`:wait`), or needs a change first (`:final`). It reads the `why` of `{:refused, why}` from
   `run/6` (F-629). Nothing asks again on its own: the caller decides.
+  A refused job keeps its row, except one refused `:sweeping`, so it is asked again under a new id.
 
   `:wait`, since what refused it ends by itself:
 
@@ -814,7 +816,9 @@ defmodule CodingAgentFramework.Jobs do
     * the pool: `{:placement, why}` unless `refused_by/1` says that the run is refused
       everywhere, `{:lease, why}`, `{:fence, other}`, `{:start, :not_held}`;
     * a sibling's sync refused for one of these, `{:beside, name, why}`;
-    * `Jobs`' start, whose sweep has not ended yet: `:sweeping`.
+    * `Jobs`' start, whose sweep has not ended yet: `:sweeping`;
+    * a late sweep that drops what an earlier job of the prefix left: `{:db, {:prefix_taken,
+      :sweep}}` (F-1048). A prefix that another row has is `:final`.
 
   `:final` for any other: a git or rsync step that failed with its own status (`{:sync, {:git,
   step, status, out}}`, `{:sync, {:status, status, out}}`), a copy whose check found tracked
@@ -837,6 +841,7 @@ defmodule CodingAgentFramework.Jobs do
   """
   @spec refusal_class(term) :: :final | :wait
   def refusal_class(:sweeping), do: :wait
+  def refusal_class({:db, {:prefix_taken, :sweep}}), do: :wait
   def refusal_class(why) when elem(why, 0) in [:turn_held, :cut, :turn, :copy_busy], do: :wait
   def refusal_class({:sync, why}), do: step_class(why)
   def refusal_class({:setup, _tree, why}), do: step_class(why)
