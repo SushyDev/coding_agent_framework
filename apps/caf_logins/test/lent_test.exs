@@ -7,7 +7,7 @@ defmodule CodingAgentFramework.LentTest do
   import ExUnit.CaptureLog
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Accounts, Host, Logins}
+  alias CodingAgentFramework.{Accounts, Host, InputGate, Logins}
   alias CodingAgentFramework.Logins.{Hosts, Lender, Lent, Table}
   alias CodingAgentFramework.Store
 
@@ -25,7 +25,9 @@ defmodule CodingAgentFramework.LentTest do
     printf '%s\\n' "$*" >> "#{dir}/lines"
     while :; do case $1 in -o) shift 2 ;; --) shift; break ;; *) break ;; esac; done
     shift
-    [ -e "#{dir}/cut" ] && exec #{program!(:sh)} -c "$*" < /dev/null
+    [ -e "#{dir}/closed" ] && { exec <&-; : > "#{dir}/closed.now"; exec #{program!(:sleep)} 60; }
+    # A connection that broke: the input was taken here, and none of it came there.
+    [ -e "#{dir}/cut" ] && { read -r _; exec #{program!(:sh)} -c "$*" < /dev/null; }
     exec #{program!(:sh)} -c "$*"
     """)
 
@@ -90,6 +92,23 @@ defmodule CodingAgentFramework.LentTest do
       File.write!(Path.join(c.dir, "cut"), "")
       assert lend(c, 2, copy(%{accessToken: "never-came"})) == {:refused, :cut}
       assert token(c) == @access
+    end
+
+    # F-1023: ssh took nothing of the copy.
+    test "whose copy nobody read has no answer, and its caller lives on", c do
+      File.write!(Path.join(c.dir, "closed"), "")
+      closed = Path.join(c.dir, "closed.now")
+      wait = fn -> {:ok, _} = await(fn -> File.read(closed) end) end
+      opts = [timeout: scaled(20_000), reaper: {:via, InputGate, wait}]
+
+      log =
+        capture_log(fn ->
+          assert Lent.send(c.at, c.to, {1, copy()}, opts) == {:unknown, :no_answer}
+        end)
+
+      assert log =~ "left its input unread"
+      refute log =~ @access
+      refute File.exists?(Lent.file(c.to))
     end
 
     test "says what kept it from its end", c do

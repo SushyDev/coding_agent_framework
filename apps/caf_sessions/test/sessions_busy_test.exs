@@ -311,6 +311,8 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     opts = between(ctx, false)
     ctx = restarted(ctx, held, [wake: {50, 200}] ++ opts)
     Table.update(ctx.table, row(ctx, "quiet").id, status: "starting")
+    # A settle that was between its two lookups found the row in neither, and armed no wake.
+    send(ctx.sessions, :deadline)
     reads(3, false)
     assert %{status: "starting"} = row(ctx, "quiet")
 

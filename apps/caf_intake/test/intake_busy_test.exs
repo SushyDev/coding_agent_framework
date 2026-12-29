@@ -231,6 +231,8 @@ defmodule CodingAgentFramework.IntakeBusyTest do
       capture_log(fn ->
         send(callback, {:answer, :allow})
         assert %{status: 200, resp_body: ""} = Task.await(task, scaled(10_000))
+        # A try at the busy store can outlast the plug, which then answers first.
+        state(intake)
       end)
 
     assert log =~
