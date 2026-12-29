@@ -2076,7 +2076,11 @@ defmodule CodingAgentFramework.NodeTest do
     end
 
     {:ok, prompt} = asked.("open")
-    assert %{host: "mac", agent: "d1", text: "on host mac: Bash ls", unheard: nil} = prompt
+
+    assert %{host: "mac", agent: "d1", text: "on host mac: Bash. " <> input, unheard: nil} =
+             prompt
+
+    assert input =~ "\ncommand: ls\n"
     assert {:ok, :stored} = CodingAgentFramework.answer(c.instance, prompt.id, "deny", "sam")
     assert {:ok, %{unheard: nil}} = asked.("stale")
     again = CodingAgentFramework.answer(c.instance, prompt.id, "deny", "sam")
@@ -2189,7 +2193,8 @@ defmodule CodingAgentFramework.NodeTest do
     end
 
     {:ok, prompt} = asked.(:one)
-    assert %{status: "open", agent: "d1", text: "on host mac: Bash true"} = prompt
+    assert %{status: "open", agent: "d1", text: "on host mac: Bash. " <> input} = prompt
+    assert input =~ "command: true\n"
     assert {:ok, :stored} = CodingAgentFramework.answer(c.instance, prompt.id, "allow", "sam")
     {:ok, []} = asked.([])
 
