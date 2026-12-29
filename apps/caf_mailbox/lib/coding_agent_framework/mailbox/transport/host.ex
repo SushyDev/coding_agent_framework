@@ -37,6 +37,8 @@ defmodule CodingAgentFramework.Mailbox.Transport.Host do
   `{:unknown, why}` and `{:undelivered, why}` are told to its sender, and so is `:delivered` after
   one of them. `{:next_turn, why}` makes a `now` row due again as a `next_turn` row, also for the run
   that refused it: its node does not know the order `now` (F-937, `model/tla/HostLanes.tla`).
+  `{:text, why}` is a refusal for the order's text, which no other order of it would pass: the node
+  could not write its file, or is of a build that writes none (F-1036).
 
       iex> alias CodingAgentFramework.Mailbox.Transport.Host
       iex> row = %{status: "sending", host: "box", fence: 1, hand: 1}
@@ -45,9 +47,14 @@ defmodule CodingAgentFramework.Mailbox.Transport.Host do
       {:next_turn, {:refused, ~s(["unknown_kind","now"])}}
       iex> Host.settle(%{row | hand: 2}, [word], 1)
       :ask
+      iex> Host.settle(row, [%{word | reason: "too_long"}], 1)
+      {:text, {:refused, "too_long"}}
   """
   @spec settle(map, [map], integer | nil) ::
-          :keep | :ask | :delivered | {:queued | :next_turn | :unknown | :undelivered, term}
+          :keep
+          | :ask
+          | :delivered
+          | {:queued | :next_turn | :text | :unknown | :undelivered, term}
   def settle(row, words, fence) do
     own = Enum.find(words, &(&1.host == row.host and &1.hand == row.hand))
 
@@ -62,6 +69,12 @@ defmodule CodingAgentFramework.Mailbox.Transport.Host do
   defp sending(nil, true), do: {:queued, :given_up}
   defp sending(nil, false), do: :ask
   defp sending(%{word: "refused", reason: @no_now}, _), do: {:next_turn, {:refused, @no_now}}
+
+  defp sending(%{word: "refused", reason: "too_long" = why}, _), do: {:text, {:refused, why}}
+
+  defp sending(%{word: "refused", reason: ~s(["due_file",) <> _ = why}, _),
+    do: {:text, {:refused, why}}
+
   defp sending(%{word: "refused", reason: why}, _given_up?), do: {:queued, {:refused, why}}
   defp sending(%{word: "unknown", reason: why}, _given_up?), do: {:unknown, why}
   defp sending(_open, true), do: {:unknown, :given_up}

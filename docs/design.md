@@ -7014,8 +7014,7 @@ reading for delegates:
   again. With no home, the row goes without the rows riding it. If it is too long by itself it is
   `undelivered` at once (`["too_long", "no_home"]`), its sender is told the size and the bound, and the rows
   behind it go (`Delivery.tla`'s `WaitBound`, `Break_Delivery_NoStreamPointer`,
-  `Break_Delivery_StreamWaitForever`). A node still refuses an order with such a text. The row
-  then waits, with the rows of its mode behind it, for as long as that run lives (F-1036).
+  `Break_Delivery_StreamWaitForever`). For an agent on another host its node writes the file (F-1036, below).
 - **Turns are events.** A turn ends with exactly one `result`, whose `user_message_uuids` name
   the messages it took. A message goes in only after its delegate's turn has ended: one written
   during a turn joins it. A delegate can start a turn by itself (a background task that ends
@@ -7343,7 +7342,17 @@ agent runs (`hosts:`); every agent is here until a start can go to a host.
   number, the hand. Rows due behind it go in the same text, `at` its id. The order carries the hand,
   and the link takes a hand once. So the mail asks again until it reads the hand in the table, after
   a restart too.
-- `done` and `late` deliver the row. `refused` makes it due again, first and in the old order, for
+- A text longer than a line to the agent takes goes whole in the order, up to the link's 1,048,576 bytes of
+  JSON (F-1036). The node writes it to `<home>/due/<agent>/<message uuid>.md` there, and the line names that
+  file but not the sender, which the file's text begins with. The file is whole before the line goes, and an
+  act made again writes the same one. A start's first text goes the same way, before any other work of the start.
+- A node that can't write the file refuses the order at once, `["due_file", reason]`, and a start with that
+  reason. A build from before this refuses such a message as `too_long`. `Mailbox` then makes the row
+  `undelivered` and tells its sender, as for an order over the link's bound, which is never stored. The rows
+  behind it go on (`HostMail.tla`, rules 9 and 13, `Break_HostMail_TextWaits`).
+- No row ends for the length of the others in its order (rule 14, `Break_HostMail_RidesEnd`). If it is
+  short enough alone, it goes again once with none, to the same run too. The others are due again.
+- `done` and `late` deliver the row. Any other `refused` makes it due again, first and in the old order, for
   another run only. While that run lives nothing goes past it, and the deliver bound counts from when
   it was stored, whatever the reason was. If the agent ends, the sender hears that it was not
   delivered. An order never written before a give-up makes its row due again.

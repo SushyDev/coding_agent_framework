@@ -68,7 +68,7 @@ defmodule CodingAgentFramework.Sessions.Node do
   require Logger
 
   alias CodingAgentFramework.{Programs, Sessions, Shell, Store, Stream}
-  alias CodingAgentFramework.Sessions.{Facts, Heads, Orders, Setup, Setups, Table}
+  alias CodingAgentFramework.Sessions.{Due, Facts, Heads, Orders, Setup, Setups, Table}
 
   @again 5_000
   @interrupt 5_000
@@ -112,6 +112,9 @@ defmodule CodingAgentFramework.Sessions.Node do
   - `write:`, a function of a function of the store that answers facts, which runs it in one
     transaction and answers `{:ok, numbers}` or why not. That function may take the connection too, as
     `Link.Node.write/2` gives it;
+  - optionally `home:`, the framework home that `sessions:` has. A text longer than a line to an agent
+    takes goes into a file there (`Due`). With none, or when the file can't be written, its order is
+    refused, `too_long` or `{:due_file, why}`, and so is a start with such a first text;
   - `sessions:`, `stream:`, and `press:`, the bound that `Sessions.stop/3` takes;
   - `launch:`, a function of an agent's name and its start (`Orders.read/1`) that answers `{:ok, account, launch}`, what
     this host adds to it (`claude:`, `env:` with the start's variables), or `{:refused, reason}`.
@@ -317,6 +320,7 @@ defmodule CodingAgentFramework.Sessions.Node do
         hooked_for: Keyword.get(opts, :hooked_for, @hooked_for),
         interrupt: Keyword.get(opts, :interrupt_within, @interrupt),
         open_bound: Keyword.get(opts, :open_bound, @open_bound),
+        home: Keyword.get(opts, :home),
         waiting: Keyword.get(opts, :waiting),
         # By the number of an order that a hook took: that call, and how the hook ended.
         hooks: %{},
@@ -1010,7 +1014,10 @@ defmodule CodingAgentFramework.Sessions.Node do
     by = act.deadline - Sessions.start_wait(s.timeout, nil)
 
     # What a cut setup left comes first: nothing is refused while it lives.
+    # Then the first text, since a start whose text can't go in is refused before any work for it.
     with :ok <- swept(s, agent, act.setup),
+         {:ok, text} <- line_text(s, agent, start.first),
+         start = put_in(start.first.text, text),
          {:ok, account, launch} <- s.launch.(agent, start),
          {said, cwd} when said in [:ok, :setting] <- s.tree.(agent, start),
          :ok <- set_up(s, agent, start, {said, cwd}, by - s.timeout),
@@ -1024,8 +1031,10 @@ defmodule CodingAgentFramework.Sessions.Node do
     end
   end
 
-  defp make(s, _agent, session, {:message, _, _} = line, _act),
-    do: Stream.write(s.stream, session, line)
+  defp make(s, agent, session, {:message, uuid, text}, _act) do
+    with {:ok, text} <- line_text(s, agent, %{uuid: uuid, text: text}),
+         do: Stream.write(s.stream, session, {:message, uuid, text})
+  end
 
   # It ends by the deadline of its mark: a look after that may refuse the order.
   defp make(s, _agent, session, {:interrupt, id, turn, _name}, act) do
@@ -1054,6 +1063,25 @@ defmodule CodingAgentFramework.Sessions.Node do
 
   defp make(s, agent, _session, {:head, run, groups}, _act),
     do: with({:ok, []} <- s.left.(groups), do: s.head.(agent, run))
+
+  # The text of the line to the agent (F-1036): the order's own, or for one longer than a line takes,
+  # a sentence that names the file it is in. The file has the message's name, so an act that is made
+  # again writes the same one. It is whole before the line goes.
+  defp line_text(s, agent, %{uuid: uuid, text: text}) do
+    cond do
+      Stream.Line.encode({:message, uuid, text}) != {:refused, :too_long} -> {:ok, text}
+      s.home == nil -> {:refused, :too_long}
+      true -> due_text(s, agent, uuid, text)
+    end
+  end
+
+  defp due_text(s, agent, uuid, text) do
+    case Due.write(s.home, agent, uuid, text) do
+      {:ok, path} -> {:ok, Due.line(path, false)}
+      # Each try would be a new order, so the sender hears it now.
+      {:unknown, why} -> {:refused, why}
+    end
+  end
 
   # A node that starts again makes each open act again, so the one before must not go on beside it.
   defp dies_with(node) do
