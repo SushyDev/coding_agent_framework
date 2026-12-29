@@ -48,7 +48,7 @@ defmodule CodingAgentFramework.Intake.Table do
       :unread
   """
 
-  alias CodingAgentFramework.Intake.Once
+  alias CodingAgentFramework.Intake.{Once, OwedCalls}
   alias CodingAgentFramework.Store
 
   @columns ~w(id host account key event session_id data problem hold decision written_at actor
@@ -971,6 +971,36 @@ defmodule CodingAgentFramework.Intake.Table do
       "OR (e.agent_id IS NOT NULL AND EXISTS (#{subagent})) " <>
       "OR (e.agent_id IS NULL AND e.prompt_id IS NOT NULL AND " <>
       "(EXISTS (#{turn}) OR EXISTS (#{next})))"
+  end
+
+  @doc """
+  Whether the call of `entry` (`Intake.OwedCalls`), which has no row, has ended by row `upto`: by the
+  same rule as `not_ended/5`. Its place is the table's last row when its post came.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "entry_over.db")
+      iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
+      iex> row = %{event: "PreToolUse", session_id: "s", key: "PreToolUse:s:t", prompt_id: "p"}
+      iex> entry = CodingAgentFramework.Intake.OwedCalls.entry("work", row, 5, 0)
+      iex> CodingAgentFramework.Intake.Table.entry_over?(db, "laptop", entry, 9)
+      false
+  """
+  @spec entry_over?(db, String.t(), OwedCalls.entry(), integer) :: boolean
+  def entry_over?(db, host, entry, upto) do
+    call =
+      "SELECT ?1 AS host, ?2 AS account, ?3 AS session_id, ?4 AS key, ?5 AS agent_id, " <>
+        "?6 AS prompt_id, ?7 AS id, ?8 AS held_at, NULL AS written_at, NULL AS hold, NULL AS decision"
+
+    of = for field <- ~w(account session key agent prompt after at), do: entry[field]
+
+    sql = turns("?9") <> "SELECT 1 FROM (#{call}) e WHERE #{over("?9")}"
+    Store.query(db, sql, [host | of] ++ [upto]) != []
+  end
+
+  @doc "Whether `account`'s row with this key is in the table."
+  @spec stored?(db, String.t(), String.t(), String.t()) :: boolean
+  def stored?(db, host, account, key) do
+    sql = "SELECT 1 FROM intake_events WHERE host = ?1 AND account = ?2 AND key = ?3"
+    Store.query(db, sql, [host, account, key]) != []
   end
 
   # Whether row `t` came after call `e`, by row `upto`: stored after it, and arrived after it. A row
