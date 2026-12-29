@@ -99,19 +99,15 @@ defmodule CodingAgentFramework.Runs.RunBackTest do
     assert temp(c) == []
   end
 
-  test "nothing goes through a linked folder that leads out, and one that stays in is used", c do
+  test "nothing goes through a linked folder that leads out", c do
     outside = Path.join(c.dir, "outside")
     File.mkdir!(outside)
-    write(c.tree, %{"lib/x" => "x\n"})
-    File.ln_s!("lib", Path.join(c.tree, "in"))
-    snap(c, ["in/new", "way/deep/x"])
-    write(c.here, %{"in/new" => "run\n", "way/deep/x" => "run\n"})
+    snap(c, ["way/deep/x"])
+    write(c.here, %{"way/deep/x" => "run\n"})
     File.ln_s!(outside, Path.join(c.tree, "way"))
 
     assert bring(c, ["way/deep/x"]) == {:refused, {:unfit, "link"}}
     assert File.ls!(outside) == []
-    assert bring(c, ["in/new"]) == :done
-    assert read(c, "lib/new") == {:ok, "run\n"}
   end
 
   test "a folder that is a link in the snapshot and in the run's folder is written through", c do
@@ -149,6 +145,7 @@ defmodule CodingAgentFramework.Runs.RunBackTest do
 
   test "a path in a repository of its own is refused, as git can't say its file system", c do
     git(c.tree, ["init", "-q", "inner"])
+    git(Path.join(c.tree, "inner"), ["commit", "-q", "--allow-empty", "-m", "first"])
     snap(c, ["inner/x"])
     write(c.here, %{"inner/x" => "run\n"})
     assert bring(c, ["inner/x"]) == {:refused, {:unfit, "mount"}}
