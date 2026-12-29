@@ -144,10 +144,50 @@ defmodule CodingAgentFramework.BoundsGateTest do
   test "a receive with no bound passes only where the suite's own bound is scaled" do
     assert found("assert_receive :done") == []
 
-    assert found("assert_receive :done", "assert_receive_timeout: 5_000") == [
+    assert found("assert_receive :done", "assert_receive_timeout: #{5_000}") == [
              {1, :assert_receive}
            ]
 
     assert found("assert_receive :done", "trace: true") == [{1, :assert_receive}]
+  end
+
+  # F-1051: an option of a test whose name says it bounds a wait, with a number written out.
+  test "an option that bounds a wait with a number written out is named with its line" do
+    source = """
+    run(timeout: #{10_000})
+    opts = [row_budget: #{1_000}, lock_wait: #{5_000}]
+    Tracker.start(%{idle_bound: #{60_000}, restart_wait: #{100}})
+    sync(timeout: #{5_000} * 2)
+    """
+
+    assert options(source) == [
+             {1, :timeout},
+             {2, :row_budget},
+             {2, :lock_wait},
+             {3, :idle_bound},
+             {3, :restart_wait},
+             {4, :timeout}
+           ]
+  end
+
+  test "an option that is scaled, a subject, out of the range or not a bound passes" do
+    source = """
+    run(timeout: scaled(10_000))
+    run(timeout: @subject_cut)
+    run(timeout: 99)
+    run(timeout: 60_001)
+    run(timeout: 300 * @min)
+    run(timeout: opts[:timeout])
+    run(timeouts: 5_000, waiting: 5_000, count: 5_000, at: 1_000)
+    send(self(), {:timeout, 500})
+    """
+
+    assert options(source) == []
+  end
+
+  defp options(source) do
+    for {:fixed_option, "test/a_test.exs", line, key} <-
+          BoundsGate.options([{"test/a_test.exs", source}]),
+        do: {line, key}
   end
 end

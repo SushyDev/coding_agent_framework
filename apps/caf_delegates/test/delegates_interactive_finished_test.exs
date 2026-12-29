@@ -11,6 +11,10 @@ defmodule CodingAgentFramework.DelegatesInteractiveFinishedTest do
   import CodingAgentFramework.DelegatesInteractiveSetup
   import CodingAgentFramework.TestHost
 
+  @subject_read_bound 1_000
+  @subject_row_budget 1_000
+  @subject_end_bound 1_000
+
   alias CodingAgentFramework.{Accounts, Acts, Delegates, Holder, Mailbox}
   alias CodingAgentFramework.ScreenStandIn
   alias CodingAgentFramework.{Sessions, SessionsSetup, Transcripts}
@@ -167,7 +171,12 @@ defmodule CodingAgentFramework.DelegatesInteractiveFinishedTest do
     on_exit(fn -> if Process.alive?(reader), do: :sys.resume(reader) end)
     # Turns it has kept are answered while the reader's offset stands, with no read. A new start
     # has none, so it reads, and is cut.
-    opts = [read_bound: 1_000, row_budget: 1_000, end_bound: 86_400_000]
+    opts = [
+      read_bound: @subject_read_bound,
+      row_budget: @subject_row_budget,
+      end_bound: 86_400_000
+    ]
+
     ctx = restart_with(ctx, ctx.dopts ++ opts)
     # The event makes any rest its first settle gave it void.
     hook!(ctx, sid)
@@ -248,7 +257,14 @@ defmodule CodingAgentFramework.DelegatesInteractiveFinishedTest do
   test "a finished delegate's read that took no chunk rests, then goes on from its place", ctx do
     {path, id} = finished_taken(ctx)
     reader = GenServer.whereis(ctx.dopts[:transcripts])
-    opts = [chunk: 400, read_bound: 1_000, row_budget: 1_000, end_bound: 86_400_000]
+
+    opts = [
+      chunk: 400,
+      read_bound: @subject_read_bound,
+      row_budget: @subject_row_budget,
+      end_bound: 86_400_000
+    ]
+
     ctx = restart_with(ctx, ctx.dopts ++ opts)
     settle(ctx)
     # Enough turns that the settles the 1 s timer may bring before the reader is held, a chunk
@@ -365,7 +381,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveFinishedTest do
     on_exit(fn -> signal.("CONT") end)
     # The process lives on through each SIGTERM.
     {:ok, :sent} = signal.("STOP")
-    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, acts: acts, end_bound: 1_000))
+    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, acts: acts, end_bound: @subject_end_bound))
 
     # The first end is due past `end_bound:`, the second at its retry time, 60 s after the first.
     claimed = fn n, ms ->

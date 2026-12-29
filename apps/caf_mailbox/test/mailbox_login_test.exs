@@ -75,11 +75,11 @@ defmodule CodingAgentFramework.MailboxLoginTest do
 
     logins = start_supervised!({Logins, lopts})
     inlet = start_supervised!({Inlet, tmux: ctx.server, see: scaled(2_000)})
-    lost = &Logins.lost(logins, &1, &2, session: &3, timeout: 5_000)
+    lost = &Logins.lost(logins, &1, &2, session: &3, timeout: scaled(5_000))
 
     pane = fn account, session ->
       send(me, {:pane_login, account, session})
-      Logins.pane_login(logins, account, session, timeout: 5_000)
+      Logins.pane_login(logins, account, session, timeout: scaled(5_000))
     end
 
     :ok = stop_supervised(Sessions)
@@ -104,7 +104,7 @@ defmodule CodingAgentFramework.MailboxLoginTest do
       registry: ctx.registry,
       transcripts: transcripts,
       accounts: accounts,
-      marked: &Logins.marked(logins, &1, timeout: 5_000),
+      marked: &Logins.marked(logins, &1, timeout: scaled(5_000)),
       take_bound: scaled(1_000),
       home: ctx.dir
     ]

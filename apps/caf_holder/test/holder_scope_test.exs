@@ -10,6 +10,8 @@ defmodule CodingAgentFramework.HolderScopeTest do
 
   alias CodingAgentFramework.{Holder, Host}
 
+  @subject_stop_timeout 500
+
   setup do
     {:ok, dir: test_dir()}
   end
@@ -153,6 +155,8 @@ defmodule CodingAgentFramework.HolderSystemdTest do
   """
   use ExUnit.Case, async: true
 
+  @subject_stop_timeout 500
+
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Holder, Host, SystemdUser}
@@ -291,7 +295,7 @@ defmodule CodingAgentFramework.HolderSystemdTest do
     child = String.to_integer(String.trim(File.read!(child_file)))
 
     assert {:unknown, {:left, %{unit: ^unit, count: 1, pids: [^child], says: says}}} =
-             Holder.Process.empty_scope(p, "alpha", stop_timeout: 500)
+             Holder.Process.empty_scope(p, "alpha", stop_timeout: @subject_stop_timeout)
 
     assert says =~ "(pid #{child})"
     empty = fn -> Holder.Process.empty_scope(p, "alpha") end

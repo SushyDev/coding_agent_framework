@@ -10,6 +10,13 @@ defmodule CodingAgentFramework.SchedulerTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.Scheduler
+
+  @subject_call_timeout 30_000
+  @subject_drain_timeout 1_000
+  @subject_cut_timeout 100
+  @subject_unknown_bound 1_000
+  @subject_class_wait 3_000
+  @subject_caller_wait 2_000
   alias CodingAgentFramework.Scheduler.{Pressure, Queue, Table}
 
   doctest Scheduler, only: [key: 1]
@@ -32,7 +39,7 @@ defmodule CodingAgentFramework.SchedulerTest do
       allowance: fn a -> Agent.get(gates, &Map.get(&1.spent, a, :room)) end,
       notify: &send(test, {:cue, &1}),
       queue_bound: 2,
-      max_wait: 60_000
+      max_wait: scaled(60_000)
     ]
 
     %{opts: opts, work: work, gates: gates}
@@ -202,7 +209,7 @@ defmodule CodingAgentFramework.SchedulerTest do
     end
 
     test "an owner answering unknown past the bound counts the holder gone, once", ctx do
-      s = start(ctx.opts, unknown_bound: 1_000)
+      s = start(ctx.opts, unknown_bound: @subject_unknown_bound)
       {:ok, %{id: a}} = Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
       assert_receive {:cue, %{ids: [^a]}}
 
@@ -222,13 +229,13 @@ defmodule CodingAgentFramework.SchedulerTest do
       at(ctx, 5_000)
       assert %{released_at: 1_001_000} = checked(s)[a]
       stop_supervised!(Scheduler)
-      s = start(ctx.opts, unknown_bound: 1_000)
+      s = start(ctx.opts, unknown_bound: @subject_unknown_bound)
       assert %{released_by: "holder_gone", released_at: 1_001_000} = checked(s)[a]
       refute_received {:cue, %{ids: [^a]}}
     end
 
     test "a restart keeps the line of unknown answers, which is in the row", ctx do
-      s = start(ctx.opts, unknown_bound: 1_000)
+      s = start(ctx.opts, unknown_bound: @subject_unknown_bound)
       {:ok, %{id: a}} = Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
 
       answers(ctx, "a", {:unknown, :ps})
@@ -237,12 +244,12 @@ defmodule CodingAgentFramework.SchedulerTest do
       # A deploy's restart: the new Scheduler reads the line's first time from the row.
       stop_supervised!(Scheduler)
       at(ctx, 1_000)
-      s = start(ctx.opts, unknown_bound: 1_000)
+      s = start(ctx.opts, unknown_bound: @subject_unknown_bound)
       assert %{released_by: "holder_gone", released_at: 1_001_000} = checked(s)[a]
     end
 
     test "a live answer ends the line in the row", ctx do
-      s = start(ctx.opts, unknown_bound: 1_000)
+      s = start(ctx.opts, unknown_bound: @subject_unknown_bound)
       {:ok, %{id: a}} = Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
 
       answers(ctx, "a", {:unknown, :ps})
@@ -252,7 +259,7 @@ defmodule CodingAgentFramework.SchedulerTest do
     end
 
     test "a fixed answer counts toward no bound, and is logged once", ctx do
-      s = start(ctx.opts, unknown_bound: 1_000)
+      s = start(ctx.opts, unknown_bound: @subject_unknown_bound)
       {:ok, %{id: a}} = Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
 
       # A key of another host, as after its name changed in the config: the work may still run.
@@ -269,7 +276,7 @@ defmodule CodingAgentFramework.SchedulerTest do
     end
 
     test "Table.unknown leaves a released row alone", ctx do
-      s = start(ctx.opts, unknown_bound: 1_000)
+      s = start(ctx.opts, unknown_bound: @subject_unknown_bound)
       {:ok, %{id: a}} = Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
       answers(ctx, "a", :ended)
       assert %{released_by: "monitor"} = checked(s)[a]
@@ -280,7 +287,7 @@ defmodule CodingAgentFramework.SchedulerTest do
     end
 
     test "a live run answering unknown under the bound keeps its lease", ctx do
-      s = start(ctx.opts, unknown_bound: 1_000)
+      s = start(ctx.opts, unknown_bound: @subject_unknown_bound)
       {:ok, %{id: a}} = Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
 
       answers(ctx, "a", {:unknown, :ps})
@@ -539,11 +546,13 @@ defmodule CodingAgentFramework.SchedulerTest do
   end
 
   test "a request past its deadline is never granted, though its timer has not fired", ctx do
-    s = start(ctx.opts, max_wait: 3_000)
+    s = start(ctx.opts, max_wait: @subject_class_wait)
     {:ok, _} = Scheduler.request(s, req("x", :delegate, %{"seat" => 1}))
 
     # One carries its caller's wait, one only its class's.
-    {:queued, _} = Scheduler.request(s, req("late", :delegate, %{"seat" => 1}, wait: 2_000))
+    {:queued, _} =
+      Scheduler.request(s, req("late", :delegate, %{"seat" => 1}, wait: @subject_caller_wait))
+
     {:queued, _} = Scheduler.request(s, req("slow", :delegate, %{"seat" => 1}))
 
     # The seat frees while the Scheduler is held; it reads that cue only once the timers are in
@@ -956,7 +965,7 @@ defmodule CodingAgentFramework.SchedulerTest do
   test "a request's wait runs from its ask, not from its read (F-874)", ctx do
     {s, scheduler} = held(ctx)
     req = Map.put(req("late", :delegate, %{"seat" => 1}), :wait, 300)
-    call = Task.async(fn -> Scheduler.request(s, req, timeout: 60_000) end)
+    call = Task.async(fn -> Scheduler.request(s, req, timeout: scaled(60_000)) end)
 
     # Its call is in the mailbox, and its own wait has passed while its caller waits on.
     unread = fn ->
@@ -987,7 +996,11 @@ defmodule CodingAgentFramework.SchedulerTest do
       end)
     end
 
-    ask = &Scheduler.request(late.(&1), req("late", :delegate, %{"seat" => 1}), timeout: 30_000)
+    ask =
+      &Scheduler.request(late.(&1), req("late", :delegate, %{"seat" => 1}),
+        timeout: @subject_call_timeout
+      )
+
     assert {:unknown, {:timeout, 30_000}} = ask.({:refused, :caller_gone})
 
     # A wait that passed in the queue names its time and stays a refusal.
@@ -1005,7 +1018,7 @@ defmodule CodingAgentFramework.SchedulerTest do
     ask = fn id, class, seats ->
       Task.async(fn ->
         send(test, {:asking, id})
-        Scheduler.request(s, req(id, class, %{"seat" => seats}), timeout: 30_000)
+        Scheduler.request(s, req(id, class, %{"seat" => seats}), timeout: scaled(30_000))
       end)
     end
 
@@ -1057,7 +1070,7 @@ defmodule CodingAgentFramework.SchedulerTest do
   test "the drain's child drains when its supervisor stops it, and reopens when it starts",
        ctx do
     s = start(ctx.opts)
-    start_supervised!({Scheduler.Drain, scheduler: s, timeout: 1_000})
+    start_supervised!({Scheduler.Drain, scheduler: s, timeout: @subject_drain_timeout})
     {:ok, _} = Scheduler.request(s, req("r1", :delegate, %{"seat" => 1}))
     assert {:queued, _} = Scheduler.request(s, req("r2", :delegate, %{"seat" => 1}))
 
@@ -1068,7 +1081,11 @@ defmodule CodingAgentFramework.SchedulerTest do
              Scheduler.request(s, req("r3", :delegate, %{"seat" => 1}))
 
     test = self()
-    start_supervised!({Scheduler.Drain, scheduler: s, timeout: 1_000, notify: &send(test, &1)})
+
+    start_supervised!(
+      {Scheduler.Drain, scheduler: s, timeout: @subject_drain_timeout, notify: &send(test, &1)}
+    )
+
     assert_receive {:reopen, {:ok, :open}}, scaled(5_000)
     assert {:queued, _} = Scheduler.request(s, req("r4", :delegate, %{"seat" => 1}))
   end
@@ -1107,13 +1124,17 @@ defmodule CodingAgentFramework.SchedulerTest do
     assert_receive {:asked, "held", ^s}, scaled(5_000)
 
     drain =
-      start_supervised!({Scheduler.Drain, scheduler: s, timeout: 100, notify: &send(test, &1)})
+      start_supervised!(
+        {Scheduler.Drain, scheduler: s, timeout: @subject_cut_timeout, notify: &send(test, &1)}
+      )
 
     assert_receive {:reopen, {:unknown, {:timeout, 100}}}, scaled(5_000)
     assert Process.alive?(drain)
 
     assert {:unknown, {:timeout, 100}} =
-             Scheduler.request(s, req("r1", :delegate, %{"seat" => 1}), timeout: 100)
+             Scheduler.request(s, req("r1", :delegate, %{"seat" => 1}),
+               timeout: @subject_cut_timeout
+             )
 
     send(s, :go)
     # The late ask is answered `caller_gone` and writes no row; a new one queues behind "held".

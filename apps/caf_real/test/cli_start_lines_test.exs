@@ -17,6 +17,8 @@ defmodule CodingAgentFramework.Cli.StartLinesTest do
 
   alias CodingAgentFramework.{StreamSession, TestHost, Timeline}
 
+  @subject_shutdown 100
+
   @moduletag cli: :record
   @moduletag timeout: 600_000
 
@@ -221,7 +223,7 @@ defmodule CodingAgentFramework.Cli.StartLinesTest do
       ip: {127, 0, 0, 1},
       port: port,
       startup_log: false,
-      thousand_island_options: [shutdown_timeout: 100]
+      thousand_island_options: [shutdown_timeout: @subject_shutdown]
     ]
 
     start_supervised!(Supervisor.child_spec({Bandit, opts}, id: :servers))

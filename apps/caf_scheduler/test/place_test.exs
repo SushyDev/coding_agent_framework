@@ -16,6 +16,8 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
 
   alias CodingAgentFramework.Scheduler
 
+  @subject_max_wait 60_000
+
   setup do
     {:ok, clock} = Agent.start_link(fn -> 1_000_000 end)
     {:ok, work} = Agent.start_link(fn -> %{} end)
@@ -27,7 +29,7 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
       holders: %{"work" => each_key(fn key -> Agent.get(work, &Map.get(&1, key, :live)) end)},
       clock: fn -> Agent.get(clock, & &1) end,
       queue_bound: 4,
-      max_wait: 60_000,
+      max_wait: @subject_max_wait,
       place_grace: 120_000,
       place_keeps: 2
     ]

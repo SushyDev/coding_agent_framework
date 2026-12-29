@@ -11,6 +11,8 @@ defmodule CodingAgentFramework.Runs.RemoteStopTest do
 
   alias CodingAgentFramework.{Copies, Jobs, Programs, Runs, Scheduler, Shell, TestSshd}
 
+  @subject_drain_timeout 2_000
+
   # The listener's own bound at a stop: the stop must end well inside it.
   @bound 20_000
 
@@ -97,7 +99,7 @@ defmodule CodingAgentFramework.Runs.RemoteStopTest do
       child(c.tab, :scheduler, fn -> {Scheduler, scheduler} end),
       child(c.tab, :copies, copies),
       child(c.tab, :jobs, jobs),
-      child(c.tab, :drain, fn -> {Runs.Drain, timeout: 2_000} end, 8_000)
+      child(c.tab, :drain, fn -> {Runs.Drain, timeout: @subject_drain_timeout} end, 8_000)
     ]
 
     start = {Supervisor, :start_link, [children, [strategy: :rest_for_one]]}

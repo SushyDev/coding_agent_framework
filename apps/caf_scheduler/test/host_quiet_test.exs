@@ -12,6 +12,8 @@ defmodule CodingAgentFramework.HostQuietTest do
 
   alias CodingAgentFramework.Scheduler
 
+  @subject_max_wait 60_000
+
   @gb 1_000_000_000
 
   defmodule PlusOne do
@@ -57,7 +59,7 @@ defmodule CodingAgentFramework.HostQuietTest do
       clock: fn -> Agent.get(world, & &1.now) end,
       pool: pool,
       interval: 3_600_000,
-      max_wait: 60_000
+      max_wait: @subject_max_wait
     ]
 
     %{opts: opts, world: world}

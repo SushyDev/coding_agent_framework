@@ -1,6 +1,7 @@
 defmodule CodingAgentFramework.ClaudeCLITest do
   use ExUnit.Case, async: true
 
+  @subject_tool_timeout 1_000
   alias CodingAgentFramework.ClaudeCLI
   alias CodingAgentFramework.Accounts.Account
 
@@ -298,7 +299,9 @@ defmodule CodingAgentFramework.ClaudeCLITest do
                {:refused, {:bad, :tool_timeout}}
     end
 
-    assert {:ok, %{env: env}} = ClaudeCLI.session(:parent, account(), opts(tool_timeout: 1_000))
+    assert {:ok, %{env: env}} =
+             ClaudeCLI.session(:parent, account(), opts(tool_timeout: @subject_tool_timeout))
+
     assert {"MCP_TOOL_TIMEOUT", "1000"} in env
   end
 end

@@ -9,6 +9,9 @@ defmodule CodingAgentFramework.Runs.RemoteTimeoutTest do
 
   alias CodingAgentFramework.{Copies, Jobs, Programs, Runs, Shell, TestSshd}
 
+  @subject_remote_timeout 2_000
+  @subject_max_timeout 60_000
+
   setup tags do
     dir = test_dir()
     secret = runs_secret()
@@ -47,8 +50,8 @@ defmodule CodingAgentFramework.Runs.RemoteTimeoutTest do
       jobs: fn -> jobs end,
       where: fn "fix-1", _cwd -> {:ok, %{project: "p", name: "fix-1", worktree: wt}} end,
       # The default run timeout, shrunk, and the stated bound a wrapper may name.
-      remote_timeout: 2_000,
-      max_timeout: 60_000,
+      remote_timeout: @subject_remote_timeout,
+      max_timeout: @subject_max_timeout,
       away: 5_000,
       poll: tags[:poll] || 50,
       beat: 200
@@ -60,7 +63,7 @@ defmodule CodingAgentFramework.Runs.RemoteTimeoutTest do
       )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
-    :ok = Runs.prepare(runs, programs(), port, secret, remote_timeout: 2_000)
+    :ok = Runs.prepare(runs, programs(), port, secret, remote_timeout: @subject_remote_timeout)
     %{dir: dir, wt: wt, runs: runs, jobs: jobs, port: port, secret: secret}
   end
 
@@ -115,7 +118,7 @@ defmodule CodingAgentFramework.Runs.RemoteTimeoutTest do
     argv = ["/bin/sh", "-c", "exit 0"]
 
     assert {:ok, _} =
-             Jobs.run(c.jobs, "run-toolu_t8", where, c.wt, argv, timeout: 10_000)
+             Jobs.run(c.jobs, "run-toolu_t8", where, c.wt, argv, timeout: scaled(10_000))
 
     assert {:ok, %{state: "exited", code: 0, caller: nil}} = Jobs.row(c.jobs, "run-toolu_t8")
     assert ask(c, "toolu_t8", ": mix test", "1 x", "1") == "ended unknown no_caller"

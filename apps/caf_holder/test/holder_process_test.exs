@@ -10,6 +10,8 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
 
   alias CodingAgentFramework.Holder
 
+  @subject_read_wait 1_500
+
   doctest Holder.Process
 
   setup do
@@ -129,7 +131,7 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
   test "a hold writes the program's record; a reading names it live, and it is not dead",
        %{p: p} = ctx do
     pid = hold!(ctx, "alpha", echo_tail!(ctx.dir))
-    assert {:ok, %{"alpha" => r}} = Holder.Process.read(p, ["alpha"], wait: 2_000)
+    assert {:ok, %{"alpha" => r}} = Holder.Process.read(p, ["alpha"], wait: scaled(2_000))
     assert %{socket: :live, process: :live, record: %{pid: ^pid, start: start}} = r
     assert start == own_start(pid)
     refute Holder.Process.dead?(r)
@@ -162,7 +164,7 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
     hold!(ctx, "alpha", echo_tail!(ctx.dir))
 
     assert {:ok, %{"alpha" => %{process: :live}, "nobody" => nobody}} =
-             Holder.Process.read(p, ["alpha", "nobody"], wait: 2_000)
+             Holder.Process.read(p, ["alpha", "nobody"], wait: scaled(2_000))
 
     assert %{socket: :absent, process: :none, record: nil} = nobody
     assert Holder.Process.dead?(nobody)
@@ -255,9 +257,11 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
       assert {:ok, _} = Holder.hold(p.holder, name, argv)
     end
 
-    {waited, answer} = timed(fn -> Holder.Process.read(p, ["bare1", "bare2"], wait: 1_500) end)
+    {waited, answer} =
+      timed(fn -> Holder.Process.read(p, ["bare1", "bare2"], wait: @subject_read_wait) end)
+
     assert {:ok, %{"bare1" => %{record: nil}, "bare2" => %{record: nil}}} = answer
-    assert waited in 1_500..(1_500 + @slack)
+    assert waited in @subject_read_wait..(@subject_read_wait + @slack)
   end
 
   # A deadline that lives in one call is on the monotonic clock (F-218): `dead_by/3` reads a

@@ -100,7 +100,7 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
       units: %{"slot" => 1},
       holder: {"hold", "h1"},
       where: %{host: "box"},
-      wait: 60_000
+      wait: scaled(60_000)
     }
 
     assert {:ok, _} = Scheduler.request(part(c.tab, :scheduler), hold)

@@ -8,6 +8,7 @@ defmodule CodingAgentFramework.MailboxTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
+  @subject_bound 200
 
   alias CodingAgentFramework.{Accounts, Grants, HeadlessStandIn, Intake, Mailbox, Sessions}
   alias CodingAgentFramework.{SessionsSetup, Store, Stream, Transcripts}
@@ -72,7 +73,7 @@ defmodule CodingAgentFramework.MailboxTest do
       assert {:ok, {:queued, id}} = Mailbox.message(m, "d1", "main", "report")
       {:ok, held} = await(fn -> Store.hold(Path.join(ctx.dir, "caf.db")) end)
 
-      assert Mailbox.message(m, "d1", "main", "again", timeout: 10_000) ==
+      assert Mailbox.message(m, "d1", "main", "again", timeout: scaled(10_000)) ==
                {:unknown, :store_busy}
 
       log =
@@ -1303,7 +1304,7 @@ defmodule CodingAgentFramework.MailboxTest do
       start_supervised!({Transcripts, programs: programs(), accounts: ["work"], db: db})
 
     parts = [intake: intake, transcripts: transcripts, accounts: accounts]
-    parts ++ [take_bound: 200, tool_context_bound: 200]
+    parts ++ [take_bound: @subject_bound, tool_context_bound: @subject_bound]
   end
 
   defp go(ctx) do

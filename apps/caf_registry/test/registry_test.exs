@@ -5,6 +5,8 @@ defmodule CodingAgentFramework.RegistryTest do
   alias CodingAgentFramework.{Registry, SessionFiles, Shell, Store, TestHost}
   alias CodingAgentFramework.Registry.{SessionFile, Table}
 
+  @subject_slow_ps 300
+
   doctest CodingAgentFramework.Registry
   doctest CodingAgentFramework.Registry.SessionFile
   doctest CodingAgentFramework.Registry.Table
@@ -136,7 +138,13 @@ defmodule CodingAgentFramework.RegistryTest do
 
       for {ps, n} <- [{failing, 1}, {slow, 2}, {"/no/such/ps", 3}] do
         d = Path.join(dir, "#{n}")
-        reg = start(d, programs: TestHost.programs(TestHost.host(), %{ps: ps}), timeout: 300)
+
+        reg =
+          start(d,
+            programs: TestHost.programs(TestHost.host(), %{ps: ps}),
+            timeout: @subject_slow_ps
+          )
+
         put(d, "1.json", JSON.encode!(%{pid: me, sessionId: "s", procStart: lstart(me)}))
         assert {:ok, %{files: 1}} = Registry.read(reg)
         assert by_file(reg)["1.json"].alive == :unknown

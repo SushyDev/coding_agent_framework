@@ -16,6 +16,8 @@ defmodule CodingAgentFramework.MCPTest do
   alias CodingAgentFramework.{Acts, Grants, MCP, Operator}
   alias CodingAgentFramework.Logins.Secret
 
+  @subject_step 5_000
+
   # This app does not use `caf_cli`: the levels here are the test's own, as the surface's are
   # `ClaudeCLI.efforts/0` (its test checks that).
   @efforts ~w(low medium high xhigh max)
@@ -574,7 +576,7 @@ defmodule CodingAgentFramework.MCPTest do
     # With no key nothing is passed, and the bound is the instance's step.
     tool(mcp, t["app-fix"], "message", Map.delete(args, "key"))
     assert_received {:message_opts, "app-fix", opts}
-    assert opts == [timeout: 5_000]
+    assert opts == [timeout: @subject_step]
   end
 
   test "a key over 128 bytes, empty or not a string is refused, and nothing is sent",
@@ -620,7 +622,7 @@ defmodule CodingAgentFramework.MCPTest do
     :ok = :sys.suspend(mcp)
     assert MCP.issue(mcp, "app-fix", timeout: 50) == {:unknown, {:timeout, 50}}
     :ok = :sys.resume(mcp)
-    assert {:ok, _path} = MCP.issue(mcp, "app-fix", timeout: 5_000)
+    assert {:ok, _path} = MCP.issue(mcp, "app-fix", timeout: scaled(5_000))
   end
 
   test "a call is written before it acts and again with its outcome", %{mcp: mcp, tokens: t} do

@@ -56,6 +56,9 @@ defmodule CodingAgentFramework.MainsTest do
   doctest CodingAgentFramework.Mains.Import
 
   import CodingAgentFramework.TestHost
+  @subject_hold_check_wait 60_000
+  @subject_short_check_wait 500
+  @subject_second_check_wait 1_000
 
   alias CodingAgentFramework.{Accounts, Acts, Grants, HttpRemote, Inlet, Intake, Mailbox, Mains}
   alias CodingAgentFramework.Registry
@@ -122,7 +125,7 @@ defmodule CodingAgentFramework.MainsTest do
       ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), dialogs: [:trust, :imports])
 
     launch = SessionsSetup.launch(ctx, :at_start) |> Keyword.take([:env, :tool_timeout, :model])
-    project = %{origin: origin, trunk: "main", setup: [], setup_timeout: 10_000}
+    project = %{origin: origin, trunk: "main", setup: [], setup_timeout: scaled(10_000)}
     project = Map.put(project, :env, %{"HOME" => ctx.dir})
 
     opts = [
@@ -480,7 +483,7 @@ defmodule CodingAgentFramework.MainsTest do
   # the same bound, which the row keeps. Past the row's deadline plus `check_wait:` the row is
   # refused, its accounts unchecked, and nothing starts.
   test "a main's waiting start whose checks cannot tell asks again until its bound", ctx do
-    more = [clock: fn -> Agent.get(ctx.clock, & &1) end, check_wait: 60_000]
+    more = [clock: fn -> Agent.get(ctx.clock, & &1) end, check_wait: @subject_hold_check_wait]
     ctx = %{ctx | mains_opts: ctx.mains_opts ++ more}
     mains = mains(ctx)
     assert {:ok, _} = level(ctx, mains)
@@ -520,7 +523,12 @@ defmodule CodingAgentFramework.MainsTest do
        ctx do
     t0 = System.monotonic_time(:millisecond)
     moving = fn -> Agent.get(ctx.clock, & &1) + System.monotonic_time(:millisecond) - t0 end
-    ctx = %{ctx | mains_opts: ctx.mains_opts ++ [clock: moving, check_wait: 500]}
+
+    ctx = %{
+      ctx
+      | mains_opts: ctx.mains_opts ++ [clock: moving, check_wait: @subject_short_check_wait]
+    }
+
     mains = mains(ctx)
     assert {:ok, _} = level(ctx, mains)
     until = limit(ctx, 3_600)
@@ -550,7 +558,7 @@ defmodule CodingAgentFramework.MainsTest do
        ctx do
     t0 = System.monotonic_time(:millisecond)
     moving = fn -> Agent.get(ctx.clock, & &1) + System.monotonic_time(:millisecond) - t0 end
-    more = [clock: moving, check_wait: 1_000, limit_margin: 1_000]
+    more = [clock: moving, check_wait: @subject_second_check_wait, limit_margin: 1_000]
     ctx = %{ctx | mains_opts: ctx.mains_opts ++ more}
     mains = mains(ctx)
     assert {:ok, _} = level(ctx, mains)

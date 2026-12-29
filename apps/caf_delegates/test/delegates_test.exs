@@ -666,6 +666,14 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   import CodingAgentFramework.TestHost
 
+  @subject_stall_bound 60_000
+  @subject_idle_bound 60_000
+  @subject_queue_wait 200
+  @subject_seat_wait 300
+  @subject_check_wait 500
+  @subject_read_budget 1_000
+  @subject_finished_budget 500
+
   alias CodingAgentFramework.{Accounts, Acts, Delegates, Grants, HeadlessStandIn, Holder, Logins}
   alias CodingAgentFramework.{Mailbox, Mover}
   alias CodingAgentFramework.{Scheduler, Sessions, SessionsSetup, Stream, Transcripts, Usage}
@@ -725,7 +733,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       trunk: "main",
       remote: nil,
       setup: [],
-      setup_timeout: 10_000,
+      setup_timeout: scaled(10_000),
       env: %{"HOME" => ctx.dir},
       branches: ~r/\Aunit\//,
       cap: 1
@@ -1398,7 +1406,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   # bound runs on and the stall is told with the retry as its reason. A line of the turn's own
   # is progress: it ends the retry and starts the time again.
   test "a delegate that only retries the API is told as stalled, once, with the retry", ctx do
-    restart(ctx, stall_bound: 60_000)
+    restart(ctx, stall_bound: @subject_stall_bound)
 
     assert {:ok, %{id: id, name: name}} =
              Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "retry")
@@ -1440,7 +1448,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   # between the two reads moves the log's offset, and the row is still due.
   test "a retry between the pass's two reads does not put the stall off", ctx do
     standin = start_supervised!({__MODULE__.RetryingStream, ctx.stream})
-    restart(ctx, stall_bound: 60_000, stream: standin)
+    restart(ctx, stall_bound: @subject_stall_bound, stream: standin)
 
     assert {:ok, %{id: id}} =
              Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "retry")
@@ -1465,7 +1473,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   # Delegate.tla's TurnEndsBare, BoundPasses and IdleTold: IdleToldOnce and IdleNoticed.
   test "a delegate idle with no report is told to its parent once per idle state", ctx do
-    restart(ctx, idle_bound: 60_000)
+    restart(ctx, idle_bound: @subject_idle_bound)
 
     assert {:ok, %{id: id, name: name, brief_uuid: u}} =
              Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "quiet")
@@ -1481,7 +1489,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     # Once per idle state: a later cue, and a restart whose bound then passes again, tell no more.
     cue(ctx, current(ctx))
-    restart(ctx, idle_bound: 60_000)
+    restart(ctx, idle_bound: @subject_idle_bound)
     idle_seen(ctx, id)
     tick(ctx, 60_000)
     cue(ctx, current(ctx))
@@ -1823,7 +1831,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   # F-943's finding: a command that runs past the stall bound reads as a stall, as an interactive
   # delegate's does. Only an open run holds the notice back.
   test "a headless delegate whose command runs past the stall bound is told as stalled", ctx do
-    restart(ctx, stall_bound: 60_000)
+    restart(ctx, stall_bound: @subject_stall_bound)
     {%{id: id}, _fifo} = background(ctx)
     stall_mark(ctx, id)
     tick(ctx, 60_000)
@@ -2567,7 +2575,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     # Delegate.tla's Queued, StartTold and StartCleared (F-170): the caller is answered at once,
     # and the outcome is the parent's notice, once.
     test "queued with wait: false: its place at once, then its refusal told once", ctx do
-      with_scheduler(ctx, resources: %{"seat" => 0}, max_wait: 200)
+      with_scheduler(ctx, resources: %{"seat" => 0}, max_wait: @subject_queue_wait)
       delegates = current(ctx)
       opts = [wait: false]
 
@@ -2710,7 +2718,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     # SeatTold of a refusal: the delegate stays finished and its seat free, the row waits, its
     # parent is told once, and only a row stored after that ask asks again.
     test "a finished delegate's ask refused at its deadline leaves its seat free", ctx do
-      %{scheduler: scheduler} = ctx = with_seats(ctx, 1, max_wait: 300)
+      %{scheduler: scheduler} = ctx = with_seats(ctx, 1, max_wait: @subject_seat_wait)
       one = finished(ctx, "unit/one")
       name = Table.get(ctx.dtable, one).name
       hold(ctx)
@@ -2739,7 +2747,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     # the parent is not answered. The row stays asking, not free, and with no cue from here
     # a timer brings the settle that asks again: the parent is told once, and the seat freed.
     test "a seat's refusal whose notice is not answered is told by the timer's settle", ctx do
-      %{scheduler: scheduler} = ctx = with_seats(ctx, 1, max_wait: 300)
+      %{scheduler: scheduler} = ctx = with_seats(ctx, 1, max_wait: @subject_seat_wait)
       one = finished(ctx, "unit/one")
       name = Table.get(ctx.dtable, one).name
       standin = start_supervised!({__MODULE__.HeldSeatNotice, {mailbox(ctx), self()}})
@@ -3540,7 +3548,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     to_deadline = until + 120_000 - moving.()
     Agent.update(ctx.clock, &(&1 + to_deadline))
     busy = fn _ -> {:unknown, :store_busy} end
-    restart(ctx, clock: moving, usable: busy, check_wait: 500)
+    restart(ctx, clock: moving, usable: busy, check_wait: @subject_check_wait)
 
     refused = fn ->
       case get(ctx, id) do
@@ -3969,7 +3977,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
       lost = fn account, why ->
         send(me, {:lost, account, why})
-        Logins.lost(logins, account, why, timeout: 5_000)
+        Logins.lost(logins, account, why, timeout: scaled(5_000))
       end
 
       restart(ctx, logged_out: lost)
@@ -4092,7 +4100,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     accounts = ctx.dopts[:accounts]
     lopts = [accounts: accounts, host: "test", db: db, run: fn _ -> said end]
     logins = start_supervised!({Logins, lopts})
-    lost = &Logins.lost(logins, &1, &2, timeout: 5_000)
+    lost = &Logins.lost(logins, &1, &2, timeout: scaled(5_000))
     restart(ctx, logged_out: lost, usable: &Logins.usable(logins, accounts, &1))
     File.write!(Path.join(ctx.dir, "logged_out"), "expired")
     assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
@@ -5130,7 +5138,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   # F-974, `StreamCut.tla`'s StopForced and StopEnds. The row reads a turn that runs.
   test "a delegate whose log was cut is ended by the operator's forced stop alone", ctx do
-    restart(ctx, stall_bound: 60_000)
+    restart(ctx, stall_bound: @subject_stall_bound)
     {id, name, pid} = retrying(ctx)
     %{offset: offset} = stream_row(ctx, id, &is_map(&1.retrying))
     cut_log(ctx, id)
@@ -5947,7 +5955,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     {{first, second}, log} =
       own_log(fn ->
-        restart(ctx, transcripts: standin, row_budget: 1_000)
+        restart(ctx, transcripts: standin, row_budget: @subject_read_budget)
         assert_receive {:read, first, ^standin}, scaled(@hold)
         assert_receive {:read, second, ^standin}, scaled(@hold)
         {first, second}
@@ -5997,7 +6005,7 @@ defmodule CodingAgentFramework.DelegatesTest do
           restart(ctx,
             transcripts: standin,
             row_budget: @subject_row_budget,
-            finished_budget: 500
+            finished_budget: @subject_finished_budget
           )
 
         {:ok, reads} =
@@ -6046,7 +6054,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   test "a fix's state read is answered between two rows of the idle pass", ctx do
     projects = ctx.dopts[:projects]
     projects = %{projects | "app" => %{projects["app"] | cap: 3}}
-    restart(ctx, idle_bound: 60_000, projects: projects)
+    restart(ctx, idle_bound: @subject_idle_bound, projects: projects)
 
     names =
       for i <- 1..3 do

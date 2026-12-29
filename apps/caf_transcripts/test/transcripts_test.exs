@@ -664,7 +664,9 @@ defmodule CodingAgentFramework.TranscriptsTest do
       # reader's, each its own.
       File.write!(gate, "")
       File.write!(ctx.path, one, [:append])
-      reading = Task.async(fn -> Transcripts.text(t, "a", "s1", 0, timeout: 60_000) end)
+
+      reading =
+        Task.async(fn -> Transcripts.text(t, "a", "s1", 0, timeout: TestHost.scaled(60_000)) end)
 
       {:ok, _} =
         TestHost.await(fn -> if File.exists?(held), do: {:ok, true} end, TestHost.scaled(30_000))
@@ -706,7 +708,9 @@ defmodule CodingAgentFramework.TranscriptsTest do
       :ok = :sys.suspend(t)
 
       assert {:ok, %{bytes: ^one, from: from}} =
-               Transcripts.file_text(t, ctx.path, byte_size(one), timeout: 30_000)
+               Transcripts.file_text(t, ctx.path, byte_size(one),
+                 timeout: TestHost.scaled(30_000)
+               )
 
       assert from == byte_size(one)
       assert {:ok, %{bytes: ""}} = Transcripts.file_text(t, ctx.path, 2 * byte_size(one))

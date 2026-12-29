@@ -28,6 +28,8 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
 
   alias CodingAgentFramework.TestHost
 
+  @subject_hook_timeout 120
+
   @retry %{hookSpecificOutput: %{hookEventName: "PermissionDenied", retry: true}}
   @allow %{
     hookSpecificOutput: %{hookEventName: "PermissionRequest", decision: %{behavior: "allow"}}
@@ -219,7 +221,7 @@ defmodule CodingAgentFramework.Cli.AllowOncePayloadsTest do
         path = Path.join(dir, "#{event}.sh")
         File.write!(path, "#!#{TestHost.program!(:sh)}\n" <> text)
         File.chmod!(path, 0o755)
-        {event, [%{hooks: [%{type: "command", command: path, timeout: 120}]}]}
+        {event, [%{hooks: [%{type: "command", command: path, timeout: @subject_hook_timeout}]}]}
       end)
 
     path = Path.join(dir, "settings.json")

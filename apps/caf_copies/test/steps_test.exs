@@ -152,7 +152,7 @@ defmodule CodingAgentFramework.Copies.StepsTest do
 
     {answer, log} =
       with_log([level: :info], fn ->
-        Copies.only_trees(c.copies, copy, "r2", ["p"], timeout: bound, lock_wait: 100)
+        Copies.only_trees(c.copies, copy, "r2", ["p"], timeout: bound, lock_wait: scaled(100))
       end)
 
     assert {:refused, {:sync, {:timeout, %{ms: ms, step: :trees, took: []}}}} = answer
@@ -163,7 +163,7 @@ defmodule CodingAgentFramework.Copies.StepsTest do
   test "the log line of a cut sync names the step and the time of each before it", c do
     copy = c.remote.("at-reset")
     assert {:ok, :taken} = Copies.take(c.copies, copy, "r1")
-    opts = [timeout: scaled(3_000), lock_wait: 100]
+    opts = [timeout: scaled(3_000), lock_wait: scaled(100)]
     {_, log} = with_log([level: :info], fn -> Copies.sync(c.copies, copy, "r1", c.wt, opts) end)
     assert log =~ ~r/\(sync:timeout in reset; config \d+ ms, head \d+ ms, .*, push \d+ ms\)/
   end

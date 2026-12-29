@@ -9,6 +9,8 @@ defmodule CodingAgentFramework.Jobs.PoolHoldsTest do
 
   alias CodingAgentFramework.{Jobs, Scheduler}
 
+  @subject_lease_wait 300
+
   setup {CodingAgentFramework.Jobs.PoolSetup, :pool_hosts}
 
   # F-465, `Pool.tla`'s Hold with `end` and Tell: the operator holds the job's host and asks its
@@ -37,7 +39,7 @@ defmodule CodingAgentFramework.Jobs.PoolHoldsTest do
     refute ran?(c, "wait-h1")
 
     # The host stays held: the next run waits in the queue and is refused at its wait, unplaced.
-    assert {:refused, {:lease, _}} = run(c, "h2", pool(lease_wait: 300))
+    assert {:refused, {:lease, _}} = run(c, "h2", pool(lease_wait: @subject_lease_wait))
     refute ran?(c, "h2")
   end
 

@@ -24,7 +24,7 @@ defmodule CodingAgentFramework.LanderTest do
       resources: %{"slot" => 1},
       holders: %{"work" => each_key(fn key -> Agent.get(work, &Map.get(&1, key, :live)) end)},
       notify: &send(test, {:cue, &1}),
-      max_wait: 60_000
+      max_wait: scaled(60_000)
     ]
 
     %{opts: opts, work: work}
@@ -345,7 +345,7 @@ defmodule CodingAgentFramework.LanderTest do
 
     log =
       CodingAgentFramework.TestLog.capture_log(fn ->
-        drain = [scheduler: s, timeout: 30_000, notify: &send(test, &1)]
+        drain = [scheduler: s, timeout: scaled(30_000), notify: &send(test, &1)]
         start_supervised!({Scheduler.Drain, drain})
         assert_receive {:reopen, {:ok, :open}}, scaled(30_000)
       end)

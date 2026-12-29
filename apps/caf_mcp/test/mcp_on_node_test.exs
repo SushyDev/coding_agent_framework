@@ -77,7 +77,7 @@ defmodule CodingAgentFramework.MCPOnNodeTest do
       caller: fn -> caller end,
       fence: &if(&1 == "d1", do: 3),
       commit: fn _ -> {:ok, nil} end,
-      bound: 60_000
+      bound: scaled(60_000)
     }
 
     %{on: on, link: link, caller: caller, mcp: mcp, db: db}

@@ -31,7 +31,7 @@ defmodule CodingAgentFramework.LandingReserveTest do
       holders: %{"work" => each_key(state), "run" => each_key(state)},
       notify: &send(test, {:cue, &1}),
       queue_bound: 8,
-      max_wait: 60_000,
+      max_wait: scaled(60_000),
       landing_reserve: @keep,
       landing_run: 1
     ]

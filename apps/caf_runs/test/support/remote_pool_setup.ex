@@ -16,6 +16,9 @@ defmodule CodingAgentFramework.RemotePoolSetup do
   import ExUnit.Callbacks, only: [on_exit: 1, start_supervised!: 1]
 
   alias CodingAgentFramework.{Copies, Host, Hosts, Jobs, Runs, Scheduler, Shell}
+
+  @subject_short_timeout 1_000
+  @subject_light_timeout 60_000
   alias CodingAgentFramework.{TestHost, TestPostgres, TestSshd}
 
   @gb 1_000_000_000
@@ -116,7 +119,7 @@ defmodule CodingAgentFramework.RemotePoolSetup do
 
     setups = %{
       "p" => %{
-        timeout: 30_000,
+        timeout: scaled(30_000),
         own: [%{dir: ".", argv: [program!(:sh), "-c", step], key: ["migrations/001.sql"]}]
       }
     }
@@ -166,9 +169,21 @@ defmodule CodingAgentFramework.RemotePoolSetup do
         needs: %{whole: true, cores: 8, share: %{cores: 8, mem_per_core: 0}}
       },
       %{match: ~r/^: pinned\b/, class: :heavy, host: "a"},
-      %{match: ~r/\A: light\b.*\z/, class: :light, pool: true, name: "light", timeout: 60_000},
-      %{match: ~r/\A: short\b.*\z/, class: :light, pool: true, name: "short", timeout: 1_000},
-      %{match: ~r/\A: local\b.*\z/, class: :light, name: "local", timeout: 60_000}
+      %{
+        match: ~r/\A: light\b.*\z/,
+        class: :light,
+        pool: true,
+        name: "light",
+        timeout: @subject_light_timeout
+      },
+      %{
+        match: ~r/\A: short\b.*\z/,
+        class: :light,
+        pool: true,
+        name: "short",
+        timeout: @subject_short_timeout
+      },
+      %{match: ~r/\A: local\b.*\z/, class: :light, name: "local", timeout: @subject_light_timeout}
     ]
 
     {:ok, runs} = Runs.new(Path.join(dir, "runs"), programs(), heavy)

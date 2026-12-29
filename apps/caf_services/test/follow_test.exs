@@ -208,7 +208,7 @@ defmodule CodingAgentFramework.Services.FollowTest do
     File.rm!(Path.join(c.dir, "stubborn"))
     second = merge(c.dev, "two")
     services = c.services
-    task = Task.async(fn -> Services.follow(services, "demo", timeout: 60_000) end)
+    task = Task.async(fn -> Services.follow(services, "demo", timeout: scaled(60_000)) end)
     demo = fn -> {:ok, Enum.find(Services.list(services), &(&1.name == "demo"))} end
     assert {:ok, _} = await(demo, &match?(%{state: "restarting"}, &1), scaled(30_000))
 

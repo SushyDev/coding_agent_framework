@@ -47,7 +47,7 @@ defmodule CodingAgentFramework.IntakeTest do
     assert [%{event: "Stop", hold: nil}] = rows(intake, db)
 
     held = request.(body("PermissionRequest", %{"tool_use_id" => "t1"}))
-    task = Task.async(fn -> :httpc.request(:post, held, [timeout: 5_000], []) end)
+    task = Task.async(fn -> :httpc.request(:post, held, [timeout: scaled(5_000)], []) end)
     assert_receive %{ids: [id]}, scaled(5_000)
     assert {:ok, :sent} = Intake.answer(intake, id, {:deny, "no"})
     {:ok, {{_, 200, _}, _, answer}} = Task.await(task, scaled(5_000))

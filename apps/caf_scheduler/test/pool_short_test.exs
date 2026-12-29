@@ -12,6 +12,8 @@ defmodule CodingAgentFramework.PoolShortTest do
 
   alias CodingAgentFramework.Scheduler
 
+  @subject_max_wait 60_000
+
   @min 60_000
   @gb 1_000_000_000
 
@@ -31,7 +33,7 @@ defmodule CodingAgentFramework.PoolShortTest do
       clock: fn -> Agent.get(clock, & &1) end,
       notify: &send(test, {:cue, &1}),
       queue_bound: 8,
-      max_wait: 60_000,
+      max_wait: @subject_max_wait,
       short: %{resource: "slot", reserve: 1, under: 30 * @min},
       landing_reserve: %{resource: "slot", reserve: 1},
       pool: [hosts: ["host_b"], beats: fn -> [] end, lost: 10_000, workstation: workstation]

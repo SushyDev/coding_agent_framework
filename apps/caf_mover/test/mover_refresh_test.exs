@@ -828,7 +828,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
 
   # F-895: a held wait is a row under the agent's name, so it does not stop a restart, and its
   # wake reaches the new process.
-  @tag take_bound: 60_000
+  @tag take_bound: scaled(60_000)
   test "a main that holds a wait is restarted, and its new process gets the wake once", ctx do
     says = start_supervised!(Supervisor.child_spec({Agent, fn -> :open end}, id: :says))
 

@@ -9,6 +9,8 @@ defmodule CodingAgentFramework.JobsStartTest do
 
   alias CodingAgentFramework.Jobs
 
+  @subject_cut_timeout 500
+
   setup {CodingAgentFramework.JobsSetup, :hosts}
 
   # F-576, Job.tla: a job started by key. `Jobs` here wakes the test as the app wakes a starter.
@@ -85,7 +87,7 @@ defmodule CodingAgentFramework.JobsStartTest do
 
     {:ok, failed} = start(c, "f", ~w(exit 3))
     assert %{reason: "failed", read: %{exit: 3}} = ended(failed)
-    {:ok, timeout} = start(c, "t", ["wait"], timeout: 500)
+    {:ok, timeout} = start(c, "t", ["wait"], timeout: @subject_cut_timeout)
     assert %{reason: "timeout", read: %{exit: nil}} = ended(timeout)
     {:ok, never} = start(c, "n", ~w(exit 0), host: "nowhere")
     assert %{reason: "not_run", read: %{state: "refused", fetch: fetch}} = ended(never)

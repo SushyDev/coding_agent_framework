@@ -10,6 +10,7 @@ defmodule CodingAgentFramework.PoolUnitsTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
+  @subject_max_wait 60_000
 
   alias CodingAgentFramework.{Config, Scheduler}
 
@@ -47,7 +48,7 @@ defmodule CodingAgentFramework.PoolUnitsTest do
       holders: %{"job" => each_key(fn _ -> :live end), "run" => each_key(fn _ -> :live end)},
       clock: fn -> Agent.get(world, & &1.now) end,
       pool: pool,
-      max_wait: 60_000
+      max_wait: @subject_max_wait
     ]
 
     %{c: c, opts: opts, world: world}

@@ -14,6 +14,12 @@ defmodule CodingAgentFramework.DelegatesInteractiveReadsTest do
   import CodingAgentFramework.DelegatesInteractiveSetup
   import CodingAgentFramework.TestHost
 
+  @subject_row_budget 1_000
+  @subject_finished_budget 200
+  @subject_read_bound 200
+  @subject_end_bound 60_000
+  @subject_tell_reserve 1_500
+
   alias CodingAgentFramework.DelegatesInteractiveSetup
   alias CodingAgentFramework.{Accounts, Delegates, Mailbox}
   alias CodingAgentFramework.{Registry, Sessions, SessionsSetup, Transcripts}
@@ -42,7 +48,13 @@ defmodule CodingAgentFramework.DelegatesInteractiveReadsTest do
     slow = slow_reader(ctx)
     {:ok, %{failed: []}} = Transcripts.read(slow)
     hold_tail(ctx)
-    opts = [row_budget: 1_000, finished_budget: 200, end_bound: 86_400_000, transcripts: slow]
+
+    opts = [
+      row_budget: @subject_row_budget,
+      finished_budget: @subject_finished_budget,
+      end_bound: 86_400_000,
+      transcripts: slow
+    ]
 
     {ctx, shared} =
       own_log(fn ->
@@ -85,7 +97,14 @@ defmodule CodingAgentFramework.DelegatesInteractiveReadsTest do
     parent_takes(ctx, u)
 
     standin = start_supervised!({DelegatesInteractiveSetup.HeldNotice, {ctx.mailbox, self()}})
-    opts = [projects: projects, mailbox: standin, row_budget: 1_000, tell_reserve: 1_500]
+
+    opts = [
+      projects: projects,
+      mailbox: standin,
+      row_budget: @subject_row_budget,
+      tell_reserve: @subject_tell_reserve
+    ]
+
     ctx = restart_with(ctx, Keyword.merge(ctx.dopts, opts ++ [end_bound: 86_400_000]))
 
     # F-854: the session's last event is read before the turn is there, so no event after the
@@ -137,7 +156,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveReadsTest do
       end)
 
     # The state read waited for no more than what was left of the held step's reserve.
-    assert ms < 1_500 + scaled(500)
+    assert ms < @subject_tell_reserve + scaled(500)
     log = own(log, ctx.delegates)
     assert log =~ "its call mailbox_notify ran out of the"
     line = ~r/row #{id} \(.*\) took (\d+) ms of its 1000 ms budget; .*: (.*)/
@@ -401,7 +420,9 @@ defmodule CodingAgentFramework.DelegatesInteractiveReadsTest do
 
     # PassCut for the part: no answer at all, once, twice and a third time.
     test "leave all their rows owed when a part does not answer, and say so once", ctx do
-      ctx = restart_with(ctx, ctx.dopts ++ [read_bound: 200, end_bound: 86_400_000])
+      ctx =
+        restart_with(ctx, ctx.dopts ++ [read_bound: @subject_read_bound, end_bound: 86_400_000])
+
       made = made_rows(ctx, 3)
       rested!(ctx)
       reader = GenServer.whereis(ctx.dopts[:transcripts])
@@ -494,7 +515,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveReadsTest do
       assert {:ok, %{status: "delivered"}} = settled(ctx, u)
       parent_takes(ctx, u)
       registry = start_supervised!({Hold, {ctx.registry, self()}})
-      opts = [registry: registry, end_bound: 60_000]
+      opts = [registry: registry, end_bound: @subject_end_bound]
       ctx = restart_with(ctx, Keyword.merge(ctx.dopts, opts))
       {:ok, _} = await(fn -> if settle(ctx).quiet[id], do: {:ok, :quiet} end)
 

@@ -10,6 +10,7 @@ defmodule CodingAgentFramework.CopiesTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Copies, Host, Programs}
+  @subject_lock_wait 300
 
   setup do
     dir = test_dir()
@@ -745,7 +746,10 @@ defmodule CodingAgentFramework.CopiesTest do
   test "NoHostLock: a second sync waits for the lock, and is refused at its deadline", c do
     holder = hold_lock(c, c.remote)
     assert {:ok, :taken} = Copies.take(c.copies, c.remote, "r1")
-    assert {:refused, {:sync, {:lock, 300}}} = sync(c, c.remote, "r1", lock_wait: 300)
+
+    assert {:refused, {:sync, {:lock, @subject_lock_wait}}} =
+             sync(c, c.remote, "r1", lock_wait: @subject_lock_wait)
+
     # Its host side exited without the lock, so the turn is back at once.
     assert {:ok, :taken} = Copies.take(c.copies, c.remote, "r2")
     pids = length(File.ls!(Path.join(c.dir, "ssh-pids")))

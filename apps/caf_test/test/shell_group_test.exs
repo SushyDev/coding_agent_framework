@@ -10,6 +10,9 @@ defmodule CodingAgentFramework.ShellGroupTest do
   alias CodingAgentFramework.Shell
   alias CodingAgentFramework.Shell.Reaper
 
+  @subject_group_cut 2_000
+  @subject_cut 100
+
   @stand_in ~S"""
   d=$0; sleep=$1; dtach=$2; sh=$3
   "$sleep" 60 & echo $! > "$d/child"
@@ -57,8 +60,8 @@ defmodule CodingAgentFramework.ShellGroupTest do
   test "a timeout ends the command's group, its child included, and not a held process" do
     dir = test_dir()
 
-    assert {:unknown, {:timeout, 2_000}} =
-             Shell.run(host(), program!(:sh), args(dir), timeout: 2_000)
+    assert {:unknown, {:timeout, @subject_group_cut}} =
+             Shell.run(host(), program!(:sh), args(dir), timeout: @subject_group_cut)
 
     assert_group_ended(pids(dir))
   end
@@ -100,8 +103,8 @@ defmodule CodingAgentFramework.ShellGroupTest do
     assert {:ok, %{status: 0}} =
              Shell.run(host(), program!(true), [], timeout: scaled(5_000), reaper: reaper)
 
-    assert {:unknown, {:timeout, 100}} =
-             Shell.run(host(), program!(:sleep), ["60"], timeout: 100, reaper: reaper)
+    assert {:unknown, {:timeout, @subject_cut}} =
+             Shell.run(host(), program!(:sleep), ["60"], timeout: @subject_cut, reaper: reaper)
 
     assert Reaper.held(reaper) == %{}
   end

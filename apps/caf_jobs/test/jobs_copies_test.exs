@@ -9,6 +9,8 @@ defmodule CodingAgentFramework.JobsCopiesTest do
 
   alias CodingAgentFramework.{Copies, Jobs}
 
+  @subject_cut_timeout 300
+
   setup {CodingAgentFramework.JobsSetup, :hosts}
 
   # The place of the numbered copies in these tests (F-923).
@@ -178,7 +180,7 @@ defmodule CodingAgentFramework.JobsCopiesTest do
       assert {:ok, %{exit: 3}} = run(c, "q-1", "box", ~w(exit 3), run: "q", copy: "+copy-2")
       refute cut.("+copy-2")
 
-      opts = [run: "r", copy: "+copy-1", timeout: 300]
+      opts = [run: "r", copy: "+copy-1", timeout: @subject_cut_timeout]
       assert {:unknown, {:timeout, _}} = run(c, "r-1", "box", ["wait"], opts)
       assert cut.("+copy-1")
     end

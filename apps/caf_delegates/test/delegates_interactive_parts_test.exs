@@ -9,6 +9,9 @@ defmodule CodingAgentFramework.DelegatesInteractivePartsTest do
   import CodingAgentFramework.DelegatesInteractiveSetup
   import CodingAgentFramework.TestHost
 
+  @subject_idle_bound 60_000
+  @subject_end_bound 60_000
+
   alias CodingAgentFramework.DelegatesInteractiveSetup
   alias CodingAgentFramework.{Accounts, Delegates, Mailbox}
   alias CodingAgentFramework.{ScreenStandIn, WaiterStandIn}
@@ -22,7 +25,7 @@ defmodule CodingAgentFramework.DelegatesInteractivePartsTest do
   # F-960 (`Delegate.tla`'s ClosedWithNothingOpen): a delegate that waits only for a run reports
   # once, after the run has ended, with what it said about it. An idle notice is not told either.
   test "a report waits for a run, and is the reply to the run's end", ctx do
-    {ctx, w} = framework_turn(ctx, %{open: ["run-1"]}, idle_bound: 60_000)
+    {ctx, w} = framework_turn(ctx, %{open: ["run-1"]}, idle_bound: @subject_idle_bound)
     held(ctx, w, ["run run-1"])
     Agent.update(ctx.clock, &(&1 + 18_000_000))
     held(ctx, w, ["run run-1"])
@@ -240,7 +243,7 @@ defmodule CodingAgentFramework.DelegatesInteractivePartsTest do
   test "a reported delegate with a command and a run open does not end by itself", ctx do
     runs = start_supervised!({Agent, fn -> [] end}, id: :open_runs)
     open = fn _name, _ms -> {:ok, %{open: Agent.get(runs, & &1), ended: nil}} end
-    w = with_waiter(%{ctx | dopts: ctx.dopts ++ [runs: open, end_bound: 60_000]})
+    w = with_waiter(%{ctx | dopts: ctx.dopts ++ [runs: open, end_bound: @subject_end_bound]})
     Agent.update(runs, fn _ -> ["run-1"] end)
     shell!(ctx, w.sid)
 

@@ -45,7 +45,7 @@ defmodule CodingAgentFramework.ProgramsBuiltinTest do
     System.put_env("PATH", empty)
 
     assert {:refused, {:not_found, [:curl]}} = Programs.find(host(), [:curl])
-    assert {:ok, programs} = Programs.find(host(), [:curl], timeout: 10_000, path: given)
+    assert {:ok, programs} = Programs.find(host(), [:curl], timeout: scaled(10_000), path: given)
     assert {:ok, ^curl} = Programs.fetch(programs, :curl)
   end
 end

@@ -12,6 +12,8 @@ defmodule CodingAgentFramework.OwnHostPoolTest do
 
   alias CodingAgentFramework.Scheduler
 
+  @subject_max_wait 60_000
+
   @gb 1_000_000_000
   # How long a mark on the workstation holds.
   @subject_mark 300
@@ -33,7 +35,7 @@ defmodule CodingAgentFramework.OwnHostPoolTest do
       resources: %{"slot" => Map.get(tags, :slots, 1)},
       holders: %{"work" => live, "host_run" => live},
       clock: fn -> Agent.get(world, & &1.now) end,
-      max_wait: 60_000,
+      max_wait: @subject_max_wait,
       pool: [
         hosts: ["host_a", "host_b"],
         beats: fn -> Agent.get(world, &Map.values(&1.beats)) end,

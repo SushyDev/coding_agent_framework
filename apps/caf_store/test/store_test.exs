@@ -5,6 +5,8 @@ defmodule CodingAgentFramework.StoreTest do
 
   alias CodingAgentFramework.{Store, TestHost}
 
+  @subject_wait 100
+
   # Store.Skip's doctest logs its skipped tick.
   @moduletag :capture_log
 
@@ -414,14 +416,14 @@ defmodule CodingAgentFramework.StoreTest do
 
     try do
       assert {:error, {:sqlite, {:busy, ^path, ms}}} =
-               GenServer.start(Part, {path, @schema, wait: 100})
+               GenServer.start(Part, {path, @schema, wait: @subject_wait})
 
-      assert ms in 100..(100 + TestHost.scaled(@slack))
+      assert ms in @subject_wait..(@subject_wait + TestHost.scaled(@slack))
     after
       Store.let_go(held)
     end
 
-    assert {:ok, part} = GenServer.start(Part, {path, @schema, wait: 100})
+    assert {:ok, part} = GenServer.start(Part, {path, @schema, wait: @subject_wait})
     GenServer.stop(part)
   end
 

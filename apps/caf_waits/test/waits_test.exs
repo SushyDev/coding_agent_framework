@@ -12,6 +12,8 @@ defmodule CodingAgentFramework.WaitsTest do
   alias CodingAgentFramework.Waits
   alias CodingAgentFramework.Waits.Table
 
+  @subject_ask 5_000
+
   doctest Waits
   doctest Table
 
@@ -340,10 +342,10 @@ defmodule CodingAgentFramework.WaitsTest do
 
     b = held(ctx, "b", mover)
     pass(ctx, 1_000)
-    until = @t0 + 1_000 + 5_000
+    until = @t0 + 1_000 + @subject_ask
 
     assert {:ok, {:held, %{id: ^b, until: ^until}}} =
-             ask(ctx, "b", %{timeout: 5_000, note: "mine"})
+             ask(ctx, "b", %{timeout: @subject_ask, note: "mine"})
 
     assert {:ok, [%{id: ^b, holder: nil, note: "mine"}]} = Waits.list(ctx.part)
 

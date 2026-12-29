@@ -58,7 +58,9 @@ defmodule CodingAgentFramework.Jobs.AwakeTest do
     {:ok, awake} = Programs.new(%{host | awake: true}, paths)
     {:ok, plain} = Programs.new(%{host | name: "box"}, paths)
 
-    setups = %{"p" => %{timeout: 10_000, own: [%{dir: ".", argv: step(), key: ["a.txt"]}]}}
+    setups = %{
+      "p" => %{timeout: scaled(10_000), own: [%{dir: ".", argv: step(), key: ["a.txt"]}]}
+    }
 
     copies =
       start_supervised!(
@@ -104,7 +106,7 @@ defmodule CodingAgentFramework.Jobs.AwakeTest do
     where = %{host: host, project: "p", name: "w"}
 
     Jobs.run(c.jobs, id, where, c.wt, [program!(:sh), "-c", script],
-      timeout: 30_000,
+      timeout: scaled(30_000),
       fetch: ["a.txt"]
     )
   end

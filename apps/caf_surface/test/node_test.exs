@@ -37,7 +37,7 @@ defmodule CodingAgentFramework.NodeTest do
   alias CodingAgentFramework.{TestDbs, Tracker, Watch}
 
   # The project of `start_order/2`, as a node's config names it.
-  @app %{"app" => %{setup: [], setup_timeout: 10_000, env: %{}}}
+  @app %{"app" => %{setup: [], setup_timeout: scaled(10_000), env: %{}}}
 
   # The app's rules, as a node's config names them. `hold` asks the test, by its registered name.
   defmodule Rules do
@@ -2344,7 +2344,7 @@ defmodule CodingAgentFramework.NodeTest do
     own = Path.join(ctx.dir, "agent")
     on_exit(fn -> HeadlessStandIn.kill_all(own) end)
     plain = %{setup: [], setup_timeout: scaled(20_000), env: %{}}
-    dbs = %{psql: "/bin/psql", socket: ctx.dir, port: "5432", timeout: 1_000}
+    dbs = %{psql: "/bin/psql", socket: ctx.dir, port: "5432", timeout: scaled(1_000)}
     projects = %{"app" => Map.put(plain, :test_dbs, dbs), "web" => plain}
     more = [claude: HeadlessStandIn.write!(own), projects: projects]
     c = node_config(ctx.dir, "mac", nil, more)

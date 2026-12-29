@@ -6,6 +6,8 @@ defmodule CodingAgentFramework.ShellTest do
 
   alias CodingAgentFramework.{Host, InputGate, Programs, Shell}
 
+  @subject_cut 100
+
   doctest Shell
   doctest Host
   doctest Programs
@@ -110,8 +112,8 @@ defmodule CodingAgentFramework.ShellTest do
     # Without the flag: at a timeout the ports of the two `kill` runs leave their exits.
     Process.flag(:trap_exit, false)
 
-    assert {:unknown, {:timeout, 100}} =
-             Shell.run(host(), program!(:cat), [], timeout: 100, input: "go\n")
+    assert {:unknown, {:timeout, @subject_cut}} =
+             Shell.run(host(), program!(:cat), [], timeout: @subject_cut, input: "go\n")
 
     refute_received _
   end

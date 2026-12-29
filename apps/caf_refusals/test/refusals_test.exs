@@ -15,6 +15,8 @@ defmodule CodingAgentFramework.RefusalsTest do
   alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.Sessions
 
+  @subject_input_bound 1_000
+
   @secret "s3cr3t"
 
   setup do
@@ -160,7 +162,7 @@ defmodule CodingAgentFramework.RefusalsTest do
   end
 
   test "a large input is cut at the bound, with the flag", c do
-    refusals = c.start.(tool_input_bound: 1_000)
+    refusals = c.start.(tool_input_bound: @subject_input_bound)
     command = String.duplicate("é", 2_000)
     id = ScreenStandIn.refuse(c.transcript, :rule, session: "s1", input: %{"command" => command})
     assert read(c, refusals) == ["refusal:work:s1:#{id}"]

@@ -17,6 +17,8 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
   alias CodingAgentFramework.Refusals.{Settings, Table}
   alias CodingAgentFramework.Sessions
 
+  @subject_read_back 1_000
+
   @secret "s3cr3t"
 
   defmodule Box do
@@ -500,7 +502,7 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
     id = refusal(c, "app-quiet", "s2", command: "mix compile")
 
     assert {:unknown, :no_read_back} =
-             Refusals.allow_action(c.refusals, "op", "app-quiet", id, wait: 1_000)
+             Refusals.allow_action(c.refusals, "op", "app-quiet", id, wait: @subject_read_back)
 
     refute_received {:notice, _, _, _}
     # The rule stays written and listed.
@@ -559,14 +561,14 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
 
     for {reason, agent, id} <- cases, reason != :not_git do
       assert {reason, {:refused, reason}} ==
-               {reason, Refusals.allow_action(c.refusals, "op", agent, id, wait: 1_000)}
+               {reason, Refusals.allow_action(c.refusals, "op", agent, id, wait: scaled(1_000))}
     end
 
     # F-598: the refusal names the folder and keeps git's message.
     {:not_git, _, plain_id} = List.keyfind(cases, :not_git, 0)
 
     assert {:refused, {:not_git, ^plain, why}} =
-             Refusals.allow_action(c.refusals, "op", "app-plain", plain_id, wait: 1_000)
+             Refusals.allow_action(c.refusals, "op", "app-plain", plain_id, wait: scaled(1_000))
 
     assert why =~ "not a git repository"
 

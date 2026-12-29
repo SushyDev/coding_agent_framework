@@ -63,7 +63,7 @@ defmodule CodingAgentFramework.MailboxHookMeasureTest do
     end
   end
 
-  defp hook(ctx, uuid), do: Stream.hook(ctx.stream, ctx.sid, [uuid], timeout: 60_000)
+  defp hook(ctx, uuid), do: Stream.hook(ctx.stream, ctx.sid, [uuid], timeout: scaled(60_000))
 
   # `round` answers what is timed, or does it at once when nothing goes before it.
   defp times(what, round) do

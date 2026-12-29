@@ -10,6 +10,8 @@ defmodule CodingAgentFramework.Runs.RemoteWorkstationTest do
 
   alias CodingAgentFramework.{Copies, Jobs, Runs, Scheduler, Shell}
 
+  @subject_max_wait 500
+
   @gb 1_000_000_000
 
   setup do
@@ -34,7 +36,7 @@ defmodule CodingAgentFramework.Runs.RemoteWorkstationTest do
         resources: %{"slot" => 1},
         holders: %{"job" => &Jobs.Work.states(work, &1), "run" => &Runs.states(runs, &1)},
         interval: 100,
-        max_wait: 500,
+        max_wait: @subject_max_wait,
         pool: [hosts: ["host_b"], beats: fn -> [] end, workstation: workstation]
       })
 
@@ -72,7 +74,7 @@ defmodule CodingAgentFramework.Runs.RemoteWorkstationTest do
       away: 300,
       poll: 50,
       beat: 200,
-      pool_timeout: 30_000
+      pool_timeout: scaled(30_000)
     ]
 
     server =

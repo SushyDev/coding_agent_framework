@@ -27,7 +27,7 @@ defmodule CodingAgentFramework.HeavyTurnTest do
       holders: %{"work" => each_key(&owner(work, &1))},
       notify: &send(test, {:cue, &1}),
       queue_bound: 4,
-      max_wait: 60_000
+      max_wait: scaled(60_000)
     ]
 
     %{opts: opts, work: work, dir: dir}

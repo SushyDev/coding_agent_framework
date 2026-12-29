@@ -29,7 +29,7 @@ defmodule CodingAgentFramework.Runs.RemoteBesideTest do
 
     setups = %{
       "p" => %{
-        timeout: 30_000,
+        timeout: scaled(30_000),
         beside: %{
           "lib_delta" => [%{dir: ".", argv: install, key: ["lib.txt"]}],
           "lib_bad" => [%{dir: ".", argv: fail, key: ["lib.txt"]}]
@@ -130,7 +130,7 @@ defmodule CodingAgentFramework.Runs.RemoteBesideTest do
 
   # F-711: the plug's bounds reach the run's sync. A usual bound of 1 ms cuts any sync, so the
   # first run passes only by the first bound, and the second is refused at its sync.
-  @tag plug: [sync_timeout: 1, first_sync_timeout: 30_000]
+  @tag plug: [sync_timeout: 1, first_sync_timeout: scaled(30_000)]
   test "a run's first sync to its host has the first bound, a later one the usual", c do
     command = ": mix test; #{program!(:cat)} a.txt"
     assert {:ok, %{status: 0, output: out}} = wrapped(c, "toolu_b20", command, [])

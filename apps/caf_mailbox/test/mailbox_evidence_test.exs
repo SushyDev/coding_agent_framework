@@ -132,6 +132,7 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
+  @subject_read_bound 3_000
   import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Accounts, Grants, Mailbox, Store, Transcripts}
@@ -375,7 +376,7 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
     ]
 
     # One read may run 3 s: r1's asks the held Intake, which would answer in 5 s.
-    c = start(rows, intake: intake, read_bound: 3_000)
+    c = start(rows, intake: intake, read_bound: @subject_read_bound)
     [n1, w2] = c.ids
     File.write!(Enum.at(c.paths, 1), took("m-r2"), [:append])
     :ok = :sys.suspend(intake)

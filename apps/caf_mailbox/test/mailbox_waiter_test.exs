@@ -431,7 +431,11 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
     GenServer.stop(m)
 
     assert {:ok, :ended} =
-             Sessions.end_main(ctx.waiting, "main", press: @press, force: true, timeout: 10_000)
+             Sessions.end_main(ctx.waiting, "main",
+               press: @press,
+               force: true,
+               timeout: scaled(10_000)
+             )
 
     {:ok, _} = Acts.answered(acts, act, {:ok, :ended})
     {:ok, _} = Acts.answered(acts, plain, {:refused, :not_held})

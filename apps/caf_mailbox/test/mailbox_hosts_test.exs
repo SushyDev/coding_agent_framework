@@ -8,6 +8,8 @@ defmodule CodingAgentFramework.MailboxHostsTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost, only: [scaled: 1]
+  @subject_deliver_bound 500
+  @subject_held_bound 300
   alias CodingAgentFramework.{Grants, Mailbox, SessionsSetup, Store}
   alias CodingAgentFramework.Link.Wire
   alias CodingAgentFramework.Mailbox.{Table, Transport}
@@ -522,7 +524,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
   end
 
   test "a person reads for each of their messages that the deliver bound gave up on it", ctx do
-    ctx = with_person(ctx, deliver_bound: 500)
+    ctx = with_person(ctx, deliver_bound: @subject_deliver_bound)
     one = asks(ctx, "one")
     order = ordered()
     two = asks(ctx, "two")
@@ -574,7 +576,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
 
   test "a refusal of a run that lives on has the deliver bound", ctx do
     stop_supervised!(:mailbox)
-    ctx = %{ctx | mailbox: start(ctx, deliver_bound: 500)}
+    ctx = %{ctx | mailbox: start(ctx, deliver_bound: @subject_deliver_bound)}
     quiet = send_to(ctx, "by the way", wake: false)
     m = send_to(ctx, "hi")
     order = ordered()
@@ -809,7 +811,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
 
   test "a host that does not answer is told once, and never as not sent", ctx do
     stop_supervised!(:mailbox)
-    ctx = %{ctx | mailbox: start(ctx, held_bound: 300)}
+    ctx = %{ctx | mailbox: start(ctx, held_bound: @subject_held_bound)}
     m = send_to(ctx, "one")
     ordered()
     assert [text] = noticed(ctx, 1)

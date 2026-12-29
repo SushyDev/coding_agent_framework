@@ -46,7 +46,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
       trunk: "main",
       remote: nil,
       setup: [],
-      setup_timeout: 10_000
+      setup_timeout: scaled(10_000)
     }
 
     project = Map.merge(project, %{env: %{"HOME" => ctx.dir}, branches: ~r/\Aunit\//, cap: 2})

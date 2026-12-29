@@ -12,6 +12,8 @@ defmodule CodingAgentFramework.TrackerLoadTest do
 
   alias CodingAgentFramework.Tracker
 
+  @subject_load 200
+
   defmodule Gated do
     @moduledoc false
     @behaviour CodingAgentFramework.Tracker.Source
@@ -221,7 +223,7 @@ defmodule CodingAgentFramework.TrackerLoadTest do
   test "a read past load_timeout ends its loader, and its source is read last in the next" do
     [a, b] = [table([row(1, "running")]), table([])]
     sources = [{"sessions:h", :agents, table: a}, {"stream:h", :stream, table: b}]
-    t = start(sources, load_timeout: 200)
+    t = start(sources, load_timeout: @subject_load)
 
     capture_log(fn ->
       reading("sessions:h")

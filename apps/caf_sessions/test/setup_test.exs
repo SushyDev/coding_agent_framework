@@ -46,7 +46,7 @@ defmodule CodingAgentFramework.Sessions.SetupTest do
   # A process that still runs answers at once.
   defp gone?(group) do
     read = fn ->
-      with {:unknown, _} = other <- Held.left(programs(), [group], timeout: 10_000),
+      with {:unknown, _} = other <- Held.left(programs(), [group], timeout: scaled(10_000)),
            do: {:not_yet, other}
     end
 

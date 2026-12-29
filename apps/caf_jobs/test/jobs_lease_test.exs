@@ -9,6 +9,8 @@ defmodule CodingAgentFramework.JobsLeaseTest do
 
   alias CodingAgentFramework.{Jobs, Scheduler}
 
+  @subject_dropped_timeout 1_000
+
   setup {CodingAgentFramework.JobsSetup, :hosts}
 
   # Schedule.tla: `Jobs` under a `Scheduler` of `resources`, which reads the job rows through
@@ -335,7 +337,7 @@ defmodule CodingAgentFramework.JobsLeaseTest do
     # answers again and its job ends. Answers the first call's answer.
     defp regrant(c, first, second, opts) do
       c = leased(c, %{"slot" => 1, {"slot", "box"} => 1})
-      run = [run: "r", timeout: 30_000] ++ opts
+      run = [run: "r", timeout: scaled(30_000)] ++ opts
       a = Task.async(fn -> run(c, "ra", "box", first, heavy() ++ run) end)
       {:ok, _} = pid(c, 1)
 
@@ -377,7 +379,12 @@ defmodule CodingAgentFramework.JobsLeaseTest do
     test "an older grant's owed end is not handed on; the newer grant's is the run's", c do
       c = leased(c, %{"slot" => 1, {"slot", "box"} => 1})
       run = [run: "r"] ++ heavy()
-      a = Task.async(fn -> run(c, "ra", "box", ["wait"], [timeout: 1_000] ++ run) end)
+
+      a =
+        Task.async(fn ->
+          run(c, "ra", "box", ["wait"], [timeout: @subject_dropped_timeout] ++ run)
+        end)
+
       {:ok, _} = pid(c, 1)
       File.write!(Path.join(c.dir, "down"), "")
       assert {:unknown, :dropped} = Task.await(a, scaled(15_000))
@@ -401,7 +408,12 @@ defmodule CodingAgentFramework.JobsLeaseTest do
          c do
       c = leased(c, %{"slot" => 1, {"slot", "box"} => 1})
       run = [run: "r"] ++ heavy()
-      a = Task.async(fn -> run(c, "ra", "box", ["wait"], [timeout: 1_000] ++ run) end)
+
+      a =
+        Task.async(fn ->
+          run(c, "ra", "box", ["wait"], [timeout: @subject_dropped_timeout] ++ run)
+        end)
+
       {:ok, _} = pid(c, 1)
       File.write!(Path.join(c.dir, "down"), "")
       assert {:unknown, :dropped} = Task.await(a, scaled(15_000))

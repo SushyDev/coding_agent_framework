@@ -8,6 +8,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
 
   import CodingAgentFramework.SessionsSetup
   import CodingAgentFramework.TestHost
+  @subject_timeout 10_000
 
   alias CodingAgentFramework.{HeadlessStandIn, Link, Sessions, SessionsSetup, Store, Stream, Tmux}
   alias CodingAgentFramework.Sessions.{Orders, Setups, Table}
@@ -262,10 +263,10 @@ defmodule CodingAgentFramework.SessionsNodeTest do
       {:ok, tap("/mcp/#{agent}.json", fn _ -> send(me, {:issued, key}) end)}
     end
 
-    node = start_node(ctx, sessions: me, again_after: 60_000, timeout: 10_000, mcp: mcp)
+    node = start_node(ctx, sessions: me, again_after: 60_000, timeout: @subject_timeout, mcp: mcp)
     order(ctx, 1, "start", start(Stream.uuid()))
 
-    assert_receive {:"$gen_call", from, {{:start, "d1", _, launch, nil, by}, 10_000}},
+    assert_receive {:"$gen_call", from, {{:start, "d1", _, launch, nil, by}, @subject_timeout}},
                    scaled(5_000)
 
     assert launch[:order] == Orders.key(ctx.store, %{n: 1, fence: 1})
@@ -1437,7 +1438,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
   defp setup_of(ctx, script) do
     mark = Path.join(ctx.dir, "mark")
     env = %{"PATH" => Path.dirname(program!(:sleep))}
-    app = %{setup: [[program!(:sh), "-c", script]], setup_timeout: 60_000, env: env}
+    app = %{setup: [[program!(:sh), "-c", script]], setup_timeout: scaled(60_000), env: env}
 
     %{
       project: &if(&1 == "app", do: app),

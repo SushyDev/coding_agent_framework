@@ -10,6 +10,8 @@ defmodule CodingAgentFramework.WholeWorkstationTest do
 
   alias CodingAgentFramework.Scheduler
 
+  @subject_max_wait 60_000
+
   @gb 1_000_000_000
   @min 60_000
 
@@ -33,7 +35,7 @@ defmodule CodingAgentFramework.WholeWorkstationTest do
       holders: %{"work" => each_key(state), "run" => each_key(state)},
       clock: fn -> 0 end,
       pool: pool,
-      max_wait: 60_000
+      max_wait: @subject_max_wait
     ]
 
     %{s: start_supervised!({Scheduler, opts ++ (ctx[:kept] || [])}), world: world}

@@ -25,6 +25,11 @@ defmodule CodingAgentFramework.BoundsGate do
   and is refused as one. The quoted form holds no comments, so the name says what a comment would.
   `refute_receive` is not checked: a longer wait makes it stricter and slower, not safer.
 
+  `options/1` reads the source of the tests (F-1051). Refused: an option whose name ends in
+  `timeout`, `wait`, `bound`, `budget` or `reserve`, with a number from 100 to 60_000 written out
+  (`timeout: 10_000`). Give `TestHost.scaled/1`, or, for a bound the test is about, an attribute
+  `@subject_…`. A value only stored, or counted on the test's own clock, is such an attribute too.
+
   `scripts/1` reads the shell text in the tests too (F-984). Refused there:
 
     * a loop that sleeps and counts to a number written out, and a `read -t` of whole seconds
@@ -43,6 +48,10 @@ defmodule CodingAgentFramework.BoundsGate do
 
   # A loop whose one condition is that a file is not there yet.
   @endless ~r/\b(?:while \[ ! -[a-z]|until \[ -[a-z]) [^\]\n]*\]; do\b/
+
+  # A keyword's name, then a number written out. `\b` keeps `{:timeout, 500}` and `timeouts:` out.
+  @option ~r/\b([a-z_]*(?:timeout|wait|bound|budget|reserve)): *(\d[\d_]*)(?![\w.]|\s*\*\s*@)/
+  @option_range 100..60_000
 
   @sys %{get_state: 1, get_status: 1, replace_state: 2}
   @task [:await, :await_many, :yield, :yield_many]
@@ -102,6 +111,26 @@ defmodule CodingAgentFramework.BoundsGate do
         [{at, _}] <- Regex.scan(wait, source, return: :index) do
       line = source |> binary_part(0, at) |> String.split("\n") |> length()
       {:fixed_bound, path, line, :script}
+    end
+  end
+
+  @doc """
+  The options with a fixed bound in the source of one app's test files, each `{path, source}`.
+
+      iex> CodingAgentFramework.BoundsGate.options([{"a_test.exs", "run(timeout: 10_000)"}])
+      [{:fixed_option, "a_test.exs", 1, :timeout}]
+      iex> CodingAgentFramework.BoundsGate.options([{"a_test.exs", "run(timeout: scaled(10_000))"}])
+      []
+  """
+  @spec options([{Path.t(), String.t()}]) :: [{:fixed_option, Path.t(), pos_integer(), atom()}]
+  def options(files) do
+    for {path, source} <- files,
+        [{at, _}, {kat, klen}, {nat, nlen}] <- Regex.scan(@option, source, return: :index),
+        number =
+          source |> binary_part(nat, nlen) |> String.replace("_", "") |> String.to_integer(),
+        number in @option_range do
+      line = source |> binary_part(0, at) |> String.split("\n") |> length()
+      {:fixed_option, path, line, source |> binary_part(kat, klen) |> String.to_atom()}
     end
   end
 

@@ -11,6 +11,8 @@ defmodule CodingAgentFramework.PoolRunsTest do
 
   alias CodingAgentFramework.Scheduler
 
+  @subject_max_wait 60_000
+
   @gb 1_000_000_000
 
   setup do
@@ -31,7 +33,7 @@ defmodule CodingAgentFramework.PoolRunsTest do
         lost: 10_000,
         runs: %{"a" => 2}
       ],
-      max_wait: 60_000
+      max_wait: @subject_max_wait
     ]
 
     %{opts: opts, world: world}

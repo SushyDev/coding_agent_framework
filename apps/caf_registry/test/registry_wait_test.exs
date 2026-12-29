@@ -68,7 +68,7 @@ defmodule CodingAgentFramework.RegistryWaitTest do
       reg = start(dir, programs: programs)
       {:ok, _} = Registry.read(reg)
       {:ok, paths} = Programs.take(programs, [:sh, :env, :ps])
-      opts = Map.to_list(paths) ++ [timeout: 10_000, proc: "/proc"]
+      opts = Map.to_list(paths) ++ [timeout: TestHost.scaled(10_000), proc: "/proc"]
       start = lstart(me)
 
       runs = 5
