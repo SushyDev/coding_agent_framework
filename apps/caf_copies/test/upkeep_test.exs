@@ -123,4 +123,49 @@ defmodule CodingAgentFramework.Copies.UpkeepTest do
     assert File.read!(seen) == "free\n"
     assert [_one] = Path.wildcard(Path.join(path, ".git/objects/pack/*.pack"))
   end
+
+  # Ages the list of leftovers, as if the push that wrote it had run `ago` seconds earlier.
+  defp age(list, ago) do
+    [second | names] = String.split(File.read!(list), "\n", trim: true)
+    File.write!(list, Enum.join([String.to_integer(second) - ago | names], "\n") <> "\n")
+  end
+
+  test "what a cut upkeep or transfer left in a copy goes a day after a push saw it", c do
+    copy = copy(c, "left", "")
+    synced(c, copy, "r1")
+    {:ok, {path, _lock}} = Copies.tree(copy)
+    git = Path.join(path, ".git")
+    list = Path.join(git, "caf-left")
+    refute File.exists?(list)
+
+    left =
+      for n <- ["pack/tmp_pack_a", "tmp_objdir-incoming-a"], do: Path.join([git, "objects", n])
+
+    [pack, folder] = left
+    File.write!(pack, "cut")
+    File.mkdir_p!(Path.join(folder, "pack"))
+    File.write!(Path.join(folder, "pack/p"), "cut")
+    there = fn -> Enum.filter(left, &File.exists?/1) end
+
+    # Newer than a day: it may be of a job's own git, which takes no lock.
+    commit(c.wt, "two\n")
+    synced(c, copy, "r2")
+    assert there.() == left
+    age(list, 86_000)
+    synced(c, copy, "r3")
+    assert there.() == left
+
+    # One that came after the list was made waits for a day of its own.
+    age(list, 1_000)
+    new = Path.join(git, "objects/pack/tmp_pack_b")
+    File.write!(new, "cut")
+    synced(c, copy, "r4")
+    assert there.() == []
+    assert File.exists?(new)
+    age(list, 87_000)
+    synced(c, copy, "r5")
+    refute File.exists?(new)
+    refute File.exists?(list)
+    assert git(path, ["fsck", "--no-progress"]) == ""
+  end
 end

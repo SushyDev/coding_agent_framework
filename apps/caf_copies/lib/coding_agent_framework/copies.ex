@@ -186,9 +186,25 @@ defmodule CodingAgentFramework.Copies do
   @git_side "m=$1 f=$2 s=$3 g=$4 d=$5 l=$6 w=$7 x=$8; shift 8; \"$m\" -p \"$d\" || exit 1; " <>
               "\"$f\" -E 75 -w \"$w\" \"$l\" \"$s\" -c \"$x\" caf-copies \"$g\" \"$d\" \"$@\"; " <>
               "s=$?; [ \"$s\" = 75 ] && echo caf-copies: lock not taken >&2; exit \"$s\""
+  # A cut upkeep leaves a temporary pack, up to the size of what it packs, and a cut transfer a
+  # folder. Git 2.56 removes neither (F-1012). The push lists those it sees, with the host's
+  # second, and once the list is a day old removes what is still there of it. The lock keeps
+  # every push and upkeep of `Copies` out; the day is for a job's own git, which takes no lock.
+  # A host need not have `find`, so the list is what tells a leftover's age. A failure here stops
+  # no push. $r: rm.
+  @drop_left "( cd \"$d/.git\" || exit; k=; [ ! -e caf-left ] || read -r k < caf-left; " <>
+               "if [ -n \"$k\" ]; then [ $((j - k)) -gt 86400 ] || exit; " <>
+               "while read -r e; do case $e in " <>
+               "objects/pack/tmp_pack_*|objects/tmp_objdir-incoming-*) \"$r\" -rf -- \"$e\" ;; " <>
+               "esac; done < caf-left; fi; set --; " <>
+               "for e in objects/pack/tmp_pack_* objects/tmp_objdir-incoming-*; do " <>
+               "[ ! -e \"$e\" ] || set -- \"$@\" \"$e\"; done; " <>
+               "if [ $# = 0 ]; then \"$r\" -f caf-left; " <>
+               "else printf '%s\\n' \"$j\" \"$@\" > caf-left; fi ) >&2; "
   # The push's host side: git push appends the copy's path, which the step does not read. Its
   # stdout is the push's protocol, so init and the seed write to stderr. $3 is the project's
-  # folder of groups, $4 the tree's name. The seed (F-662): a copy with no caf-sync yet fetches
+  # folder of groups, $4 the tree's name, $5 rm.
+  # The seed (F-662): a copy with no caf-sync yet fetches
   # one from a sibling copy of the same tree on this host, so the push sends only what that
   # commit lacks, not the whole history over a slow link. The fetch copies the objects, never
   # names the sibling as an alternate, since the sibling may be removed. A seed that fails, or
@@ -197,9 +213,10 @@ defmodule CodingAgentFramework.Copies do
   # the lock's file and keep the lock after the push has answered. It leaves each pack over
   # 256 MB as it is, since a rewrite of a large copy could pass the sync's bound, and a cut one
   # begins again at the next push. The seed's fetch starts none, as the push follows it.
-  @receive "g=$1 d=$2 p=$3 t=$4; \"$g\" init -q \"$d\" >&2 || exit 1; " <>
+  @receive "g=$1 d=$2 p=$3 t=$4 r=$5; \"$g\" init -q \"$d\" >&2 || exit 1; " <>
              @second <>
              @keep_second <>
+             @drop_left <>
              "if ! \"$g\" -C \"$d\" rev-parse -q --verify refs/heads/caf-sync >/dev/null; then " <>
              "for s in \"$p\"/*/\"$t\"; do [ \"$s\" = \"$d\" ] && continue; " <>
              "\"$g\" -C \"$d\" fetch -q --no-tags --no-auto-maintenance " <>
@@ -819,7 +836,7 @@ defmodule CodingAgentFramework.Copies do
   defp push(local, programs, worktree, head, index, at, opts) do
     {rsh, dest} = at.reach
     seed = [Path.dirname(Path.dirname(at.path)), Path.basename(at.path)]
-    side = git_side(programs, at, @receive, seed)
+    side = git_side(programs, at, @receive, seed ++ [programs.paths.rm])
     ssh = [{"GIT_SSH_COMMAND", rsh}, {"GIT_SSH_VARIANT", "simple"}]
     refs = if head == :none, do: [], else: [head <> ":" <> @ref]
     refs = if index.commit, do: refs ++ [index.commit <> ":" <> @index_ref], else: refs
