@@ -683,7 +683,7 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     assert File.dir?(path)
 
-    File.write!(gate, "")
+    write_pipe!(gate, "")
     assert [{:ok, %{exit: 0}}, {:ok, %{exit: 0}}] = Task.await_many(runs, scaled(20_000))
 
     # Each lease is released once its job's end is written: newest first, the last `ended:`.
@@ -2659,7 +2659,7 @@ defmodule CodingAgentFramework.SurfaceTest do
         scaled(20_000)
       )
 
-    File.write!(gate, "go\n")
+    write_pipe!(gate, "go\n")
     assert {:ok, %{status: 0, output: "go\n"}} = Task.await(first, scaled(40_000))
     assert {:ok, %{status: 0, output: "ran\n"}} = Task.await(second, scaled(40_000))
 
@@ -2741,7 +2741,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     following = "caf-run: following run-toolu_s on box to its end\n"
     {:ok, _} = read_when(err, started <> following, scaled(10_000))
     start_supervised!({CodingAgentFramework, config})
-    File.write!(gate, "go\n")
+    write_pipe!(gate, "go\n")
 
     assert {:ok, %{status: 3, output: ""}} = Task.await(run, scaled(90_000))
     assert File.read!(Path.join(wt, "out.txt")) == "result\n"

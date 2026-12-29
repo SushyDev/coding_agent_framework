@@ -333,7 +333,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
     # The workstation's single slot is free: a job there runs at once.
     assert {:ok, %{exit: 0, log: "one\n"}} = run(c, "w1", "ws")
 
-    for id <- ids, do: File.write!(gate.(id), "go\n")
+    for id <- ids, do: write_pipe!(gate.(id), "go\n")
 
     for t <- runs,
         do: assert({:ok, %{exit: 0, log: "go\n"}} = Task.await(t, scaled(20_000)))
@@ -575,7 +575,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
                %{id: "run-toolu_b2", state: "exited", copy: "+copy-2"}
              ] = Enum.sort_by(Jobs.rows(c.jobs), & &1.id)
 
-      File.write!(gate, "go\n")
+      write_pipe!(gate, "go\n")
       assert {0, "begun\ngo\n", _} = Task.await(task, scaled(20_000))
     end
 

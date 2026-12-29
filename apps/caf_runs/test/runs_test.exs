@@ -491,7 +491,7 @@ defmodule CodingAgentFramework.RunsTest do
       assert {:ok, "caf-run: queued (position 1)\n"} =
                read_when(err, "caf-run: queued (position 1)\n")
 
-      File.write!(gate, "go\n")
+      write_pipe!(gate, "go\n")
       assert {:ok, %{status: 0, output: "go\n"}} = Task.await(first, scaled(30_000))
       assert {:ok, %{status: 0, output: "second\n"}} = Task.await(second, scaled(30_000))
       assert File.read!(err) == "caf-run: queued (position 1)\n"
@@ -639,7 +639,7 @@ defmodule CodingAgentFramework.RunsTest do
       assert System.monotonic_time(:millisecond) - from >= 1_000
 
       # The first's place was kept all along: the slot goes to it.
-      File.write!(gate, "go\n")
+      write_pipe!(gate, "go\n")
       assert {:ok, %{status: 0, output: "go\n"}} = Task.await(first, scaled(20_000))
       assert {:ok, %{status: 0, output: out}} = Task.await(kept, scaled(20_000))
       assert out == "kept\n" and File.read!(err) == "caf-run: queued (position 1)\n"
@@ -698,7 +698,7 @@ defmodule CodingAgentFramework.RunsTest do
       asked = Task.async(fn -> sh.(cmd) end)
       assert {:ok, _} = read_when(again, "caf-run: queued (position 1)\n")
 
-      File.write!(gate, "go\n")
+      write_pipe!(gate, "go\n")
       assert {:ok, %{status: 0}} = Task.await(first, scaled(20_000))
       assert {:ok, %{status: 0, output: "q\n"}} = Task.await(asked, scaled(20_000))
       assert {:ok, %{status: 0, output: "l\n"}} = Task.await(later, scaled(20_000))

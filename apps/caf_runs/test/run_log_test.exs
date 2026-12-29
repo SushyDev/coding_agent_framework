@@ -97,7 +97,7 @@ defmodule CodingAgentFramework.Runs.RunLogTest do
       await(fn -> if File.exists?("#{c.dir}/on"), do: {:ok, :on}, else: :not_yet end)
 
     assert {:ok, 8} = append(c, 0, "one\ntwo\n")
-    File.write!(fifo, "go\n")
+    write_pipe!(fifo, "go\n")
     assert {:refused, {:length, 8}} = Task.await(late, scaled(10_000))
     assert File.read!(c.log) == "one\ntwo\n"
   end
@@ -131,7 +131,7 @@ defmodule CodingAgentFramework.Runs.RunLogTest do
 
     opts = [lock_wait: @subject_wait] ++ c.opts
     assert {:refused, :busy} = RunLog.append(c.at, @run, @job, 0, "one\n", opts)
-    File.write!(fifo, "go\n")
+    write_pipe!(fifo, "go\n")
     assert_receive {^port, {:exit_status, 0}}, scaled(5_000)
     assert {:ok, 4} = append(c, 0, "one\n")
   end

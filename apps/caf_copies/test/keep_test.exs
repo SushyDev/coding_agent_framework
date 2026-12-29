@@ -278,7 +278,7 @@ defmodule CodingAgentFramework.Copies.KeepTest do
     assert {:refused, {:sync, {:lock, _}}} = refused
     assert left(c.copy, ["_build/a", "_build/half"]) == ["_build/a", "_build/half"]
 
-    File.write!(go, "end\n")
+    write_pipe!(go, "end\n")
     sync(c, c.copy, c.one)
     assert left(c.copy, ["_build/a", "_build/half"]) == []
   end

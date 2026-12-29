@@ -183,7 +183,7 @@ defmodule CodingAgentFramework.Runs.RemoteStopTest do
 
     # The next start settles the row from the host once the job ends, which frees its slot.
     tree(c)
-    File.write!(gate, "go\n")
+    write_pipe!(gate, "go\n")
 
     assert {:ok, %{state: "exited", code: 0}} =
              await(

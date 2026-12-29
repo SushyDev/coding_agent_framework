@@ -83,7 +83,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
       settled(node)
       assert told_turns(ctx) == []
 
-      for line <- ["end\n", "init\n", "end\n"], do: File.write!(ctx.fifo, line)
+      for line <- ["end\n", "init\n", "end\n"], do: write_pipe!(ctx.fifo, line)
       facts_until(ctx, node, &told?(&1, "turn", 2))
       brief = Enum.find(told_turns(ctx), &(&1["messages"] == [ctx.uuid]))
       assert brief["report"] == "the command ended"
@@ -311,7 +311,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     assert marks(ctx) == [[1, "begun"]]
 
     node = start_node(ctx, launch: launches(ctx, claude))
-    File.write!(gate, "")
+    write_pipe!(gate, "")
     # The log may be read before the row runs, so the turn may be told before the outcome.
     facts = facts_until(ctx, node, &(told?(&1, "turn", 1) && fact(&1, 1)))
     assert %{outcome: {1, "done"}} = fact(facts, 1)
@@ -416,7 +416,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     assert %{outcome: {1, "unknown"}} = fact(facts, 1)
     refute told?(facts, "late", 1)
 
-    File.write!(gate, "")
+    write_pipe!(gate, "")
     facts = facts_until(ctx, node, &told?(&1, "turn", 1))
 
     assert [%{kind: "late", body: %{"message" => ^first}}] =
@@ -790,7 +790,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     facts = facts_until(ctx, node, &fact(&1, 2))
     assert %{outcome: {2, "done"}, agent: "d2"} = fact(facts, 2)
     refute fact(facts, 1)
-    File.write!(gate, "")
+    write_pipe!(gate, "")
     facts_until(ctx, node, &fact(&1, 1))
   end
 
@@ -828,7 +828,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
       node = start_node(ctx, setup: setup, behind: busy_once("d2"), again_after: 60_000)
       assert_receive :busy, scaled(5_000)
       assert [{_ref, {"d1", nil, {:setup, 0}, _pid}}] = Map.to_list(state_of(node).jobs)
-      File.write!(gate, "")
+      write_pipe!(gate, "")
       facts_until(ctx, node, &(told?(&1, "gone", 1) && fact(&1, 2)))
       assert Process.alive?(node)
     end
@@ -1134,7 +1134,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     exists(first)
     stop_supervised!(Sessions.Node)
     assert [%{agent: "d1"}] = Setups.all(ctx.db)
-    File.write!(go, "")
+    write_pipe!(go, "")
     node = start_node(ctx, setup: setup_of(ctx, script))
     Sessions.Node.look(node)
     facts = facts_until(ctx, node, &fact(&1, 1))
@@ -1247,7 +1247,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
       named = [["t-#{uuid}", "wait"]]
       assert body == %{"reason" => "stale", "cause" => "commands", "commands" => named}
 
-      for line <- ["end\n", "init\n", "end\n"], do: File.write!(fifo, line)
+      for line <- ["end\n", "init\n", "end\n"], do: write_pipe!(fifo, line)
       facts_until(ctx, node, &told?(&1, "turn", 3))
       order(ctx, 4, "end", own("one"))
       assert %{outcome: {4, "done"}} = fact(facts_until(ctx, node, &fact(&1, 4)), 4)
@@ -1504,7 +1504,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     run = Orders.key(ctx.store, %{n: 9, fence: 1})
     Setups.keep(ctx.db, agent, run, "b1", {99_999_999, "never"})
     {slow, gate} = gated(ctx, program!(:ps))
-    on_exit(fn -> File.write(gate, "") end)
+    on_exit(fn -> write_pipe!(gate, "") end)
     deaf = put_in(programs().host.kill, program!(true))
     {%{setup_of(ctx, "") | programs: put_in(deaf.paths.ps, slow)}, gate}
   end
@@ -1543,7 +1543,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     end)
 
     stop_supervised!(Sessions.Node)
-    File.write!(gate, "")
+    write_pipe!(gate, "")
     Agent.update(ctx.clock, &(&1 + 60_000))
     # `Cues` hands `Sessions` the stream's cue in an app; it finds the program gone.
     cue = fn -> Sessions.cue(ctx.sessions, %{topic: "stream:test"}) end
