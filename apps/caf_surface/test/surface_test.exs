@@ -261,6 +261,7 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     assert Map.take(launched, Map.keys(Config.claude_settings())) == %{
              "autoCompactWindow" => 300_000,
+             "cleanupPeriodDays" => 3650,
              "feedbackSurveyRate" => 0
            }
 
@@ -268,6 +269,8 @@ defmodule CodingAgentFramework.SurfaceTest do
     live = %{"workflowKeywordTriggerEnabled" => false, "awaySummaryEnabled" => false}
     user = Path.join([ctx.home, "accounts", "work", "claude", "settings.json"])
     assert Map.take(JSON.decode!(File.read!(user)), Map.keys(live)) == live
+    # F-1053: this one is in both, for a session that has no launch file.
+    assert %{"cleanupPeriodDays" => 3650} = JSON.decode!(File.read!(user))
 
     # The framework's own keys are there beside them.
     assert %{"autoContinueAtUsageLimit" => true, "remoteControlAtStartup" => false} = launched
@@ -275,14 +278,14 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     # F-895: the start declared its config. An act the config never has comes meanwhile.
     at = %{db: Path.join(ctx.home, "caf.db"), host: "ws"}
-    act = %{"theme" => "dark", "awaySummaryEnabled" => true}
+    act = %{"theme" => "dark", "awaySummaryEnabled" => true, "cleanupPeriodDays" => 4000}
     assert {:ok, 2} = CodingAgentFramework.apply_settings(ctx.i, act, by: "operator")
 
     # The running tree writes it: the live key into the account's file, the rest for a start.
     {:ok, _} =
       await(fn ->
         case JSON.decode!(File.read!(user)) do
-          %{"awaySummaryEnabled" => true} = held -> {:ok, held}
+          %{"awaySummaryEnabled" => true, "cleanupPeriodDays" => 4000} = held -> {:ok, held}
           held -> {:not_yet, held}
         end
       end)
@@ -304,12 +307,21 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert CodingAgentFramework.apply_settings(ctx.i, %{"autoCompactWindow" => 1}, by: "a") ==
              {:refused, {:bad, :claude_settings, {:autoCompactWindow, 1}}}
 
+    assert CodingAgentFramework.apply_settings(ctx.i, %{"cleanupPeriodDays" => 0}, by: "a") ==
+             {:refused, {:bad, :claude_settings, {:cleanupPeriodDays, 0}}}
+
     # A start with a config of its own: the account's files carry its value, and the defaults it
     # does not name.
     :ok = stop_supervised({CodingAgentFramework, ctx.i})
     own = %{"autoCompactWindow" => 450_000, "feedbackSurveyRate" => nil}
-    {:ok, config} = Config.new(Keyword.put(ctx.fields, :claude_settings, own))
+    # It names an account more, which this start prepares for the first time.
+    fields = Keyword.merge(ctx.fields, claude_settings: own, accounts: ["work", "later"])
+    {:ok, config} = Config.new(fields)
     start(config)
+    later = Path.join([ctx.home, "accounts", "later", "claude", "settings.json"])
+    assert %{"cleanupPeriodDays" => 3650} = JSON.decode!(File.read!(later))
+    # The act's larger value is never lowered.
+    assert %{"cleanupPeriodDays" => 4000} = JSON.decode!(File.read!(user))
     {:ok, accounts} = Accounts.new(ctx.home, ["work"])
     {:ok, dir} = Accounts.config_dir(accounts, "work")
 

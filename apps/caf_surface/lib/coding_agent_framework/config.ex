@@ -197,7 +197,8 @@ defmodule CodingAgentFramework.Config do
     (F-433), written into each account's settings files (`Accounts.prepare/3`'s `:settings`),
     so a main session and every delegate start with them. The keys of
     `Accounts.LiveKeys.keys/0` that no kind names go into each account's own `settings.json`
-    instead, which running sessions read again (F-895). `claude_settings/0` gives the
+    instead, which running sessions read again (F-895). `cleanupPeriodDays` goes into both, and
+    the account's own file is only ever raised to it (F-1053). `claude_settings/0` gives the
     defaults; a key the config names replaces its default, and a key set to nil drops it,
     leaving Claude Code's own default. A session's own launch options still go over them. A
     key the framework writes itself, the ones `ClaudeCLI.Options` refuses an agent
@@ -205,8 +206,9 @@ defmodule CodingAgentFramework.Config do
     `disableAllHooks`, `env`, and the `skillOverrides` entry `auto-mode-setup`), is refused by
     name, `{:bad, :claude_settings, {:reserved, key}}`; so is an `autoCompactWindow` that is
     not a whole number of at least 100 000 tokens, which Claude Code would drop without a word,
-    `{:bad, :claude_settings, {:autoCompactWindow, value}}`, and a key of `permissions` that is
-    not a string, `{:bad, :claude_settings, {:bad_key, {"permissions", key}}}`;
+    `{:bad, :claude_settings, {:autoCompactWindow, value}}`, a `cleanupPeriodDays` that is not a
+    whole number of at least 1, `{:bad, :claude_settings, {:cleanupPeriodDays, value}}`, and a
+    key of `permissions` that is not a string, `{:bad, :claude_settings, {:bad_key, {"permissions", key}}}`;
 
         iex> {:ok, c} = CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a",
         ...>   programs: %{}, accounts: [], ports: %{intake: 1, mcp: 2}, claude: "/bin/claude",
@@ -781,6 +783,7 @@ defmodule CodingAgentFramework.Config do
     WidgetRules
   }
 
+  alias CodingAgentFramework.Accounts.KeepChats
   alias CodingAgentFramework.Deploy.Build
   alias CodingAgentFramework.Mains.Checkout
   alias CodingAgentFramework.Pool.{Place, Quiet}
@@ -857,7 +860,10 @@ defmodule CodingAgentFramework.Config do
     "autoCompactWindow" => 300_000,
     "workflowKeywordTriggerEnabled" => false,
     "feedbackSurveyRate" => 0,
-    "awaySummaryEnabled" => false
+    "awaySummaryEnabled" => false,
+    # F-1053, the operator's rule: no chat is deleted. Claude Code's own default is 30 days, and
+    # its docs name 3650 for long keeping.
+    "cleanupPeriodDays" => 3650
   }
   # Claude Code 2.1.322 takes no smaller window (its schema's floor, and the docs').
   @least_window 100_000
@@ -2258,8 +2264,8 @@ defmodule CodingAgentFramework.Config do
   @doc """
   The shared Claude Code settings a config that names no `claude_settings` gives every session
   (F-433): `autoCompactWindow` 300 000, `workflowKeywordTriggerEnabled` false,
-  `feedbackSurveyRate` 0 and `awaySummaryEnabled` false. `autoContinueAtUsageLimit` true is
-  not among them: `Accounts` writes it itself, whatever the config says ("Usage limits").
+  `feedbackSurveyRate` 0, `awaySummaryEnabled` false and `cleanupPeriodDays` 3650 (F-1053).
+  `autoContinueAtUsageLimit` true is not among them: `Accounts` writes it itself, whatever the config says ("Usage limits").
 
       iex> CodingAgentFramework.Config.claude_settings()["autoCompactWindow"]
       300000
@@ -2301,7 +2307,8 @@ defmodule CodingAgentFramework.Config do
   defp bad_settings(own, settings, kept) do
     with nil <- Enum.find_value(Map.keys(own), &if(not is_binary(&1), do: {:bad_key, &1})),
          {:ok, _} <- ClaudeCLI.Options.check(%{settings: settings}),
-         nil <- permissions_key(settings) do
+         nil <- permissions_key(settings),
+         nil <- bad_days(Map.fetch(kept, KeepChats.key())) do
       case Map.fetch(kept, "autoCompactWindow") do
         {:ok, n} when not is_integer(n) or n < @least_window -> {:autoCompactWindow, n}
         _ -> nil
@@ -2311,6 +2318,10 @@ defmodule CodingAgentFramework.Config do
       bad -> bad
     end
   end
+
+  # Claude Code refuses 0, and a value it does not take leaves its own 30 days.
+  defp bad_days({:ok, days}), do: if(not KeepChats.days?(days), do: {:cleanupPeriodDays, days})
+  defp bad_days(:error), do: nil
 
   # Why `claude_settings_by_kind` is out of shape, or nil: a kind other than `:main` or
   # `:delegate`, or a kind's settings refused as `claude_settings` are, named with the kind.

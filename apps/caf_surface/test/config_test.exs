@@ -585,10 +585,12 @@ defmodule CodingAgentFramework.ConfigTest do
              "autoCompactWindow" => 300_000,
              "workflowKeywordTriggerEnabled" => false,
              "feedbackSurveyRate" => 0,
-             "awaySummaryEnabled" => false
+             "awaySummaryEnabled" => false,
+             "cleanupPeriodDays" => 3650
            }
 
     own = %{
+      "cleanupPeriodDays" => nil,
       "autoCompactWindow" => 500_000,
       "awaySummaryEnabled" => nil,
       "spinnerTipsEnabled" => false
@@ -620,6 +622,21 @@ defmodule CodingAgentFramework.ConfigTest do
       assert new(claude_settings: %{"autoCompactWindow" => bad}) ==
                {:refused, {:bad, :claude_settings, {:autoCompactWindow, bad}}}
     end
+
+    # F-1053: how long chats are kept, in the config, for a kind and in an act.
+    for bad <- [0, -1, "3650", 30.0, false] do
+      why = {:cleanupPeriodDays, bad}
+      own = %{"cleanupPeriodDays" => bad}
+      assert new(claude_settings: own) == {:refused, {:bad, :claude_settings, why}}
+      assert Config.shared_settings(own) == {:refused, {:bad, :claude_settings, why}}
+
+      assert new(claude_settings_by_kind: %{main: own}) ==
+               {:refused, {:bad, :claude_settings_by_kind, {:main, why}}}
+    end
+
+    assert {:ok, %{"cleanupPeriodDays" => 3650}} = Config.shared_settings(%{"theme" => "dark"})
+    assert {:ok, dropped} = Config.shared_settings(%{"cleanupPeriodDays" => nil})
+    refute Map.has_key?(dropped, "cleanupPeriodDays")
 
     assert new(claude_settings: %{autoCompactWindow: 300_000}) ==
              {:refused, {:bad, :claude_settings, {:bad_key, :autoCompactWindow}}}

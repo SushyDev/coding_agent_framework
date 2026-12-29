@@ -11477,7 +11477,8 @@ without it.
   the config names and for an account added later when it is first prepared. The managed rules
   are `Accounts.managed_rules/1`: the framework's `allowed_tools/0`, and the `allow`, `deny` and
   `ask` lists of the config's shared `claude_settings`. A rule is only added, never removed, so
-  a rule a person added stays, and every other key but a live one (next) keeps its value. A
+  a rule a person added stays, and every other key keeps its value but `cleanupPeriodDays` and
+  the live ones (both next). A
   missing file is made with only the framework's entries. A file that is not a JSON object is
   never rewritten: it is logged by its path, and the start goes on. The file is written
   to a temporary name made 0600 while empty, then renamed, never linked: Claude Code replaces
@@ -11491,8 +11492,28 @@ without it.
   nothing, since each write makes every running session post.
   The account's user settings reach delegates too, so a rule only main sessions may use goes in
   `claude_settings_by_kind.main`, which reaches only the main's launch file. An import
-  (`Mains.Import`) replaces a file that holds only the framework's rules and live keys with the
-  person's own, and keeps those entries.
+  (`Mains.Import`) replaces a file that holds only the framework's rules, live keys and
+  `cleanupPeriodDays` with the person's own, and keeps those entries.
+- No chat is deleted (F-1053, the operator's rule). Claude Code deletes transcripts, tool
+  results and file history older than `cleanupPeriodDays`, a whole number of at least 1, 30 by
+  default. A sweep runs after any session starts, over the whole config directory. So one session
+  that does not read the key deletes every session's old chats. Its docs name the user, project,
+  local and managed settings for the key, and do not name the `--settings` file. So the config's
+  value, 3650 by default, goes into the launch files and into each account's own
+  `settings.json`, which a login and a person's own session read too.
+  - `Accounts.prepare/3` writes it in the same `UserFile.update/3` as the managed rules: at
+    each tree start, for an account a later config adds, and on a host's node.
+  - The value in that file is only ever raised (`Accounts.KeepChats`). A larger whole number
+    stays, and what is no whole number of at least 1 is replaced. A config that drops the key
+    (nil) leaves the file as it is. So no row says whose the value is, and the key is no live
+    key: nobody recorded that a running session takes it up. An import keeps the larger value
+    of the two files.
+  - A config, a kind's settings and an act with another value than a whole number of at least 1
+    are refused by name (`{:cleanupPeriodDays, value}`). An act raises the files as a start does.
+  - When a tree start cannot write the file (a link, busy, no JSON object), the log names the
+    account and says that its old chats may be deleted.
+  - Each pass of `Settings` over an account (below) checks the value again, so a file replaced
+    in a running tree gets it back at the next `ConfigChange` or `Stop` post of the account.
 - A live key is a setting that running sessions were recorded to take up from `settings.json`
   (F-895): `idleCompaction`, `awaySummaryEnabled` and `workflowKeywordTriggerEnabled`
   (`Accounts.LiveKeys.keys/0`). A tree start writes the ones the shared `claude_settings`
@@ -11542,7 +11563,8 @@ without it.
   context, not the model's own point; the Claude Code version takes at least 100 000 and caps it at
   the model's window), `workflowKeywordTriggerEnabled` false (the word `ultracode` in a prompt
   starts no multi-agent workflow), `feedbackSurveyRate` 0 (no quality survey, whose digit keys a
-  typed message could answer) and `awaySummaryEnabled` false (no recap at a person's return).
+  typed message could answer), `awaySummaryEnabled` false (no recap at a person's return) and
+  `cleanupPeriodDays` 3650 (no chat is deleted, F-1053).
   A config's key replaces its default and a nil drops it. A key the framework writes itself is
   refused by name, as an agent's launch options refuse it: `autoContinueAtUsageLimit` (always
   true, "Usage limits"), `hooks`, `statusLine`, `remoteControlAtStartup`, `disableAllHooks`,

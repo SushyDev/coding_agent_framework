@@ -159,6 +159,22 @@ defmodule CodingAgentFramework.SettingsTest do
     end
   end
 
+  # F-1053: the pass that sets a live key back raises this one too.
+  test "a file replaced while the tree runs gets back how long chats are kept", ctx do
+    days = "cleanupPeriodDays"
+    agent!(ctx, "m1")
+    part = start!(ctx)
+    assert {:ok, 2} = Settings.declare(part, %{@key => true, days => 3650}, "operator")
+    settled(part)
+
+    for lost <- [%{}, %{days => 30}] do
+      File.write!(user(ctx), JSON.encode!(lost))
+      post!(ctx, part, "m1", "Stop")
+      settled(part)
+      assert %{^days => 3650} = ctx |> user() |> File.read!() |> JSON.decode!()
+    end
+  end
+
   test "a declaration that comes during a pass replaces it: the older is never told applied",
        ctx do
     agent!(ctx, "m1")

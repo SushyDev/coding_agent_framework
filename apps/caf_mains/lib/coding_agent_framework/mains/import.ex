@@ -18,8 +18,9 @@ defmodule CodingAgentFramework.Mains.Import do
     folder of the checkout (`Sessions.Memory.dir/2`, F-155), file by file;
   - the person's settings: `settings.json`, `CLAUDE.md`, `agents/`, `commands/` and `skills/`,
     each only when the account has none of its own. A `settings.json` holding only what a
-    prepare wrote, permission rules and the live keys its rows name (`Accounts.LiveKeys`), is
-    not the account's own: the copy replaces it and keeps those rules and keys. What the
+    prepare wrote is not the account's own: permission rules, the live keys its rows name
+    (`Accounts.LiveKeys`) and `cleanupPeriodDays` (`Accounts.KeepChats`). The copy replaces it
+    and keeps those rules and keys, and the larger `cleanupPeriodDays` of the two. What the
     person's file held of such a key goes into the key's row first, so the framework gives it
     back when the app no longer declares the key (F-895). A setting of a copied `settings.json` that
     names an absolute path this host lacks (a hook's command, an additional directory) is kept
@@ -68,7 +69,7 @@ defmodule CodingAgentFramework.Mains.Import do
   """
 
   alias CodingAgentFramework.{Accounts, Host, Programs, Registry, Transcripts}
-  alias CodingAgentFramework.Accounts.{LiveKeys, UserFile}
+  alias CodingAgentFramework.Accounts.{KeepChats, LiveKeys, UserFile}
   alias CodingAgentFramework.Mains.Table
   alias CodingAgentFramework.Sessions.{Agents, Memory, Worktree}
   alias CodingAgentFramework.Store.Places
@@ -494,8 +495,8 @@ defmodule CodingAgentFramework.Mains.Import do
 
   defp kept(name), do: {:ok, "settings: #{name} kept: the account has its own"}
 
-  # A prepare makes an account's `settings.json` holding only permission rules (F-447) and live
-  # keys (F-895). Such a file is not the person's own, so theirs replaces it, with ours added.
+  # A prepare makes an account's `settings.json` holding only permission rules (F-447), live
+  # keys (F-895) and how long chats are kept (F-1053). Such a file is not the person's own, so theirs replaces it, with ours added.
   defp user_settings(from, to, at) do
     with {:ok, rows} <- LiveKeys.read(at) do
       source = source(from)
@@ -506,7 +507,8 @@ defmodule CodingAgentFramework.Mains.Import do
              {:ok, theirs} <- source,
              :ok <- LiveKeys.imported(at, Map.take(theirs, Map.keys(rows))) do
           {rules, keys} = Map.pop(ours, "permissions")
-          {:ok, theirs |> with_rules(rules) |> Map.merge(keys)}
+          {days, keys} = Map.pop(keys, KeepChats.key())
+          {:ok, theirs |> with_rules(rules) |> Map.merge(keys) |> KeepChats.raise_to(days)}
         end
       end
 
@@ -545,12 +547,13 @@ defmodule CodingAgentFramework.Mains.Import do
 
   # Whether a prepare alone wrote the account's file: permission rules, and keys whose row says
   # that the framework put them there where nothing was. A row that already has the person's
-  # value is an import's that was cut before its file was written.
+  # value is an import's that was cut before its file was written. How long chats are kept has
+  # no row and decides nothing here: the larger value of the two files stays, so none is lost.
   defp framework_made?(%{"permissions" => %{} = permissions} = settings, rows, source) do
     theirs = with({:ok, theirs} <- source, do: theirs, else: (_ -> %{}))
 
     Map.keys(permissions) -- @rule_lists == [] and
-      Enum.all?(Map.delete(settings, "permissions"), fn {key, value} ->
+      Enum.all?(Map.drop(settings, ["permissions", KeepChats.key()]), fn {key, value} ->
         match?(%{state: :written, value: ^value}, rows[key]) and
           rows[key].before in [:error, Map.fetch(theirs, key)]
       end)
