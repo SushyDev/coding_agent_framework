@@ -33,8 +33,9 @@ defmodule CodingAgentFramework.Delegates.HostReports do
   `link:`, a function of a host that answers its `CodingAgentFramework.Link` or nil, and only while that has a
   connection to a node that knows own ends.
 
-  A command that the agent left running keeps it: the node refuses the end. Once one has done so for `stay_bound:` ms,
-  the parent is told, once for each command (`HostSeats.Busy`). It is looked at with each refusal, so nothing wakes
+  A command that the agent left running keeps it, and so does a lost login: the node refuses the end. Once one has
+  done so for `stay_bound:` ms, the parent is told, once for each (`HostSeats.Busy`). It is looked at with each
+  refusal, so nothing wakes
   for it.
 
   **An interrupt that nobody waits for any more** gets its outcome here too (`HostSeats.Interrupts.due/3`): its call

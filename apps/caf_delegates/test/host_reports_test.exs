@@ -918,10 +918,17 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
       bodies
     end
 
-    # `commands` are those that the node names, nil for a node of an older build.
-    defp stale(ctx, commands \\ nil) do
+    # `held` are the commands that the node names, or its other cause, nil for a node of an older build.
+    defp stale(ctx, held \\ nil) do
       order = %{agent: "a", kind: "end", fence: 1, body: %{"how" => "own"}}
-      body = if commands, do: %{"commands" => commands}, else: %{}
+
+      body =
+        case held do
+          nil -> %{}
+          cause when is_atom(cause) -> %{"cause" => to_string(cause)}
+          commands -> %{"cause" => "commands", "commands" => commands}
+        end
+
       fact(ctx, "refused", Map.put(body, "reason", "stale"), order)
     end
 
@@ -1104,7 +1111,7 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
     @subject_stay 3_600_000
 
     # One more own end that the node refuses, and `ms` before it the last one.
-    defp again(ctx, ms, commands) do
+    defp again(ctx, ms, held) do
       later(ctx)
       pass(ctx)
 
@@ -1115,7 +1122,7 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
         Store.update(ctx.db, "host_seats", id, busy: JSON.encode!(busy))
       end
 
-      stale(ctx, commands)
+      stale(ctx, held)
       pass(ctx)
     end
 
@@ -1147,7 +1154,7 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
       {ctx, _} = linked(ctx)
       finished(ctx)
       again(ctx, 0, [@tests])
-      again(ctx, 1_800_000, [])
+      again(ctx, 1_800_000, :login)
       again(ctx, 1_800_000, [@tests])
       again(ctx, 1_800_000, [["t2", nil]])
       again(ctx, 1_800_000, [["t2", nil], @tests])
@@ -1185,6 +1192,41 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
       assert [text] = notices(ctx)
       assert text =~ "at least 60 minutes, for a reason the host does not say."
       assert busy(ctx) == [[nil]]
+    end
+
+    test "rule 10, PassingCounts: cuts and messages behind the end never add up", ctx do
+      {ctx, _} = linked(ctx)
+      finished(ctx)
+      for _ <- 1..4, do: again(ctx, @subject_stay, :passing)
+      assert {notices(ctx), busy(ctx)} == {[], []}
+
+      # Nor do they put off what lasts.
+      again(ctx, 0, [@tests])
+      for _ <- 1..4, do: again(ctx, @subject_stay, :passing)
+      assert {notices(ctx), busy(ctx)} == {[], []}
+      again(ctx, 0, [@tests])
+      assert {[_], [["mix test"]]} = {notices(ctx), busy(ctx)}
+    end
+
+    test "rule 10: a login lost after the report is told once it held the end for the bound",
+         ctx do
+      {ctx, _} = linked(ctx)
+      finished(ctx)
+      turn(ctx, 2, ["later"], %{"error" => "authentication_failed", "is_error" => true})
+      pass(ctx)
+      again(ctx, 0, :login)
+      again(ctx, @subject_stay - 1_000, :login)
+      # Only the sender of that message got its turn.
+      assert {notices(ctx), busy(ctx)} == {[], []}
+
+      again(ctx, 1_000, :login)
+      assert [text] = notices(ctx)
+      assert text =~ "at least 60 minutes: its last turn found its account's login there lost."
+      assert busy(ctx) == [["login"]]
+
+      turn(ctx, 3, ["go on"])
+      pass(ctx)
+      assert {[_], []} = {notices(ctx), busy(ctx)}
     end
 
     test "rule 10: the symptom passes once the agent is over", ctx do

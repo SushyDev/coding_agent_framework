@@ -17,9 +17,9 @@ defmodule CodingAgentFramework.HostSeats.Symptoms do
     commits of a `moved`;
   - `host_tree_gone`: the worktree was gone when the agent was to go on. It was not done, and what it had not
     committed is lost. It passes once a person read it (`Acts.seen/3`), or a later start has its name or its branch.
-  - `host_busy`: the agent is finished, and a command of it has kept it from ending by itself for long. `why` has the
-    names of such commands, with nil for one that its host does not name. Nothing ends it but its parent or a person.
-    It passes once the agent has new work or is over.
+  - `host_busy`: the agent is finished, and something has kept it from ending by itself for long. `why` has the names
+    of its commands that do, `login` for a lost login, and nil where its host does not say. Nothing ends it but its
+    parent or a person. It passes once the agent has new work or is over.
 
   Of a removed host a start shows only while it holds its branch: as `host_no_head`, or as `host_work` with
   `["lost", "removed"]`. It asks for `Acts.give_up/4`, the one act that such a host allows.

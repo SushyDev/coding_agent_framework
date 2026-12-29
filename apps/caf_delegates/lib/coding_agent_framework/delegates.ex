@@ -255,7 +255,7 @@ defmodule CodingAgentFramework.Delegates do
   @check_wait 300_000
   # F-437: how long a finished delegate stays quiet before it ends by itself, by default.
   @end_bound 600_000
-  # F-891: how long a command of a finished delegate on another host keeps it before its parent is told.
+  # F-891: how long a command or a lost login keeps a finished delegate on another host before its parent is told.
   @stay_bound 3_600_000
   # F-834a: how long a finished delegate whose transcript read was cut rests before that read is
   # made again: the first time, and at most, each cut after it doubling the last.

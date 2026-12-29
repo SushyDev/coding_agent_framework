@@ -1212,8 +1212,8 @@ tool of the instance". It runs a real instance and a real node.
 
 - The repair of new-14, with new-11. `Orders` asks `Turn.stream/1`, as `Delegates` does, so one rule holds on both
   hosts. Each has a test with the same steps: there the end is refused, here the agent is kept.
-- So an agent that was logged out is kept on a node too, as here. That refusal names no command, so this rule tells
-  nobody. The parent was told of the lost login at that turn.
+- So an agent that was logged out is kept on a node too, as here. What its parent is told is in the twentieth
+  commit.
 - The refusal `stale` of an end has `commands`, the open ones by id and name. It is an empty list when something else
   is the cause. A node of an older build has no such key.
 - `HostSeats.Busy` keeps, in the new column `busy`, since when each command has held the end. The parent is told once
@@ -1224,6 +1224,31 @@ tool of the instance". It runs a real instance and a real node.
 - Nothing is ended for it. The parent's `end` ends the agent and the command.
 - `HostIdle.tla` has rule 10: a finished agent is over in the end, or its parent is told. The notice may come at any
   time after a refusal, never without one.
+
+## 7f, twentieth commit. A lost login keeps a finished agent there too, and its parent is told
+
+The nineteenth section first said that the parent was told of the lost login at that turn. That is wrong once the report was
+told, and an own end needs a told report. Measured, before this commit:
+
+- a finished agent on the instance's side got a later message, and that turn found the login lost. Three own ends were
+  refused with no command, over two hours. The parent had the report alone, no notice, and no symptom began;
+- the sender of that message got the turn's own text as the reply. The parent hears of it only when it is the sender.
+- the node told that turn with its `error` and with no `stopped`, which only a turn that a report waits for has.
+
+What is so now:
+
+- The refusal `stale` has a `cause`: `commands`, `login` or `passing`. `login` is a last turn that found the login
+  lost, for an agent at rest: the fold keeps its last result while the next turn runs. `passing` is another connection,
+  a message behind the end, or a turn that runs.
+- A lost login counts as a command does: after `stay_bound:` the parent is told that the account's login there is
+  lost, and `host_busy` begins with `login` as its `why`.
+- A `passing` refusal is no part of that time. It starts none, ends none and puts none off, so cuts never add up to a
+  notice. The rule before let such a refusal end the time of a command that still ran.
+- A node of an older build has no `cause`. There every refusal counts, those of a cut too, and the notice says that the
+  host gives no reason.
+- A look that changes nothing in `busy` opens no write transaction.
+- `HostIdle.tla`, rule 10: a passing refusal changes nothing. The new break `PassingCounts` lets it count, and
+  `NoteIsTrue` fails. The lost login is a command that never quits there.
 
 ## What was checked
 
@@ -1359,6 +1384,11 @@ Of the nineteenth, each of these was taken out, and a test failed. With nothing 
 | an agent that is over has no symptom | the same, the symptom passes |
 | the column in an older store | `host_seats_test`, a store of an older build |
 | a config's bound | `caf_surface`'s `node_test`, an instance tells a parent the report |
+
+`bin/check-model HostIdle` after the twentieth commit: 19 of 19. New: `Break_HostIdle_PassingCounts`. I took out each of
+its nine guards, and each time a test failed: the login as a cause, only for an agent at rest, the word `passing`, that
+it counts for nothing, that it ends nothing, the count of the login, its words, the older node, and the look that takes no
+write lock. No test yet runs the lost login from a node to the instance in one piece. Each side has one, on the same body.
 
 `bin/check-model HostIdle`: 18 of 18. The largest has 33,407 states and takes 3 seconds. New: `HostIdle_Hangs` (a
 command that never ends) and `HostIdle_Unsaid` (a node that names none). The breaks: `NoteEarly` fails

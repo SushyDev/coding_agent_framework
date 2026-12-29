@@ -609,8 +609,19 @@ defmodule CodingAgentFramework.Sessions.Orders do
     end
   end
 
-  defp stale(%{tasks: tasks}) when map_size(tasks) > 0,
-    do: {:stale, Map.new(tasks, fn {id, task} -> {id, task[:name]} end)}
+  # What lasts is named (`Facts`). A turn that runs is over by itself, and the fold keeps the last result meanwhile.
+  defp stale(%{idle: true, gone: false} = fold) do
+    cond do
+      Turn.stream(fold) == :logged_out ->
+        {:stale, :login}
+
+      map_size(fold.tasks) > 0 ->
+        {:stale, Map.new(fold.tasks, fn {id, task} -> {id, task[:name]} end)}
+
+      true ->
+        :stale
+    end
+  end
 
   defp stale(_fold), do: :stale
 

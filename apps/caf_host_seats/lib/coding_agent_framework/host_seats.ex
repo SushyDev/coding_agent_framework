@@ -589,7 +589,7 @@ defmodule CodingAgentFramework.HostSeats do
     end
   end
 
-  @doc "The agents there that a command of their own has kept from ending for long (`HostSeats.Busy`)."
+  @doc "The agents there that something has kept from ending by themselves for long (`HostSeats.Busy`)."
   @spec busy(db) :: [row]
   def busy(db) do
     rows = select(db, "state = 'ordered' AND busy IS NOT NULL ORDER BY id", [])

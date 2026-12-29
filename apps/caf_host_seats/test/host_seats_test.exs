@@ -864,7 +864,20 @@ defmodule CodingAgentFramework.HostSeatsTest do
     assert %{agent: "a", ending: "own", busy: nil} = HostSeats.get(db, 7)
     assert HostSeats.busy(db) == []
     # Its end was ordered before, so the refusal has nothing to count from.
-    assert HostSeats.Busy.refused(nil, %{"commands" => [["t1", nil]]}, 5) == nil
+    assert HostSeats.Busy.refused(nil, %{"cause" => "login"}, 5) == nil
+  end
+
+  test "a look that changes nothing in the column takes no write lock" do
+    path = Path.join(test_dir(), "looks.db")
+    {:ok, db} = HostSeats.open(path)
+    {:ok, other} = HostSeats.open(path)
+    row = [host: "mac", agent: "a", project: "app", branch: "fix/one", parent: "main"]
+    row = row ++ [state: "ordered", fence: 1, body: "{}", at: 1]
+    Store.upsert(db, "host_seats", [id: 7] ++ row)
+
+    Store.query(other, "BEGIN IMMEDIATE", [])
+    assert HostSeats.Busy.at(db, 7, nil) == :ok
+    Store.query(other, "ROLLBACK", [])
   end
 
   test "each start that waits for a person is a symptom, until it is settled", %{db: db} do

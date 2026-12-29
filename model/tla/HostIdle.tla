@@ -23,12 +23,14 @@
 (*    run. The one that finds the run over is `done`, and nobody is told   *)
 (*    of a fault.                                                          *)
 (* 9. The sender of a message that the agent did not read is told.         *)
-(* 10. An agent with a command of its own still running is not at rest. The *)
-(*    refusal says so. Once the command has held the end for a bound, the  *)
-(*    parent is told, once for each command. A refusal that names no       *)
-(*    command, and new work, begin that bound again. A node of an older    *)
-(*    build says no cause: there each refusal counts. Only a parent or a   *)
-(*    person ends such an agent.                                           *)
+(* 10. An agent with a command of its own still running is not at rest, nor *)
+(*    is one whose last turn found its login lost. The refusal says so.    *)
+(*    Once that has held the end for a bound, the parent is told, once for *)
+(*    each command. New work begins that bound again. A refusal for a cut, *)
+(*    a message behind the end or a turn says that it passes. It counts    *)
+(*    for nothing, and takes nothing back. A node of an older build says   *)
+(*    no cause: there each refusal counts. Only a parent or a person ends  *)
+(*    such an agent.                                                       *)
 (*                                                                         *)
 (* The one gap: a message that is stored after the end was written, and    *)
 (* not yet at the node when the node carries it out. The end wins, and     *)
@@ -42,9 +44,9 @@
 (* What it abstracts. Orders and facts cross once and in turn: Link.tla.   *)
 (* What holds a report is HostChain.tla's. A process that dies, a give-up  *)
 (* and a removal are HostSeat.tla's. The bound is a step that may come at  *)
-(* any time once rule 1 holds. The bound  *)
-(* of rule 10 is one too, from the first refusal on. The symptom begins     *)
-(* with the notice. One command stands for all. *)
+(* any time once rule 1 holds. The bound of rule 10 is one too, from the   *)
+(* first refusal on. The symptom begins with the notice. One command       *)
+(* stands for all, and for the lost login, which is one that never quits.  *)
 (*                                                                         *)
 (* Fairness: every step but a cut, a message, a person's end, new work, *)
 (* and the beginning and the end of a command that hangs.                  *)
@@ -67,6 +69,7 @@ Breaks == {
     "BehindUnread", \* the node does not look at what is behind the end
     "StoredUnseen", \* the instance does not look at messages that are stored and open
     "WorkUnseen",   \* the instance does not look at open work
+    "PassingCounts", \* a refusal that passes by itself counts as one that lasts
     "HeldEnds",     \* a held report does not keep the agent
     "StaleStays",   \* after `stale` no other own end is written
     "OldNode",      \* a node that does not know own ends is sent one
@@ -199,7 +202,9 @@ Fact ==
        /\ over' = (over \/ f[1] = "ended")
        /\ fault' = (fault \/ f[1] = "fault")
        \* A refusal of an end from before newer work counts for nothing.
-       /\ held' = IF f[1] = "stale" /\ since = {} THEN f[2] = 1 \/ ~Says ELSE held
+       /\ held' = IF f[1] = "stale" /\ since = {} 
+                          THEN held \/ f[2] = 1 \/ ~Says \/ Break = "PassingCounts"
+                          ELSE held
        /\ UNCHANGED <<noted, early>>
     /\ UNCHANGED <<conn, work, works, person, since, out, node>>
 
