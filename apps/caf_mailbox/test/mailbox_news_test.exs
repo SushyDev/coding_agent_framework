@@ -103,6 +103,27 @@ defmodule CodingAgentFramework.MailboxNewsTest do
       assert text =~ "the text of delivery #{row(ctx, reply).uuid}"
     end
 
+    # A quiet row may wait for good, so what it holds would wake nobody.
+    test "is not carried by a quiet message, and nor is the report", ctx do
+      m = asked(ctx)
+      {:ok, _} = answered(ctx, m, {:reply, "It runs."}, [])
+      {:ok, {:queued, quiet}} = Mailbox.message(ctx.mailbox, "d1", "main", "Green.", wake: false)
+      told = row(ctx, word(ctx, m, {:reply, "Green."}))
+      assert %{status: "queued", wake: 1, text: text} = told
+      assert text =~ "asked for:\n\nGreen."
+      assert %{status: "queued", wake: 1} = row(ctx, report(ctx, "Green.", []))
+      assert %{status: "queued", wake: 0} = row(ctx, quiet)
+    end
+
+    test "makes news that carries it wake", ctx do
+      [first, m] = [asked(ctx), asked(ctx)]
+      {:ok, {:queued, news}} = answered(ctx, first, {:reply, "Green."}, open: true)
+      assert %{status: "queued", wake: 2} = row(ctx, news)
+      {:ok, _} = answered(ctx, m, {:reply, "It runs."}, [])
+      assert %{status: "carried", replaced_by: ^news} = row(ctx, word(ctx, m, {:reply, "Green."}))
+      assert %{status: "queued", wake: 1} = row(ctx, news)
+    end
+
     # `Break_Owed_WordWaits` and `Break_Owed_FailureWaits`.
     test "wakes a parent that heard nothing since, and one told of a failure", ctx do
       {:ok, {:queued, said}} = Mailbox.message(ctx.mailbox, "d1", "main", "Started.")

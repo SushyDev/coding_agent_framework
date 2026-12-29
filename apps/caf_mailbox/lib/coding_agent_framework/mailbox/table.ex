@@ -519,7 +519,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
   The id of the first row from `from` to `to` stored at or after `since` (wall-clock ms) that
   holds `text`, whitespace aside, and that went or may still go: a message or a reply, `queued`,
   `sending` or `delivered`. Nil for none (F-642). With `turn`, a list of messages' uuids, a reply
-  counts only when it answers one of them (F-950).
+  counts only when it answers one of them (F-950). A quiet row counts once it is delivered: until
+  then it may wait for good, and what it carried would wake nobody (F-1033).
   """
   @spec carrier(db, String.t(), String.t(), String.t(), integer, [String.t()] | nil) ::
           integer | nil
@@ -527,7 +528,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
     where =
       "from_agent = ?1 AND to_agent = ?2 AND created_at >= ?3 AND " <>
         "IFNULL(kind, 'msg') IN ('msg', 'reply') AND " <>
-        "status IN ('queued', 'sending', 'delivered') ORDER BY id"
+        "(status = 'delivered' OR (status IN ('queued', 'sending') AND wake != 0)) ORDER BY id"
 
     text = String.trim(text)
 

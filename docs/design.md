@@ -7525,7 +7525,8 @@ delivered, the word names that row by its delivery mark, with no text of its own
 the report is news. A row still on its way may end undelivered or superseded, and its name would
 leave the parent no text (`Break_Owed_NameDue`). So that row carries the word, which is made due
 with its full text when the row does not go in (F-965). The reply to the request itself does not
-carry it, since it does not say that the work ended.
+carry it, since it does not say that the work ended. A quiet row on its way carries no report, reply
+or word, since it wakes nobody.
 
 **Every row due rides one mark** (F-638, `Delivery.tla`'s `AllInOneTurn`;
 `Break_Delivery_OnePerTurn`). A waking row's mark carries every other row due to its addressee,
