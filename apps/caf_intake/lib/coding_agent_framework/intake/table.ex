@@ -959,8 +959,9 @@ defmodule CodingAgentFramework.Intake.Table do
   end
 
   @doc """
-  What a menu of `account`'s session `session_id` that shows only a part of its text may be of, by
-  row `upto` (F-1014, `Menu.tla`'s `Tall`):
+  What a menu of `account`'s session `session_id` that shows only a part of its text may be of
+  (F-1014, `Menu.tla`'s `Tall`). The read of its pane began once row `from` was the table's last and
+  ended when row `upto` was: a call counts as ended by `from`, and as posted by `upto`.
 
     - `calls`, those not ended and, since a request names no call, each one posted since the turn of
       the oldest of these began, by id: the row's `id`, `agent` (nil for the main one), `tool`, `end`
@@ -973,13 +974,13 @@ defmodule CodingAgentFramework.Intake.Table do
 
   With no call open there is nothing to read, and both lists are empty.
   """
-  @spec menu_calls(db, String.t(), String.t(), String.t(), integer) ::
+  @spec menu_calls(db, String.t(), String.t(), String.t(), {integer, integer}) ::
           %{calls: [map], requests: [map], all?: boolean}
-  def menu_calls(db, host, account, session_id, upto) do
+  def menu_calls(db, host, account, session_id, {from, upto}) do
     session = [host, account, session_id]
     sql = menu_calls_statement()
 
-    case Store.query(db, sql, session ++ [upto, @menu_calls + 1]) do
+    case Store.query(db, sql, session ++ [upto, @menu_calls + 1, from]) do
       [] ->
         %{calls: [], requests: [], all?: true}
 
@@ -1018,11 +1019,11 @@ defmodule CodingAgentFramework.Intake.Table do
       "SELECT min(f.id) FROM intake_events f WHERE f.host = ?1 AND f.account = ?2 " <>
         "AND f.session_id = ?3 AND f.prompt_id = e.prompt_id"
 
-    turns("?4") <>
+    turns("?6") <>
       ", low AS MATERIALIZED (SELECT min(coalesce((#{first}), e.id)) AS id #{calls}" <>
-      "AND NOT (#{over("?4")})) " <>
+      "AND NOT (#{over("?6")})) " <>
       "SELECT e.id, e.agent_id, e.tool_name, e.menu_end, " <>
-      "CASE WHEN #{over("?4")} THEN 1 ELSE 0 END, (SELECT id FROM low) #{calls}" <>
+      "CASE WHEN #{over("?6")} THEN 1 ELSE 0 END, (SELECT id FROM low) #{calls}" <>
       "AND e.id >= (SELECT id FROM low) ORDER BY e.id DESC LIMIT ?5"
   end
 

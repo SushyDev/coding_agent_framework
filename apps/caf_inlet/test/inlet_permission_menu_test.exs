@@ -163,6 +163,68 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
     refute_received {:write, _}
   end
 
+  # F-1014, `Menu.tla`'s Left: a menu taller than its pane, with the same rows for two calls. The pane
+  # may show other rows of the same menu after the Enter. So its caller alone says whose it is.
+  test "a cut menu has left after its Enter only when its caller says so", ctx do
+    {screens, menu} = cut(& &1)
+    {other, _} = cut(&String.replace(&1, "# one", "# two"))
+    test = self()
+
+    for drawn <- [screens, other], gone? <- [true, false] do
+      state = %{marker: 1, answered: nil, screens: screens, next: {"Enter", drawn}}
+      Agent.update(ctx.state, &Map.merge(&1, state))
+
+      another = fn step, screen ->
+        send(test, {step, screen.kind})
+        {:ok, step == :left and gone?}
+      end
+
+      answer =
+        Inlet.choose(ctx.inlet, "alpha", menu, "Yes", [another: another] ++ press(ctx.inlet))
+
+      if gone?,
+        do: assert(answer == {:ok, :sent}),
+        else: assert({:unknown, {:still_shown, {:ok, %{kind: :cut_menu}}}} = answer)
+
+      # Before the first key, and again before the Enter.
+      assert_received {:press, :cut_menu}
+      assert_received {:press, :cut_menu}
+      assert_received {:left, :cut_menu}
+      assert_received {:write, {:keys, ["Enter"]}}
+      refute_received {:press, _}
+    end
+  end
+
+  test "a cut menu with other rows, or that its caller says is another's, gets no key", ctx do
+    {screens, menu} = cut(& &1)
+    {other, _} = cut(&String.replace(&1, "# one", "# two"))
+    Agent.update(ctx.state, &%{&1 | screens: other})
+    same = [another: fn _step, _screen -> {:ok, false} end] ++ press(ctx.inlet)
+
+    assert {:refused, {:screen, %{kind: :cut_menu}}} =
+             Inlet.choose(ctx.inlet, "alpha", menu, "Yes", same)
+
+    Agent.update(ctx.state, &%{&1 | screens: screens})
+    next = [another: fn _step, _screen -> {:ok, true} end] ++ press(ctx.inlet)
+
+    for label <- ["Yes", "No", :esc],
+        do:
+          assert({:refused, :another_menu} = Inlet.choose(ctx.inlet, "alpha", menu, label, next))
+
+    refute_received {:write, _}
+    assert {:unknown, {:unrecognized, _}} = Inlet.look(ctx.inlet, "alpha", @release)
+    assert {:ok, %{kind: :cut_menu}} = Inlet.look(ctx.inlet, "alpha", @release, cut: true)
+  end
+
+  # The recorded menu's screens, the marker on Yes and on No, and its name for a press.
+  defp cut(change) do
+    yes = "permission-cut-hook.ansi" |> fixture() |> String.replace(~r/\e\[[0-9;:]*m/, "")
+    yes = change.(yes)
+    no = yes |> String.replace("❯ 1. Yes", "  1. Yes") |> String.replace("  2. No", "❯ 2. No")
+    {:ok, menu} = Screen.cut_menu(yes, @release)
+    {{yes, no}, {:cut_menu, menu.question, menu.rows, menu.options}}
+  end
+
   # F-1014: a person attaches with a narrower terminal as the key is dropped. The menu still stands,
   # its lines wrapped anew. `another()` stands for the next call's menu at that width: no read tells
   # it from the first, so it is not told sent either.

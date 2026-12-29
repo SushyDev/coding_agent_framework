@@ -38,6 +38,18 @@ defmodule CodingAgentFramework.IntakeMenuCallsTest do
     assert read(db, open - 1) == %{calls: [], requests: [], all?: true}
   end
 
+  test "a call that ended while the pane was read had not, and one posted meanwhile counts", %{
+    db: db
+  } do
+    first = call(db, 1, "p1", "t1", "ls 1")
+    request(db, 2, "p1", "ls 1")
+    ran = put(db, 3, "PostToolUse", "p1", %{"tool_use_id" => "t1"})
+    second = call(db, 4, "p1", "t2", "ls 2")
+    assert %{calls: calls} = read_in(db, ran - 1, second)
+    assert [%{id: ^first, ended: false}, %{id: ^second, ended: false}] = calls
+    assert %{calls: [%{id: ^first, ended: true}, _]} = read_in(db, second, second)
+  end
+
   test "another session's, account's and host's posts are not told, a subagent's are", %{db: db} do
     call(db, 1, "p1", "t1", "ls")
     request(db, 2, "p1", "ls", %{"session_id" => "s2"})
@@ -75,7 +87,7 @@ defmodule CodingAgentFramework.IntakeMenuCallsTest do
 
   test "both statements read by an index", %{db: db} do
     for {sql, values} <- [
-          {Table.menu_calls_statement(), ["h", "work", "s1", 9, 5]},
+          {Table.menu_calls_statement(), ["h", "work", "s1", 9, 5, 9]},
           {Table.requests_statement(), ["h", "work", "s1", 9, 1, 5]}
         ] do
       plan = Enum.map(Store.query(db, "EXPLAIN QUERY PLAN " <> sql, values), &List.last/1)
@@ -87,7 +99,9 @@ defmodule CodingAgentFramework.IntakeMenuCallsTest do
   end
 
   defp read(db, upto \\ nil),
-    do: Table.menu_calls(db, "h", "work", "s1", upto || Table.last_id(db))
+    do: read_in(db, upto || Table.last_id(db), upto || Table.last_id(db))
+
+  defp read_in(db, from, upto), do: Table.menu_calls(db, "h", "work", "s1", {from, upto})
 
   defp bash(command), do: %{"tool_name" => "Bash", "tool_input" => %{"command" => command}}
 

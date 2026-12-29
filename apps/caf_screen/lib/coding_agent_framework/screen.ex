@@ -1157,8 +1157,9 @@ defmodule CodingAgentFramework.Screen do
 
   # A permission menu taller than its pane (F-1014): it fills the screen from the first line, so no
   # rule stands above it, and no box under it. An agent's own text that reads the same has the box.
-  defp cut(lines, %{menu: menu}) do
-    {above, last} = Enum.split(lines, -1)
+  # A session with a name draws the box's named rule under the hints, as the screen's last line.
+  defp cut(lines, %{menu: menu} = reading) do
+    {above, last} = lines |> without_named(reading) |> Enum.split(-1)
 
     with [footer] <- last,
          true <- hints?(footer, menu.hints),
@@ -1174,6 +1175,14 @@ defmodule CodingAgentFramework.Screen do
     else
       _ -> :none
     end
+  end
+
+  defp without_named(lines, reading) do
+    shown = drop_trailing_blanks(lines)
+
+    if shown != [] and Regex.match?(reading.named_rule, List.last(shown)),
+      do: shown |> Enum.drop(-1) |> drop_trailing_blanks(),
+      else: shown
   end
 
   # A release that counts the lines above the screen draws so on each cut menu, over its hints.
@@ -1208,9 +1217,7 @@ defmodule CodingAgentFramework.Screen do
   # under it is nothing, or the box's named rule as the screen's last line. With a box under it,
   # it may be the agent's own output, so it is no menu.
   defp bare_menu(lines, %{menu: %{bare: label}} = reading) do
-    shown = drop_trailing_blanks(lines)
-    named? = shown != [] and Regex.match?(reading.named_rule, List.last(shown))
-    shown = if named?, do: shown |> Enum.drop(-1) |> drop_trailing_blanks(), else: shown
+    shown = without_named(lines, reading)
 
     with [_, _, _, _, ^label] <- Regex.run(@option, List.last(shown, "")),
          {:ok, _, region} <- split_at_last_rule(shown),

@@ -50,7 +50,7 @@ defmodule CodingAgentFramework.IntakeCallsMeasureTest do
       end)
 
       last = Table.last_id(db)
-      read = fn -> Table.menu_calls(db, "h", "work", "s", last) end
+      read = fn -> Table.menu_calls(db, "h", "work", "s", {last, last}) end
       %{calls: calls, requests: requests, all?: all?} = read.()
 
       IO.puts(

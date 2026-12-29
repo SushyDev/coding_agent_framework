@@ -2,7 +2,7 @@ defmodule CodingAgentFramework.ScreenCutMenuTest do
   @moduledoc """
   F-1014: a permission menu taller than its pane, as 2.1.322 and 2.1.354 drew it in a pane of 80 by
   24, recorded with the real program (`permission-cut-*.ansi`): a command, a new file, an edit, a
-  command a hook asked about, and an agent's own text in the shape of a menu.
+  command a hook asked about, an agent's own text in the shape of a menu, and a named session's menu.
   """
   use ExUnit.Case, async: true
 
@@ -42,6 +42,13 @@ defmodule CodingAgentFramework.ScreenCutMenuTest do
 
       assert {:ok, %{rows: [], question: "Do you want to proceed?"}} =
                Screen.cut_menu(under, unquote(release))
+    end
+
+    # In a pane of 200 by 50. The framework gives each agent it starts a name.
+    test "#{release}: a session with a name draws its rule under the hints" do
+      assert {:ok, menu} = cut(unquote(release), "named")
+      assert List.last(menu.rows) == " │ ls # one 80"
+      assert menu.question == "Do you want to proceed?" and menu.options == ["Yes", "No"]
     end
 
     test "#{release}: `read/2` places no cut menu, and an agent's own text is none" do

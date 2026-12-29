@@ -292,6 +292,12 @@ defmodule CodingAgentFramework.Inlet do
   that still reads the same has left once it says `{:ok, true}`. Without it, a menu is told by
   its text alone.
 
+  A permission menu taller than its pane (F-1014) is named `{:cut_menu, question, rows, options}`, as
+  `look/4` with `cut: true` reads it. The pane must show the same rows. They do not say whose menu it
+  is, so `another:` takes two arguments there: `:press` before the first key and before the Enter, or
+  `:left` after it, and the pane's reading. After the Enter only its answer says that the menu left,
+  while the pane still shows one.
+
       iex> {:ok, fake} = CodingAgentFramework.Tmux.Fake.start_link(key: {"laptop", "fake"})
       iex> server = CodingAgentFramework.Tmux.Fake.new(fake, {"laptop", "fake"})
       iex> {:ok, inlet} = CodingAgentFramework.Inlet.start_link(tmux: server)
@@ -301,7 +307,9 @@ defmodule CodingAgentFramework.Inlet do
   @spec choose(
           GenServer.server(),
           String.t(),
-          atom | {:menu, String.t(), [String.t()] | nil, [String.t()], String.t() | nil},
+          atom
+          | {:menu, String.t(), [String.t()] | nil, [String.t()], String.t() | nil}
+          | {:cut_menu, String.t(), [String.t()], [String.t()]},
           String.t() | :esc,
           keyword
         ) :: outcome
@@ -582,7 +590,9 @@ defmodule CodingAgentFramework.Inlet do
   nothing: `Sessions` reads a starting session's pane for a dialog. A countdown's clock in a
   dialog reads `…` (`Screen.still/2`), so one dialog reads the same each time. Answers `{:ok, screen}`,
   `{:unknown, {:unrecognized, release}}`, or a refusal (`:no_release`, `{:unknown_release,
-  release}`, `Tmux`'s). Option `timeout:`.
+  release}`, `Tmux`'s). Option `timeout:`. With `cut: true` a permission menu taller than its pane, which
+  `Screen.read/2` can't place, answers `%{state: :dialog, kind: :cut_menu, title: question, detail:
+  rows, options:, selected:}` and `withheld:`, all as `Screen.cut_menu/2` reads them (F-1014).
 
       iex> {:ok, fake} = CodingAgentFramework.Tmux.Fake.start_link(key: {"laptop", "fake"})
       iex> server = CodingAgentFramework.Tmux.Fake.new(fake, {"laptop", "fake"})
@@ -593,7 +603,7 @@ defmodule CodingAgentFramework.Inlet do
   @spec look(GenServer.server(), String.t(), String.t() | nil, keyword) ::
           {:ok, Screen.t()} | {:refused, term} | {:unknown, term}
   def look(inlet, session, release, opts \\ []),
-    do: call(inlet, {:look, session, release}, 0, opts)
+    do: call(inlet, {:look, session, release, opts[:cut] == true}, 0, Keyword.delete(opts, :cut))
 
   @doc """
   Whether `session`'s screen shows the "Switch model?" dialog now (F-796), by one `look/4`:
@@ -917,11 +927,11 @@ defmodule CodingAgentFramework.Inlet do
 
   defp act(:press_bound, see, tmux), do: {:ok, press_bound_at(see, Tmux.bound(tmux))}
 
-  defp act({:look, session, release}, _see, tmux) do
+  defp act({:look, session, release, cut?}, _see, tmux) do
     with :ok <- if(is_binary(release), do: :ok, else: {:refused, :no_release}),
          {:ok, pane} <- pane(tmux, session),
          {:ok, %{text: screen}} <- Tmux.capture(tmux, pane, session),
-         {:ok, reading} <- Screen.read(screen, release) do
+         {:ok, reading} <- read(screen, release, cut?) do
       Screen.still(reading, release)
     end
   end
@@ -931,8 +941,9 @@ defmodule CodingAgentFramework.Inlet do
     with :ok <- if(is_binary(release), do: :ok, else: {:refused, :no_release}),
          {:ok, pane} <- pane(tmux, session),
          {:ok, screen} <- dialog(tmux, pane, session, release, kind),
-         {:ok, %{width: width}} <- settled(tmux, pane, session, release, kind, screen, see),
-         :ok <- standing(another) do
+         {:ok, %{width: width} = screen} <-
+           settled(tmux, pane, session, release, kind, screen, see),
+         :ok <- standing(another, screen) do
       case Tmux.write(tmux, pane, session, {:keys, ["Escape"]}) do
         {:ok, :sent} ->
           left(tmux, pane, session, release, {kind, another, width}, now() + see)
@@ -952,12 +963,12 @@ defmodule CodingAgentFramework.Inlet do
          {:ok, first} <- dialog(tmux, pane, session, release, kind),
          {:ok, screen} <- settled(tmux, pane, session, release, kind, first, see),
          {:ok, keys} <- Screen.option_keys(screen, label),
-         :ok <- standing(another),
+         :ok <- standing(another, screen),
          {:ok, :sent} <- move(tmux, pane, session, keys) do
       deadline = now() + see
 
-      with :selected <- selected(tmux, pane, session, release, kind, label, deadline),
-           {:back, :ok} <- {:back, standing(another)},
+      with {:selected, back} <- selected(tmux, pane, session, release, kind, label, deadline),
+           {:back, :ok} <- {:back, standing(another, back)},
            {:ok, :sent} <- enter(tmux, pane, session) do
         left(tmux, pane, session, release, {kind, another, screen.width}, now() + see)
       else
@@ -973,13 +984,37 @@ defmodule CodingAgentFramework.Inlet do
 
   # Whether the dialog named is still the one its caller read, as far as the caller can tell
   # (`Menu.tla`'s Sign): asked before the first key, and again right before the Enter.
-  defp standing(another) do
-    case another.() do
+  defp standing(another, screen) do
+    case asked(another, :press, screen) do
       {:ok, false} -> :ok
       {:ok, true} -> {:refused, :another_menu}
       {:unread, reason} -> {:refused, {:unread_calls, reason}}
     end
   end
+
+  # Of a menu that shows only a part of its text the caller judges the reading too (F-1014).
+  defp asked(another, _step, _screen) when is_function(another, 0), do: another.()
+  defp asked(another, step, screen), do: another.(step, screen)
+
+  # `Screen.read/2`, and for a caller that asks for it what stands of a menu taller than its pane.
+  defp read(screen, release, false), do: Screen.read(screen, release)
+
+  defp read(screen, release, true) do
+    with {:unknown, {:unrecognized, _}} = unread <- Screen.read(screen, release) do
+      case Screen.cut_menu(screen, release) do
+        {:ok, %{rows: rows, question: question} = menu} ->
+          menu = Map.drop(menu, [:rows, :question])
+
+          {:ok,
+           Map.merge(menu, %{state: :dialog, kind: :cut_menu, title: question, detail: rows})}
+
+        _ ->
+          unread
+      end
+    end
+  end
+
+  defp cut?(kind), do: is_tuple(kind) and elem(kind, 0) == :cut_menu
 
   # After the Enter, the dialog of `kind` leaves: the pane is read, and shows another screen or
   # another dialog, or is gone: tmux never gives a pane's id to another, so a pane gone is not
@@ -992,12 +1027,17 @@ defmodule CodingAgentFramework.Inlet do
   defp left(tmux, pane, session, release, {kind, another, width} = dialog, deadline) do
     {reading, now_width} =
       case Tmux.capture(tmux, pane, session) do
-        {:ok, %{text: screen, width: now_width}} -> {Screen.read(screen, release), now_width}
+        {:ok, %{text: screen, width: now_width}} -> {read(screen, release, cut?(kind)), now_width}
         failed -> {failed, nil}
       end
 
     gone? =
       case reading do
+        # Another size of the pane draws other rows, so the calls alone say it (`Menu.tla`'s Left).
+        {:ok, %{kind: shown} = screen}
+        when shown in [:menu, :cut_menu] and elem(kind, 0) == :cut_menu ->
+          asked(another, :left, screen) == {:ok, true}
+
         {:ok, %{kind: :menu}} when is_tuple(kind) and now_width != width ->
           another.() == {:ok, true}
 
@@ -1101,7 +1141,7 @@ defmodule CodingAgentFramework.Inlet do
   # The dialog's reading, with the width of its pane.
   defp dialog(tmux, pane, session, release, kind) do
     with {:ok, %{text: screen, width: width}} <- Tmux.capture(tmux, pane, session) do
-      case Screen.read(screen, release) do
+      case read(screen, release, cut?(kind)) do
         {:ok, screen} ->
           cond do
             not shows?(screen, kind, release) -> refused(screen)
@@ -1126,6 +1166,9 @@ defmodule CodingAgentFramework.Inlet do
          s[:count] == count and
            same?(s, %{s | title: title, detail: detail, options: options}, release)
 
+  defp shows?(%{kind: :cut_menu} = s, {:cut_menu, title, detail, options}, _release),
+    do: {s.title, s.detail, s.options} == {title, detail, options}
+
   defp shows?(%{state: :dialog, kind: kind}, kind, _release) when is_atom(kind), do: true
   defp shows?(_screen, _kind, _release), do: false
 
@@ -1144,11 +1187,11 @@ defmodule CodingAgentFramework.Inlet do
   defp selected(tmux, pane, session, release, kind, label, deadline) do
     reading =
       with {:ok, %{text: screen}} <- Tmux.capture(tmux, pane, session),
-           do: Screen.read(screen, release)
+           do: read(screen, release, cut?(kind))
 
     cond do
       match?({:ok, %{selected: ^label}}, reading) and shows?(elem(reading, 1), kind, release) ->
-        :selected
+        {:selected, elem(reading, 1)}
 
       # An Enter now would send the person's text (F-1025).
       match?({:ok, %{text_in_box: true}}, reading) ->

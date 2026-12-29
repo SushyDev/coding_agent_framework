@@ -1639,13 +1639,8 @@ defmodule CodingAgentFramework.Sessions do
       fields = if prior, do: Map.put(fields, "after", prior), else: fields
       write(state, row, menu: Store.text(Menu.mark(field, "pressing", fields)))
       {inlet, release, press} = {state.inlet, row.release, state.press}
-      menu = {:menu, field["title"], field["detail"], field["options"], field["count"]}
       key = if choice == "esc", do: :esc, else: choice
-      {path, place, session} = {state.db_path, Menu.place(field), calls_of(state, row)}
-      # The `Inlet` asks right after it read the pane: then what is owed, then the table (F-1031).
-      another = fn ->
-        with :ok <- Calls.stored(path, session), do: Calls.another(path, session, place)
-      end
+      {menu, another} = pressed(state, row, field, choice)
 
       Task.async(fn ->
         answer =
@@ -2710,9 +2705,11 @@ defmodule CodingAgentFramework.Sessions do
     with %{} = row <- Table.get(state.db, state.host.name, press.name),
          %{"mark" => "pressing", "at" => at} = field when at == press.at <- Agents.menu(row) do
       menu =
-        if answer != {:refused, :another_menu}, do: Store.text(Menu.mark(field, mark, fields))
+        if answer == {:refused, :another_menu},
+          do: Menu.gone(field),
+          else: Menu.mark(field, mark, fields)
 
-      write(state, row, menu: menu)
+      write(state, row, menu: menu && Store.text(menu))
     end
 
     if press.act, do: settle_menu(state.acts, press.act, answer)
@@ -3528,6 +3525,34 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
+  # The menu as `Inlet.choose/5` names it, and what tells it from another call's. The `Inlet` asks
+  # right after it read the pane: then what is owed, then the table (F-1031).
+  defp pressed(state, row, %{"cut" => _} = field, choice) do
+    {path, session, over} = {state.db_path, calls_of(state, row), Menu.over(field)}
+
+    another = fn step, screen ->
+      with :ok <- Calls.stored(path, session),
+           {:ok, fit} <- Calls.fit(path, session, part(screen), over),
+           do: Menu.still(field, choice, step, fit)
+    end
+
+    {{:cut_menu, field["title"], field["detail"], field["options"]}, another}
+  end
+
+  defp pressed(state, row, field, _choice) do
+    {path, place, session} = {state.db_path, Menu.place(field), calls_of(state, row)}
+
+    another = fn ->
+      with :ok <- Calls.stored(path, session), do: Calls.another(path, session, place)
+    end
+
+    {{:menu, field["title"], field["detail"], field["options"], field["count"]}, another}
+  end
+
+  # A menu shown whole, as a larger pane shows it after the Enter, names no part: any call may fit.
+  defp part(%{kind: :cut_menu} = screen), do: %{rows: screen.detail, question: screen.title}
+  defp part(_menu), do: %{rows: [], question: ""}
+
   defp menu_screen(state, row) do
     case Inlet.look(state.inlet, row.name, row.release, timeout: @read) do
       {:ok, screen} -> {:ok, screen}
@@ -3691,8 +3716,12 @@ defmodule CodingAgentFramework.Sessions do
 
   defp screen_fields(row, {:ok, screen}, marked, now) do
     menu = seen_field(:menu, Menu.seen(Agents.menu(row), screen, row.started_at, now))
-    # F-503c (`Inlet.tla`'s Look): a recognized read closes the unreadable prompt.
-    readable = if Agents.unreadable(row), do: [unreadable: nil], else: []
+
+    # F-503c (`Inlet.tla`'s Look): a recognized read closes the unreadable prompt. A cut menu is not
+    # recognized by a delivery, which would open the prompt again.
+    readable =
+      if Agents.unreadable(row) && screen[:kind] != :cut_menu, do: [unreadable: nil], else: []
+
     menu ++ readable ++ lost_field(row, screen, marked, now)
   end
 
@@ -3716,13 +3745,14 @@ defmodule CodingAgentFramework.Sessions do
         lost = {state.logged_out, row.account, row.session_id, Agents.logged_out(row)}
         ran = MapSet.member?(state.pane_logins, name)
         pane = {state.pane_login, row.account, row.session_id, ran}
-        calls = {state.db_path, calls_of(state, row), Menu.place(Agents.menu(row))}
+        field = Agents.menu(row)
+        calls = {state.db_path, calls_of(state, row), Menu.place(field), Menu.over(field)}
 
         task =
           Task.async(fn ->
             pane_read = fn ->
               try do
-                Inlet.look(inlet, name, release, timeout: @read)
+                Inlet.look(inlet, name, release, timeout: @read, cut: true)
               catch
                 how, _ -> {:unknown, {how, :look}}
               end
@@ -3753,7 +3783,7 @@ defmodule CodingAgentFramework.Sessions do
   # The pane's answer, and whether such a call was posted during the read. A menu's screen carries
   # its place among the calls, and whether one posted since the row's menu was read says that it is
   # another (`Menu.seen/4`).
-  defp look_once(pane, {path, session, place}) do
+  defp look_once(pane, {path, session, place, over}) do
     from = Calls.last(path)
 
     with {:ok, %{state: :dialog, kind: :menu} = screen} <- pane.() do
@@ -3767,7 +3797,20 @@ defmodule CodingAgentFramework.Sessions do
         unread -> {{:ok, Map.put(screen, :calls, unread)}, false}
       end
     else
-      answer -> {answer, false}
+      # Its calls alone say whose menu it is, so no call posted meanwhile makes the read be made
+      # again (F-1014).
+      {:ok, %{kind: :cut_menu} = screen} ->
+        calls =
+          with {:ok, from} <- from,
+               :ok <- Calls.stored(path, session),
+               {:ok, read} <- Calls.last(path),
+               {:ok, fit} <- Calls.fit(path, session, part(screen), over, {from, read}),
+               do: %{place: {from, read}, fit: fit}
+
+        {{:ok, Map.put(screen, :calls, calls)}, false}
+
+      answer ->
+        {answer, false}
     end
   end
 

@@ -28,10 +28,12 @@ defmodule CodingAgentFramework.Sessions.Fit do
 
   @typedoc """
   What fits: `requests`, those whose text the menu shows, and `unsure`, the rows of the calls and
-  requests that may be the menu's with a text that is not known, or not known to be shown. It has
+  requests that may be the menu's with a text that is not known, or not known to be shown. A
+  request that is surely one call's has that call's row as `call`, and is named by it in `unsure`, so
+  a request stored later is no other candidate than its call was. `call` is else its own row. `unsure` has
   `:not_read` when not all of them were read.
   """
-  @type t :: %{requests: [request], unsure: [integer | :not_read]}
+  @type t :: %{requests: [%{optional(:call) => integer} | request], unsure: [integer | :not_read]}
 
   @doc """
   What fits the menu that shows `shown`, of `calls` and `requests`. Both have the ended calls too:
@@ -76,7 +78,8 @@ defmodule CodingAgentFramework.Sessions.Fit do
         %{request: request, end: made, calls: likely(calls, request, made)}
       end
 
-    known = known(requests)
+    sure = known(requests)
+    known = Map.values(sure)
 
     may =
       for one <- requests, not over?(one.calls) do
@@ -92,8 +95,13 @@ defmodule CodingAgentFramework.Sessions.Fit do
           do: call.id
 
     unread = if all?, do: [], else: [:not_read]
-    unknown = for {one, :unknown} <- may, do: one.request.id
-    %{requests: Enum.map(fits, & &1.request), unsure: unsure ++ unknown ++ unread}
+    of = &(sure[&1.request.id] || &1.request.id)
+    unknown = for {one, :unknown} <- may, do: of.(one)
+
+    %{
+      requests: Enum.map(fits, &Map.put(&1.request, :call, of.(&1))),
+      unsure: unsure ++ unknown ++ unread
+    }
   end
 
   @doc """
@@ -109,13 +117,15 @@ defmodule CodingAgentFramework.Sessions.Fit do
   def one(%{requests: []}), do: :none
   def one(_fit), do: :several
 
-  # The calls that a request is surely of. One call has one request, so a call that has its request
-  # is no later one's.
+  # Each request's id with that of the call it is surely of. One call has one request, so a call that
+  # has its request is no later one's.
   defp known(requests) do
-    Enum.reduce(requests, MapSet.new(), fn one, taken ->
+    Enum.reduce(requests, %{}, fn one, sure ->
+      taken = Map.values(sure)
+
       case Enum.reject(one.calls, &(&1.id in taken)) do
-        [call] -> MapSet.put(taken, call.id)
-        _ -> taken
+        [call] -> Map.put(sure, one.request.id, call.id)
+        _ -> sure
       end
     end)
   end

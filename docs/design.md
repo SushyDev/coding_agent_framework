@@ -7211,6 +7211,10 @@ Claude Code itself says that it does not show all, which on 2.1.322's Write and 
 keeps its Yes and says that the end may not be shown (`:maybe`). Without a Yes, the card's choices
 are its No and `esc`, its text says whether none or only the first part is shown and to answer at
 the terminal, and `Sessions.Menu.check/3` refuses a Yes `{:withheld, words}` at the press too.
+A menu taller than its pane shows only the end of its text (F-1014). Its card has the whole text of
+the stored `PermissionRequest`, and a Yes, only when that request alone may be the menu's. Else the
+card says why it has no text, and takes No and `esc` alone. A press needs the same rows on the screen and
+the same call, before its first key and again before Enter (`model/tla/Menu.tla`'s `Tall`).
 So a permission dialog no
 reading names (a read outside the working directories, F-228) reaches a person as a menu, not an
 unread screen that leaves the agent idle. One permission menu has no numbers (F-996): that
@@ -10040,8 +10044,8 @@ may be the menu's, the card has the text). `Menu_Tall`, `Menu_TallEnds`, `Menu_T
 `Menu_TallCorrected` check the invariants with two calls, and `Menu_TallText` the liveness with
 one menu. `slow/Menu_Tall*` check both. `Screen.cut_menu/2` reads what stands of a menu taller than
 its pane, `Intake.Table.menu_calls/5` reads the calls and requests,
-`Sessions.Shown` compares a menu with a text, and `Sessions.Fit` is the rule. The card and the press
-follow in F-1014's next units.
+`Sessions.Shown` compares a menu with a text, and `Sessions.Fit` is the rule.
+`Sessions.Menu.seen/4` keeps the card by it, and `Sessions.Menu.still/4` checks a press by it.
 
 With `Turns`, calls that never ran end with their turn or their subagent (`TurnEnds`, `SubEnds`), and
 an end may be stored after a later call (`LateEnds`). Invariants: `RefusedLive` (once every call but

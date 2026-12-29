@@ -90,12 +90,18 @@ defmodule CodingAgentFramework.Sessions.Calls do
   Which calls and stored requests of `session` fit a menu that shows only `shown` of its text
   (`Sessions.Fit`; F-1014, `Menu.tla`'s `Tall`). Ask it only for such a menu: it reads the requests'
   whole text, which a menu that shows all does not need. As `another/4`, ask `stored/2` before it.
+  `read` is `{from, upto}`, the table's last rows before and after the read of the pane
+  (`Intake.Table.menu_calls/5`); without it, a press's check, both are its last row now. `over` has
+  the ids of what a No of the framework's refused (`Menu.over/1`), which no row says.
   """
-  @spec fit(String.t(), session, Shown.t()) :: {:ok, Fit.t()} | {:unread, term}
-  def fit(path, {host, account, id}, shown) do
+  @spec fit(String.t(), session, Shown.t(), [integer], {integer, integer} | nil) ::
+          {:ok, Fit.t()} | {:unread, term}
+  def fit(path, {host, account, id}, shown, over \\ [], bounds \\ nil) do
     read(path, Fit.of(shown, [], []), fn db ->
-      read = Table.menu_calls(db, host, account, id, Table.last_id(db))
-      Fit.of(shown, read.calls, read.requests, read.all?)
+      last = Table.last_id(db)
+      read = Table.menu_calls(db, host, account, id, bounds || {last, last})
+      calls = Enum.map(read.calls, &%{&1 | ended: &1.ended or &1.id in over})
+      Fit.of(shown, calls, Enum.reject(read.requests, &(&1.id in over)), read.all?)
     end)
   end
 
