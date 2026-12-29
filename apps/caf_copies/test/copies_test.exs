@@ -88,7 +88,7 @@ defmodule CodingAgentFramework.CopiesTest do
         copy,
         run,
         c.wt,
-        Keyword.merge([timeout: 10_000, lock_wait: 5_000], opts)
+        Keyword.merge([timeout: scaled(10_000), lock_wait: scaled(5_000)], opts)
       )
 
   defp files(copy) do
@@ -318,7 +318,13 @@ defmodule CodingAgentFramework.CopiesTest do
     {_, 0} = System.cmd(program!(:git), ["-C", wt, "init", "-q"], env: c.git_env)
     File.write!(Path.join(wt, "x.txt"), "x\n")
     assert {:ok, :taken} = Copies.take(c.copies, c.remote, "r1")
-    assert {:ok, _} = Copies.sync(c.copies, c.remote, "r1", wt, timeout: 10_000, lock_wait: 5_000)
+
+    assert {:ok, _} =
+             Copies.sync(c.copies, c.remote, "r1", wt,
+               timeout: scaled(10_000),
+               lock_wait: scaled(5_000)
+             )
+
     {:ok, {path, _}} = Copies.tree(c.remote)
     assert git_in(c, path, ["status", "--porcelain"]) == "?? x.txt\n"
 
@@ -330,7 +336,13 @@ defmodule CodingAgentFramework.CopiesTest do
     {_, 0} = System.cmd(program!(:git), ["-C", wt, "add", "y.txt"], env: c.git_env)
     assert {:ok, :given} = Copies.give_back(c.copies, c.remote, "r1")
     assert {:ok, :taken} = Copies.take(c.copies, c.remote, "r2")
-    assert {:ok, _} = Copies.sync(c.copies, c.remote, "r2", wt, timeout: 10_000, lock_wait: 5_000)
+
+    assert {:ok, _} =
+             Copies.sync(c.copies, c.remote, "r2", wt,
+               timeout: scaled(10_000),
+               lock_wait: scaled(5_000)
+             )
+
     assert git_in(c, path, ["status", "--porcelain"]) == "A  y.txt\n?? x.txt\n"
   end
 
@@ -788,7 +800,7 @@ defmodule CodingAgentFramework.CopiesTest do
     assert {:ok, :taken} = Copies.take(c.copies, c.remote, "run-x-1")
     pids = length(File.ls!(Path.join(c.dir, "ssh-pids")))
     reaper = start_supervised!({CodingAgentFramework.Shell.Reaper, programs: programs()})
-    opts = [timeout: 20_000, lock_wait: 20_000, reaper: reaper]
+    opts = [timeout: scaled(20_000), lock_wait: scaled(20_000), reaper: reaper]
     task = Task.async(fn -> sync(c, c.remote, "run-x-1", opts) end)
 
     {:ok, _} =
@@ -826,7 +838,7 @@ defmodule CodingAgentFramework.CopiesTest do
     pids = length(File.ls!(Path.join(c.dir, "ssh-pids")))
     # The reaper ends the local rsync and, here, its host side, with the killed caller.
     reaper = start_supervised!({CodingAgentFramework.Shell.Reaper, programs: programs()})
-    opts = [timeout: 20_000, lock_wait: 20_000, reaper: reaper]
+    opts = [timeout: scaled(20_000), lock_wait: scaled(20_000), reaper: reaper]
     task = Task.async(fn -> sync(c, c.remote, "r", opts) end)
 
     {:ok, _} =
@@ -893,7 +905,7 @@ defmodule CodingAgentFramework.CopiesTest do
   test "TurnFreesWithHolder: a turn taken or synced is free at once when its holder ends", c do
     copies = cued(c)
     [taken, synced] = for n <- ~w(taken synced), do: c.copy.(programs(), n)
-    opts = [timeout: 10_000, lock_wait: 5_000]
+    opts = [timeout: scaled(10_000), lock_wait: scaled(5_000)]
 
     held =
       holder(fn ->
@@ -949,7 +961,7 @@ defmodule CodingAgentFramework.CopiesTest do
 
   test "TurnFreesWithHolder: a start being sent is kept at its holder's end", c do
     copies = cued(c)
-    opts = [timeout: 10_000, lock_wait: 5_000]
+    opts = [timeout: scaled(10_000), lock_wait: scaled(5_000)]
 
     held =
       holder(fn ->
@@ -1044,9 +1056,12 @@ defmodule CodingAgentFramework.CopiesTest do
   test "a copy is removed with its worktree, and not while its turn is held", c do
     {:ok, :taken} = Copies.take(c.copies, c.remote, "r1")
     {:ok, _} = sync(c, c.remote, "r1")
-    assert {:refused, {:turn_held, "r1", nil}} = Copies.remove(c.copies, c.remote, timeout: 5_000)
+
+    assert {:refused, {:turn_held, "r1", nil}} =
+             Copies.remove(c.copies, c.remote, timeout: scaled(5_000))
+
     {:ok, :given} = Copies.give_back(c.copies, c.remote, "r1")
-    assert {:ok, :removed} = Copies.remove(c.copies, c.remote, timeout: 5_000)
+    assert {:ok, :removed} = Copies.remove(c.copies, c.remote, timeout: scaled(5_000))
     {:ok, {path, _}} = Copies.tree(c.remote)
     refute File.exists?(path)
     assert Copies.turns(c.copies) == []
@@ -1160,7 +1175,10 @@ defmodule CodingAgentFramework.CopiesTest do
     assert {:ok, :taken} = Copies.take(copies, copy, "r1")
 
     assert {:ok, %{files: 3}} =
-             Copies.sync(copies, copy, "r1", c.wt, timeout: 10_000, lock_wait: 5_000)
+             Copies.sync(copies, copy, "r1", c.wt,
+               timeout: scaled(10_000),
+               lock_wait: scaled(5_000)
+             )
 
     refute File.exists?(Path.join(c.wt, ".caf-fetch-7"))
     assert files(copy) == MapSet.new([".gitignore", "a.txt", "lib/b.txt"])

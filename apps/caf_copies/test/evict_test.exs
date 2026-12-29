@@ -79,7 +79,7 @@ defmodule CodingAgentFramework.Copies.EvictTest do
         copy,
         run,
         c.wt,
-        Keyword.merge([timeout: 10_000, lock_wait: 5_000], opts)
+        Keyword.merge([timeout: scaled(10_000), lock_wait: scaled(5_000)], opts)
       )
 
   # A copy synced once and given back: its last use is now.
@@ -94,7 +94,7 @@ defmodule CodingAgentFramework.Copies.EvictTest do
   # A new copy's run: it holds its copy's turn, and evicts before its sync.
   defp evict(c, copy, limits) do
     {:ok, :taken} = Copies.take(c.copies, copy, "run-" <> copy.name)
-    Copies.evict(c.copies, copy, limits, timeout: 10_000)
+    Copies.evict(c.copies, copy, limits, timeout: scaled(10_000))
   end
 
   defp on_host?(copy) do
@@ -139,7 +139,9 @@ defmodule CodingAgentFramework.Copies.EvictTest do
     assert row(c, a).used >= used
     {:ok, :given} = Copies.give_back(c.copies, a, "r1")
     {:ok, :taken} = Copies.take(c.copies, a, "r2")
-    assert {:ok, :not_new} = Copies.evict(c.copies, a, %{max: 1, floor: 0}, timeout: 10_000)
+
+    assert {:ok, :not_new} =
+             Copies.evict(c.copies, a, %{max: 1, floor: 0}, timeout: scaled(10_000))
   end
 
   test "by count: the oldest copy goes, until the host keeps no more than its max", c do
@@ -218,7 +220,9 @@ defmodule CodingAgentFramework.Copies.EvictTest do
     holder = hold_lock(c, a)
 
     sync =
-      Task.async(fn -> {Copies.take(c.copies, a, "r1"), sync(c, a, "r1", lock_wait: 20_000)} end)
+      Task.async(fn ->
+        {Copies.take(c.copies, a, "r1"), sync(c, a, "r1", lock_wait: scaled(20_000))}
+      end)
 
     {:ok, _} =
       await(fn -> if row(c, a).state == "syncing", do: {:ok, :syncing}, else: :not_yet end)
@@ -259,18 +263,21 @@ defmodule CodingAgentFramework.Copies.EvictTest do
     made(c, "q", "+copy-3")
     for copy <- [one, two], do: File.write!(built(copy), "x")
 
-    assert {:ok, "+copy-2"} = Copies.fresh(c.copies, %{two | name: nil}, timeout: 10_000)
+    assert {:ok, "+copy-2"} = Copies.fresh(c.copies, %{two | name: nil}, timeout: scaled(10_000))
     refute on_host?(two)
     assert File.exists?(built(one))
     made(c, "p", "+copy-2")
     refute File.exists?(built(two))
 
-    assert {:ok, "+copy-1"} = Copies.fresh(c.copies, one, timeout: 10_000)
+    assert {:ok, "+copy-1"} = Copies.fresh(c.copies, one, timeout: scaled(10_000))
     refute on_host?(one)
-    assert {:refused, :no_copy} = Copies.fresh(c.copies, one, timeout: 10_000)
-    assert {:refused, :no_copy} = Copies.fresh(c.copies, copy(c, "r", nil), timeout: 10_000)
+    assert {:refused, :no_copy} = Copies.fresh(c.copies, one, timeout: scaled(10_000))
+
+    assert {:refused, :no_copy} =
+             Copies.fresh(c.copies, copy(c, "r", nil), timeout: scaled(10_000))
+
     node = copy(c, "p", "caf.node")
-    fresh = Copies.fresh(c.copies, node, timeout: 10_000)
+    fresh = Copies.fresh(c.copies, node, timeout: scaled(10_000))
     assert fresh == {:refused, {:not_numbered, "caf.node"}}
     assert on_host?(node)
   end
@@ -278,7 +285,7 @@ defmodule CodingAgentFramework.Copies.EvictTest do
   test "fresh is refused by name while something may run in the copy, and changes nothing", c do
     a = made(c, "p", "+copy-1")
     File.write!(built(a), "x")
-    fresh = fn -> Copies.fresh(c.copies, a, timeout: 10_000) end
+    fresh = fn -> Copies.fresh(c.copies, a, timeout: scaled(10_000)) end
 
     File.write!(c.in_use, "p/+copy-1\n")
     assert fresh.() == {:refused, :in_use}
@@ -364,7 +371,7 @@ defmodule CodingAgentFramework.Copies.EvictTest do
     where = %{host: "box", project: "p", copy: "n", kind: "held", name: "n", run: "run:n"}
     {:ok, ctx} = Held.context(config, where, 2_000)
     test = self()
-    opts = [sync_timeout: 10_000, lock_wait: 5_000]
+    opts = [sync_timeout: scaled(10_000), lock_wait: scaled(5_000)]
 
     assert {:ok, %{evict: %{evicted: [{"p", "a"}], stop: :within}}} =
              Held.ready(ctx, c.wt, opts, &send(test, {:refused, &1}))

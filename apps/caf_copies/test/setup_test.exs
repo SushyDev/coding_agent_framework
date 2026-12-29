@@ -34,14 +34,14 @@ defmodule CodingAgentFramework.Copies.SetupTest do
 
     setups = %{
       "p" => %{
-        timeout: 10_000,
+        timeout: scaled(10_000),
         own: [%{dir: "web", argv: step(count, "own"), key: ["web/package-lock.json"]}],
         beside: %{
           "lib_beta" => [%{dir: ".", argv: step(count, "beta"), key: ["package-lock.json"]}]
         }
       },
       "q" => %{
-        timeout: 10_000,
+        timeout: scaled(10_000),
         own: [%{dir: ".", argv: [program!(:sh), "-c", "echo broken; exit 7"], key: ["a.txt"]}]
       }
     }
@@ -91,7 +91,7 @@ defmodule CodingAgentFramework.Copies.SetupTest do
     {:ok, ctx} = Held.context(c.config, where, 2_000)
     {:ok, beside} = Copies.beside(beside, ctx.copy.tree)
     test = self()
-    opts = [sync_timeout: 10_000, lock_wait: 5_000, beside: beside]
+    opts = [sync_timeout: scaled(10_000), lock_wait: scaled(5_000), beside: beside]
     {ctx, Held.ready(ctx, c.wt, opts, &send(test, {:refused, &1}))}
   end
 
@@ -162,7 +162,7 @@ defmodule CodingAgentFramework.Copies.SetupTest do
     File.rm!(link)
     File.ln_s!("web/package-lock.json", link)
     assert {:ok, :taken} = Copies.take(c.copies, ctx.copy, "s")
-    opts = [timeout: 10_000, lock_wait: 5_000, clean_on_link: true]
+    opts = [timeout: scaled(10_000), lock_wait: scaled(5_000), clean_on_link: true]
     assert {:ok, _} = Copies.sync(c.copies, ctx.copy, "s", c.wt, opts)
     assert {:ok, :given} = Copies.give_back(c.copies, ctx.copy, "s")
     assert {ctx, {:ok, _}} = ready(c, "p", "r2", [c.sibling])

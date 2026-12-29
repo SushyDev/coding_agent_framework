@@ -456,7 +456,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveIdleTest do
     alias DelegatesInteractiveSetup.Hold
     {path, id} = running(ctx, "unit/one", 1)
     mailbox = start_supervised!({Hold, {ctx.mailbox, self()}})
-    opts = [mailbox: mailbox, row_budget: 1_000, tell_reserve: 1_500]
+    # The held report outlasts the budget, which still has room for the reads and folds before it.
+    opts = [mailbox: mailbox, row_budget: scaled(1_000), tell_reserve: scaled(1_500)]
     ctx = restart_with(ctx, Keyword.merge(ctx.dopts, opts))
     :ok = Hold.arm(mailbox, &match?({:report, _, _}, &1))
 
@@ -466,7 +467,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveIdleTest do
         assert {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
       end)
 
-    line = ~r/row #{id} \(.*\) took \d+ ms of its 1000 ms budget; .*: (mailbox_report .*)/
+    line = ~r/row #{id} \(.*\) took \d+ ms of its \d+ ms budget; .*: (mailbox_report .*)/
     assert [_, spent] = Regex.run(line, own(log, ctx.delegates))
     assert spent =~ ~r/, fold_\w+ \d+ ms/
     assert spent =~ ~r/, store_write \d+ ms/
