@@ -194,7 +194,8 @@ Breaks == {
     "NoEnds",       \* no end ever rules a call out
     "EndHidden",    \* the end of a call is trusted though the pane does not show it
     "SizeTells",    \* after Enter, a pane that shows another part reads as answered
-    "EndHiddenText" \* a call's end is held against that of a request whose end the pane hides
+    "EndHiddenText", \* a call's end is held against that of a request whose end the pane hides
+    "OldEnd"        \* a call whose input was corrected keeps the end of its old text
 }
 
 ASSUME Break \in Breaks /\ MaxAsks \in Nat /\ Races \in BOOLEAN
@@ -223,10 +224,15 @@ NoMenu == [m |-> "none", c |-> NoCount, sel |-> "none", n |-> 0, i |-> 0]
 
 \* F-1014's texts, for the configurations of Tall, and the part each shows on a pane that is
 \* `big_` or not. "a" and "b" show the same part and the same end. "h" shows that part too on a
-\* small pane alone, and its own end is never on the pane. "q" shows another part and end.
-Part(m, big_) == IF m \in {"a", "b"} \/ (m = "h" /\ ~big_) THEN "p" ELSE m
-End(m) == IF m \in {"a", "b"} THEN "e" ELSE m
+\* small pane alone, and its own end is never on the pane. "q" shows another part and end. "r" shows
+\* what "a" does, and is the corrected input of a call that was posted with another: the end of the
+\* new text is not kept, so the call has none until its request is stored.
+Part(m, big_) == IF m \in {"a", "b", "r"} \/ (m = "h" /\ ~big_) THEN "p" ELSE m
+End(m) == IF m \in {"a", "b", "r"} THEN "e" ELSE m
 EndSeen(m) == m # "h"
+\* The end kept with a call's post, which is all that is known of its text before its request.
+EndKept(m) == m # "r" \/ Break = "OldEnd"
+PostEnd(m) == IF m = "r" THEN "old" ELSE End(m)
 
 VARIABLES
     screen,    \* the pane: the menu drawn, [m, c (its count, <<1, 2>> for "1 of 2"), sel (the
@@ -328,8 +334,8 @@ SomeMenu == CHOOSE m \in Menus : TRUE
 \* whose stored requests fit.
 Ruled(m, tx) ==
     /\ Break # "NoEnds"
-    /\ EndSeen(m) \/ Break = "EndHidden"
-    /\ \E d \in tx : End(d[1]) # End(m) /\ (EndSeen(d[1]) \/ Break = "EndHiddenText")
+    /\ EndKept(m) /\ (EndSeen(m) \/ Break = "EndHidden")
+    /\ \E d \in tx : End(d[1]) # PostEnd(m) /\ (EndSeen(d[1]) \/ Break = "EndHiddenText")
 \* The calls that may be the one of a menu that shows `part`, when the calls `r` (m -> their
 \* numbers) had ended: `tx` with a stored request, `un` with none that is surely its own. A request
 \* whose call is not sure stays, though that call may have ended.
@@ -973,7 +979,8 @@ Alone(c) ==
         \/ d = c \/ d[2] > posts[d[1]]
         \/ (d[2] \in ran[d[1]] \/ d \in nos) /\ d \notin stored \ Known
         \/ d \in Known /\ Part(d[1], big) # Part(c[1], big)
-        \/ d \notin stored /\ EndSeen(c[1]) /\ EndSeen(d[1]) /\ End(d[1]) # End(c[1])
+        \/ /\ d \notin stored /\ EndSeen(c[1]) /\ EndSeen(d[1])
+           /\ EndKept(d[1]) /\ PostEnd(d[1]) # End(c[1])
 Clear(c) == Cur = c /\ c \in Known /\ Alone(c)
 TextComes ==
     \A c \in Calls :
