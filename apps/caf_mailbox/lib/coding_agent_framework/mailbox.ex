@@ -30,7 +30,11 @@ defmodule CodingAgentFramework.Mailbox do
     agent row
     `running`), written through `Stream` under the row's uuid; the first row to a new process
     is marked before its start (`launch/4`, `via: :stream`) and written by the start right
-    after its hold, since the process writes its init only after it read a line (F-152);
+    after its hold, since the process writes its init only after it read a line (F-152). A text
+    whose line is longer than `Stream.Line.max_message/0`, its rides included, is written to
+    the agent's due directory as a typed row's is below, and the line names that file (F-1026).
+    While the file can't be written the row stays `queued`, and only a timer tries again
+    (5 s). With no `home:` a row too long by itself is `undelivered`, and its sender is told;
   - `call`, for a reply or a notice a waiting `run_delegate` takes (`await/4`), only before the
     call's deadline; `told/3` settles it, and the end of the process that waits makes it due
     again;
@@ -51,7 +55,7 @@ defmodule CodingAgentFramework.Mailbox do
     the session's recorded release draws it, and pastes only into an ended turn with an empty
     box. The transcript settles it, as a waiter's row. A row past the paste's bound
     (`Transport.Typed.bound/0`) is written whole to `<home>/due/<agent>/<id>.md`
-    (`Sessions.due_dir/2`, which each interactive start of the agent may read by `--add-dir`),
+    (`Sessions.due_dir/2`, which each start of the agent may read by `--add-dir`),
     and the line pasted names that file in backticks, framed with the row's sender
     (`Transport.pointer_line/2`, `Transport.Typed.pointer/2`, F-172). A row whose text the
     `Inlet` refused (a control character other than newline and tab), one too long with no
@@ -1326,7 +1330,9 @@ defmodule CodingAgentFramework.Mailbox do
       # `repay_timer`: the `:repay` timer armed while a message is owed (F-810).
       # `operators`: the rows to the operator an earlier build stored are not yet kept (F-810).
       # `pass_timer`: the `:pass` timer, armed once after a pass that must be made again.
+      # `unwritten`: the rows whose due file could not be written since that timer last ran.
       s = Map.merge(s, %{repay_timer: nil, operators: true, pass_timer: nil})
+      s = Map.put(s, :unwritten, MapSet.new())
       s = Map.put(s, :frame, Keyword.get(opts, :frame, &frame/1))
       s = Map.put(s, :acts, opts[:acts])
       s = Map.put(s, :refused_models, Keyword.get(opts, :refused_models, []))
@@ -1721,8 +1727,7 @@ defmodule CodingAgentFramework.Mailbox do
       # Delivery.tla's stream row for a start: marked while no process of it runs (`at` nil),
       # for the session the agent row names at a resume, or the start's answer names.
       {[], [m]} when via == :stream ->
-        with {:ok, text} <- framed(s, m) do
-          {text, rides} = with_rides(s, m, text)
+        with {:ok, text, rides} <- stream_line(s, m) do
           ride(s, m, rides)
           srow = Agents.get(s.agents, to)
           mark = [status: "sending", via: "stream", session_id: srow && srow.session_id, at: nil]
@@ -1731,7 +1736,13 @@ defmodule CodingAgentFramework.Mailbox do
           s = %{s | launching: MapSet.put(s.launching, m.id)}
           {:reply, {:ok, %{id: m.id, uuid: m.uuid, text: text}}, s}
         else
-          refused -> {:reply, refused, s}
+          # The start is refused with a brief or a word to go on, and its caller ends it. Another
+          # row would refuse every start after this one too, so it ends and the next row is read.
+          {:refused, {:too_long, :no_home}} when m.kind not in ["brief", "resume"] ->
+            handle_request({:launch, to, deadline, via}, caller, too_long(s, m))
+
+          refused ->
+            {:reply, refused, s}
         end
 
       # A resume's offset is read in a task, which answers the caller (`launch_offset/5`).
@@ -2247,7 +2258,10 @@ defmodule CodingAgentFramework.Mailbox do
 
   # The owed messages go again after a cue that met no busy store, or at `@repay` while one is
   # owed: a quiet Mailbox gets no cue, and a `sending` row holds back a move of its agent.
-  def handle_info(:pass, s), do: {:noreply, ticked(%{s | pass_timer: nil}, &settle(&1, true))}
+  def handle_info(:pass, s) do
+    s = %{s | pass_timer: nil, unwritten: MapSet.new()}
+    {:noreply, ticked(s, &settle(&1, true))}
+  end
 
   def handle_info(:repay, s),
     do: {:noreply, %{s | repay_timer: nil} |> Skip.repay() |> repay_later()}
@@ -3818,6 +3832,9 @@ defmodule CodingAgentFramework.Mailbox do
       Enum.any?(rows, &in_flight?/1) or not ready?(srow, fold) or carrier(rows) == nil ->
         s
 
+      carrier(rows).id in s.unwritten ->
+        s
+
       true ->
         mark(s, carrier(rows), srow.session_id, fold.resumes)
     end
@@ -4186,17 +4203,54 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   # The undelivered row's notice to its sender, under its key, as a process's end gives one.
-  defp told(s, m) do
+  defp told(s, m), do: undelivered(s, m, "after #{div(s.typed.wait_bound, 1000)} s")
+
+  defp undelivered(s, m, why) do
     to = sender(s, m)
-    secs = div(s.typed.wait_bound, 1000)
-    text = "undelivered: message #{m.id} to #{m.to_agent}, after #{secs} s"
+    text = "undelivered: message #{m.id} to #{m.to_agent}, #{why}"
     row = %{from: @framework, to: to, text: text, uuid: Stream.uuid(), kind: "notice"}
     if to, do: stored_quietly(s, put(s, Map.put(row, :reply_to, m.uuid)))
   end
 
+  # A row to a headless session that is too long for a line, with no home to write its file in:
+  # its sender is told, and the next pass hands on the rows behind it.
+  defp too_long(s, m) do
+    write(s, m, status: "undelivered", attempt: {:too_long, :no_home})
+    most = Stream.Line.max_message()
+
+    undelivered(
+      s,
+      m,
+      "its text has #{byte_size(m.text)} bytes, and a line takes #{most} with its JSON. " <>
+        "Send a shorter one."
+    )
+
+    %{s | again: s.again || false}
+  end
+
   # Mark, then the hand-on: refused undoes the mark (nothing was marked in Stream); unknown
   # stays sending for Stream's fold to settle.
-  defp mark(s, m, sid, at), do: with_framed(s, m, &mark(&1, m, sid, at, &2))
+  defp mark(s, m, sid, at) do
+    case stream_line(s, m) do
+      {:ok, text, rides} ->
+        ride(s, m, rides)
+        mark(s, m, sid, at, text)
+
+      # `Delivery.tla`'s WaitBound for a headless session: no waiter ever takes it there.
+      {:refused, {:too_long, :no_home}} ->
+        too_long(s, m)
+
+      # Its file could not be written, as on a full disk. No cue says that this ended, so the
+      # `:pass` timer alone tries again.
+      {:unknown, {:due_file, _} = why} ->
+        tried(s, m, why)
+        pass_later(%{s | unwritten: MapSet.put(s.unwritten, m.id)})
+
+      {:refused, why} ->
+        tried(s, m, why)
+        s
+    end
+  end
 
   defp mark(s, m, sid, at, text) do
     write(s, m, status: "sending", via: "stream", session_id: sid, at: at)
@@ -4310,9 +4364,8 @@ defmodule CodingAgentFramework.Mailbox do
       if byte_size(pasted) <= Transport.Typed.bound() do
         {:ok, pasted, rides}
       else
-        with {:ok, path} <- due_file(s, srow.name, m, text),
-             {:ok, line} <- pointer(s, m, path) do
-          {:ok, Transport.Typed.pointer(ride_marks(line, rides), m.uuid), rides}
+        with {:ok, line} <- pointed(s, srow.name, m, text, rides) do
+          {:ok, Transport.Typed.pointer(line, m.uuid), rides}
         else
           {:unknown, why} -> {:refused, why}
           refused -> refused
@@ -4320,6 +4373,37 @@ defmodule CodingAgentFramework.Mailbox do
       end
     end
   end
+
+  # The line in place of `text`, once the file it names holds `text`.
+  defp pointed(s, name, m, text, rides) do
+    with {:ok, path} <- due_file(s, name, m, text),
+         {:ok, line} <- pointer(s, m, path),
+         do: {:ok, ride_marks(line, rides)}
+  end
+
+  # The text of a stream line (F-1026): the row's own with its rides, or for one longer than
+  # `Stream.Line` takes, a line naming its file, as a typed row's. The line is measured, not the
+  # text, since its JSON is longer. With no home no file is written, so the row goes without its
+  # rides if it fits then.
+  defp stream_line(s, m) do
+    with {:ok, own} <- framed(s, m) do
+      {text, rides} = with_rides(s, m, own)
+
+      cond do
+        not too_long?(m, text) ->
+          {:ok, text, rides}
+
+        s.home == nil and not too_long?(m, own) ->
+          {:ok, own, []}
+
+        true ->
+          with {:ok, line} <- pointed(s, m.to_agent, m, text, rides), do: {:ok, line, rides}
+      end
+    end
+  end
+
+  defp too_long?(m, text),
+    do: Stream.Line.encode({:message, m.uuid, text}) == {:refused, :too_long}
 
   # A pointer's line with the marks of the rows riding it (F-638): their texts are in the file,
   # and a turn's reader finds each row that went in with it by its mark in the transcript.
@@ -4466,9 +4550,8 @@ defmodule CodingAgentFramework.Mailbox do
         do: {:ok, text, rides},
         else:
           with(
-            {:ok, path} <- due_file(s, to, m, framed),
-            {:ok, line} <- pointer(s, m, path),
-            do: {:ok, Transport.Launch.pointer(ride_marks(line, rides), m.uuid), rides}
+            {:ok, line} <- pointed(s, to, m, framed, rides),
+            do: {:ok, Transport.Launch.pointer(line, m.uuid), rides}
           )
     end
   end

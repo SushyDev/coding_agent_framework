@@ -388,7 +388,7 @@ Breaks == {
     "SelfReply",             \* a reply is the last result since the row, whatever it names
     "NoNotice",              \* a row whose turn ended with no result gets no notice
     "ResumeOwnKey",          \* a resumed process's row is keyed by itself, not the brief
-    "NoPointer",             \* a long row is not typed: it waits for a waiter (F-132)
+    "NoPointer",             \* a long row gets no pointer line: it waits for ever (F-132, F-1026)
     "BriefAfterInit",        \* a headless start waits for its init before its first row
     "LaunchBound",           \* a launch with no line is due again while its process lives (F-153)
     "OldWindow",             \* a launch's line is read in the session before its start (F-282)
@@ -573,7 +573,8 @@ InPick(S) ==
 \* What the transport needs to reach i's addressee, a, at its process p now.
 Reaches(i, t) ==
     LET a == row[i].to IN
-    CASE t = "stream" -> a \in Headless
+    CASE t = "stream" -> /\ a \in Headless
+                         /\ (i \notin Long \/ Break # "NoPointer") /\ i \notin Wide
       [] t = "waiter" -> a \notin Headless /\ waiter[a] = pr[a]
       [] t = "typed"  -> a \notin Headless /\ waiter[a] # pr[a]
                          /\ (i \notin Long \/ Break # "NoPointer") /\ i \notin Wide
@@ -889,11 +890,16 @@ Wake(i) ==
 \* when the table has room for one, and the rows behind it go on. A waiter
 \* that connects first takes it, as any row. Under WaitForever it waits
 \* with no bound.
+\* A headless session has no waiter to wait for, so there the row is
+\* undelivered as soon as it is first and its session is ready (F-1026).
 WaitBound(i) ==
     LET r == [row EXCEPT ![i].st = "undelivered"]
         to == row[i].from
+        a == row[i].to
     IN
-    /\ Stuck(i) /\ Break # "WaitForever"
+    /\ \/ Stuck(i)
+       \/ up /\ i \in Wide /\ First(i) /\ a \in Headless /\ pr[a] # 0 /\ Ready(a) /\ Ended(a)
+    /\ Break # "WaitForever"
     /\ row' = IF NextId \in Ids
                 THEN [r EXCEPT ![NextId] =
                         [NoRow EXCEPT !.from = Framework, !.to = to, !.kind = "notice",

@@ -366,38 +366,174 @@ defmodule CodingAgentFramework.MailboxTest do
     assert answers(ctx, uq) == []
   end
 
-  # EndedFirst, EndedNotDelivered: a session that ended for good, or a start that was refused.
-  describe "a text longer than a line takes, to a headless delegate (F-1026)" do
+  # What the test is about: the tries to write a due file in this time, 5 s apart.
+  @subject_tries 12_000
+
+  # Before F-1026 Stream refused such a line, and it and each row behind it waited for ever.
+  describe "a text longer than a line takes, to a headless delegate" do
     setup ctx do
-      {sid, _} = started(ctx, "d1")
+      home(ctx, home: ctx.dir)
+      {sid, brief} = started(ctx, "d1")
       {:ok, _} = await(fn -> if fold(ctx, sid).idle, do: {:ok, 1} end)
-      :ok
+      {:ok, sid: sid, brief: brief}
     end
 
-    test "one message goes in, and so does the one sent after it", ctx do
+    test "it goes in as a line that names its file, and the rows behind it go after it", ctx do
       long = String.duplicate("x", 300_000)
-      assert {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "main", "d1", long)
-      # The first has had its hand-on, so the second does not ride with it.
-      {:ok, _} = until(ctx, one, &(&1.attempt != nil or &1.status != "queued"))
-      assert {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "main", "d1", "second")
+      {:ok, {:queued, one}} = Mailbox.message(mailbox(ctx), "main", "d1", long)
+      {:ok, _} = until(ctx, one, &(&1.status != "queued"))
+      {:ok, {:queued, two}} = Mailbox.message(mailbox(ctx), "main", "d1", "second")
+      {:ok, {:queued, three}} = Mailbox.message(mailbox(ctx), "main", "d1", "third")
+      [one, two, three] = for id <- [one, two, three], do: delivered(ctx, id)
 
-      assert [{:ok, %{status: "delivered"}}, {:ok, %{status: "delivered"}}] =
-               for(id <- [two, one], do: until(ctx, id, &(&1.status == "delivered")))
+      assert File.read!(due(ctx, one)) == "From main (message): " <> long
+      # No permission was asked, since the start may read the due directory.
+      assert fold(ctx, ctx.sid).requests == %{}
+
+      taken = HeadlessStandIn.taken(ctx.dir)
+      at = fn uuid -> Enum.find_index(taken, &(&1 == "message #{uuid}")) end
+      assert at.(ctx.brief) < at.(one.uuid) and at.(one.uuid) < at.(two.uuid)
+      assert at.(three.uuid) == nil or at.(two.uuid) < at.(three.uuid)
+      assert taken == Enum.uniq(taken)
+    end
+
+    # JSON writes a newline as two bytes, so the text fits and its line does not.
+    test "the line is measured, not the text", ctx do
+      {:ok, {:queued, id}} =
+        Mailbox.message(mailbox(ctx), "main", "d1", String.duplicate("\n", 200_000) <> "x")
+
+      assert File.exists?(due(ctx, delivered(ctx, id)))
     end
 
     # Neither is too long alone: rows due together go in as one text.
-    test "two messages due together go in", ctx do
-      :ok = GenServer.stop(ctx.mailbox)
-      half = String.duplicate("y", 150_000)
-      row = %{from: "main", to: "d1", text: half, kind: "msg"}
-      ids = for _ <- 1..2, do: Table.store(ctx.mtable, Map.put(row, :uuid, Stream.uuid()))
-      Process.put(:mailbox, restart(ctx.mopts))
+    test "two messages due together go in as one line", ctx do
+      [one, two] = halves(ctx, home: ctx.dir)
+      [one, two] = for id <- [one, two], do: delivered(ctx, id)
+      text = File.read!(due(ctx, one))
+      assert text =~ one.text and text =~ two.text and text =~ two.uuid
+      taken = HeadlessStandIn.taken(ctx.dir)
+      assert taken == ["message #{ctx.brief}", "message #{one.uuid}"]
+    end
 
-      assert [{:ok, %{status: "delivered"}}, {:ok, %{status: "delivered"}}] =
-               for(id <- ids, do: until(ctx, id, &(&1.status == "delivered")))
+    test "a start's first line names its file", ctx do
+      long = "Review it. " <> String.duplicate("z", 300_000)
+      {sid, brief} = started(ctx, "d2", long)
+      row = delivered(ctx, Table.by_uuid(ctx.mtable, brief).id)
+      assert File.read!(due(ctx, row)) == long
+      assert Sessions.due_dir(ctx.dir, "d2") in HeadlessStandIn.argv(ctx.dir, sid)
+      assert fold(ctx, sid).requests == %{}
+      assert Enum.count(HeadlessStandIn.taken(ctx.dir), &(&1 == "message #{brief}")) == 1
+    end
+
+    # As a full disk: no cue says that it has room again.
+    test "while its file can't be written only the timer tries, and then it goes in", ctx do
+      test = self()
+
+      frame = fn row ->
+        if String.starts_with?(row.text, "long"), do: send(test, :tried)
+        Mailbox.frame(row)
+      end
+
+      home(ctx, home: ctx.dir, frame: frame)
+      dir = Sessions.due_dir(ctx.dir, "d1")
+      File.chmod!(dir, 0o500)
+      on_exit(fn -> File.chmod(dir, 0o700) end)
+      text = "long" <> String.duplicate("x", 300_000)
+      {:ok, {:queued, id}} = Mailbox.message(mailbox(ctx), "main", "d1", text)
+      cues = cues(ctx, System.monotonic_time(:millisecond) + @subject_tries, 0)
+      tries = tries(0)
+
+      assert %{status: "queued", attempt: attempt} = Table.get(ctx.mtable, id)
+      assert JSON.decode!(attempt) == ["due_file", "eacces"]
+      assert tries in 2..4 and cues > 10 * tries, "#{tries} tries in #{cues} cues"
+
+      File.chmod!(dir, 0o700)
+      %{uuid: uuid} = delivered(ctx, id)
+      assert Enum.count(HeadlessStandIn.taken(ctx.dir), &(&1 == "message #{uuid}")) == 1
+    end
+
+    # A home the session's start knew nothing of: a delegate started by the build before.
+    test "a delegate whose start had no due directory asks to read the file", ctx do
+      home(ctx, home: Path.join(ctx.dir, "other"))
+      long = String.duplicate("x", 300_000)
+      {:ok, {:queued, id}} = Mailbox.message(mailbox(ctx), "main", "d1", long)
+      %{uuid: uuid} = delivered(ctx, id)
+      req = "req-" <> uuid
+      ask = fn -> with %{requests: %{^req => r}} <- fold(ctx, ctx.sid), do: {:ok, r} end
+      {:ok, request} = await(ask, scaled(10_000))
+      path = Path.join(Sessions.due_dir(Path.join(ctx.dir, "other"), "d1"), "#{id}.md")
+      assert %{state: :held, tool_name: "Read", input: %{"file_path" => ^path}} = request
+
+      {:ok, _} = Stream.write(ctx.stream, ctx.sid, {:answer, req, :allow})
+      {:ok, _} = await(fn -> if fold(ctx, ctx.sid).idle, do: {:ok, 1} end, scaled(10_000))
+    end
+
+    test "with no home it is undelivered, its sender is told, and the next row goes in", ctx do
+      home(ctx, [])
+      long = String.duplicate("x", 300_000)
+      {:ok, {:queued, one}} = Mailbox.message(mailbox(ctx), "main", "d1", long)
+      {:ok, {:queued, two}} = Mailbox.message(mailbox(ctx), "main", "d1", "second")
+      delivered(ctx, two)
+
+      assert %{status: "undelivered", attempt: attempt, uuid: uuid} = Table.get(ctx.mtable, one)
+      assert JSON.decode!(attempt) == ["too_long", "no_home"]
+      assert [%{kind: "notice", to_agent: "main", text: text}] = answers(ctx, uuid)
+
+      assert text ==
+               "undelivered: message #{one} to d1, its text has 300000 bytes, and a line takes " <>
+                 "262144 with its JSON. Send a shorter one."
+
+      refute "message #{uuid}" in HeadlessStandIn.taken(ctx.dir)
+    end
+
+    test "with no home two messages due together go in one after the other", ctx do
+      ids = halves(ctx, [])
+      [one, two] = for id <- ids, do: delivered(ctx, id)
+      taken = HeadlessStandIn.taken(ctx.dir)
+      assert taken == for(uuid <- [ctx.brief, one.uuid, two.uuid], do: "message #{uuid}")
     end
   end
 
+  # A Mailbox with these options in place of the one that runs.
+  defp home(ctx, opts) do
+    :ok = GenServer.stop(mailbox(ctx))
+    Process.put(:mailbox, restart(ctx.mopts ++ opts))
+  end
+
+  # Two rows of 150,000 bytes stored with no Mailbox running, so its first pass finds both due.
+  defp halves(ctx, opts) do
+    :ok = GenServer.stop(mailbox(ctx))
+    ids = for c <- ["y", "z"], do: row(ctx, String.duplicate(c, 150_000))
+    Process.put(:mailbox, restart(ctx.mopts ++ opts))
+    ids
+  end
+
+  defp delivered(ctx, id) do
+    assert {:ok, %{status: "delivered"} = row} = until(ctx, id, &(&1.status == "delivered"))
+    row
+  end
+
+  defp due(ctx, row), do: Path.join(Sessions.due_dir(ctx.dir, row.to_agent), "#{row.id}.md")
+
+  # Cues until `at`; answers how many.
+  defp cues(ctx, at, n) do
+    if System.monotonic_time(:millisecond) >= at do
+      n
+    else
+      cue(ctx)
+      cues(ctx, at, n + 1)
+    end
+  end
+
+  defp tries(n) do
+    receive do
+      :tried -> tries(n + 1)
+    after
+      0 -> n
+    end
+  end
+
+  # EndedFirst, EndedNotDelivered: a session that ended for good, or a start that was refused.
   test "a delegate that ended takes nothing: its queued rows are settled ended", ctx do
     {sid, brief} = started(ctx, "d1")
     until_taken(ctx, ["message #{brief}"])
@@ -1240,9 +1376,9 @@ defmodule CodingAgentFramework.MailboxTest do
   defp mailbox(ctx), do: Process.get(:mailbox, ctx.mailbox)
 
   # A delegate's session, started as Delegates starts one, and its brief stored first.
-  defp started(ctx, name) do
+  defp started(ctx, name, text \\ "Review it.") do
     brief = Stream.uuid()
-    {:ok, {:queued, _}} = Mailbox.brief(mailbox(ctx), "main", name, "Review it.", brief)
+    {:ok, {:queued, _}} = Mailbox.brief(mailbox(ctx), "main", name, text, brief)
     start = &Sessions.start(ctx.sessions, name, ctx.account, &1)
     {:ok, %{session_id: sid}} = with_first(ctx, name, start)
     {sid, brief}
