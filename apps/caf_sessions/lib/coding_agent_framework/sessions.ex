@@ -3718,11 +3718,8 @@ defmodule CodingAgentFramework.Sessions do
   defp screen_fields(row, {:ok, screen}, marked, now) do
     menu = seen_field(:menu, Menu.seen(Agents.menu(row), screen, row.started_at, now))
 
-    # F-503c (`Inlet.tla`'s Look): a recognized read closes the unreadable prompt. A cut menu is not
-    # recognized by a delivery, which would open the prompt again.
-    readable =
-      if Agents.unreadable(row) && screen[:kind] != :cut_menu, do: [unreadable: nil], else: []
-
+    # F-503c (`Inlet.tla`'s Look): a recognized read closes the unreadable prompt.
+    readable = if Agents.unreadable(row), do: [unreadable: nil], else: []
     menu ++ readable ++ lost_field(row, screen, marked, now)
   end
 

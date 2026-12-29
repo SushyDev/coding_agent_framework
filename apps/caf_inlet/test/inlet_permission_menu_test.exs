@@ -216,6 +216,29 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
     assert {:ok, %{kind: :cut_menu}} = Inlet.look(ctx.inlet, "alpha", @release, cut: true)
   end
 
+  # `Inlet.tla`'s `cut`: it is a menu to them, not a screen that a redraw may mend (F-1014).
+  test "a write, an interrupt and a way out read a cut menu, and send it no key", ctx do
+    {screens, _menu} = cut(& &1)
+    Agent.update(ctx.state, &%{&1 | screens: screens})
+    opts = [release: @release, turn: fn -> :ok end, buffer: "b"]
+
+    for {:refused, reason} <- [
+          Inlet.type(ctx.inlet, "alpha", "hello", opts),
+          Inlet.type(ctx.inlet, "alpha", "hello", opts),
+          Inlet.interrupt(ctx.inlet, "alpha", release: @release)
+        ] do
+      assert {:screen, %{state: :dialog, kind: :cut_menu}} = reason
+      send(self(), :refused)
+    end
+
+    for _ <- 1..3, do: assert_received(:refused)
+
+    for way <- [:redraw, :interrupt],
+        do: assert({:ok, :readable} = Inlet.mend(ctx.inlet, "alpha", way, release: @release))
+
+    refute_received {:write, _}
+  end
+
   # The recorded menu's screens, the marker on Yes and on No, and its name for a press.
   defp cut(change) do
     yes = "permission-cut-hook.ansi" |> fixture() |> String.replace(~r/\e\[[0-9;:]*m/, "")

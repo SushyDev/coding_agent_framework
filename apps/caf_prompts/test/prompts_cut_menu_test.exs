@@ -150,12 +150,12 @@ defmodule CodingAgentFramework.PromptsCutMenuTest do
     assert ScreenStandIn.menu_answer(ctx.dir) == nil
   end
 
-  # A delivery that can't place the screen opens it, and would again after each look.
-  test "a look at a cut menu leaves the unreadable prompt open", ctx do
+  # A delivery reads the menu too, so none opens it again.
+  test "a look at a cut menu closes the unreadable prompt", ctx do
     call(ctx, "t1", @one)
     assert {:ok, :opened} = Sessions.unreadable(ctx.sessions, "alpha")
-    looked(ctx)
-    assert {:ok, :open} = Sessions.unreadable(ctx.sessions, "alpha")
+    card(ctx, &(&1.kind == "dialog"))
+    assert {:ok, :opened} = Sessions.unreadable(ctx.sessions, "alpha")
   end
 
   # Posts as a session's hook does. A held call is passed at once.
