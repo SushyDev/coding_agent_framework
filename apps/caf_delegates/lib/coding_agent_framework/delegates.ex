@@ -452,7 +452,9 @@ defmodule CodingAgentFramework.Delegates do
 
   `wait: false` (F-170; `Delegate.tla`'s Queued): a start whose lease is queued answers at
   once, `{:ok, %{id, name, brief_uuid, session_id: nil, account, queued: position}}`, and goes
-  on. Its row says first that its parent is owed the outcome; once the row leaves `starting`
+  on, with `barred: {:held, why}` too while a hold of this host keeps its delegates waiting
+  (`Scheduler.hold_host/4`'s `own:`, F-1052).
+  Its row says first that its parent is owed the outcome; once the row leaves `starting`
   (running, or refused with its reason: a lease refused with its retry time, or a start a
   restart cut, at its deadline) the parent is told by a notice from `framework`
   (`Mailbox.notify/4`, `kind: :notice`) stored under the row's key, which `Mailbox` takes once,
@@ -1841,12 +1843,17 @@ defmodule CodingAgentFramework.Delegates do
         write(s, row, tell: start.parent, start: kept(start))
         answer = %{started(row, nil) | account: start.account.name}
         answer = Map.put(answer, :queued, queued[:position])
+        answer = if held = held(queued), do: Map.put(answer, :barred, held), else: answer
         {:reply, {:ok, answer}, put_in(s.pending[request], waiting(row, start, nil, queued))}
 
       not_granted ->
         reply(answered(s, row, {:refused, {:lease, lease_refusal(not_granted)}}))
     end
   end
+
+  # F-1052: a hold of this host that keeps its own delegates waiting is said at once.
+  defp held(%{barred: {:held, _why} = held}), do: held
+  defp held(_queued), do: nil
 
   # F-646 (`StartQueue.tla`): a queued start's wait for its lease, in memory, and the request
   # kept on its row (`Table.request/1`), so a restart takes it up (`take_up/1`). The account
@@ -3029,6 +3036,9 @@ defmodule CodingAgentFramework.Delegates do
   # The reason as `Store.text/1` kept it; a lease's refusal names its retry time.
   defp refusal(reason) when is_binary(reason) do
     case JSON.decode(reason) do
+      {:ok, ["lease", [["held", why], at]]} when is_integer(at) ->
+        "this host is held (#{why}) and starts no delegate; ask again after #{iso(at)}"
+
       {:ok, ["lease", [why, at]]} when is_integer(at) ->
         "the Scheduler refused its lease (#{why}); ask again after #{iso(at)}"
 
@@ -5448,6 +5458,7 @@ defmodule CodingAgentFramework.Delegates do
   defp seat_refusal({why, at}) when is_integer(at),
     do: "#{seat_refusal(why)}; ask again after #{iso(at)}"
 
+  defp seat_refusal({:held, why}), do: "this host is held: #{why}"
   defp seat_refusal(why) when is_atom(why), do: Atom.to_string(why)
   defp seat_refusal(why), do: inspect(why)
 

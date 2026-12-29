@@ -102,6 +102,10 @@ defmodule CodingAgentFramework.Watch.WordsTest do
     assert said("absent_main", "resume", {:refused, {:lease, {:brand_new, 7}}}) ==
              "d1 is not running. Resuming it was refused: the Scheduler refused its lease."
 
+    assert said("absent_main", "resume", {:refused, {:lease, {{:held, "disk full"}, 7}}}) ==
+             "d1 is not running. Resuming it was refused: the host was still held (disk full) " <>
+               "when its wait ran out."
+
     # A kind and a remedy no healer has yet still read as sentences.
     assert said("mcp_dropped", "redial", :not_on_list) ==
              "d1 shows a symptom of kind mcp_dropped. Its remedy, its remedy redial, is off " <>

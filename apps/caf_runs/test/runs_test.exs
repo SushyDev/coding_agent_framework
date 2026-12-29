@@ -714,6 +714,21 @@ defmodule CodingAgentFramework.RunsTest do
                sh.(~s('#{wrapper}' --place 'a b' heavy toolu_x fix-1 -- 'echo x'))
     end
 
+    # F-1052: the wait's end names the hold, and the place kept for the run beside it.
+    test "a run under a hold of this host's own leases says so, and keeps its place", ctx do
+      s = serve(ctx, max_wait: @subject_class_wait)
+      assert {:ok, :held} = Scheduler.hold_host(s, "ws", "disk  full", own: true)
+      cmd = "--place fix-1.run-42 --wait 1 heavy toolu_h fix-1 -- 'echo h'"
+      sh = ["-c", "'#{Runs.wrapper(ctx.runs)}' " <> cmd]
+
+      assert {:ok, %{status: 75, output: out}} =
+               Shell.run(host(), program!(:sh), sh, timeout: scaled(20_000))
+
+      assert out =~ "caf-run: queued (position 1; held by the operator: disk full)\n"
+      assert out =~ "the lease was refused (held by the operator: disk full); try again after "
+      assert out =~ ~r/its place is kept until \S+Z for an ask with --place fix-1\.run-42\n/
+    end
+
     # F-888: the caller's own text, which goes on the run's row.
     test "a run's data is one line of text, 2 000 bytes at most, on another host only" do
       fields = %{
