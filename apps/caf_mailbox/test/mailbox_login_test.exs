@@ -74,7 +74,7 @@ defmodule CodingAgentFramework.MailboxLoginTest do
     ]
 
     logins = start_supervised!({Logins, lopts})
-    inlet = start_supervised!({Inlet, tmux: ctx.server})
+    inlet = start_supervised!({Inlet, tmux: ctx.server, see: scaled(2_000)})
     lost = &Logins.lost(logins, &1, &2, session: &3, timeout: 5_000)
 
     pane = fn account, session ->

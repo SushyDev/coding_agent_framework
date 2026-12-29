@@ -82,7 +82,7 @@ defmodule CodingAgentFramework.MailboxReloadTest do
       sessions_db: db,
       host: "test",
       intake: intake,
-      inlet: start_supervised!({Inlet, tmux: ctx.server}),
+      inlet: start_supervised!({Inlet, tmux: ctx.server, see: scaled(2_000)}),
       registry: ctx.registry,
       transcripts: transcripts,
       accounts: accounts,

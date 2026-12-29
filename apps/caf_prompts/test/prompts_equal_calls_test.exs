@@ -19,7 +19,7 @@ defmodule CodingAgentFramework.PromptsEqualCallsTest do
     db = Path.join(ctx.dir, "caf.db")
     pass = [pre_tool_use: fn _ -> :pass end, notify: fn _ -> :ok end]
     intake = start_supervised!({Intake, [db: db, host: "test"] ++ pass})
-    inlet = start_supervised!({Inlet, tmux: ctx.server})
+    inlet = start_supervised!({Inlet, tmux: ctx.server, see: scaled(2_000)})
     # A look comes only when the test asks for one.
     opts = Keyword.merge(ctx.opts, inlet: inlet, look: 3_600_000)
     spec = Supervisor.child_spec({Sessions, opts}, id: :dialogs, restart: :temporary)

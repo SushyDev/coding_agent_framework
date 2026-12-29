@@ -66,7 +66,7 @@ defmodule CodingAgentFramework.PromptsTest do
     mailbox = start_supervised!({Mailbox, mopts})
     {:ok, mtable} = Mailbox.Table.open(db)
 
-    inlet = start_supervised!({Inlet, tmux: ctx.server})
+    inlet = start_supervised!({Inlet, tmux: ctx.server, see: scaled(2_000)})
     opts = Keyword.merge(ctx.opts, inlet: inlet, look: 50)
     spec = Supervisor.child_spec({Sessions, opts}, id: :dialogs, restart: :temporary)
     sessions = start_supervised!(spec)

@@ -41,7 +41,7 @@ defmodule CodingAgentFramework.MailboxTypedTest do
       stream: ctx.stream,
       sessions_db: db,
       host: "test",
-      inlet: start_supervised!({Inlet, tmux: ctx.server}),
+      inlet: start_supervised!({Inlet, tmux: ctx.server, see: scaled(2_000)}),
       registry: ctx.registry,
       transcripts: transcripts,
       accounts: accounts,
