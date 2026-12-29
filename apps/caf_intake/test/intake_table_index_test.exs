@@ -201,7 +201,7 @@ defmodule CodingAgentFramework.IntakeTableIndexTest do
   end
 
   # F-1011: no row of before gets one, so its call counts as not known.
-  test "a file made before the menu hash gains the column, empty in its rows" do
+  test "a file made before the menu hash and end gains the columns, empty in its rows" do
     path = Path.join(TestHost.test_dir(), "old_hash.db")
     {:ok, old} = Store.open(path, @old_schema, [])
 
@@ -209,11 +209,20 @@ defmodule CodingAgentFramework.IntakeTableIndexTest do
 
     {:ok, db} = Table.open(path)
     row = %{key: "k2", event: "PreToolUse", session_id: "s1", data: nil, problem: nil, hold: true}
-    assert {:new, 2} = Table.insert(db, "h", "work", Map.put(row, :menu_hash, "1:aa"), 2)
+
+    assert {:new, 2} =
+             Table.insert(
+               db,
+               "h",
+               "work",
+               Map.merge(row, %{menu_hash: "1:aa", menu_end: "1:b"}),
+               2
+             )
+
     assert {:new, 3} = Table.insert(db, "h", "work", %{row | key: "k3"}, 3)
 
-    assert Store.query(db, "SELECT id, menu_hash FROM intake_events ORDER BY id", []) ==
-             [[1, nil], [2, "1:aa"], [3, nil]]
+    assert Store.query(db, "SELECT id, menu_hash, menu_end FROM intake_events ORDER BY id", []) ==
+             [[1, nil, nil], [2, "1:aa", "1:b"], [3, nil, nil]]
   end
 
   # F-1011: nothing is known of an old row's turn, so no later post says that its call ended.

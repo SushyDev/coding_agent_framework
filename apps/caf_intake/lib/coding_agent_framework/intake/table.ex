@@ -33,9 +33,11 @@ defmodule CodingAgentFramework.Intake.Table do
   made before gains them once, at the open that adds the columns.
 
   A `PreToolUse`'s row has `menu_hash`, a hash of what the call's menu draws, written with the row
-  (F-1011, `CodingAgentFramework.Intake.MenuHash`). Only `calls/6` and `not_ended/5` return it, for
-  a comparison, so that no view or log shows it. A decision that gives the call another input writes the hash of that
-  one with it. A row written before F-1011 has none.
+  (F-1011, `CodingAgentFramework.Intake.MenuHash`). Only `calls/6` and `not_ended/5` return
+  it, for a comparison, so that no view or log shows it. A decision that gives the call another input writes the hash of that
+  one with it. A row written before F-1011 has none. `menu_end` (F-1014,
+  `CodingAgentFramework.Intake.MenuEnd`) is written with it in each of these places: what the end of
+  the call's text looks like on a menu that shows only a part of it.
 
   Each row has its post's `prompt_id` (the turn), `agent_id` (the subagent; none for the main agent)
   and `tool_name`, when the post carries them. They tell which calls have ended (`not_ended/5`). A
@@ -147,7 +149,7 @@ defmodule CodingAgentFramework.Intake.Table do
         ["actor TEXT", "prompt TEXT", "deadline INTEGER", "held_at INTEGER"] ++
           ["tool_use_id TEXT", {"duration_ms INTEGER", @durations}, {"shells INTEGER", @shells}] ++
           ["menu_hash TEXT", "prompt_id TEXT", "agent_id TEXT", "tool_name TEXT"] ++
-          ["refused_after INTEGER"]
+          ["refused_after INTEGER", "menu_end TEXT"]
     ],
     then: @then
   ]
@@ -301,6 +303,7 @@ defmodule CodingAgentFramework.Intake.Table do
       |> Store.query(
         "UPDATE intake_events SET hold = CASE hold WHEN 'held' THEN 'lost' ELSE 'unknown' END, " <>
           "menu_hash = CASE WHEN #{@redrawn} THEN NULL ELSE menu_hash END, " <>
+          "menu_end = CASE WHEN #{@redrawn} THEN NULL ELSE menu_end END, " <>
           "written_at = ?2 WHERE host = ?1 AND id <= ?3 " <>
           "AND hold IN ('held', 'deciding', 'answering') RETURNING id, account",
         [host, at, upto]
@@ -331,12 +334,13 @@ defmodule CodingAgentFramework.Intake.Table do
       [host, account, row.key, row.event, row.session_id, row.data] ++
         [Store.text(row.problem), if(row.hold, do: "held"), at, row[:deadline]] ++
         [if(row.hold, do: at), row[:actor], row[:menu_hash]] ++
-        [row[:prompt_id], row[:agent_id], row[:tool_name]]
+        [row[:prompt_id], row[:agent_id], row[:tool_name], row[:menu_end]]
 
     sql =
       "INSERT INTO intake_events (host, account, key, event, session_id, data, problem, hold, " <>
-        "written_at, deadline, held_at, actor, menu_hash, prompt_id, agent_id, tool_name) " <>
-        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) " <>
+        "written_at, deadline, held_at, actor, menu_hash, prompt_id, agent_id, tool_name, " <>
+        "menu_end) " <>
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) " <>
         "ON CONFLICT (host, account, key) DO NOTHING RETURNING id"
 
     case Store.query(db, sql, values) do
@@ -541,7 +545,7 @@ defmodule CodingAgentFramework.Intake.Table do
   Moves row `id` from hold `from` to `to`, with `decision` when given, and the options
   `actor:`, `data:`, `prompt:` and `problem:` when given (a tool call's row gets its input only
   with a decision; a callback's answer out of shape is the problem of the row it passes), and
-  `menu_hash:` when the decision gives the call another input. False when it was not `from`.
+  `menu_hash:` and `menu_end:` when the decision gives the call another input. False when it was not `from`.
   """
   @spec move(db, integer, String.t(), String.t(), String.t() | nil, integer, keyword) :: boolean
   def move(db, id, from, to, decision, at, opts \\ []) do
@@ -550,7 +554,9 @@ defmodule CodingAgentFramework.Intake.Table do
         "actor = coalesce(?6, actor), data = coalesce(?7, data), prompt = coalesce(?8, prompt), " <>
         "problem = coalesce(?9, problem), " <>
         "menu_hash = CASE WHEN ?3 = 'unknown' AND #{@redrawn} THEN NULL " <>
-        "ELSE coalesce(?10, menu_hash) END WHERE id = ?1 AND hold = ?2 RETURNING id"
+        "ELSE coalesce(?10, menu_hash) END, " <>
+        "menu_end = CASE WHEN ?3 = 'unknown' AND #{@redrawn} THEN NULL " <>
+        "ELSE coalesce(?11, menu_end) END WHERE id = ?1 AND hold = ?2 RETURNING id"
 
     values =
       [
@@ -563,7 +569,8 @@ defmodule CodingAgentFramework.Intake.Table do
         opts[:data],
         opts[:prompt],
         Store.text(opts[:problem]),
-        opts[:menu_hash]
+        opts[:menu_hash],
+        opts[:menu_end]
       ]
 
     Store.query(db, sql, values) != []

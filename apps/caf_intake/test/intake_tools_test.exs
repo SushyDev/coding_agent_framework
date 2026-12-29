@@ -108,7 +108,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
 
   # F-1011: a menu draws the input the app gave. The wrapped line has its call's own id, as the
   # framework's wrapper of a heavy command does.
-  test "a call the app rewrote has the menu hash of the input it gave", ctx do
+  test "a call the app rewrote has the menu hash and end of the input it gave", ctx do
     wrapped = "caf-run delegate 't4' 'alpha' -- 'make'"
 
     given = %{
@@ -128,9 +128,13 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     assert [ls, ls, ls, wrap, make, wrap, posted] = hashes(ctx.db)
     # A call rewritten alone differs from its equal that was not.
     assert length(Enum.uniq([ls, wrap, make, posted])) == 4
+
+    of = &Intake.MenuEnd.of(%{"tool_name" => "Bash", "tool_input" => %{"command" => &1}})
+    drawn = ["ls", "ls", "ls", wrapped, "make", wrapped, "ls /a"]
+    assert column(ctx.db, "menu_end") == Enum.map(drawn, of)
   end
 
-  test "a rewritten call whose answer nobody knows was read has no menu hash", ctx do
+  test "a rewritten call whose answer nobody knows was read has no menu hash or end", ctx do
     {:ok, db} = Intake.Table.open(ctx.db)
     rewritten = ~s({"hookSpecificOutput":{"updatedInput":{"command":"ls"}}})
 
@@ -138,7 +142,11 @@ defmodule CodingAgentFramework.IntakeToolsTest do
       row = Map.put(Intake.Event.parse(bash(id, "pwd")), :hold, "held")
       {:new, n} = Intake.Table.insert(db, "h", "work", row, 1)
       hash = if decision == rewritten, do: "1:given"
-      assert Intake.Table.move(db, n, "held", "deciding", decision, 2, menu_hash: hash)
+
+      assert Intake.Table.move(db, n, "held", "deciding", decision, 2,
+               menu_hash: hash,
+               menu_end: hash
+             )
     end
 
     assert ["1:given", "2:" <> _ = posted, "1:given", posted] = hashes(ctx.db)
@@ -148,6 +156,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     assert [nil, ^posted, "1:given", ^posted] = hashes(ctx.db)
     Intake.Table.start(db, "h", 4, 4)
     assert [nil, ^posted, nil, ^posted] = hashes(ctx.db)
+    assert [nil, "" <> _ = made, nil, made] = column(ctx.db, "menu_end")
   end
 
   defp bash(id, command) do
@@ -155,9 +164,11 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     body("PreToolUse", Map.put(fields, "tool_input", %{"command" => command}))
   end
 
-  defp hashes(path) do
+  defp hashes(path), do: column(path, "menu_hash")
+
+  defp column(path, name) do
     {:ok, db} = Intake.Table.open(path)
-    sql = "SELECT menu_hash FROM intake_events ORDER BY id"
+    sql = "SELECT #{name} FROM intake_events ORDER BY id"
     db |> CodingAgentFramework.Store.query(sql, []) |> List.flatten()
   end
 
