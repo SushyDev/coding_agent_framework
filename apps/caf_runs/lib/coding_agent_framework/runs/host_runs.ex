@@ -26,6 +26,9 @@ defmodule CodingAgentFramework.Runs.HostRuns do
   The run is live until its node says `run_over`, or a person removes the host. That its host is silent
   changes nothing, for the command has no timeout.
 
+  **The owner** is `"proven"` when the node read that the agent's name is true, and `"typed"` where it can't. It is nil from
+  a node of an older build, which reads as typed.
+
   A row is `open`, then `over`. `sweep/2` drops one some days after its end, never an open one.
 
   **The folder** (`model/tla/RunFolder.tla`). A run that goes to another host has the number of the folder that
@@ -52,7 +55,7 @@ defmodule CodingAgentFramework.Runs.HostRuns do
   alias CodingAgentFramework.Store
 
   @columns ~w(host run agent fence pid start class command place wait age at state line over_at folder
-              tree job on_host taken size gap back)a
+              tree job on_host taken size gap back owner)a
   @key "host = ?1 AND run = ?2"
 
   @schema """
@@ -73,7 +76,8 @@ defmodule CodingAgentFramework.Runs.HostRuns do
       "taken TEXT",
       "size INTEGER",
       "gap TEXT",
-      "back TEXT"
+      "back TEXT",
+      "owner TEXT"
     ]
   ]
   @commit ~r/\A[0-9a-f]{40,64}\z/
@@ -115,12 +119,12 @@ defmodule CodingAgentFramework.Runs.HostRuns do
   defp read(host, %{agent: agent, fence: fence, age: age, body: body}) do
     names = ~w(run pid start class command place wait)a
     run = names |> Map.new(&{&1, body[Atom.to_string(&1)]}) |> Map.put(:tree, body["commit"])
-    run = Map.put(run, :back, body["fetch"])
+    run = Map.merge(run, %{back: body["fetch"], owner: body["owner"]})
     texts = [run.run, run.pid, run.start, run.class, run.command, run.place || "none"]
 
     good? =
       Enum.all?(texts, &(is_binary(&1) and &1 != "")) and is_integer(age) and
-        is_integer(run.wait) and run.wait > 0 and
+        is_integer(run.wait) and run.wait > 0 and run.owner in ["proven", "typed", nil] and
         (run.tree == nil or (is_binary(run.tree) and run.tree =~ @commit)) and
         (run.back == nil or (is_binary(run.back) and Runs.fetch_paths(run.back) != :bad)) and
         match?({:ok, _}, Runs.caller(run.pid, run.start)) and not (run.run =~ ~r/\s/)

@@ -145,7 +145,8 @@ defmodule CodingAgentFramework.NodeTest do
   test "a node starts its own parts and nothing of the instance's", ctx do
     c = node_config(ctx.dir, "mac")
     assert CodingAgentFramework.home_kind(c) == {:ok, :new}
-    sup = start(c)
+    {sup, log} = with_log(fn -> start(c) end)
+    assert log =~ "the agent that a heavy command names is not proven"
     assert order(sup) == [:home_keeper, :home | Config.node_parts()]
     assert Enum.all?(Supervisor.which_children(sup), &match?({_, pid, _, _} when is_pid(pid), &1))
 
@@ -2361,6 +2362,7 @@ defmodule CodingAgentFramework.NodeTest do
     run = Task.async(fn -> System.cmd(program!(:sh), ["-c", "exec " <> command]) end)
     asked = heard(pair, &(&1.kind == "run"))
     assert %{agent: "d1", fence: 1, body: %{"command" => "echo $$", "pid" => pid}} = asked
+    assert asked.body["owner"] == "typed"
     body = asked.body |> Map.take(~w(run pid start class)) |> Map.put("line", "granted 7")
     order = %{agent: "d1", kind: "run", fence: 1, body: body}
     assert {:ok, [2]} = Link.write(pair.link, [order])

@@ -111,6 +111,26 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
              end)
   end
 
+  # RunOwner.tla. The third is of a node of an older build.
+  test "only a name that the node proved owns its run here", c do
+    for {run, said} <- [
+          {"r1", %{"owner" => "proven"}},
+          {"r2", %{"owner" => "typed"}},
+          {"r3", %{}}
+        ],
+        do: ask(c, run, held(c), said)
+
+    asker!(c)
+
+    all? = fn ->
+      {:ok, %{open: rows}} = Follow.open_runs(c.follow)
+      if length(rows) == 3, do: {:ok, Map.new(rows, &{&1.id, &1.owner})}, else: {:not_yet, rows}
+    end
+
+    assert {:ok, owners} = await(all?)
+    assert owners == %{"run-r1" => "app-fix", "run-r2" => "-", "run-r3" => "-"}
+  end
+
   # HostLog.tla's CancelFirst: the ask ends before the cancel, so no job starts after it.
   test "a stop while the run waits for the pool ends its ask, and no job comes later", c do
     set(c, :on, [])

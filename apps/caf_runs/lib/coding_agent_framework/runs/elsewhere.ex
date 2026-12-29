@@ -108,10 +108,9 @@ defmodule CodingAgentFramework.Runs.Elsewhere do
       {:ok, out}
     end
 
-    agent = at.row.agent
-
-    opts =
-      Map.merge(at.away.remote, %{write: write, log: false, owner: fn _ -> {:ok, agent} end})
+    # The node read the process. A name that was only typed owns nothing.
+    owner = if at.row.owner == "proven", do: {:ok, at.row.agent}, else: {:refused, :no_owner}
+    opts = Map.merge(at.away.remote, %{write: write, log: false, owner: fn _ -> owner end})
 
     ask = asked(at.row, place, app, left)
     # Linked: neither goes on without the other.

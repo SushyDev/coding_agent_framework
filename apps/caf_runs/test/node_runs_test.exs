@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Runs, Shell, Store}
+  alias CodingAgentFramework.{Holder, Own, Runs, Shell, Store}
   alias CodingAgentFramework.Runs.{LogLines, NodeAsker, NodeOwn, NodePlug, NodeRuns}
 
   doctest LogLines
@@ -73,11 +73,12 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
     start_supervised!(%{id: :asker, start: start, restart: :temporary})
   end
 
-  defp listen(%{runs: runs}) do
+  defp listen(%{runs: runs} = ctx) do
     test = self()
 
     opts = [
       runs: fn -> find(test) end,
+      owner: ctx[:owner],
       secret: @secret,
       beat: 100,
       tail: 20,
@@ -168,6 +169,8 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
 
     assert %{agent: "app-fix", fence: 2} = asked
     assert %{"class" => "heavy", "command" => "echo $$" <> _, "place" => "app:suite"} = asked.body
+    # A host with no scopes proves no name, and says so.
+    assert asked.body["owner"] == "typed"
     assert asked.body["wait"] > 0
 
     # The secret is in a file that the user alone reads, and in no command line.
@@ -471,7 +474,7 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
     }
 
     fields = Map.merge(fields, %{"pid" => "#{pid}", "start" => start})
-    opts = NodePlug.init(runs: fn -> find() end, secret: @secret)
+    opts = NodePlug.init(runs: fn -> find() end, owner: nil, secret: @secret)
 
     follow = fn more ->
       conn = Plug.Test.conn(:post, "/runs", URI.encode_query(Map.merge(fields, more)))
@@ -528,6 +531,74 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
     assert NodeOwn.prove(own, "app-fix", {:run, "run-toolu_1"}) == no_run
     assert [_only] = facts(ctx, "run_over")
     refute_received {:signal, _}
+  end
+
+  # The real `Own`, over a `/proc` and a tree of groups of the test's own. A wrapper is put in the scope of the agent
+  # that `is` names as it asks. Its process and its start time are the host's.
+  defp scoped(ctx, is) do
+    {:ok, holder} = Holder.new(programs(), Path.join(ctx.dir, "holders"))
+    [proc, groups] = for name <- ~w(proc groups), do: Path.join(ctx.dir, name)
+    for dir <- [holder.dir, proc], do: File.mkdir_p!(dir)
+    # The agent's own program, no parent of the wrapper.
+    File.write!(Path.join(holder.dir, "app-fix.pid"), "1 Sat Nov 7 09:00:00 2026\n")
+    if is == :unread, do: File.write!(Path.join(proc, "stat"), "btime 1\n")
+    if is != :unread, do: File.ln_s!("/proc/stat", Path.join(proc, "stat"))
+    agent = if is == :unread, do: "app-fix", else: is
+    group = if agent, do: Holder.unit(holder, agent) <> ".scope", else: "session-3.scope"
+
+    {:ok, own} =
+      Own.new(holder, proc: proc, cgroups: groups, control_group: &{:ok, "/" <> &1 <> ".scope"})
+
+    owner = fn process ->
+      [pid, _start] = String.split(process, " ", parts: 2)
+      for dir <- [Path.join(proc, pid), Path.join(groups, group)], do: File.mkdir_p!(dir)
+      File.ln_s!("/proc/#{pid}/stat", Path.join([proc, pid, "stat"]))
+      File.write!(Path.join([proc, pid, "cgroup"]), "0::/#{group}\n")
+      File.write!(Path.join([groups, group, "cgroup.procs"]), pid <> "\n")
+      Own.owner(own, process)
+    end
+
+    listen(Map.put(ctx, :owner, owner))
+    test = self()
+    %{own: {Own, own}, runs: fn -> find(test) end}
+  end
+
+  # RunOwner.tla's ProvenIsTrue.
+  @tag :linux_proc
+  test "a run in its own agent's name is proven, and `kill_own` by its id ends it", ctx do
+    own = scoped(ctx, "app-fix")
+    run = wrapped(ctx, "toolu_1", "echo ran")
+    assert %{agent: "app-fix", body: %{"owner" => "proven"}} = fact(ctx, "run", "toolu_1")
+
+    assert {:refused, :not_own} = NodeOwn.prove(own, "app-two", {:run, "run-toolu_1"})
+    assert {:ok, proof} = NodeOwn.prove(own, "app-fix", {:run, "run-toolu_1"})
+
+    assert {:ok, %{run: "run-toolu_1", sent: true, gone: true}} =
+             NodeOwn.signal(own, proof, :term)
+
+    assert {status, ""} = ended(run)
+    assert status != 0
+    fact(ctx, "run_over", "toolu_1")
+    assert {:refused, {:no_run, _}} = NodeOwn.prove(own, "app-fix", {:run, "run-toolu_1"})
+  end
+
+  for {is, line} <- [
+        {"app-two",
+         "not_your_name the wrapper's line names app-fix, and you are app-two; " <>
+           "call the command again without the wrapper in front"},
+        {nil,
+         "no_owner the wrapper runs in no agent's scope; run the command from your own Bash call"},
+        {:unread, "owner_unread whose process the wrapper is could not be read; try again"}
+      ] do
+    @tag :linux_proc
+    test "a run whose name is not proven is refused, and takes no id: #{inspect(is)}", ctx do
+      scoped(ctx, unquote(is))
+      run = wrapped(ctx, "toolu_1", "echo no")
+      assert ended(run) == {75, ""}
+      assert File.read!(run.err) == "caf-run: not run (#{unquote(line)})\n"
+      assert Agent.get(ctx.link, & &1.facts) == []
+      assert NodeRuns.get(Agent.get(ctx.link, & &1.db), "toolu_1") == nil
+    end
   end
 
   test "`kill_own` of a run elsewhere says what comes next, and promises nothing while it is there",

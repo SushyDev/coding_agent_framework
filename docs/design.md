@@ -6597,6 +6597,12 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   connection says nothing, as it ends when the command begins. With the link down the run waits, says so,
   and is refused `caller_gone` at its own wait's end. An agent runs only heavy commands there, on its own
   host or where the pool sends them (below). `--host`, `--pool` and any other class are refused `not_on_this_host`, with the name.
+- **The agent that such a command names is proven** (F-891, `RunOwner.tla`, `Runs.NodePlug`). The name on the wrapper's line was
+  typed, so the node reads in which agent's scope the wrapper's process is, before it stores the run. An ask in the name of
+  another agent is refused `not_your_name`, one in no agent's scope `no_owner`, and one that can't be read `owner_unread`,
+  each with what to do. The fact `run` says `proven`, and the instance takes only such a name as the run's owner. A host
+  with no scopes, as every macOS host, can't prove a name. There the fact says `typed`, the run has no owner on the
+  instance, and the node logs that once at its start. So **a node for agents of more than one project should have scopes**.
 - **The log of a run on another host** (F-891, `HostLog.tla`, `Runs.RunLog`, `Runs.LogLines`). The instance appends it
   to a file on the agent's host, over ssh, and the node gives it to the wrapper. The file's length is the offset of the
   next append. The end comes after the last byte, or says what is missing. A cut connection, a restart of either side and
@@ -9969,7 +9975,8 @@ read lost), `LostWaits`, `LostIsGiven`, `GoneIsTold` and `OrphanEnds` (a job wit
 at its timeout). Its twenty-two Breaks each remove one rule. `RunOwner.tla` (F-879) models the two reads that prove a run's owner while
 the wrapper may end and its pid be used again: `EndedByOwner` (only the true owner's `kill_own`
 ends the run) and `OwnerKnown` (a wrapper there at both reads has its owner). Its Breaks take the
-copy's name, the typed name, or the pid with no start time.
+copy's name, the typed name, or the pid with no start time. It has a node's ask too (F-891): `ProvenIsTrue` and
+`RightNameGoes`, with a host that has no scopes.
 
 `RunFollow.tla` (F-456, step 1 of durable waits) models the run followed after a stop, kept
 apart from `RemoteRun.tla` so both stay small. Durable: the runs row, its fence, its rerun count,
