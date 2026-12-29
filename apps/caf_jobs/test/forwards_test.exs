@@ -161,7 +161,7 @@ defmodule CodingAgentFramework.Jobs.ForwardsTest do
   end
 
   # A bounded wait on an announced event: a file or a row the test reads.
-  defp until(check, left \\ 200) do
+  defp until(check, left \\ div(scaled(10_000), 50)) do
     cond do
       check.() -> :ok
       left == 0 -> :timeout

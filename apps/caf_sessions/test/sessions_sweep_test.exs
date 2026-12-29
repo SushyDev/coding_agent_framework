@@ -409,7 +409,7 @@ defmodule CodingAgentFramework.SessionsSweepTest do
       copy = %{programs: ctx.mac, dir: Path.join(ctx.dir, "mac"), project: "app", name: name}
       copy = Map.put(copy, :tree, "app_alpha")
       assert {:ok, :taken} = Copies.take(ctx.copies, copy, "job-" <> name)
-      sync = [timeout: 10_000, lock_wait: 5_000]
+      sync = [timeout: scaled(10_000), lock_wait: scaled(5_000)]
       assert {:ok, _} = Copies.sync(ctx.copies, copy, "job-" <> name, path, sync)
       assert {:ok, :given} = Copies.give_back(ctx.copies, copy, "job-" <> name)
       assert {:ok, :stopped} = Sessions.stop(ctx.copier, name, press: @press)

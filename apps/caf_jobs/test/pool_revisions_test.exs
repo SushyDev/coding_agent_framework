@@ -47,7 +47,7 @@ defmodule CodingAgentFramework.Jobs.PoolRevisionsTest do
 
   # A run that takes a whole host.
   defp ask(scheduler, id) do
-    Scheduler.request(scheduler, %{
+    ask = %{
       id: id,
       class: :heavy,
       module: "m",
@@ -57,7 +57,9 @@ defmodule CodingAgentFramework.Jobs.PoolRevisionsTest do
       needs: %{cores: 4},
       key: nil,
       local: {"run", id}
-    })
+    }
+
+    Scheduler.request(scheduler, ask, timeout: scaled(5_000))
   end
 
   defp revisions(hosts), do: Map.new(Hosts.states(hosts), fn {n, s} -> {n, s.pool.revision} end)
