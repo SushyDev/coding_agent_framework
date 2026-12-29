@@ -3890,6 +3890,15 @@ any reply does (new-4).
     host (F-904) it does not go to the workstation either. When it waits there, it holds no slot
     from anyone. A run that accepts a share (F-1030) takes the whole workstation only while two
     pool hosts take runs. Its share there is one slot, as any run's, and still its last choice.
+  - **The workstation under pressure** (F-1035, `Pool.tla`'s shape "pressed", `PressedIsLast`,
+    `PressedIsTaken`, `PassedOverIsGranted`). The pressure bars heavy runs there and never a
+    landing, and the ranking reads no load of this host. So a landing's suite could start on a
+    busy workstation beside an idle host. While the level is `high` or `severe`, the workstation
+    comes last for every pool run that the level does not bar: it is granted only when no other
+    member can take the run now, and then as before. A run that so passes over a
+    workstation with room for it takes the other member now. It does not wait there for a faster
+    host that is full (F-904), as the pressure should cost it no wait. A run that the workstation
+    could not take waits for a faster host as before.
   - **Accounts.** Holding several Claude accounts and moving work between them is allowed
     (decided), so the account is a resource with several entries; a start's account is
     chosen when it is admitted, and `Mover` moves a session later.
@@ -10292,6 +10301,11 @@ a free choice (`worth`), so the rules hold however wrong they are. Invariants `W
 run past its bound takes the free host), `NoWaitForOut` (none waits for a host out for more than
 its room) and `OthersPass` (a run held back holds up no other); action property
 `FasterIsWaitedFor`. Breaks: `WaitPastBound`, `WaitForOut`, `HeldBackBlocks` and `SlowAtOnce`.
+The shape `"pressed"` (F-1035, `Pool_Pressed`) is that one without run 3 and with the workstation,
+whose pressure rises and falls at any step. Run 2 is a landing. Action property `PressedIsLast`
+(the pressed workstation takes it only when neither host can). Invariants `PressedIsTaken` (with
+neither, it does take it) and `PassedOverIsGranted` (a host that can take it does so now, however
+fast the other is). Breaks: `PressureUnread`, `PressedBars` and `PressedWaits`.
 A whole run's turn (F-969) has three shapes, whose small runs ask again as soon as they end:
 `"turn"` (`Pool_Turn`, one host and a landing), `"turns"` (`Pool_Turns`, two hosts, one of which
 may be held) and `"load"` (`Pool_Load`, two hosts, one with load from outside the pool).

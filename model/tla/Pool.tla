@@ -392,6 +392,22 @@
 (* Models CodingAgentFramework.Scheduler (`ranked`, `member`) and          *)
 (* CodingAgentFramework.Jobs (a pool job on its own host).                 *)
 (*                                                                         *)
+(* The workstation under pressure comes last (F-1035, the shape            *)
+(* "pressed"). Its pressure bars heavy runs and never a landing, whose     *)
+(* suite may start there on a busy host while another one is idle. So      *)
+(* while it is pressed, a run it does not bar goes there only when no      *)
+(* other member can take the run now (`PressedIsLast`; Break               *)
+(* PressureUnread). With none the run is granted there as before           *)
+(* (`PressedIsTaken`; Break PressedBars). A run that passes over a pressed *)
+(* workstation, which could take it, waits for no faster host either, as   *)
+(* the pressure should cost it no wait (`PassedOverIsGranted`; Break       *)
+(* PressedWaits). The shape is "faster" with the workstation beside the    *)
+(* two hosts, without run 3. Run 2 is a landing, and a local landing may   *)
+(* hold the one slot. The model lets a run take a free workstation at any  *)
+(* time when no rule here bars it. The code may hold it back there for a   *)
+(* faster host, as F-904 has it. Models CodingAgentFramework.Scheduler     *)
+(* (`ranked` and `faster`).                                                *)
+(*                                                                         *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_Pool_<value>.cfg that TLC must fail.                        *)
 (***************************************************************************)
@@ -419,7 +435,8 @@ CONSTANTS
                \* "elsewherews": the same, and the workstation may take it as a job;
                \* "elsewhereoff": the same, and the config does not let it;
                \* "wsone": as "elsewherews", and host a alone registers;
-               \* "wsmark": as "elsewherews", with two runs, and no host registers
+               \* "wsmark": as "elsewherews", with two runs, and no host registers;
+               \* "pressed": as "faster", without run 3 and beside the workstation (F-1035)
 
 Breaks == {
     "none",
@@ -480,14 +497,17 @@ Breaks == {
     "WsUnmarked",       \* a start with no reply does not mark the workstation
     "WsPairUnread",     \* the grant does not read that the workstation refused this run
     "WsPairMarks",      \* that refusal bars every run from the workstation
-    "WsMarkStays"       \* the workstation's marks never end
+    "WsMarkStays",      \* the workstation's marks never end
+    "PressureUnread",   \* a landing takes the pressed workstation while another member could take it
+    "PressedBars",      \* the workstation's pressure bars a landing too
+    "PressedWaits"      \* a run that passes over the pressed workstation waits for a faster host
 }
 
 ASSUME Break \in Breaks
 ASSUME MaxGrants \in Nat
 ASSUME Shape \in {"whole", "shared", "copy", "mixed", "held", "labels", "ws", "wswhole", "named",
                   "member", "runs", "faster", "turn", "turns", "load", "share", "shares", "own", "elsewhere",
-                  "elsewherews", "elsewhereoff", "wsone", "wsmark"}
+                  "elsewherews", "elsewhereoff", "wsone", "wsmark", "pressed"}
 
 \* The shape "held" (F-465): host a may be held by the operator. The shape "member" (F-635)
 \* asks run 1 alone too, and may hold host a.
@@ -517,7 +537,9 @@ HasHome(r) == (OwnShape \/ ElsewhereShape) /\ r = 1
 Home(r) == IF HasHome(r) THEN "a" ELSE "none"
 
 \* The shape "faster" (F-904): run 2 may leave the slow host for the fast one.
-FasterShape == Shape = "faster"
+FasterShape == Shape \in {"faster", "pressed"}
+\* The shape "pressed" (F-1035): the workstation is a member too, and run 2 is a landing.
+PressedShape == Shape = "pressed"
 FastHost == "b"
 SlowHost == "a"
 WithHistory == IF FasterShape THEN {2} ELSE {}
@@ -555,7 +577,7 @@ RunsOf == [h \in Limited |-> 1]
 \* declares (F-613): b fits run 1 in every other need, so only the labels keep it off b
 \* (Break_Pool_LabelsIgnored).
 \* In the shapes of a whole run's turn (F-969) run 2 is whole, 1 and 3 ask for ever, 4 is a landing.
-Runs == IF FasterShape \/ Shape = "load" THEN 1..3 ELSE IF TurnShape THEN 1..4 ELSE 1..2
+Runs == IF Shape \in {"faster", "load"} THEN 1..3 ELSE IF TurnShape THEN 1..4 ELSE 1..2
 \* In "share" 4 is no landing: it asks for ever too, and names host a. In "shares" 3 is whole.
 Again == CASE Shape = "share" -> {1, 3, 4} [] Shape = "shares" -> {1, 4}
            [] OTHER -> IF TurnShape THEN {1, 3} ELSE {}
@@ -871,13 +893,23 @@ OutForRoom(r, f) ==
 \* Run r has history on both hosts, and is expected to end sooner on the fast one than on h.
 Worthy(r, h) == r \in WithHistory /\ h = SlowHost /\ worth[r]
 
+\* The workstation's pressure bars run r: a landing's never is (F-1035).
+WsBars(r) == wsveto /\ ~(PressedShape /\ r = 2 /\ Break # "PressedBars")
+
+\* The workstation has a slot for the landing r, and is under pressure: it is passed over for a
+\* member that can take r now.
+PassesOver(r) ==
+    /\ PressedShape /\ r = 2 /\ wsveto
+    /\ WsUsed + 1 + Reserved <= WsRoom
+
 \* Run r may leave the free host h for the faster one: the design's rule, whatever the break.
-MayWait(r, h) == Worthy(r, h) /\ ~past[r] /\ OutForRoom(r, FastHost)
+MayWait(r, h) == Worthy(r, h) /\ ~past[r] /\ OutForRoom(r, FastHost) /\ ~PassesOver(r)
 
 \* The grant's own reading of it.
 HeldBack(r, h) ==
     CASE Break = "SlowAtOnce" -> FALSE
       [] Break = "WaitPastBound" -> Worthy(r, h) /\ OutForRoom(r, FastHost)
+      [] Break = "PressedWaits" -> Worthy(r, h) /\ ~past[r] /\ OutForRoom(r, FastHost)
       [] Break = "WaitForOut" -> Worthy(r, h) /\ ~past[r] /\ ~DeclaredRoom(r, FastHost)
       [] OTHER -> MayWait(r, h)
 
@@ -1251,7 +1283,7 @@ LocalCounts == IF Break = "WsApart" THEN LocalHeld ELSE WsUsed
 \* A local request is asked for on the workstation, into the same queue; in the shape "named",
 \* the slot request naming b too.
 AskLocal(n) ==
-    /\ WsShape \/ WsJobShape
+    /\ WsShape \/ WsJobShape \/ (PressedShape /\ n = "land")
     /\ n = "named" => NamedShape
     /\ lq[n] = "idle"
     /\ lq' = [lq EXCEPT ![n] = "queued"]
@@ -1303,17 +1335,19 @@ RefuseNamed ==
 \* veto does a remote member's. Nothing is placed: the run's wrapper runs it. A run whose wrapper
 \* is on another host has a job here (F-891).
 GrantWs(r) ==
-    /\ WsShape \/ WsJobShape \/ (WsOffShape /\ Break = "WsUnasked")
+    /\ WsShape \/ WsJobShape \/ PressedShape \/ (WsOffShape /\ Break = "WsUnasked")
+    /\ NeedHost[r] = "any"
     /\ rq[r] = "queued"
     /\ waits[r]
     /\ next <= MaxGrants
     /\ NeedHas[r] \subseteq WsHas \/ Break \in {"NeedsIgnored", "LabelsIgnored"}
-    /\ ~wsveto \/ Break = "VetoIgnored"
+    /\ ~WsBars(r) \/ Break = "VetoIgnored"
     /\ WsCopyFree(r)
     /\ wsaway = "no"
     /\ r \notin wstried \/ Break \in {"WsUnmarked", "WsPairUnread"}
     \* F-959: a whole run takes a remote member that can take it now before the workstation.
     /\ (Whole[r] \/ WsJobShape) /\ Break # "WsFirst" => ~\E h \in Hosts : Able(r, h)
+    /\ PassesOver(r) /\ Break # "PressureUnread" => ~\E h \in Hosts : Able(r, h)
     /\ Break = "WsWaitsFull" => ~\E h \in Hosts : hs[h] = "live" /\ Fits(r, h)
     /\ PoolCounts + (IF Break = "WsWholeJoins" THEN 1 ELSE WsNeeds(r))
          + (IF Break = "LandingRoomTaken" THEN 0 ELSE Reserved) <= WsRoom
@@ -1389,7 +1423,7 @@ WsRead(r) ==
 
 \* The workstation's pressure rises past the heavy class's level, or falls back.
 WsPressure ==
-    /\ WsShape \/ WsJobShape
+    /\ WsShape \/ WsJobShape \/ PressedShape
     /\ wsveto' = ~wsveto
     /\ UNCHANGED <<wsp, lq, quiet, fvars>>
     /\ UNCHANGED <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held,
@@ -1654,6 +1688,21 @@ WsWholeAlone == \A r \in wsp : Whole[r] => wsp = {r} /\ LocalHeld = 0
 \* does a run whose wrapper is on another host (F-891).
 WsIsLast ==
     [][\A r \in wsp' \ wsp : Whole[r] \/ WsJobShape => ~\E h \in Hosts : Able(r, h)]_vars
+
+\* While it is under pressure, so does a landing (F-1035).
+PressedIsLast ==
+    [][\A r \in wsp' \ wsp : PressedShape /\ wsveto => ~\E h \in Hosts : Able(r, h)]_vars
+
+\* The landing has a caller that waits, and the pressed workstation could take it.
+Passing(r) == PassesOver(r) /\ rq[r] = "queued" /\ waits[r] /\ next <= MaxGrants
+
+\* With no other member that can, the pressed workstation takes it.
+PressedIsTaken ==
+    \A r \in Runs : Passing(r) /\ ~(\E h \in Hosts : Able(r, h)) => ENABLED GrantWs(r)
+
+\* A member that can take it is granted it at once, however fast another one is.
+PassedOverIsGranted ==
+    \A r \in Runs, h \in Hosts : Passing(r) /\ Able(r, h) => ENABLED Grant(r, h)
 
 \* That run waits for no host that can't take it now while the workstation can.
 FreeWsTaken ==

@@ -228,6 +228,11 @@ defmodule CodingAgentFramework.Scheduler do
   and the wrapper runs it in its own worktree. An operator's hold on this host (`hold_host/4`,
   F-624) keeps every pool grant off it, as a hold keeps one off a remote member.
 
+  While its pressure is `high` or `severe` it comes last for a request that the level does not
+  bar, a landing's too (F-1035, `Pool.tla`'s shape "pressed"): it is granted only when no other
+  member can take the request now. A request that passes it over so, though it has room here,
+  takes the other member at once and waits for no faster one.
+
   **A wrapper on a pool host** (F-891, `Pool.tla`'s shape "elsewhere"). It names its own host too:
   `local: %{host: name, holder: {"host_run", key}}`. The one request may then be granted that host,
   ranked as any member, and the lease is written with that holder: the wrapper runs the command
@@ -2221,9 +2226,11 @@ defmodule CodingAgentFramework.Scheduler do
           do: m
 
     with [_ | _] <- full,
-         [{best, _estimate} | _] <- ranked(s, req, members, history),
+         [{best, _estimate} | others] <- ranked(s, req, members, history),
          # `Pool.tla`'s FreeWsTaken (F-891).
          false <- best == s.host and from_other_host?(req),
+         # `Pool.tla`'s PassedOverIsGranted (F-1035).
+         false <- pressed?(s) and List.keymember?(others, s.host, 0),
          free when free != nil <- times[best] do
       beats = Map.new(beats, &{&1.host, &1})
       request = %{needs: taken(req, full), times: times, hosts: Enum.map(full, & &1.name)}
@@ -2408,16 +2415,19 @@ defmodule CodingAgentFramework.Scheduler do
 
   # F-959, `Pool.tla`'s WsIsLast: a whole run takes the workstation, however fast, only when no
   # remote member can take it now, since every landing here waits for its end. So does a run whose
-  # wrapper is on another host (F-891).
+  # wrapper is on another host (F-891), and any run while this host is under pressure (F-1035,
+  # PressedIsLast).
   defp ranked(s, req, members, history) do
     ranked = Place.rank(req.needs, members, history)
 
-    if match?(%{whole: true}, req.needs) or from_other_host?(req),
+    if match?(%{whole: true}, req.needs) or from_other_host?(req) or pressed?(s),
       do: Enum.sort_by(ranked, fn {name, _estimate} -> name == s.host end),
       else: ranked
   end
 
   defp from_other_host?(req), do: is_map(req.local)
+
+  defp pressed?(s), do: s.pressure.level != :ok
 
   defp on(%{host: host} = s, req, host), do: on_member(s, req)
 
