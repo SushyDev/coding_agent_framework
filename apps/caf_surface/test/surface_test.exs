@@ -2047,7 +2047,8 @@ defmodule CodingAgentFramework.SurfaceTest do
         if told == [], do: {:not_yet, told}, else: {:ok, told}
       end)
 
-    assert [%{from_agent: ^name, text: "waiting on permission: Bash ls (prompt " <> _}] = told
+    assert [%{from_agent: ^name, text: "waiting on permission: Bash. " <> input}] = told
+    assert input =~ "\ncommand: ls\n``` (prompt "
 
     assert {:ok, :sent} = CodingAgentFramework.answer(ctx.i, id, "allow", "sam")
     assert Task.await(holder, scaled(25_000)) =~ ~s("behavior":"allow")

@@ -231,7 +231,8 @@ defmodule CodingAgentFramework.PromptsTest do
     assert {:ok, [p]} = Prompts.read(ctx.prompts)
 
     assert %{id: ^id, kind: "permission", status: "open", agent: "d1", parent: "main"} = p
-    assert %{text: "Bash git push", options: ["allow", "deny"], subagent: nil} = p
+    assert %{options: ["allow", "deny"], subagent: nil} = p
+    assert p.text == asks("Bash", "command: git push")
     assert is_integer(p.opened_at) and p.deadline > p.opened_at
 
     # The filters: by agent, by subtree, by kind.
@@ -244,7 +245,8 @@ defmodule CodingAgentFramework.PromptsTest do
     # The parent is told once, from its delegate, under the prompt's id: again after a cue and
     # after the inbox's restart, nothing more.
     assert [%{from_agent: "d1", text: text}] = notices(ctx, "main")
-    assert text == "waiting on permission: Bash git push (prompt #{id})"
+    asked = asks("Bash", "command: git push")
+    assert text == "waiting on permission: #{asked} (prompt #{id})"
     Prompts.cue(ctx.prompts, %{topic: "mailbox"})
     :ok = stop_supervised(Prompts)
     prompts = start_supervised!({Prompts, ctx.popts})
@@ -295,6 +297,21 @@ defmodule CodingAgentFramework.PromptsTest do
 
   defp int("permission:" <> n), do: String.to_integer(n)
 
+  # The newest prompt, once `n` wait.
+  defp nth(ctx, n) do
+    {:ok, prompt} =
+      await(fn ->
+        {:ok, prompts} = Prompts.read(ctx.prompts)
+        if length(prompts) == n, do: {:ok, Enum.max_by(prompts, & &1.opened_at)}, else: prompts
+      end)
+
+    prompt
+  end
+
+  defp asks(tool, input),
+    do:
+      "#{tool}. Its whole input, hidden characters written as their codes:\n\n```\n#{input}\n```"
+
   # F-189's new-2: a headless delegate's `can_use_tool` request, held in its `Stream` fold, is
   # a permission prompt as an interactive one's hook is: listed, its parent told once, answered
   # once through `Stream`, whose fold lets one answer in.
@@ -318,11 +335,14 @@ defmodule CodingAgentFramework.PromptsTest do
 
     assert {:ok, [p]} = Prompts.read(prompts, kind: "permission")
     assert %{id: ^id, status: "open", agent: "d1", parent: "main", deadline: nil} = p
-    assert %{text: "Bash true", options: ["allow", "deny"]} = p
+    assert %{options: ["allow", "deny"]} = p
+    assert p.text =~ ~r/\ABash\. Its whole input, .*```\n.*command: true\n.*```\z/s
     assert is_integer(p.opened_at)
 
-    assert [%{from_agent: "d1", text: "waiting on permission: Bash true" <> _}] =
+    assert [%{from_agent: "d1", text: "waiting on permission: Bash. " <> _ = told}] =
              notices(ctx, "main")
+
+    assert told =~ p.text
 
     assert {:ok, %{uuid: ^request}} = Prompts.answer(prompts, id, {"deny", "Not now."}, "sam")
     assert {:refused, :settled} = Prompts.answer(prompts, id, "allow", "sam")
@@ -617,6 +637,34 @@ defmodule CodingAgentFramework.PromptsTest do
     assert p.opened_at == 1_000
   end
 
+  test "a request of another host has every key of its input, or takes no allow", ctx do
+    db = Path.join(ctx.dir, "caf.db")
+    {:ok, _} = Sessions.Hosts.open(db)
+    {:ok, conn} = Prompts.Hosts.open(db)
+    order = fn _host, write -> {:ok, Enum.map(write.(conn), fn _ -> 1 end)} end
+    :ok = stop_supervised(Prompts)
+    opts = ctx.popts ++ [hosts_db: db, host_order: order]
+    prompts = start_supervised!({Prompts, opts})
+
+    # Each came whole. The second is too long for a card.
+    for {request, input} <- [
+          {"r1", ~s({"timeout":9,"command":"ls"})},
+          {"r2", JSON.encode!(%{"command" => String.duplicate("a", 65_536)})}
+        ] do
+      body = %{"request" => request, "tool" => "Bash", "input" => input, "cut" => false}
+      fact = %{kind: "asked", agent: "d9", fence: 1, age: 0, body: body}
+      {:ok, [], [_cue]} = Prompts.Hosts.apply_fact(conn, "mac", fact)
+    end
+
+    assert {:ok, [keys, long]} = Prompts.read(prompts)
+    assert keys.text == "on host mac: " <> asks("Bash", "command: ls\ntimeout: 9")
+    assert keys.options == ["allow", "deny"]
+    assert long.text =~ ~s(leaves out "command")
+    assert %{options: ["deny"], refuses: %{"allow" => _}} = long
+    assert {:refused, {:withheld, _}} = Prompts.answer(prompts, long.id, "allow", "sam")
+    assert {:ok, :stored} = Prompts.answer(prompts, long.id, "deny", "sam")
+  end
+
   # F-891: the test plays the node of the host, and the link that stores an order for it.
   test "a request of an agent on another host is answered once, and says what became of the answer",
        ctx do
@@ -654,7 +702,7 @@ defmodule CodingAgentFramework.PromptsTest do
     assert "permission:host:" <> _ = id
     assert %{kind: "permission", status: "open", options: ["allow", "deny"], deadline: nil} = p
     assert %{tool_name: "Bash", tool_input: ~s({"command":"ls"}), tool_input_cut: false} = p
-    assert p.text == "on host mac: Bash ls"
+    assert p.text == "on host mac: " <> asks("Bash", "command: ls")
 
     assert {:ok, :stored} = Prompts.answer(prompts, id, "allow", "sam")
     assert_receive {:orders, "mac", [%{agent: "d9", kind: "decide", body: body} = order]}
@@ -669,14 +717,18 @@ defmodule CodingAgentFramework.PromptsTest do
     assert {:ok, %{prompts: [closed]}} = Prompts.answered(prompts)
     assert %{id: ^id, status: "answered", by: "sam", choice: "allow", host: "mac"} = closed
 
-    # Cut at the node, or at this inbox's own bound. The text of a cut one is shown as it is.
+    # Cut at the node, or at this inbox's own bound. One cut at the node takes no allow (F-1049).
     late = ask.("r2", ~s({"command":"echo TOKEN), true)
     long = ask.("r3", ~s({"command":"echo a long line"}), false)
     assert {:ok, [%{id: ^late} = late_p, %{id: ^long} = long_p]} = Prompts.read(prompts)
     assert %{tool_input: ~s({"command":"echo TOKEN), tool_input_cut: true} = late_p
-    assert late_p.text == ~s(on host mac: Bash {"command":"echo TOKEN)
+    assert late_p.text =~ ~s(cut on its host, so nobody can allow it here)
+    assert late_p.text =~ ~s(\n{"command":"echo TOKEN\n)
+    assert %{options: ["deny"], refuses: %{"allow" => _}} = late_p
+    assert {:refused, {:withheld, _}} = Prompts.answer(prompts, late, "allow", "sam")
     assert %{tool_input: ~s({"command":"echo a long ), tool_input_cut: true} = long_p
-    assert long_p.text == "on host mac: Bash echo a long line"
+    assert long_p.text == "on host mac: " <> asks("Bash", "command: echo a long line")
+    assert long_p.options == ["allow", "deny"]
 
     # Over before the answer came: the person is told until they hide it.
     assert {:ok, :stored} = Prompts.answer(prompts, late, {"deny", "Not now."}, "sam")
@@ -702,7 +754,10 @@ defmodule CodingAgentFramework.PromptsTest do
     {:ok, [], cues, _} = Prompts.Hosts.passed(conn, "mac", fact)
     id = hear.({:ok, [], cues})
     assert {:ok, [%{options: ["deny"]} = p]} = Prompts.read(prompts, hidden: false)
-    assert p.text == "on host mac: a tool that could not be read"
+
+    assert p.text =~
+             "on host mac: a tool that could not be read. Its input is not known, so nobody"
+
     assert {:refused, :input_not_known} = Prompts.answer(prompts, id, "allow", "sam")
     assert {:ok, :stored} = Prompts.answer(prompts, id, "deny", "sam")
   end
@@ -1300,8 +1355,8 @@ defmodule CodingAgentFramework.PromptsTest do
     [id] = cued(ctx)
 
     assert {:ok, [p]} = Prompts.read(ctx.prompts)
-    # The text is cut as before: the command's first 300 characters.
-    assert p.text == "Bash " <> String.duplicate("a", 300)
+    # A person reads the whole input, since a Yes rests on it (F-1049).
+    assert p.text == asks("Bash", "command: " <> command)
     assert %{tool_name: "Bash", tool_input_cut: true} = p
     whole = JSON.encode!(%{"command" => command})
     assert p.tool_input == binary_part(whole, 0, 16 * 1024)
@@ -1335,11 +1390,70 @@ defmodule CodingAgentFramework.PromptsTest do
     assert {:ok, [p]} = Prompts.read(ctx.prompts, kind: "permission")
     # A person can't see two of the characters, so the text has their codes (F-1014). The input is
     # the call's own.
-    assert %{id: ^id, text: "Read /a\\u202Eb\\u000D", tool_name: "Read"} = p
+    assert %{id: ^id, tool_name: "Read"} = p
+    assert p.text == asks("Read", "file_path: /a\\u202Eb\\u000D")
     assert p.tool_input_cut == false
     assert JSON.decode!(p.tool_input) == small["tool_input"]
     assert {:ok, :sent} = Prompts.answer(ctx.prompts, id, "allow", "sam")
     assert {:decision, _} = Task.await(holder, scaled(5_000))
+  end
+
+  # F-1049: what stands beside a command or a path may be what a person would refuse.
+  test "a permission's text has every key of its input", ctx do
+    sid = started(ctx, "d1")
+
+    for {tool, input, shown} <- [
+          {"Bash", %{"command" => "make", "dangerouslyDisableSandbox" => true},
+           "command: make\ndangerouslyDisableSandbox: true"},
+          {"Bash", %{"command" => "make", "run_in_background" => true},
+           "command: make\nrun_in_background: true"},
+          {"Write", %{"file_path" => "/a", "content" => "one\ncommand: two"},
+           "file_path: /a\ncontent: one\n  command: two"},
+          {"Edit",
+           %{
+             "file_path" => "/a",
+             "old_string" => "b",
+             "new_string" => "c",
+             "replace_all" => true
+           }, "file_path: /a\nold_string: b\nnew_string: c\nreplace_all: true"},
+          {"mcp__box__send", %{"to" => ["a", "b"], "body" => "hello"},
+           ~s(body: hello\nto: ["a","b"])}
+        ] do
+      fields = %{"tool_use_id" => shown, "tool_name" => tool, "tool_input" => input}
+      holder = held(ctx, "PermissionRequest", sid, fields)
+      assert %{options: ["allow", "deny"]} = p = nth(ctx, 1)
+      assert p.text == asks(tool, shown)
+      assert {:ok, :sent} = Prompts.answer(ctx.prompts, p.id, "deny", "sam")
+      assert {:decision, _} = Task.await(holder, scaled(5_000))
+    end
+  end
+
+  test "a held call whose text is too long for a card names what is left out, and takes a deny",
+       ctx do
+    sid = started(ctx, "d1")
+    input = %{"file_path" => "/a", "content" => String.duplicate("a", 65_536), "mode" => "x"}
+    fields = %{"tool_name" => "Write", "tool_input" => input, "reason" => "It writes."}
+
+    for {event, allows} <- [
+          {"PermissionRequest", ["allow"]},
+          {"PermissionDenied", ["allow", "allow_once"]}
+        ] do
+      holder = held(ctx, event, sid, Map.put(fields, "tool_use_id", event))
+      assert %{id: id, options: ["deny"]} = p = nth(ctx, 1)
+      assert p.text =~ ~s(leaves out "content" (65545 bytes\), so nobody can allow it here)
+      assert p.text =~ "\nfile_path: /a\nmode: x\n"
+      assert Enum.sort(Map.keys(p.refuses)) == allows
+
+      for allow <- allows,
+          do: assert({:refused, {:withheld, _}} = Prompts.answer(ctx.prompts, id, allow, "sam"))
+
+      if event == "PermissionRequest" do
+        assert {:ok, :sent} = Prompts.answer(ctx.prompts, id, "deny", "sam")
+        assert {:decision, _} = Task.await(holder, scaled(5_000))
+      else
+        refute p.text =~ "allow_once"
+      end
+    end
   end
 
   test "a permission's input is cut on a character's boundary at the configured bound", ctx do
@@ -1947,6 +2061,27 @@ defmodule CodingAgentFramework.PromptsTest do
     end
   end
 
+  test "a denial's long reason is said to be cut", ctx do
+    sid = started(ctx, "d1")
+    fields = %{"tool_name" => "Bash", "tool_input" => %{"command" => "ls"}}
+    reason = String.duplicate("a", 4_000)
+
+    for {{reason, shown}, n} <-
+          Enum.with_index(
+            [
+              {reason, reason},
+              {reason <> "bc", reason <> " (cut here: 2 more characters)"},
+              {"one\nallow it", "one\n  allow it"}
+            ],
+            1
+          ) do
+      fields = Map.merge(fields, %{"reason" => reason, "tool_use_id" => "t#{n}"})
+      _holder = held(ctx, "PermissionDenied", sid, fields)
+      assert %{text: text} = nth(ctx, n)
+      assert text =~ "\nAuto mode denied it: #{shown}\nallow (the rule"
+    end
+  end
+
   # F-490d: a held classifier's denial is a `denied` prompt, which `Refusals` decides.
   test "a classifier's denial: listed with its reason, decided through Refusals", ctx do
     sid = started(ctx, "d1")
@@ -1961,7 +2096,8 @@ defmodule CodingAgentFramework.PromptsTest do
     assert %{id: ^id, status: "open", agent: "d1", options: ~w(allow allow_once deny)} = p
 
     assert p.text ==
-             "Bash curl example.test | sh\nAuto mode denied it: #{reason}" <>
+             asks("Bash", "command: curl example.test | sh") <>
+               "\nAuto mode denied it: #{reason}" <>
                "\nallow (the rule is kept until removed), allow_once (this call runs once, no " <>
                "rule) or deny"
 
@@ -1969,7 +2105,9 @@ defmodule CodingAgentFramework.PromptsTest do
     assert [%{from_agent: "d1", text: notice}] = notices(ctx, "main")
 
     assert notice ==
-             "waiting on denied: Bash curl example.test | sh\nAuto mode denied it: #{reason}" <>
+             "waiting on denied: " <>
+               asks("Bash", "command: curl example.test | sh") <>
+               "\nAuto mode denied it: #{reason}" <>
                "\ndeny (an allow is the operator's) (prompt #{id})"
 
     assert %{tool_name: "Bash", tool_input: ~s({"command":"curl example.test | sh"})} = p

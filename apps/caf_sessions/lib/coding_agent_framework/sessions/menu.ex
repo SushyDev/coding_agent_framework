@@ -56,6 +56,10 @@ defmodule CodingAgentFramework.Sessions.Menu do
 
   # The longest text a card has. The row is read whole by each reader of the agents.
   @longest 65_536
+  @codes "hidden characters written as their codes:"
+  @whole "Its whole input, #{@codes}"
+  @start "The start of it, #{@codes}"
+  @rest "The rest of it, #{@codes}"
 
   # What a person can't see, or what changes how the text around it is seen: control, format and
   # bidirectional characters, marks, spaces other than " ", and the letters that are drawn blank.
@@ -166,15 +170,78 @@ defmodule CodingAgentFramework.Sessions.Menu do
 
   # Every key of the input, since each may change what a Yes allows (an `Edit`'s `replace_all`). A
   # value's later lines are indented, so none can pass as a key.
-  defp whole(input) do
+  defp whole(input), do: Enum.map_join(parts(input), "\n", fn {_key, text} -> indented(text) end)
+
+  defp parts(input) do
     first =
       Enum.filter(~w(file_path command content old_string new_string), &is_map_key(input, &1))
 
-    Enum.map_join(first ++ Enum.sort(Map.keys(input) -- first), "\n", fn key ->
+    Enum.map(first ++ Enum.sort(Map.keys(input) -- first), fn key ->
       value = input[key]
-      text = "#{key}: #{if is_binary(value), do: value, else: JSON.encode!(value)}"
-      text |> seeable() |> String.replace("\n", "\n  ")
+      {key, "#{key}: #{if is_binary(value), do: value, else: JSON.encode!(value)}"}
     end)
+  end
+
+  defp indented(text), do: text |> seeable() |> String.replace("\n", "\n  ")
+
+  @doc """
+  What the card of a held call says of its input, as a cut menu's card has it (F-1049): `:whole`, or
+  `:part` when a person can't read all of it there, so that nobody may allow the call. It has every key.
+  Over 65,536 bytes it leaves out whole keys, and names each. `{:cut, text}` is what another host sent of
+  an input that it cut.
+
+      iex> alias CodingAgentFramework.Sessions.Menu
+      iex> Menu.input(%{"timeout" => 9, "command" => "ls"})
+      {:whole, "Its whole input, hidden characters written as their codes:" <>
+        "\\n\\n```\\ncommand: ls\\ntimeout: 9\\n```"}
+      iex> {:part, text} = Menu.input(%{"command" => String.duplicate("a", 70_000)})
+      iex> text
+      "Its input is too long for this card, which leaves out \\"command\\" (70009 bytes), so nobody can allow it here."
+  """
+  @spec input(map | {:cut, String.t()}) :: {:whole | :part, String.t()}
+  def input(input) when input == %{}, do: {:whole, "It has no input."}
+
+  def input({:cut, text}) do
+    {:part,
+     "Its input was cut on its host, so nobody can allow it here. #{@start}" <>
+       block(seeable(text))}
+  end
+
+  def input(%{} = input) do
+    {shown, left, _room} = Enum.reduce(parts(input), {[], [], @longest + 1}, &fit/2)
+    shown = shown |> Enum.reverse() |> Enum.join("\n")
+
+    case {shown, Enum.reverse(left)} do
+      {shown, []} ->
+        {:whole, @whole <> block(shown)}
+
+      {shown, left} ->
+        why =
+          "Its input is too long for this card, which leaves out #{names(left)}, so nobody can allow it here."
+
+        {:part, if(shown == "", do: why, else: why <> " " <> @rest <> block(shown))}
+    end
+  end
+
+  # A code is longer than its character, so a text that is too long as it came stays so.
+  defp fit({key, text}, {shown, left, room}) do
+    line = if byte_size(text) < room, do: indented(text)
+
+    if line && byte_size(line) < room,
+      do: {[line | shown], left, room - byte_size(line) - 1},
+      else: {shown, [{key, byte_size(text)} | left], room}
+  end
+
+  # An input may have any number of keys, and a key any length.
+  defp names(left) do
+    {named, more} = Enum.split(left, 20)
+
+    names =
+      Enum.map_join(named, ", ", fn {key, size} ->
+        "#{key |> String.slice(0, 100) |> JSON.encode!() |> seeable()} (#{size} bytes)"
+      end)
+
+    if more == [], do: names, else: "#{names} and #{length(more)} more"
   end
 
   @doc """

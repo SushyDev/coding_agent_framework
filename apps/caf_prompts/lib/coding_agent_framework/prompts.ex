@@ -71,16 +71,20 @@ defmodule CodingAgentFramework.Prompts do
   start's has its row's: the reset plus the margin, at which its owner takes the default, the
   wait, and picks its account again.
 
-  **A permission's tool** (F-345). A permission prompt's `text` is `<tool> <input>`, its input
-  cut at 300 characters (a `command` or `file_path` alone, else the input as JSON), for a
-  person to read. Its `tool_name` is the held request's own and `tool_input` the request's
+  **A permission's tool** (F-345). A permission prompt's `text` is for a person to read: the tool, and
+  every key of its input, as `CodingAgentFramework.Sessions.Menu.input/1` writes them (F-1049). An allow
+  rests on that text. One that has not all of the input says so: an input over 65,536 bytes, one cut on
+  its host, one that is not known. Its prompt takes a deny alone, as does such a `denied` prompt, and
+  `refuses` has each allow with why. A host draws the text whole and as plain text, or offers no allow.
+
+  Its `tool_name` is the held request's own and `tool_input` the request's
   input as JSON (`nil` for none), cut at `tool_input_bound:` bytes (16 KiB by default, on a
   character's boundary), `tool_input_cut` `true` when it was cut. So an app reads the tool and
-  its input as fields, not out of the cut text. Every other kind has the three `nil`, and so
+  its input as fields, not out of the text. Every other kind has the three `nil`, and so
   does a closed prompt whose `opened` fact was written before F-345.
 
-      %{kind: "permission", text: "Bash ls -la", tool_name: "Bash",
-        tool_input: ~s({"command":"ls -la"}), tool_input_cut: false}
+      %{kind: "permission", text: "Bash. Its whole input, hidden characters written as their codes:…",
+        tool_name: "Bash", tool_input: ~s({"command":"ls -la"}), tool_input_cut: false}
 
   **A remedy's symptom** (F-590). A `remedy` prompt's `text` is for a person, in plain
   sentences (`CodingAgentFramework.Watch.Words`): what the symptom is, and why the healer left it
@@ -254,8 +258,10 @@ defmodule CodingAgentFramework.Prompts do
   @sweep_rows 20
   # How soon a sweep whose settle did not answer goes on.
   @sweep_again 5_000
-  # The most characters of a tool call's input a permission prompt's text carries.
-  @input 300
+  # The most characters of the classifier's reason a denial's text carries.
+  @reason 4_000
+  # Why a held call takes no allow (F-1049).
+  @not_whole "The card has not all of the call's input."
   # The most bytes of a tool call's input, as JSON, a permission prompt's `tool_input` carries
   # (F-345), so a prompt and its `opened` fact stay small.
   @tool_input_bound 16_384
@@ -504,7 +510,9 @@ defmodule CodingAgentFramework.Prompts do
   @doc """
   Answers prompt `id` with `choice`, as `who` (a person's name, or the app's), once:
 
-  - `permission`: `"allow"`, `"deny"`, or `{"deny", message}` (the agent reads the message);
+  - `permission`: `"allow"`, `"deny"`, or `{"deny", message}` (the agent reads the message). An allow of
+    a `permission` or a `denied` prompt whose text has not all of the input is refused `{:withheld, why}`
+    (F-1049), and one whose input is not known `:input_not_known`;
   - `denied` (F-490d, `Refusals.decide_held/6`): `"allow"` (the call's exact rule is written and
     read back, then the agent is told it may retry; `Refusals`' refusals are its own, such as
     `:shared_directory`), `"allow_once"` (F-660: no rule; the agent may retry, and that one
@@ -1759,32 +1767,22 @@ defmodule CodingAgentFramework.Prompts do
 
   defp deny_only?(_s, _row, _by_session, _allowed), do: false
 
+  # An allow rests on this text, so one that has not all of the input takes none (F-1049).
   defp hold_text(kind, data) when kind in ["permission", "denied"] do
-    input =
-      case data["tool_input"] do
-        %{"command" => command} when is_binary(command) -> command
-        %{"file_path" => path} when is_binary(path) -> path
-        nil -> ""
-        other -> JSON.encode!(other)
-      end
+    {how, input} = held_input(data["tool_input"])
+    text = "#{Menu.seeable(data["tool_name"] || "A tool that is not named")}. #{input}"
+    allows = if kind == "denied", do: ~w(allow allow_once), else: ~w(allow)
 
-    # The codes first: a trim would drop a hidden character at the end (F-1014).
-    text = seen("#{data["tool_name"]} #{String.slice(input, 0, @input)}")
+    # A denial says why the classifier refused (F-490d), that an allow keeps its rule, and that
+    # an allow once writes none (F-660). The last line is the operator's choices (`parent_text/1`).
+    text =
+      if kind == "denied",
+        do: "#{text}\nAuto mode denied it: #{reason(data["reason"])}\n#{choices(how)}",
+        else: text
 
-    # A denial says why the classifier refused (F-490d), as cut as the input, that an allow
-    # keeps its rule, and that an allow once writes none (F-660).
-    if kind == "denied" do
-      reason = data["reason"] |> to_string() |> String.slice(0, @input) |> seen()
-
-      %{
-        text:
-          "#{text}\nAuto mode denied it: #{reason}\nallow (the rule is kept until removed), " <>
-            "allow_once (this call runs once, no rule) or deny",
-        options: ~w(allow allow_once deny)
-      }
-    else
-      %{text: text, options: ~w(allow deny)}
-    end
+    if how == :whole,
+      do: %{text: text, options: allows ++ ["deny"]},
+      else: %{text: text, options: ["deny"], refuses: Map.new(allows, &{&1, @not_whole})}
   end
 
   defp hold_text("stop_cap", _data) do
@@ -1794,7 +1792,23 @@ defmodule CodingAgentFramework.Prompts do
     %{text: text, options: ~w(go_on end)}
   end
 
-  defp seen(text), do: text |> Menu.seeable() |> String.trim()
+  defp held_input(nil), do: {:part, "Its input is not known, so nobody can allow it here."}
+  defp held_input(%{} = input), do: Menu.input(input)
+  defp held_input({:cut, _text} = cut), do: Menu.input(cut)
+  defp held_input(other), do: Menu.input(%{"input" => other})
+
+  defp choices(:whole),
+    do:
+      "allow (the rule is kept until removed), allow_once (this call runs once, no rule) or deny"
+
+  defp choices(:part), do: "deny (its whole input is not here)"
+
+  # Its later lines are indented, so none can pass as the choices.
+  defp reason(reason) do
+    {shown, left} = reason |> to_string() |> String.split_at(@reason)
+    cut = if left == "", do: "", else: " (cut here: #{String.length(left)} more characters)"
+    (shown |> Menu.seeable() |> String.replace("\n", "\n  ")) <> cut
+  end
 
   # The held request's tool and its input as JSON, cut at `bound` bytes on a character's
   # boundary (F-345): the fields an app reads, where the text is for a person.
@@ -2149,8 +2163,6 @@ defmodule CodingAgentFramework.Prompts do
         agent: if(row.agent != "", do: row.agent),
         subagent: row.subagent,
         host: row.host,
-        text: host_text(row),
-        options: host_options(row),
         tool_name: row.tool,
         tool_input: input,
         tool_input_cut: row.cut or cut,
@@ -2158,40 +2170,54 @@ defmodule CodingAgentFramework.Prompts do
         deadline: nil
       }
 
-      Map.merge(of(nil), fields)
+      Map.merge(of(nil), Map.merge(fields, host_asks(row)))
     end
   end
 
-  # Nobody allows an input that can't be read.
-  defp host_options(%{state: state}) when state in ["stale", "unknown"], do: []
-  defp host_options(%{input: nil}), do: ["deny"]
-  defp host_options(_row), do: ["allow", "deny"]
+  defp host_asks(%{kind: "denied"} = row) do
+    text =
+      "it is not known whether the #{row.tool || "tool"} call that you allowed once on host " <>
+        "#{row.host} ran. The allow is used up"
 
-  defp host_text(%{kind: "denied"} = row) do
-    "it is not known whether the #{row.tool || "tool"} call that you allowed once on host " <>
-      "#{row.host} ran. The allow is used up"
+    %{text: text, options: []}
   end
 
-  defp host_text(%{request: "passed:" <> _} = row) do
-    "a request on host #{row.host} could not be read, and its agent waits for the answer. " <>
-      "Look at the agent there, or end it"
+  defp host_asks(%{request: "passed:" <> _} = row) do
+    text =
+      "a request on host #{row.host} could not be read, and its agent waits for the answer. " <>
+        "Look at the agent there, or end it"
+
+    %{text: text, options: []}
   end
 
-  defp host_text(row) do
-    # A cut input is not JSON any more, so its text is shown as it is.
-    input =
-      case JSON.decode(row.input || "null") do
-        {:ok, input} -> input
-        _ -> %{"command" => row.input}
-      end
+  defp host_asks(row) do
+    data = %{
+      "tool_name" => row.tool || "a tool that could not be read",
+      "tool_input" => told(row)
+    }
 
-    data = %{"tool_name" => row.tool || "a tool that could not be read", "tool_input" => input}
-    asks = "on host #{row.host}: " <> hold_text("permission", data).text
+    asks = hold_text("permission", data)
+    text = "on host #{row.host}: #{asks.text}"
 
     case row.state do
-      "stale" -> asks <> ". The request was over. Your answer changed nothing"
-      "unknown" -> asks <> ". It is not known whether the agent read your answer"
-      _ -> asks
+      "stale" ->
+        %{text: text <> "\nThe request was over. Your answer changed nothing", options: []}
+
+      "unknown" ->
+        %{text: text <> "\nIt is not known whether the agent read your answer", options: []}
+
+      _ ->
+        %{asks | text: text}
+    end
+  end
+
+  # A cut input is not JSON any more.
+  defp told(%{input: nil}), do: nil
+
+  defp told(row) do
+    case !row.cut && JSON.decode(row.input) do
+      {:ok, input} -> input
+      _ -> {:cut, row.input}
     end
   end
 
@@ -2418,8 +2444,11 @@ defmodule CodingAgentFramework.Prompts do
   end
 
   # The choice as its owner takes it, checked against what the prompt offers.
-  defp choose(%{kind: "permission", options: ["deny"]}, "allow", _who),
+  defp choose(%{tool_input: nil, kind: "permission"}, "allow", _who),
     do: {:refused, :input_not_known}
+
+  defp choose(%{refuses: refuses}, label, _who) when is_map_key(refuses, label),
+    do: {:refused, {:withheld, refuses[label]}}
 
   defp choose(%{kind: kind}, "allow", _who) when kind in ["permission", "denied"],
     do: {:ok, :allow}
@@ -2435,9 +2464,6 @@ defmodule CodingAgentFramework.Prompts do
 
   defp choose(%{kind: "stop_cap"}, "go_on", _who), do: {:ok, :go_on}
   defp choose(%{kind: "stop_cap"}, "end", _who), do: {:ok, :end}
-
-  defp choose(%{kind: "dialog", refuses: refuses}, label, _who) when is_map_key(refuses, label),
-    do: {:refused, {:withheld, refuses[label]}}
 
   defp choose(%{kind: "dialog", options: options}, label, _who) when is_binary(label),
     do: if(label in options, do: {:ok, label}, else: {:refused, {:bad, :choice}})
