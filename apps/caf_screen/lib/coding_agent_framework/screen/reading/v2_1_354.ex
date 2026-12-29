@@ -50,10 +50,10 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
 
   alias CodingAgentFramework.Screen.Reading.V2_1_322
 
-  # As on 2.1.322, in lower case and drawn in another order: the cancel last (F-993's recording).
   # Drawn first in a Write's and an Edit's menu whose text has a line cut (F-1014).
   @withheld_hints ["One-time Yes only: not all shown", "One-time Yes only: places not shown"]
 
+  # As on 2.1.322, in lower case and drawn in another order: the cancel last (F-993's recording).
   @permission_hints %{
     known: [
       "tab to amend",
