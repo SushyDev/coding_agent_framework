@@ -79,7 +79,7 @@ defmodule CodingAgentFramework.Copies.GitEnvTest do
   end
 
   defp sync(c, copy, run),
-    do: Copies.sync(c.copies, copy, run, c.wt, timeout: 10_000, lock_wait: 5_000)
+    do: Copies.sync(c.copies, copy, run, c.wt, timeout: scaled(10_000), lock_wait: scaled(5_000))
 
   defp repository(repo, name) do
     File.mkdir_p!(repo)

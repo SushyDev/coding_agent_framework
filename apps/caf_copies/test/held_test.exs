@@ -65,7 +65,7 @@ defmodule CodingAgentFramework.Copies.HeldTest do
   # Ready, then the start marked, as a caller does once its row says `starting`.
   defp ready(c, ctx) do
     test = self()
-    opts = [sync_timeout: 10_000, lock_wait: 5_000]
+    opts = [sync_timeout: scaled(10_000), lock_wait: scaled(5_000)]
 
     with {:ok, _} = ready <- Held.ready(ctx, c.wt, opts, &send(test, {:refused, &1})),
          :ok <- Held.starting(ctx, write()),
@@ -132,7 +132,7 @@ defmodule CodingAgentFramework.Copies.HeldTest do
   test "StartingBeforeRow: a caller that ends after ready, before its start, frees the turn", c do
     ctx = context(c, "box", "s6")
     me = self()
-    opts = [sync_timeout: 10_000, lock_wait: 5_000]
+    opts = [sync_timeout: scaled(10_000), lock_wait: scaled(5_000)]
 
     caller =
       spawn(fn ->
@@ -150,7 +150,10 @@ defmodule CodingAgentFramework.Copies.HeldTest do
 
   test "a mark refused settles the start as refused, and the turn goes back", c do
     ctx = context(c, "box", "s7")
-    assert {:ok, _} = Held.ready(ctx, c.wt, [sync_timeout: 10_000, lock_wait: 5_000], & &1)
+
+    assert {:ok, _} =
+             Held.ready(ctx, c.wt, [sync_timeout: scaled(10_000), lock_wait: scaled(5_000)], & &1)
+
     assert :ok = Held.starting(ctx, write())
     # Marked twice: the turn no longer reads `synced`, so nothing is sent.
     assert {:ok, :settled} = Held.starting(ctx, write())
@@ -296,7 +299,7 @@ defmodule CodingAgentFramework.Copies.HeldTest do
       test = self()
       {:ok, own} = Copies.own_tree(c.copies, "p")
       {:ok, beside} = Copies.beside(paths, own)
-      opts = [sync_timeout: 10_000, lock_wait: 5_000, beside: beside]
+      opts = [sync_timeout: scaled(10_000), lock_wait: scaled(5_000), beside: beside]
       Held.ready(ctx, c.wt, opts, &send(test, {:refused, &1}))
     end
 
@@ -402,13 +405,13 @@ defmodule CodingAgentFramework.Copies.HeldTest do
     # F-711: the sync's bound is its `until` less the lock wait, which the row keeps.
     test "a first sync to the host has the first bound, a later one the usual", c do
       test = self()
-      opts = [sync_timeout: 10_000, first_sync_timeout: 600_000, lock_wait: 5_000]
+      opts = [sync_timeout: scaled(10_000), first_sync_timeout: 600_000, lock_wait: scaled(5_000)]
       ctx = context(c, "box", "b11")
       assert {:ok, true} = Copies.first?(c.copies, ctx.copy)
       before = now()
       assert {:ok, %{record: _}} = Held.ready(ctx, c.wt, opts, &send(test, {:refused, &1}))
       assert %{until: until} = turn(c)
-      assert until >= before + 600_000 + 5_000
+      assert until >= before + 600_000 + scaled(5_000)
       assert {:ok, :given} = Copies.give_back(c.copies, ctx.copy, ctx.run)
       assert {:ok, false} = Copies.first?(c.copies, ctx.copy)
 
@@ -416,7 +419,7 @@ defmodule CodingAgentFramework.Copies.HeldTest do
       assert {:ok, %{record: _}} = Held.ready(ctx, c.wt, opts, &send(test, {:refused, &1}))
       after_ready = now()
       assert %{until: until} = turn(c)
-      assert until <= after_ready + 10_000 + 5_000
+      assert until <= after_ready + scaled(10_000) + scaled(5_000)
       refute_received {:refused, _}
     end
 
