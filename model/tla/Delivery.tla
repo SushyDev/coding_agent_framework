@@ -340,6 +340,15 @@
 (* row. A waking message that rode is answered by the turn it went in     *)
 (* with, as the carrier is. OnePerTurn lets only the quiet rows ride, as  *)
 (* before.                                                                 *)
+(*                                                                         *)
+(* News (F-1033). A row that asks nothing and tells no failure is stored   *)
+(* as news: it is quiet, so it rides, until its bound. NewsDue makes one   *)
+(* still due then a waking row, by a write of the row, so a restart loses  *)
+(* nothing, and it carries what is due with it. Only NewsSpec has that     *)
+(* step: there every quiet row is news. One that the step has not met yet  *)
+(* is as a quiet row, which has no bound. NewsWaits leaves the bound out:  *)
+(* a row that no other row comes for is never seen. Which rows are news is *)
+(* Owed.tla's.                                                             *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -421,6 +430,7 @@ Breaks == {
     "QuietWakes",            \* a quiet row is marked by itself, and starts a turn (F-488)
     "QuietDropped",          \* a quiet row is settled at its carrier's mark, its text left out (F-488)
     "QuietSkipped",          \* a tool call's context skips quiet now rows, as before F-591
+    "NewsWaits",             \* news has no bound: it waits for a carrier for ever (F-1033)
     "OnePerTurn",            \* only quiet rows ride a carrier: one turn per waking row (F-638)
     "RideJumps"              \* a ride its refused carrier left goes due again first, ahead of it
 }
@@ -1770,6 +1780,18 @@ WorkFairness ==
 
 WorkSpec == BoundSpec /\ WorkFairness
 
+\* News past its bound wakes (F-1033): the row is written, whoever restarts.
+\* One that rides a carrier is on its way, and is asked again once it is due.
+NewsDue(i) ==
+    /\ up /\ row[i].st = "due" /\ row[i].quiet /\ Break # "NewsWaits"
+    /\ row' = [row EXCEPT ![i].quiet = FALSE]
+    /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
+
+NextNews == Next \/ \E i \in Ids : Kept(Mailbox(NewsDue(i)))
+
+NewsSpec == /\ Init /\ [][NextNews]_vars /\ Fairness
+            /\ \A i \in Ids : SF_vars(Kept(Mailbox(NewsDue(i))))
+
 -----------------------------------------------------------------------------
 (* What must hold *)
 
@@ -2007,6 +2029,11 @@ QuietArrives ==
         (/\ row[q].quiet /\ row[q].st = "due"
          /\ \E c \in To(row[q].to) : row[c].st = "due" /\ ~row[c].quiet /\ ~Precedes(c, q))
           ~> Settled(q)
+
+\* News is seen, with no other row to carry it (F-1033): under NewsSpec, where
+\* every quiet row is news, one that is due goes in, or ends with its
+\* addressee. NewsWaits breaks it.
+NewsSeen == \A i \in Ids : (row[i].st = "due" /\ row[i].quiet) ~> Settled(i)
 
 \* N rows due to one addressee cost it one turn, not N (F-638): a mark of a
 \* waking row, by any transport but a call, with no brief or word to go on

@@ -154,6 +154,44 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     end
   end
 
+  # F-1033: news rides as a quiet row does, with its full text, and is typed by itself once its
+  # bound has passed (`Delivery.tla`'s NewsDue).
+  test "news goes in ahead of the next waking row, or by itself past its bound", ctx do
+    main = main(ctx)
+    [first, late] = for text <- ["It runs.", "It runs on."], do: news(ctx, text)
+    :ok = Table.update(ctx.mtable, late, status: "kept")
+    cue(ctx)
+    assert %{status: "queued", via: nil} = Table.get(ctx.mtable, first)
+
+    {:ok, {:queued, go}} = Mailbox.message(ctx.mailbox, "d1", "main", "go")
+    line = "#{line(ctx, first, "It runs.")}\n\nFrom d1 (message): go [delivery #{uuid(ctx, go)}]"
+    assert {:ok, [typed]} = submitted(ctx, 1)
+    assert typed == String.replace(line, "\n", "\\n")
+    user_line(main, line)
+    for id <- [go, first], do: assert({:ok, _} = until(ctx, id, &(&1.status == "delivered")))
+
+    :ok = Table.update(ctx.mtable, late, status: "queued", created_at: 0)
+    cue(ctx)
+    assert {:ok, [_, alone]} = submitted(ctx, 2)
+    assert alone =~ "It runs on. [delivery #{uuid(ctx, late)}]"
+  end
+
+  defp news(ctx, text) do
+    row = %{
+      from: "d1",
+      to: "main",
+      text: text,
+      uuid: CodingAgentFramework.Stream.uuid(),
+      kind: "msg",
+      wake: :news
+    }
+
+    Table.store(ctx.mtable, row)
+  end
+
+  defp uuid(ctx, id), do: Table.get(ctx.mtable, id).uuid
+  defp line(ctx, id, text), do: "From d1 (message): #{text}\n\n[delivery #{uuid(ctx, id)}]"
+
   # F-188's new-3: the framework's own frame names the sender's account, read from the sender's
   # agent row, so an app passes no frame of its own for it.
   test "the frame names the sender's account from its agent row", ctx do

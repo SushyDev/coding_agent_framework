@@ -546,7 +546,9 @@ defmodule CodingAgentFramework.Config do
     `logins` `max_age`; `records` `prefixes` (each project's key prefix, `%{"app" => "CAT"}`,
     F-430), `table` (an app's status table, `Records.Status.new/1`), `guards` (`{module,
     opts}`, F-558), and the feature kind's `types`, `type_required`, `key_word` and `aliases`
-    (`Records.Keys.new/1`, F-578); `mailbox` `take_bound`, and `notify_asks` (a boolean, true by default: an ask has
+    (`Records.Keys.new/1`, F-578); `mailbox` `take_bound`, `news_bound` (how long a notice that
+    needs no answer waits for a row to ride, 900 000 by default, F-1033) and `notify_asks` (a
+    boolean, true by default: an ask has
     its asker's main session push it to the operator's phone, F-483); `mains` `clone_timeout` and
     `check_wait` (300 000 by default: how long a waiting start asks again while its account
     checks cannot tell, F-932);
@@ -1553,6 +1555,7 @@ defmodule CodingAgentFramework.Config do
     ],
     mailbox: [
       take_bound: :ms,
+      news_bound: :ms,
       switch_wait: :ms,
       switch_read_back: :ms,
       switch_fresh: :ms,

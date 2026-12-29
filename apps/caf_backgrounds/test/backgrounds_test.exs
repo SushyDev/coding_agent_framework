@@ -586,7 +586,7 @@ defmodule CodingAgentFramework.BackgroundsTest do
     assert notices() == [{"app-main", "b1:bound:4", false}]
   end
 
-  test "a delegate's parent is woken from the second bound, and an owed notice comes again",
+  test "a delegate's parent is told as news from the second bound, and an owed notice comes again",
        ctx do
     Sessions.Table.update(ctx.table, ctx.id, kind: "delegate", parent: "web-main")
     command(output(ctx, "b1"))
@@ -603,7 +603,7 @@ defmodule CodingAgentFramework.BackgroundsTest do
     Agent.update(ctx.answers, fn _ -> {:ok, {:queued, 1}} end)
     assert [%{named: 2}] = running(ctx)
     assert_received {:told, "app-main", _, "background:s1:b1:bound:2", false}
-    assert_received {:told, "web-main", text, "background:s1:b1:bound:2:parent", true}
+    assert_received {:told, "web-main", text, "background:s1:b1:bound:2:parent", :news}
     assert text =~ "of your delegate app-main has run for 120 min"
     assert text =~ "`stop_background` with agent `app-main` and task `b1` ends it."
     assert [_, line, _] = String.split(text, "`", parts: 3)

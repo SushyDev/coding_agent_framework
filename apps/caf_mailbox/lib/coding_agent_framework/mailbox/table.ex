@@ -21,6 +21,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   in, under the `uuid` it was stored with; `again` says it was made due again, so it goes first.
   `wake` is 0 for a quiet row (F-488): it never goes by itself, and rides the next waking row
   to its addressee, `sending` with `via` `ride` and `at` that row's id while it is in flight.
+  It is 2 for news (F-1033), which rides the same way until `news_due/2` makes it 1, a waking row.
   A row to the operator (a reply, a notice or an ask) is `kept` from its store: it is no
   session's, and no settle reads it (F-138's new-1, `Delivery.tla`'s `StoreRow`).
   A `waiter` row keeps `sent_at`, the wall-clock ms its text was handed on (the take bound runs
@@ -232,12 +233,16 @@ defmodule CodingAgentFramework.Mailbox.Table do
   id; or nil, storing nothing, when a row with its `uuid`, or an answer with its `reply_to`, is
   stored already. `row` holds `from`, `to`, `text`, `uuid` and `kind`, and may hold `ref`,
   `quiet`, `mode`, `wake`, `status`, `reply_to`, `again`, `answer`, `answered_by`, `head`,
-  `replaced_by`, `word_due` (`words/2`) and a result's `subtype` and `is_error`.
+  `replaced_by`, `word_due` (`words/2`) and a result's `subtype` and `is_error`. `wake` is true
+  (the default), false for a quiet row, or `:news` (F-1033). A waking row that the row
+  `replaced_by` carries is not to wait in it, so that one wakes, if it was news.
   """
   @spec store(db, map) :: integer | nil
   def store(db, row) do
     now = System.os_time(:millisecond)
     error = %{true => 1, false => 0}[row[:is_error]]
+    wake = Map.get(%{false => 0, :news => 2}, row[:wake], 1)
+    if row[:replaced_by], do: hand_wake(db, wake, row.replaced_by)
 
     fields = [
       from_agent: row.from,
@@ -255,7 +260,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
       ref: row[:ref],
       quiet: if(row[:quiet], do: 1, else: 0),
       mode: row[:mode] || "next_turn",
-      wake: if(row[:wake] == false, do: 0, else: 1),
+      wake: wake,
       head: row[:head],
       replaced_by: row[:replaced_by],
       word_due: if(row[:word_due], do: 1, else: 0),
@@ -269,6 +274,23 @@ defmodule CodingAgentFramework.Mailbox.Table do
       [] -> nil
     end
   end
+
+  @doc """
+  Each `queued` news row stored at or before `at` (wall-clock ms) is a waking row from now on
+  (F-1033, `Delivery.tla`'s `NewsDue`). One that rides is on its way: it is read again once it is due.
+  """
+  @spec news_due(db, integer) :: :ok
+  def news_due(db, at) do
+    sql = "UPDATE messages SET wake = 1 WHERE status = 'queued' AND wake = 2 AND created_at <= ?1"
+    Store.query(db, sql, [at])
+    :ok
+  end
+
+  # Row `id` stands for a row whose `wake` is given: news that stands for a waking one wakes.
+  defp hand_wake(db, 1, id),
+    do: Store.query(db, "UPDATE messages SET wake = 1 WHERE id = ?1 AND wake = 2", [id])
+
+  defp hand_wake(_db, _wake, _id), do: []
 
   @doc "Sets `fields` on row `id`."
   @spec update(db, integer, keyword) :: :ok
@@ -497,7 +519,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
   The id of the first row from `from` to `to` stored at or after `since` (wall-clock ms) that
   holds `text`, whitespace aside, and that went or may still go: a message or a reply, `queued`,
   `sending` or `delivered`. Nil for none (F-642). With `turn`, a list of messages' uuids, a reply
-  counts only when it answers one of them (F-950).
+  counts only when it answers one of them (F-950). A quiet row counts once it is delivered: until
+  then it may wait for good, and what it carried would wake nobody (F-1033).
   """
   @spec carrier(db, String.t(), String.t(), String.t(), integer, [String.t()] | nil) ::
           integer | nil
@@ -505,7 +528,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
     where =
       "from_agent = ?1 AND to_agent = ?2 AND created_at >= ?3 AND " <>
         "IFNULL(kind, 'msg') IN ('msg', 'reply') AND " <>
-        "status IN ('queued', 'sending', 'delivered') ORDER BY id"
+        "(status = 'delivered' OR (status IN ('queued', 'sending') AND wake != 0)) ORDER BY id"
 
     text = String.trim(text)
 
@@ -580,8 +603,9 @@ defmodule CodingAgentFramework.Mailbox.Table do
   @doc """
   For each delegate of `names` that may still owe its parent a word (F-938, `Owed.tla`'s `owed`),
   the newest message that asks for it: its `id`, `uuid` and sender `from`, the `answer`'s kind
-  (`reply`, `notice`, or nil while it has none), and the `marks` its turn may carry: its own uuid
-  and that of the row it rode in on. A message is in it from its delivery on.
+  (`reply`, `notice`, or nil while it has none), the `marks` its turn may carry: its own uuid
+  and that of the row it rode in on, and `given`, when it went in (wall-clock ms). A message is in
+  it from its delivery on.
   """
   @spec words(db, [String.t()]) :: %{String.t() => map}
   def words(_db, []), do: %{}
@@ -597,7 +621,9 @@ defmodule CodingAgentFramework.Mailbox.Table do
       carrier = if m.via == "ride", do: get(db, m.at)
       marks = for %{uuid: uuid} <- [m, carrier], do: uuid
       kind = with %{kind: kind} <- answer(db, m.uuid), do: kind
-      {name, %{id: m.id, uuid: m.uuid, from: m.from_agent, answer: kind, marks: marks}}
+      given = m.delivered_at || m.created_at
+      word = %{id: m.id, uuid: m.uuid, from: m.from_agent, answer: kind}
+      {name, Map.merge(word, %{marks: marks, given: given})}
     end)
   end
 
@@ -624,17 +650,22 @@ defmodule CodingAgentFramework.Mailbox.Table do
 
   @doc """
   Writes `superseded`, replaced by row `id`, each row from `from` to `to` stored before it,
-  still `queued`, that names a head other than `head` (F-642). Answers their ids.
+  still `queued`, that names a head other than `head` (F-642). Answers their ids. News that
+  replaces a waking row wakes in its place (F-1033).
   """
   @spec supersede(db, String.t(), String.t(), String.t(), integer) :: [integer]
   def supersede(db, from, to, head, id) do
     sql =
       "UPDATE messages SET status = 'superseded', replaced_by = ?5, updated_at = ?6 " <>
         "WHERE from_agent = ?1 AND to_agent = ?2 AND status = 'queued' AND " <>
-        "head IS NOT NULL AND head != ?3 AND id < ?4 RETURNING id"
+        "head IS NOT NULL AND head != ?3 AND id < ?4 RETURNING id, wake"
 
     now = System.os_time(:millisecond)
-    for [superseded] <- Store.query(db, sql, [from, to, head, id, id, now]), do: superseded
+
+    for [superseded, wake] <- Store.query(db, sql, [from, to, head, id, id, now]) do
+      hand_wake(db, wake, id)
+      superseded
+    end
   end
 
   @doc """
@@ -655,10 +686,12 @@ defmodule CodingAgentFramework.Mailbox.Table do
 
         {nil, due} ->
           update(db, m.id, replaced_by: due)
+          hand_wake(db, m.wake, due)
           due
 
         {newer, due} ->
           update(db, m.id, status: "superseded", replaced_by: newer)
+          hand_wake(db, m.wake, newer)
           due
       end
     end)

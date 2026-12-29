@@ -1280,6 +1280,21 @@ defmodule CodingAgentFramework.SurfaceTest do
            }
   end
 
+  # F-1033: the waiter still waits, so a rerun asks nothing of it. The end wakes it.
+  test "a run's rerun is news to its waiter, and its end wakes it", ctx do
+    parts = start(ctx.config)
+    %{tell: tell} = state_of(parts.runs_follow)
+    run = %{run: "run-1", agent: "app-main"}
+    assert :ok = tell.(Map.merge(run, %{what: :rerun, line: "rerun run-1-2"}))
+    assert :ok = tell.(Map.merge(run, %{what: :ended, line: "ended unknown lost"}))
+    {:ok, mailbox} = Mailbox.Table.open_read(Path.join(ctx.home, "caf.db"))
+
+    wakes =
+      for %{to_agent: "app-main"} = m <- Mailbox.Table.rows(mailbox), do: {m.reply_to, m.wake}
+
+    assert {"key:run:run-1:rerun", 2} in wakes and {"key:run:run-1:ended", 1} in wakes
+  end
+
   test "a heavy command's wrapper takes its lease from the tree's Scheduler on the intake's port",
        ctx do
     parts = start(%{ctx.config | heavy: [%{match: "^make", class: :heavy}]})

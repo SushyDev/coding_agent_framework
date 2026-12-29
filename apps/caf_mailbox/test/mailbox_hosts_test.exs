@@ -751,6 +751,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     assert [_, held] = noticed(ctx, 2)
     assert held =~ "held: message #{behind.id} to d1 has waited"
     assert held =~ "message #{m.id} is on its way to host box"
+    assert [2, 2] = for(%{to_agent: "main"} = told <- Table.rows(ctx.table), do: told.wake)
     assert %{status: "sending"} = Table.get(ctx.table, m.id)
   end
 

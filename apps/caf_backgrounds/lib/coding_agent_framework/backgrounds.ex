@@ -36,7 +36,7 @@ defmodule CodingAgentFramework.Backgrounds do
 
   **A command that runs on** is named `bound:` after its start, then again `bound:` after that
   notice, twice that after the next, four times and so on. Its agent is told with `wake: false`.
-  From the second notice on, a delegate's parent is told too, and woken. The operator of a main
+  From the second notice on, a delegate's parent is told too, as news (F-1033). The operator of a main
   session has the row: `named`, `named_at` and their cue. What came due while this part was down
   is named once. `keep/5` quiets these notices, and a park's waking one, until a time. A command
   whose process was looked for and not found is not named, since it may have ended.
@@ -1052,7 +1052,7 @@ defmodule CodingAgentFramework.Backgrounds do
             "needs it, `stop_background` with agent `#{row.agent}` and task `#{row.task}` ends it." <>
             run_said(row) <> @no_tool
 
-        sent?(s, row, parent, text, key: key <> ":parent", wake: true)
+        sent?(s, row, parent, text, key: key <> ":parent", wake: :news)
 
       _main ->
         true

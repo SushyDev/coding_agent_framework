@@ -52,7 +52,7 @@ defmodule CodingAgentFramework.MailboxHeldTest do
              Mailbox.held(ctx.mailbox)
 
     {:ok, [told]} = held_notices_until(ctx, "main", 1)
-    assert %{from_agent: "framework", kind: "notice"} = told
+    assert %{from_agent: "framework", kind: "notice", wake: 2} = told
     assert told.text =~ ~r/\Aheld: message #{early} to d1 has waited \d+ s: no agent row of it/
 
     # Started, the first rows go in: nothing is held.

@@ -149,6 +149,16 @@ defmodule CodingAgentFramework.Mailbox do
   place (F-638). A quiet `now` row is also taken by a tool call's context (F-591). It asks for
   no answer and holds no end (`open_to/3` leaves it out while `queued`).
 
+  **News** (F-1033, `Delivery.tla`'s `NewsDue`). The framework stores some rows to a parent as
+  news: they ask nothing and tell of no failure. News rides as a quiet row does, with its full
+  text. Once `news_bound:` has passed since its store, a pass makes it a waking row, which carries
+  what else is due. The row holds both, so a restart loses nothing. Unlike a quiet row it goes in
+  by itself in the end, so it holds its addressee's end, and no call waits behind it. Two rows are
+  news (`Owed.tla`): a reply whose turn ended with background work open, while the word that tells
+  the end of that work is owed (`word/5`), and that word, when a message of the delegate's own has
+  woken the parent since its request went in. News that stands for a waking row, by carrying or
+  superseding it, is a waking row.
+
   **One turn for every row due** (F-638, `Delivery.tla`'s `AllInOneTurn`). A mark carries
   every other row due to its addressee the same way, waking or quiet, so N rows due cost the
   agent one turn, not N. The text keeps the pick's order, each row with its own mark, the
@@ -277,6 +287,8 @@ defmodule CodingAgentFramework.Mailbox do
   # F-503b: how long a row may wait before its sender is told why, and `held/2` names it on the
   # agent's line. Short against the deliver bound, so a sender hears long before it.
   @held_bound 120_000
+  # F-1033: how long news waits for a row to ride before it wakes. Decided, not measured.
+  @news_bound 900_000
   # How soon a row past its bound that a hand-on holds is read again, as `Limits`' `look_after:`.
   @held_again 300_000
   # A typed command's: its reads, its keys, and its result line (F-233).
@@ -336,7 +348,8 @@ defmodule CodingAgentFramework.Mailbox do
   bounds in ms, `switch_wait:` (60 000), `switch_read_back:` (10 000) and `switch_fresh:` (30 000),
   which a config's `parts` may set; `notify_asks:` (true by default), whether an ask has its
   asker's main session push it to the operator's phone (`ask/4`, F-483), which `parts` may set
-  too; and `hosts:`, for agents on other hosts (F-929; without it every agent is here), a map of two
+  too; `news_bound:`, the ms news waits for a row to ride before it wakes its addressee by itself
+  (900 000 by default, F-1033), which `parts` may set; and `hosts:`, for agents on other hosts (F-929; without it every agent is here), a map of two
   functions. `home:` takes an agent's name and answers `:here`, `{:host, host, fence}`, or `{:unknown,
   reason}`, which leaves its rows `queued` with no bound. The reason `:starting` is for a start that
   still waits. After `{:removed, host}` its queued rows end, and each sender is told that the host was
@@ -599,13 +612,14 @@ defmodule CodingAgentFramework.Mailbox do
   person (F-179, `Prompts`): the addressee reads it as `From <from> (prompt): <text>`, and no
   turn answers it either; or `:notify`, the framework's word to a main session to push an ask
   to the operator's phone (F-483, `ask/4`), which no turn answers. Option `:wake`: false stores
-  it quiet, as `message/5`'s does (F-488): it rides the addressee's next waking row. Option
+  it quiet, as `message/5`'s does (F-488): it rides the addressee's next waking row. `:news` does
+  the same up to `news_bound:`, and then wakes (F-1033): for a word that asks nothing. Option
   `:quiet`: true marks it as its sender's progress, as `message/5`'s does (F-449); it changes
   only its widget. Option `:mode` (F-859): `:next_turn` (the default), or `:now`, as `message/5`'s:
   the row goes into a running turn at its next tool call. Only a `:msg` may be `:now`. Answers
   `{:ok, {:queued, id}}`, `{:ok, :stored_before}`, or `{:refused, reason}` with no row
-  (`{:bad, :kind}` for another kind, `{:bad, :wake}` or `{:bad, :quiet}` for one that is no
-  boolean, `{:bad, :mode}` for another mode or a `:now` of another kind).
+  (`{:bad, :kind}` for another kind, `{:bad, :wake}` or `{:bad, :quiet}` for one that is not
+  such a value, `{:bad, :mode}` for another mode or a `:now` of another kind).
 
       Mailbox.notify(mailbox, "app-main", "Job mcp-a-7 ended: exit 0.", key: "job:mcp-a-7")
       #=> {:ok, {:queued, 9}}
@@ -703,14 +717,20 @@ defmodule CodingAgentFramework.Mailbox do
   word to go on, a notice, an answer), `:not_delivered` (its row not yet settled delivered),
   `:no_sender`. Option `:timeout` as for `report/6`. Option `:head`: the head the delegate's
   worktree has now, as for `report/6`; a reply is carried or supersedes as there, a row of
-  `from`'s holding its text counting from when the message was delivered (F-642).
+  `from`'s holding its text counting from when the message was delivered (F-642). Option
+  `open: true`: background work of that turn is still open. The reply is then news (F-1033) while
+  the word that tells that work's end is owed.
 
       Mailbox.answered(mailbox, "app-unit-review", uuid, {:reply, "Yes, green."}, head: "9f3c")
       #=> {:ok, {:queued, 8}}
   """
   def answered(mailbox, from, uuid, answer, opts \\ []),
     do:
-      call(mailbox, {:answered, from, uuid, answer, opts[:head]}, Keyword.take(opts, [:timeout]))
+      call(
+        mailbox,
+        {:answered, from, uuid, answer, Map.new(Keyword.take(opts, [:head, :open]))},
+        Keyword.take(opts, [:timeout])
+      )
 
   @doc """
   Marks the first `queued` row to interactive session `to` `sending` by `launch` (F-137,
@@ -1017,13 +1037,18 @@ defmodule CodingAgentFramework.Mailbox do
     * `{:reply, text}`: the delegate went on after that reply, and `text` is its last one, or nil
       for a last turn without one. The parent is woken with it. When a message of the delegate's own
       woke the parent in that last turn, it is not woken again: the row is `carried` by a message
-      with the same text, and one in other words makes it a quiet row.
+      with the same text, and one in other words makes it a quiet row. When such a message came
+      earlier, but since the request went in, the row is news (F-1033). With `text` nil it wakes.
+      A row delivered to the parent since the request that holds `text`, as the report may, is
+      named by its delivery mark, and `text` is left out; with the report the row is news. One
+      still on its way carries the row, which goes with its text when that one does not.
     * `{:notice, text}`: the framework's word in its place, as for a process that is gone.
     * `:none`: nothing came after the reply, or its parent ended it, so nothing is told.
 
   The row and the end of the debt are one write, and the end covers each older message. Options:
   `key:`, the notice's key; `rest: true` to refuse while a row to the delegate is open; and
-  `since:`, when its last turn began, in wall-clock ms; nil, when it is not known, wakes the parent.
+  `since:`, when its last turn began, in wall-clock ms; with nil, when it is not known, the row is
+  neither `carried` nor quiet.
 
   Answers `{:ok, {:queued, id}}`, `{:ok, :closed}`, `{:ok, :stored_before}` for a `key` taken, or
   `{:refused, reason}`: `:not_due`, `:not_answered`, or `{:open, ids}`.
@@ -1364,6 +1389,7 @@ defmodule CodingAgentFramework.Mailbox do
 
       held = Keyword.get(opts, :held_bound, @held_bound)
       s = Map.merge(s, %{held_bound: held, told_held: MapSet.new()})
+      s = Map.put(s, :news_bound, Keyword.get(opts, :news_bound, @news_bound))
       # `unreached`: the rows whose read the last pass cut (F-767, F-835). A restart loses it,
       # and the next pass reads in id order once.
       s = Map.put(s, :unreached, MapSet.new())
@@ -1545,7 +1571,7 @@ defmodule CodingAgentFramework.Mailbox do
     with true <- kind in [:msg, :notice, :prompt, :notify] or {:refused, {:bad, :kind}},
          true <-
            mode == :next_turn or (mode == :now and kind == :msg) or {:refused, {:bad, :mode}},
-         true <- is_boolean(wake) or {:refused, {:bad, :wake}},
+         true <- wake in [true, false, :news] or {:refused, {:bad, :wake}},
          true <- is_boolean(quiet) or {:refused, {:bad, :quiet}},
          true <-
            (Enum.all?([to, text], &(is_binary(&1) and &1 != "")) and
@@ -1936,7 +1962,7 @@ defmodule CodingAgentFramework.Mailbox do
   defp handle_request({:status, id}, _from, s),
     do: {:reply, shown(Table.get(s.db, id) || {:refused, :no_message}), s}
 
-  defp handle_request({:answered, from, uuid, answer, head}, _from, s) do
+  defp handle_request({:answered, from, uuid, answer, opts}, _from, s) do
     m = Table.by_uuid(s.db, uuid)
 
     cond do
@@ -1954,8 +1980,8 @@ defmodule CodingAgentFramework.Mailbox do
         {:reply, {:refused, :no_sender}, s}
 
       true ->
-        row = answer_row(m, sender(s, m), outcome(answer))
-        row = if row.kind == "reply", do: Map.put(row, :head, head), else: row
+        row = m |> answer_row(sender(s, m), outcome(answer)) |> or_news(m, opts[:open] == true)
+        row = if row.kind == "reply", do: Map.put(row, :head, opts[:head]), else: row
         stored(s, walk_put(s, row, m.delivered_at || m.created_at))
     end
   end
@@ -2342,20 +2368,49 @@ defmodule CodingAgentFramework.Mailbox do
       {:reply, reply} ->
         lead = "Delegate #{name} has ended the work your message #{m.id} asked for"
         text = if reply, do: ":\n\n" <> reply, else: ", with no reply in its last turn."
-        row |> Map.put(:text, lead <> text) |> Map.merge(said(s, name, m, reply, opts[:since]))
+        row = Map.merge(Map.put(row, :text, lead <> text), said(s, name, m, reply, opts[:since]))
+        if reply && row[:status] == nil, do: held(s, row, name, m, reply, lead), else: row
     end
   end
 
-  # `Owed.tla`'s OneCopy and OneWake: what the delegate told its parent itself in its last turn.
-  defp said(_s, _name, _m, _reply, nil), do: %{}
+  # `Owed.tla`'s NamedIsHeld (F-1033): the parent has `reply` by another row since its message `m`
+  # went in, such as the report. The word names that row, and news is enough when it is the report.
+  # One still on its way may end undelivered or superseded: it carries the word, which then goes
+  # itself, with its text (F-965). The reply to `m` does not carry it: that one says no end.
+  defp held(s, row, name, m, reply, lead) do
+    id = Table.carrier(s.db, name, m.from, reply, m.given)
 
+    case id && Table.get(s.db, id) do
+      nil ->
+        row
+
+      %{status: "delivered"} = held ->
+        row = %{row | text: lead <> ". Its last reply is the text of delivery #{held.uuid}."}
+        if report?(s, held), do: Map.put_new(row, :wake, :news), else: row
+
+      %{reply_to: to} when to == m.uuid ->
+        row
+
+      _on_its_way ->
+        Map.merge(row, %{status: "carried", replaced_by: id})
+    end
+  end
+
+  defp report?(s, %{kind: "reply", reply_to: uuid}) when is_binary(uuid),
+    do: match?(%{kind: kind} when kind in ["brief", "resume"], Table.by_uuid(s.db, uuid))
+
+  defp report?(_s, _row), do: false
+
+  # `Owed.tla`'s OneCopy and OneWake: what the delegate told its parent itself in its last turn,
+  # begun at `since` (nil: not known), and its SilentEndWakes: what it told it since it was asked.
   defp said(s, name, m, reply, since) do
-    said = Table.woke(s.db, name, m.from, since)
+    said = if since, do: Table.woke(s.db, name, m.from, since), else: []
     same = reply && Enum.find(said, &(String.trim(&1.text) == String.trim(reply)))
 
     cond do
       same -> %{status: "carried", replaced_by: same.id}
       said != [] -> %{wake: false}
+      reply && Table.woke(s.db, name, m.from, m.given) != [] -> %{wake: :news}
       true -> %{}
     end
   end
@@ -3141,11 +3196,12 @@ defmodule CodingAgentFramework.Mailbox do
   defp unknown_why(m, nil), do: "host #{m.host} could not tell"
   defp unknown_why(m, why), do: "host #{m.host} could not tell (#{why})"
 
-  defp host_told(s, m, word, text) do
+  defp host_told(s, m, word, text, wake \\ true) do
     with false <- m.kind in ["reply", "notice", "answer"],
          to when is_binary(to) <- sender(s, m) do
       row = %{from: @framework, to: to, text: text, uuid: Stream.uuid(), kind: "notice"}
-      stored_quietly(s, put(s, Map.put(row, :reply_to, "key:host-#{word}:" <> m.uuid)))
+      row = Map.merge(row, %{wake: wake, reply_to: "key:host-#{word}:" <> m.uuid})
+      stored_quietly(s, put(s, row))
     end
   end
 
@@ -3159,11 +3215,13 @@ defmodule CodingAgentFramework.Mailbox do
   # never also undelivered. Each sender is told once per pass, of all its rows.
   defp expire(s) do
     {handing, now} = {handing(s), now()}
+    # Before the pass picks a row: news past its bound is picked as any waking row (F-1033).
+    :ok = Table.news_due(s.db, now - s.news_bound)
 
     expired =
       for %{status: "queued"} = m <- Table.open_rows(s.db),
-          # A quiet row waits for a carrier, not for a turn: never given up on (F-488).
-          not quiet?(m),
+          # A row that waits for a carrier, not for a turn, is never given up on (F-488).
+          not rides?(m),
           now >= m.created_at + s.deliver_bound,
           not MapSet.member?(handing, m.id),
           expirable?(s, m) do
@@ -3229,7 +3287,7 @@ defmodule CodingAgentFramework.Mailbox do
 
     # A row whose addressee's process runs has no due: a cue of that process's end reads it.
     dues =
-      for %{status: "queued"} = m <- Table.open_rows(s.db), expirable?(s, m) do
+      for %{status: "queued"} = m <- Table.open_rows(s.db), not rides?(m), expirable?(s, m) do
         due = m.created_at + s.deliver_bound
         if due <= now and MapSet.member?(handing, m.id), do: now + @held_again, else: due
       end
@@ -3237,6 +3295,8 @@ defmodule CodingAgentFramework.Mailbox do
     # A held message not yet told wakes the pass at its held bound.
     dues = dues ++ for(m <- told_due(s, held_now(s, now)), do: m.created_at + s.held_bound)
     dues = dues ++ for(m <- away_due(s), do: m.updated_at + s.held_bound)
+    news = for %{status: "queued", wake: 2} = m <- Table.open_rows(s.db), do: m.created_at
+    dues = dues ++ Enum.map(news, &(&1 + s.news_bound))
 
     case dues do
       [] -> %{s | expiry: nil}
@@ -3452,14 +3512,18 @@ defmodule CodingAgentFramework.Mailbox do
       for m <- Table.unanswered(s.db, sid, ended),
           to = sender(s, m),
           mates = hooked_with(fold, m.uuid) ++ reported(s, m),
-          do: reply_row(s, m, to, Fold.outcome(fold, m.uuid), mates)
+          do: reply_row(s, m, to, Fold.outcome(fold, m.uuid), mates, open?(fold, m.uuid))
 
       for m <- Table.unanswered_rides(s.db, sid, ended),
           to = sender(s, m),
           %{uuid: carrier} <- [Table.get(s.db, m.at)],
-          do: reply_row(s, m, to, Fold.outcome(fold, carrier), reported(s, m))
+          mates = reported(s, m),
+          do: reply_row(s, m, to, Fold.outcome(fold, carrier), mates, open?(fold, carrier))
     end
   end
+
+  # A command of the turn that message `uuid` began is open still (F-943's chain).
+  defp open?(fold, uuid), do: match?(%{closed: false}, Fold.chain(fold, uuid))
 
   # A message from `framework` is answered to the delegate's parent, the sender of its brief.
   defp sender(s, %{from_agent: @framework} = m) do
@@ -3477,8 +3541,8 @@ defmodule CodingAgentFramework.Mailbox do
   # `Reply.tla`'s OneCopy (F-950): a message a hook brought in shares its turn's reply with the
   # messages `mates`. When its sender has that reply already, as the report or for a message of
   # its own, it is not sent again.
-  defp reply_row(s, m, to, outcome, mates \\ []) do
-    row = answer_row(m, to, outcome)
+  defp reply_row(s, m, to, outcome, mates \\ [], open? \\ false) do
+    row = m |> answer_row(to, outcome) |> or_news(m, open?)
     twin = row.kind == "reply" && Table.twin(s.db, mates, to, row.text)
     row = if twin, do: Map.merge(row, %{status: "carried", replaced_by: twin}), else: row
     stored_quietly(s, put(s, row))
@@ -3509,6 +3573,14 @@ defmodule CodingAgentFramework.Mailbox do
     row = %{from: @framework, to: to, text: notice(m), uuid: Stream.uuid(), kind: "notice"}
     Map.put(row, :reply_to, m.uuid)
   end
+
+  # `Owed.tla`'s ReplyNewsHasEnd (F-1033): a reply is news while its turn left work `open?` and the
+  # word that tells the work's end is owed. An error or a process that is gone wakes.
+  defp or_news(%{kind: "reply", subtype: subtype} = row, %{word_due: 1}, true)
+       when subtype in [nil, "success"],
+       do: if(row.is_error == true, do: row, else: Map.put(row, :wake, :news))
+
+  defp or_news(row, _m, _open?), do: row
 
   # An interactive turn's answer as a headless result's: it has no result line, so no subtype.
   defp outcome({:reply, text}), do: {:result, %{text: text, subtype: nil, is_error: nil}}
@@ -3611,7 +3683,7 @@ defmodule CodingAgentFramework.Mailbox do
   # The addressees whose rows wait, none of them `sending`, each with its oldest row and why.
   defp held_now(s, at) do
     # A quiet row waits for a carrier by design, so it holds nothing (F-488).
-    waking = Enum.reject(Table.open_rows(s.db), &quiet?/1)
+    waking = Enum.reject(Table.open_rows(s.db), &rides?/1)
 
     for {to, rows} <- Enum.group_by(waking, & &1.to_agent),
         not Enum.any?(rows, &(&1.status == "sending" and &1.via != "host")),
@@ -3660,7 +3732,8 @@ defmodule CodingAgentFramework.Mailbox do
       "away",
       "message #{m.id} to #{m.to_agent} is on its way to host #{m.host}, which has not answered " <>
         "for #{div(now - m.updated_at, 1000)} s. It may still be read, or be read already. If you " <>
-        "send it again, it can arrive twice."
+        "send it again, it can arrive twice.",
+      :news
     )
   end
 
@@ -3682,7 +3755,9 @@ defmodule CodingAgentFramework.Mailbox do
       age = div(now - m.created_at, 1000)
       text = "held: message #{m.id} to #{m.to_agent} has waited #{age} s: #{why}"
       row = %{from: @framework, to: to, text: text, uuid: Stream.uuid(), kind: "notice"}
-      stored_quietly(s, put(s, Map.put(row, :reply_to, "key:held:" <> m.uuid)))
+      # The message still waits, and its end undelivered is told by a row that wakes.
+      row = Map.merge(row, %{wake: :news, reply_to: "key:held:" <> m.uuid})
+      stored_quietly(s, put(s, row))
     end
   end
 
@@ -3962,7 +4037,7 @@ defmodule CodingAgentFramework.Mailbox do
         # for the turn's end is in it. A waking `now` row waits for no turn's end.
         now? = m.mode == "now"
         room = if now?, do: @host_now_room, else: @host_room
-        fits? = &(&1.mode == m.mode or (quiet?(&1) and not now?))
+        fits? = &(&1.mode == m.mode or (rides?(&1) and not now?))
         {_text, rides} = if alone?(m), do: {text, []}, else: with_rides(s, m, text, room, fits?)
         # A quiet row has no deliver bound, so it may outlive the row whose refusal it shared.
         rides = Enum.reject(rides, &refused_there?(&1, agent))
@@ -4605,10 +4680,14 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   # The pick (F-488, `Delivery.tla`'s `First`): an addressee's first waking row due, or nil. A
-  # quiet row is never handed on by itself, so a quiet row alone waits.
-  defp carrier(rows), do: Enum.find(rows, &(&1.status == "queued" and not quiet?(&1)))
+  # quiet row is never handed on by itself, so a quiet row alone waits, and news until its bound.
+  defp carrier(rows), do: Enum.find(rows, &(&1.status == "queued" and not rides?(&1)))
 
+  # A row that never goes in by itself.
   defp quiet?(m), do: m.wake == 0
+
+  # A row that does not go in by itself now: a quiet one, or news before its bound (F-1033).
+  defp rides?(m), do: m.wake in [0, 2]
 
   # Whether an open row holds its addressee's stop, end and seat (`open_to/3`).
   defp holds?(m), do: not (m.status == "queued" and quiet?(m))
@@ -4629,7 +4708,7 @@ defmodule CodingAgentFramework.Mailbox do
     rides =
       for r <- due,
           r.id != m.id and fits?.(r),
-          (quiet?(r) and ahead?(r, m)) or not report?,
+          (rides?(r) and ahead?(r, m)) or not report?,
           {:ok, framed} <- [framed(s, r)],
           do: {r, Transport.Waiter.text(framed, r.uuid)}
 
@@ -5196,7 +5275,8 @@ defmodule CodingAgentFramework.Mailbox do
   defp first?(s, m) do
     rows = for %{to_agent: to} = r <- Table.open_rows(s.db), to == m.to_agent, do: r
 
-    # A call carries no quiet row, so it takes none while one is due ahead (F-488).
+    # A call carries no quiet row, so it takes none while one is due ahead (F-488). News holds
+    # none: it is a waking row that is not due yet (F-1033).
     not Enum.any?(rows, &in_flight?/1) and
       not Enum.any?(rows, fn r ->
         r.id != m.id and r.status == "queued" and r.from_agent == m.from_agent and
