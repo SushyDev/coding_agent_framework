@@ -48,6 +48,46 @@ defmodule CodingAgentFramework.ActsPromptRowsTest do
     assert ids.(:answer, []) == []
   end
 
+  # F-1020: what a `Refusals` that starts again must still end.
+  test "the allow_once acts with no grant end, since a time, by their own index", %{db: db} do
+    allow = fn agent, refusal, outcome, at ->
+      sql = """
+      INSERT INTO acts (actor, target, state, act, start_id, status, outcome, claimed_at)
+      VALUES ('op', ?1, ?2, 'allow_once', 's1', 'settled', ?3, ?4) RETURNING id
+      """
+
+      [[id]] = Store.query(db, sql, [agent, "allow:" <> refusal, outcome, at])
+      id
+    end
+
+    finish = fn agent, refusal ->
+      sql = """
+      INSERT INTO acts (actor, target, state, act, start_id, status, claimed_at)
+      VALUES ('framework', ?1, ?2, 'grant_end', 's1', 'settled', 9)
+      """
+
+      Store.query(db, sql, [agent, "grant:" <> refusal])
+    end
+
+    open = allow.("alpha", "r1", "verified", 5)
+    allow.("alpha", "r2", "verified", 6)
+    finish.("alpha", "r2")
+    # Another agent's end of the same name ends nothing here.
+    finish.("beta", "r1")
+    unsure = allow.("alpha", "r3", "unknown", 7)
+    # The hold was not answered, so no grant was given.
+    allow.("alpha", "r4", "not_verified", 8)
+    allow.("alpha", "r5", "verified", 4)
+
+    assert for(row <- Table.unended(db, 5), do: row.id) == [open, unsure]
+
+    sql = "EXPLAIN QUERY PLAN SELECT * FROM acts WHERE #{Table.unended_where()}"
+    plan = Enum.map(Store.query(db, sql, [5]), &List.last/1)
+    assert Enum.any?(plan, &(&1 =~ "SEARCH acts USING INDEX acts_allow_once ")), inspect(plan)
+    assert Enum.any?(plan, &(&1 =~ "SEARCH ended USING ")), inspect(plan)
+    refute Enum.any?(plan, &(&1 =~ "SCAN")), inspect(plan)
+  end
+
   test "a file from before the indexes gains them, whatever its rows' details hold", ctx do
     for index <- Map.values(@indexes), do: Store.query(ctx.db, "DROP INDEX #{index}", [])
     for detail <- [nil, "a pane", "[1]", "{}"], do: insert(ctx.db, "answer", "alpha", detail)

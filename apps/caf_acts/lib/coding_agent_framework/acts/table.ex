@@ -22,7 +22,7 @@ defmodule CodingAgentFramework.Acts.Table do
   `acts_answer_open` holds only the `answer` rows still open, claimed or acted, so the inbox's
   reader finds the prompts being answered without reading every answer (F-785), and
   `acts_unsettled` holds every open row by its act, for a pass that asks for one act's of every
-  actor (F-900).
+  actor (F-900). `acts_allow_once` holds the `allow_once` rows by time, for `unended/2` (F-1020).
 
   Opening also takes the rows of the two tables `Acts` replaces (F-126): the `recoveries` table
   in the same file, and the `claims` table of an older claims file, each converted and then
@@ -56,6 +56,7 @@ defmodule CodingAgentFramework.Acts.Table do
   CREATE INDEX IF NOT EXISTS acts_unsettled ON acts (act) WHERE #{@unsettled};
   CREATE INDEX IF NOT EXISTS acts_answer ON acts (#{@prompt}) WHERE act = 'answer';
   CREATE INDEX IF NOT EXISTS acts_grant_end ON acts (#{@prompt}) WHERE act = 'grant_end';
+  CREATE INDEX IF NOT EXISTS acts_allow_once ON acts (claimed_at) WHERE act = 'allow_once';
   CREATE INDEX IF NOT EXISTS acts_answer_open ON acts (id)
     WHERE act = 'answer' AND #{@unsettled};
   """
@@ -165,6 +166,22 @@ defmodule CodingAgentFramework.Acts.Table do
   # Public for the test that reads its query plan. The act is written into the text: SQLite
   # matches an index's `WHERE` with a literal, never with a bound value.
   def prompt_where(act, count), do: "act = '#{act}' AND #{@prompt} IN (#{Store.marks(count)})"
+
+  @doc """
+  The `allow_once` rows claimed at or after `since` (ms) that a grant was or may have been given for
+  (`verified`, `unknown`) and that have no `grant_end` row, oldest first (F-1020). An `allow_once`
+  row's state is `allow:<refusal id>`, its end's `grant:<refusal id>`, of the same target.
+  """
+  @spec unended(db, integer) :: [map]
+  def unended(db, since), do: Store.select(db, "acts", @columns, unended_where(), [since])
+
+  @doc false
+  # Public for the test that reads its query plan.
+  def unended_where do
+    "act = 'allow_once' AND claimed_at >= ?1 AND outcome IN ('verified', 'unknown') AND NOT EXISTS (" <>
+      "SELECT 1 FROM acts AS ended WHERE ended.target = acts.target " <>
+      "AND ended.state = 'grant:' || substr(acts.state, length('allow:') + 1)) ORDER BY claimed_at, id"
+  end
 
   # Migration (F-126).
 

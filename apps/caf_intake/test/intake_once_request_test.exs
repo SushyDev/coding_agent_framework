@@ -344,6 +344,152 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
     assert out(intake, "PermissionRequest") == ""
   end
 
+  # F-1020, `AllowOnce.tla`'s End: only what the plug marked as written is sure.
+  describe "a grant's end" do
+    test "is expired_unused with no repeat, the same word again, and no later repeat runs on it",
+         %{intake: intake} do
+      hold = allow_once(intake)
+      assert {:ok, :expired_unused} = Intake.grant(intake, hold, :end)
+      assert {:ok, :expired_unused} = Intake.grant(intake, hold, :end)
+
+      for step <- [:read, :arm],
+          do: assert({:refused, :no_grant} = Intake.grant(intake, hold, step))
+
+      assert ask(intake, "t2") == nil
+      assert out(intake, "PermissionRequest") == ""
+
+      # The grant's own backstop drops the word.
+      %{ref: ref} = state_of(intake).ended_grants[hold]
+      send(intake, {:grant_expire, hold, make_ref()})
+      assert {:ok, :expired_unused} = Intake.grant(intake, hold, :end)
+      send(intake, {:grant_expire, hold, ref})
+      assert {:refused, :no_grant} = Intake.grant(intake, hold, :end)
+    end
+
+    test "is expired_unused after an ask that was written and no request", %{intake: intake} do
+      hold = allow_once(intake)
+      assert ask(intake, "t2") == "ask"
+      written!(intake, hold)
+      assert {:ok, :expired_unused} = Intake.grant(intake, hold, :end)
+    end
+
+    test "is unknown after an ask that may not have been read, and ran once its request came",
+         %{intake: intake} do
+      for {id, word} <- [{"t1", :unknown}, {"u1", :ran}] do
+        hold = allow_once(intake, %{"tool_use_id" => id})
+        kill!(unread!(intake, "PreToolUse", %{"tool_use_id" => id <> "again"}))
+        assert %{answer: :unsure} = state_of(intake).grants[hold]
+
+        if word == :ran do
+          assert allowed?(out(intake, "PermissionRequest"))
+          written!(intake, hold)
+        end
+
+        assert {:ok, ^word} = Intake.grant(intake, hold, :end)
+      end
+    end
+
+    test "waits for the allow until its deadline, and is ran once it is written",
+         %{intake: intake} do
+      hold = allow_once(intake)
+      assert ask(intake, "t2") == "ask"
+      task = unread!(intake, "PermissionRequest")
+      assert {:ok, %{deadline: deadline}} = Intake.grant(intake, hold, :read)
+      assert {:refused, {:answering, ^deadline}} = Intake.grant(intake, hold, :end)
+      true = :erlang.resume_process(task.pid)
+      assert allowed?(output(Task.await(task, scaled(10_000))))
+      written!(intake, hold)
+      assert {:ok, :ran} = Intake.grant(intake, hold, :end)
+    end
+
+    test "is not ran by a late mark of the ask, with the allow on its way", %{intake: intake} do
+      hold = allow_once(intake)
+      asked = unread!(intake, "PreToolUse", %{"tool_use_id" => "t2"})
+      request = unread!(intake, "PermissionRequest")
+      true = :erlang.resume_process(asked.pid)
+      assert %{"permissionDecision" => "ask"} = output(Task.await(asked, scaled(10_000)))
+      marked = fn -> if map_size(state_of(intake).holds) == 1, do: {:ok, :marked} end
+      assert {:ok, :marked} = await(marked, scaled(10_000))
+      assert {:refused, {:answering, _}} = Intake.grant(intake, hold, :end)
+      kill!(request)
+      assert {:ok, :unknown} = Intake.grant(intake, hold, :end)
+    end
+
+    test "is unknown with the allow on its way at the deadline", %{intake: intake} do
+      hold = allow_once(intake)
+      assert ask(intake, "t2") == "ask"
+      task = unread!(intake, "PermissionRequest")
+      :sys.replace_state(intake, &put_in(&1.grants[hold].deadline, 0), scaled(5_000))
+      assert {:ok, :unknown} = Intake.grant(intake, hold, :end)
+      # The answer comes later, and the word stays.
+      true = :erlang.resume_process(task.pid)
+      assert allowed?(output(Task.await(task, scaled(10_000))))
+      assert {:ok, :unknown} = Intake.grant(intake, hold, :end)
+    end
+
+    test "is unknown when the request ended before its allow was marked", %{intake: intake} do
+      hold = allow_once(intake)
+      assert ask(intake, "t2") == "ask"
+      kill!(unread!(intake, "PermissionRequest"))
+      assert {:ok, :unknown} = Intake.grant(intake, hold, :end)
+    end
+
+    # The web server's process lives on after a request, so the plug's own word is the end.
+    test "is unknown at the plug's word that no allow was sent, which cues", %{intake: intake} do
+      hold = allow_once(intake)
+      assert ask(intake, "t2") == "ask"
+      task = unread!(intake, "PermissionRequest")
+
+      [{id, %{ref: ref}}] =
+        Enum.filter(state_of(intake).holds, &match?({_, %{spends: ^hold}}, &1))
+
+      cues()
+      Intake.unsent(intake, id, ref)
+      assert {:ok, :unknown} = Intake.grant(intake, hold, :end)
+      assert_received %{topic: "intake:h:work", ids: [^id]}
+      kill!(task)
+      assert {:ok, :unknown} = Intake.grant(intake, hold, :end)
+    end
+  end
+
+  # The post of a call the grant answers, its process stopped with the answer unread.
+  defp unread!(intake, event, more \\ %{}) do
+    :ok = :sys.suspend(intake)
+    task = Task.async(fn -> post(intake, call(event, more)) end)
+    pid = task.pid
+
+    asked = fn ->
+      {:messages, messages} = Process.info(intake, :messages)
+      if Enum.any?(messages, &match?({:"$gen_call", {^pid, _}, _}, &1)), do: {:ok, :asked}
+    end
+
+    assert {:ok, :asked} = await(asked, scaled(10_000))
+    true = :erlang.suspend_process(pid)
+    :ok = :sys.resume(intake)
+
+    out? = fn ->
+      if Enum.any?(state_of(intake).holds, &match?({_, %{pid: ^pid, deciding: true}}, &1)),
+        do: {:ok, :out}
+    end
+
+    assert {:ok, :out} = await(out?, scaled(10_000))
+    task
+  end
+
+  # The plug's mark comes after the response that the test read.
+  defp written!(intake, hold) do
+    written = fn -> if state_of(intake).grants[hold].answer == :written, do: {:ok, :written} end
+    assert {:ok, :written} = await(written, scaled(10_000))
+  end
+
+  defp cues do
+    receive do
+      %{topic: _} -> cues()
+    after
+      0 -> :ok
+    end
+  end
+
   # The next repeat is asked, and its request runs it: the person is not asked again.
   defp runs_again(intake, hold, answer) do
     free = fn -> if state_of(intake).owed == [], do: {:ok, :free} end

@@ -1065,7 +1065,11 @@ defmodule CodingAgentFramework.Intake do
   - `:arm`: its window starts now, as `Refusals` saw the agent read the message that names the
     call: the deadline becomes now plus `grant_deadline:`. Answers as `:read`; a spent grant
     is left as it is;
-  - `:end`: drops it and answers how it ended, `{:ok, :ran}` or `{:ok, :expired_unused}`.
+  - `:end`: ends it and answers how it ended (F-1020): `{:ok, :ran}` once the plug said that it wrote
+    the request's `allow`; `{:ok, :unknown}` when the last answer under it, the `ask` or the `allow`,
+    may not have been read; else `{:ok, :expired_unused}`. Before its deadline a grant whose
+    `allow` is still on its way is not ended: `{:refused, {:answering, deadline}}`, and an intake
+    cue says when that `allow` ended. The same word is answered again until the grant's backstop.
 
   Refused `{:refused, :no_grant}` for a hold with no grant (none was given, it was ended, its
   backstop dropped it, or this process restarted).
@@ -1076,7 +1080,7 @@ defmodule CodingAgentFramework.Intake do
       #=> {:ok, :expired_unused}
   """
   @spec grant(GenServer.server(), integer, :read | :arm | :end, keyword) ::
-          {:ok, %{spent: boolean, deadline: integer} | :ran | :expired_unused}
+          {:ok, %{spent: boolean, deadline: integer} | :ran | :expired_unused | :unknown}
           | {:refused, term}
           | {:unknown, term}
   def grant(intake, hold, action, opts \\ []) when action in [:read, :arm, :end],
@@ -1322,6 +1326,8 @@ defmodule CodingAgentFramework.Intake do
           # that `ask` gave, a wrapped call's included. Kept in memory: a restart drops it, and
           # the call meets the classifier again.
           grants: %{},
+          # F-1020: how each grant that `Refusals` ended did, by its id, until its backstop timer.
+          ended_grants: %{},
           # F-878: the previous secret declared, or nil, and which secret each session posted.
           previous: Keyword.get(opts, :previous),
           secret_posts: SecretPosts.new(),
@@ -1458,13 +1464,20 @@ defmodule CodingAgentFramework.Intake do
   # it, and the end is what the closed prompt shows.
   defp handle_request({:grant, hold, action}, _from, state) do
     case {state.grants[hold], action} do
+      {nil, :end} when is_map_key(state.ended_grants, hold) ->
+        {:reply, {:ok, state.ended_grants[hold].word}, state}
+
       {nil, _} ->
         {:reply, {:refused, :no_grant}, state}
 
       {grant, :end} ->
-        Process.cancel_timer(grant.timer)
-        ended = if grant.spent, do: :ran, else: :expired_unused
-        {:reply, {:ok, ended}, %{state | grants: Map.delete(state.grants, hold)}}
+        if grant.spent and grant.answer == :sent and now() < grant.deadline do
+          {:reply, {:refused, {:answering, grant.deadline}}, state}
+        else
+          word = grant_word(grant)
+          state = put_in(state.ended_grants[hold], %{word: word, ref: grant.ref})
+          {:reply, {:ok, word}, %{state | grants: Map.delete(state.grants, hold)}}
+        end
 
       {%{spent: false} = grant, :arm} ->
         state = arm_grant(state, hold, grant, now() + state.grant_deadline)
@@ -2550,7 +2563,7 @@ defmodule CodingAgentFramework.Intake do
         # Delivery.tla's ToolContextSettle: the answer that carried the `now` rows is written.
         settle_tool_context(state, Map.get(hold, :tool_context, []), :delivered)
         if hold[:from], do: GenServer.reply(hold.from, {:ok, :sent})
-        {:noreply, drop(state, id, hold)}
+        {:noreply, drop(state, id, Map.put(hold, :written, true))}
 
       _ ->
         {:noreply, state}
@@ -2561,7 +2574,9 @@ defmodule CodingAgentFramework.Intake do
   def handle_cast({:unsent, id, ref}, state) do
     case state.holds[id] do
       %{ref: ^ref} = hold ->
-        {:noreply, free_grant(put_in(state.holds[id][:unread], true), hold)}
+        hold = Map.put(hold, :unread, true)
+        if hold[:spends], do: cue(state, hold, [id])
+        {:noreply, answer_ended(put_in(state.holds[id], hold), hold)}
 
       _ ->
         {:noreply, state}
@@ -2706,13 +2721,14 @@ defmodule CodingAgentFramework.Intake do
     end
   end
 
+  # A grant is dropped one window past its deadline, which no call reaches (BlockedCall.tla's
+  # GrantExpire), and so is the word of one that ended: `Refusals` had that long to read its end.
   def handle_info({:grant_expire, hold, ref}, state) do
-    case state.grants[hold] do
-      # A grant nobody ended is dropped one window past its deadline, which no call reaches
-      # (BlockedCall.tla's GrantExpire): `Refusals` had that long to read its end.
-      %{ref: ^ref} -> {:noreply, %{state | grants: Map.delete(state.grants, hold)}}
-      _ -> {:noreply, state}
+    drop = fn grants ->
+      if match?(%{ref: ^ref}, grants[hold]), do: Map.delete(grants, hold), else: grants
     end
+
+    {:noreply, %{state | grants: drop.(state.grants), ended_grants: drop.(state.ended_grants)}}
   end
 
   def handle_info({:stop_who, id, agent, project}, state) do
@@ -2970,7 +2986,7 @@ defmodule CodingAgentFramework.Intake do
   # backstop, `wait` (the bound `Refusals` gives the message) plus one window.
   defp put_grant(state, hold, key, refusal, wait) do
     grant = %{key: key, denied: key, call: nil, spent: false, deadline: nil, ref: nil, timer: nil}
-    grant = Map.merge(grant, %{refusal: refusal, near: 0})
+    grant = Map.merge(grant, %{refusal: refusal, near: 0, answer: nil})
     arm_grant(state, hold, grant, now() + wait + state.grant_deadline)
   end
 
@@ -2982,6 +2998,12 @@ defmodule CodingAgentFramework.Intake do
     timer = Process.send_after(self(), {:grant_expire, hold, ref}, after_ms)
     put_in(state.grants[hold], %{grant | deadline: deadline, ref: ref, timer: timer})
   end
+
+  # AllowOnce.tla's End (F-1020): only an answer that the plug marked as written is a sure one.
+  defp grant_word(%{answer: :written} = grant),
+    do: if(grant.spent, do: :ran, else: :expired_unused)
+
+  defp grant_word(grant), do: if(free?(grant), do: :expired_unused, else: :unknown)
 
   defp free?(grant), do: grant.call == nil and not grant.spent
 
@@ -3097,8 +3119,29 @@ defmodule CodingAgentFramework.Intake do
     state = put_in(state.holds[id][:once], {grant_id, call})
 
     update_in(state.grants[grant_id], fn %{key: key} = grant ->
-      %{grant | call: call, key: if(input, do: put_elem(key, 4, input), else: key)}
+      %{grant | call: call, answer: :sent, key: if(input, do: put_elem(key, 4, input), else: key)}
     end)
+  end
+
+  # How the `ask` or the `allow` of a grant ended, as its hold ends or the plug says that it wrote
+  # none. Once the grant is spent, `answer` is of the `allow` alone: the mark of the `ask` may come
+  # after it.
+  defp answer_ended(state, hold) do
+    out? = hold[:deciding] == true and not is_map_key(hold, :unread)
+    answer = if hold[:written] && out?, do: :written, else: :unsure
+
+    case hold do
+      %{spends: grant_id} -> put_answer(state, grant_id, true, answer)
+      %{once: {grant_id, _call}} when out? -> put_answer(state, grant_id, false, answer)
+      _ -> free_grant(state, hold)
+    end
+  end
+
+  defp put_answer(state, grant_id, spent, answer) do
+    case state.grants[grant_id] do
+      %{spent: ^spent} -> put_in(state.grants[grant_id].answer, answer)
+      _ -> state
+    end
   end
 
   # AllowOnce.tla's Free (F-1006): nobody read the `ask`, so the next repeat may take the grant, by
@@ -3112,7 +3155,7 @@ defmodule CodingAgentFramework.Intake do
             "is free again"
         )
 
-        put_in(state.grants[grant_id], %{grant | call: nil, key: grant.denied})
+        put_in(state.grants[grant_id], %{grant | call: nil, answer: nil, key: grant.denied})
 
       _ ->
         state
@@ -3179,12 +3222,14 @@ defmodule CodingAgentFramework.Intake do
 
   # BlockedCall.tla's GrantSpend: the asked call's PermissionRequest is allowed and its grant
   # marked spent in the same step, so no second call is allowed by it. The grant stays, spent,
-  # until `Refusals` ends it as `ran` (AllowOnce.tla's Close) or its timer drops it.
+  # until `Refusals` ends it (AllowOnce.tla's Close) or its timer drops it. The request's hold names
+  # the grant, for how its `allow` ends.
   defp spend_grant(state, id, row) do
     with {:ok, grant_id} <- request_grant(state, state.holds[id], row),
          {:ok, body} <- permission_response(:allow),
          {:ok, state} <- spend(state, id, body) do
-      put_in(state.grants[grant_id].spent, true)
+      state = put_in(state.holds[id][:spends], grant_id)
+      update_in(state.grants[grant_id], &%{&1 | spent: true, answer: :sent})
     else
       _ -> state
     end
@@ -3215,10 +3260,7 @@ defmodule CodingAgentFramework.Intake do
     Process.cancel_timer(hold.timer)
     cue(state, hold, [id])
 
-    state =
-      if hold[:deciding] == true and not is_map_key(hold, :unread),
-        do: state,
-        else: free_grant(state, hold)
+    state = answer_ended(state, hold)
 
     state =
       case hold do

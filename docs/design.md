@@ -2326,11 +2326,24 @@ names the call. The agent may be mid-turn and read it late, so the grant's windo
 delivery: until then its deadline is a backstop, `grant_wait:` (the `Refusals` option, 600 s)
 plus one window. On the `mailbox` cue that shows the message `delivered`, `Refusals` arms it
 (`Intake.grant/4`'s `:arm`): the deadline becomes now plus `grant_deadline:` (the `Intake`
-option, 120 s). `Refusals` ends the grant (`:end`) once it was spent (an `intake` cue), at its
-deadline, once the message is given up, or at `grant_wait:` with the message still on its way.
-The end is a fact in `Acts`, act `grant_end`, keyed `grant:<refusal_id>`, whose `end` is
-`ran`, `expired_unused`, or `unknown` when `Intake` lost the grant. A closed `denied` prompt
-answered `allow_once` carries it as `grant`, or `open` before the end.
+option, 120 s). `Refusals` ends the grant (`:end`) once it was spent and its `allow` ended (an
+`intake` cue), at its deadline, once the message is given up, or at `grant_wait:` with the message
+still on its way. The end is a fact in `Acts`, act `grant_end`, keyed `grant:<refusal_id>`, whose
+`end` is `ran`, `expired_unused`, or `unknown` (F-1020, below). A closed `denied` prompt answered
+`allow_once` carries it as `grant`, or `open` before the end.
+
+F-1020: the card says only what is known (`AllowOnce.tla`'s `CardSure` and `KnownRan`). `ran` needs
+the plug's mark that it wrote the `allow`. The grant ends `unknown` when its last answer, the `ask`
+or the `allow`, has no such mark, or when `Intake` lost the grant. Before the deadline `Intake`
+does not end a grant whose `allow` is on its way; at the deadline it does, with no second wait.
+`unknown` alone gives the person a message, one per grant: `Refusals` asks the main session at the
+root of the agent's tree to push it (`Mailbox.notify/4`, kind `:notify`, key
+`once_unknown:<refusal_id>`), before it writes the end. It names the agent and the tool, never the
+input. If no main session takes it, the card's `unknown` stands alone, and one line in the log says
+so. A `Refusals` that starts again reads the `allow_once` acts of the last day with no end, and
+watches each grant to the deadline that `Intake` has. `Intake` keeps the word of a grant it ended
+until that grant's timer, so a restart before the end is written reads the same word. The limit is
+F-1006's: a client that closed its connection plainly is not seen, and its grant says `ran`.
 
 F-995: a subagent's denied call. The hook's `retry` reaches the subagent, in its own
 conversation, and only its own repeat spends the grant (`AllowOnce.tla`'s input is the grant's
