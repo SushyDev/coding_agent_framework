@@ -81,6 +81,15 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
 
   defp mono, do: System.monotonic_time(:millisecond)
 
+  test "the caller is told the lease before its job is sent", c do
+    test = self()
+    assert {:ok, _} = run(c, "g1", pool(tell: &send(test, {:told, &1})))
+    assert {:messages, told} = Process.info(test, :messages)
+
+    assert [{:granted, %{host: "a", request_id: "job:g1"}}, :sending] =
+             for({:told, w} <- told, do: w)
+  end
+
   test "Refuse: a placement that finds its host away is refused, its lease released, nothing sent",
        c do
     Agent.update(c.world, &%{&1 | beats: Map.delete(&1.beats, "b")})

@@ -134,6 +134,28 @@ defmodule CodingAgentFramework.Scheduler.Pool do
   end
 
   @doc """
+  What a run that accepts a share was granted (F-1030), as its caller is told it; nil for every
+  other lease, which got what it asked for. The form is stable, as apps may read it.
+
+      iex> needs = %{share: %{cores: 4, mem_per_core: 0}, whole: true, cores: 8, mem_per_core: 0}
+      iex> CodingAgentFramework.Scheduler.Pool.got(%{host: "host_a", needs: needs})
+      "has the whole host host_a"
+      iex> share = %{needs | whole: false, cores: 4, mem_per_core: 2_147_483_648}
+      iex> CodingAgentFramework.Scheduler.Pool.got(%{host: "host_a", needs: share})
+      "has a share of host_a: 4 cores, 2048 MiB per core"
+      iex> CodingAgentFramework.Scheduler.Pool.got(%{host: "host_a", needs: %{needs | share: nil}})
+      nil
+  """
+  @spec got(map) :: String.t() | nil
+  def got(%{host: host, needs: %{share: %{}, whole: true}}), do: "has the whole host #{host}"
+
+  def got(%{host: host, needs: %{share: %{}} = needs}) do
+    "has a share of #{host}: #{needs.cores} cores, #{div(needs.mem_per_core, 1_048_576)} MiB per core"
+  end
+
+  def got(_lease), do: nil
+
+  @doc """
   Each member's reason (`Pool.Place.why_not/2`, nil for one that takes the request) said in one
   line, for a waiting run's note (F-635). A quiet member's time is UTC, to the minute.
 

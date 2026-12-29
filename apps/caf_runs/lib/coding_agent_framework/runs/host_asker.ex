@@ -355,7 +355,7 @@ defmodule CodingAgentFramework.Runs.HostAsker do
         written(s, row, fn _db -> HostRuns.queued(row, line) end)
 
         receive do
-          {:lease, id, answer} when id == request.id -> said(row, answer)
+          {:lease, id, answer} when id == request.id -> said(s, row, answer)
           :over -> :over
           {:DOWN, ^ref, :process, _, why} -> not_done(row, {:scheduler, why})
         after
@@ -364,9 +364,18 @@ defmodule CodingAgentFramework.Runs.HostAsker do
         end
 
       answer ->
-        said(row, answer)
+        said(s, row, answer)
     end
   end
+
+  # F-1030: a run that accepts a share hears what it got, ahead of the answer that starts it.
+  defp said(s, row, {:ok, %{released_at: nil} = lease} = answer) do
+    got = Scheduler.Pool.got(lease)
+    if got, do: written(s, row, fn _db -> HostRuns.queued(row, "note this run " <> got) end)
+    said(row, answer)
+  end
+
+  defp said(_s, row, answer), do: said(row, answer)
 
   # A lease that this run had, and that is released, was another process's.
   defp said(_row, {:ok, %{released_at: nil, id: id}}), do: {:line, "granted #{id}"}
