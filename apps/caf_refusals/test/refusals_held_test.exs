@@ -24,7 +24,7 @@ defmodule CodingAgentFramework.RefusalsHeldTest do
     @impl true
     def init(nil), do: {:ok, nil}
     @impl true
-    def handle_call({:answer, _id, _decision, _by}, _from, s),
+    def handle_call({:answer, _id, _decision, _by, _act}, _from, s),
       do: {:reply, {:refused, {:not_held, "expired"}}, s}
   end
 

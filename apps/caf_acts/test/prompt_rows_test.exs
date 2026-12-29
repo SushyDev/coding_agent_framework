@@ -78,8 +78,10 @@ defmodule CodingAgentFramework.ActsPromptRowsTest do
     # The hold was not answered, so no grant was given.
     allow.("alpha", "r4", "not_verified", 8)
     allow.("alpha", "r5", "verified", 4)
+    # Its press was cut before it was settled.
+    cut = allow.("alpha", "r6", nil, 9)
 
-    assert for(row <- Table.unended(db, 5), do: row.id) == [open, unsure]
+    assert for(row <- Table.unended(db, 5), do: row.id) == [open, unsure, cut]
 
     sql = "EXPLAIN QUERY PLAN SELECT * FROM acts WHERE #{Table.unended_where()}"
     plan = Enum.map(Store.query(db, sql, [5]), &List.last/1)

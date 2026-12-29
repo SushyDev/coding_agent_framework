@@ -238,7 +238,8 @@ defmodule CodingAgentFramework.Refusals do
     Refused, before the claim, as `Rule.once/1` refuses (`:classifier_only`, `:input_cut`) and
     `:headless` for a delegate's session, which reads a hook's ask as a deny (F-659). Refused
     `:pre_tool_use_not_held` when `Intake` has no `pre_tool_use:` callback, its claim freed.
-    `{:unknown, {:retry, reason}}` when the hold's answer is unknown.
+    `{:unknown, {:retry, reason}}` when the hold's answer is unknown: `Intake.void/4` then says
+    whether the grant was given, and if not, the call may be allowed again (F-1020).
   - `{:deny, message}`: the hold answers no retry, and the agent reads `message` through
     `Mailbox.notify/4`, under the key `deny:<refusal_id>`, after who denied it: option
     `denier:`, "The operator" unless given (a parent's deny through `MCP`, F-567, names its
@@ -247,7 +248,8 @@ defmodule CodingAgentFramework.Refusals do
     answer (`{:refused, {:not_held, hold}}`) leaves the call undecided: its claim is freed.
 
   Refused `:no_intake` without `intake:`, `:not_held` for a row that is no held denial, and as
-  `allow_action/5` is.
+  `allow_action/5` is. Refused `:press_again` while it is not known yet what became of the call's
+  last allow once (F-1020): nobody decided it, so the person may press again in a moment.
 
       Refusals.decide_held(refusals, "operator", "app-unit", 41, :allow)
       #=> {:ok, %{rule_id: 4, rule: "Bash(mix test --only unit)"}}
@@ -552,6 +554,8 @@ defmodule CodingAgentFramework.Refusals do
   defp handle_request({:held, by, agent, hold, decision, wait, denier}, from, s) do
     with :ok <- parts(s),
          true <- s.intake != nil or {:refused, :no_intake},
+         # The last press is cut: its act is freed or watched in a moment (`cut_press/2`).
+         false <- match?(%{^hold => %{cut: _}}, s.grants) && {:refused, :press_again},
          {:ok, call} <- held(s, hold),
          {:ok, row} <- live(s, agent, call) do
       case decision do
@@ -816,8 +820,9 @@ defmodule CodingAgentFramework.Refusals do
              detail: detail
            ) do
       decision = {:retry_once, s.grant_wait}
+      grant = %{agent: agent, refusal_id: call.refusal_id, tool: call.tool_name}
 
-      case Intake.answer(s.intake, hold, decision, by: by, timeout: @timeout) do
+      case Intake.answer(s.intake, hold, decision, by: by, act: act, timeout: @timeout) do
         {:ok, :sent} ->
           {answer, msg} =
             case notify(s, agent, Words.once(call), "once:" <> call.refusal_id) do
@@ -826,8 +831,7 @@ defmodule CodingAgentFramework.Refusals do
             end
 
           Acts.answered(s.acts, act, answer)
-          grant = %{agent: agent, refusal_id: call.refusal_id, tool: call.tool_name}
-          grant = Map.merge(grant, %{row: msg, armed: false})
+          grant = grant |> Map.merge(%{row: msg, armed: false}) |> Map.merge(times(s, hold))
           {:reply, answer, watch_grant(s, hold, grant, s.grant_wait)}
 
         {:refused, _} = refused ->
@@ -835,8 +839,9 @@ defmodule CodingAgentFramework.Refusals do
           {:reply, refused, s}
 
         {:unknown, reason} ->
-          Acts.answered(s.acts, act, {:unknown, {:retry, reason}})
-          {:reply, {:unknown, {:retry, reason}}, s}
+          # The act stays claimed until Intake says what became of the answer (`cut_press/2`).
+          cut = Map.merge(grant, %{row: nil, armed: true, cut: act})
+          {:reply, {:unknown, {:retry, reason}}, watch_grant(s, hold, cut, 0)}
       end
     else
       other -> {:reply, other, s}
@@ -857,28 +862,64 @@ defmodule CodingAgentFramework.Refusals do
     end
   end
 
-  # Its message's row is not known, so it is not armed: it is watched to the deadline Intake has.
-  # An Intake that gives no answer yet is asked again after the longest a message may take.
   defp watch_again(s, %{target: agent, detail: detail} = row) do
     case JSON.decode(detail || "") do
       {:ok, %{"hold" => hold, "refusal_id" => refusal} = kept}
       when is_integer(hold) and is_binary(refusal) ->
         grant = %{agent: agent, refusal_id: refusal, tool: kept["tool"], row: nil, armed: true}
 
-        case Intake.grant(s.intake, hold, :read, timeout: @timeout) do
-          {:ok, %{deadline: deadline}} ->
-            spent(watch_grant(s, hold, grant, deadline - now()), hold)
-
-          {:refused, :no_grant} ->
-            end_grant(put_in(s.grants[hold], grant), hold)
-
-          _no_answer ->
-            watch_grant(s, hold, grant, s.grant_wait)
-        end
+        # A row with no outcome is a press that was cut.
+        if row.outcome,
+          do: watch_given(s, hold, grant),
+          else: cut_press(put_in(s.grants[hold], Map.put(grant, :cut, row.id)), hold)
 
       _ ->
         Logger.error("Refusals: allow once act #{row.id} names no hold, so its end is not known")
         s
+    end
+  end
+
+  # Its message's row is not known, so it is not armed: it is watched to the deadline Intake has.
+  # An Intake that gives no answer yet is asked again after the longest a message may take.
+  defp watch_given(s, hold, grant) do
+    case Intake.grant(s.intake, hold, :read, timeout: @timeout) do
+      {:ok, %{deadline: deadline, until: until}} ->
+        grant = Map.merge(grant, %{deadline: deadline, until: until})
+        spent(watch_grant(s, hold, grant, deadline - now()), hold)
+
+      {:refused, :no_grant} ->
+        end_grant(put_in(s.grants[hold], grant), hold)
+
+      _no_answer ->
+        watch_grant(s, hold, grant, s.grant_wait)
+    end
+  end
+
+  # AllowOnce.tla's Look (F-1020): the press was cut, or its answer not heard. Intake says what
+  # became of it, and takes that answer no more, so the key may be freed. With no word of Intake it
+  # stays claimed, and an intake cue or the timer asks again.
+  defp cut_press(s, hold) do
+    %{cut: act} = grant = s.grants[hold]
+
+    case Intake.void(s.intake, hold, act, timeout: @timeout) do
+      {:ok, :given} ->
+        Acts.answered(s.acts, act, {:ok, :allowed_once})
+        watch_given(s, hold, Map.delete(grant, :cut))
+
+      {:ok, none} ->
+        Acts.settle(s.acts, act, :not_verified, reason: {:cut, none}, free: true)
+        %{s | grants: Map.delete(s.grants, hold)}
+
+      _no_answer ->
+        watch_grant(s, hold, grant, s.grant_wait)
+    end
+  end
+
+  # The grant's deadline and backstop, or neither when Intake did not say.
+  defp times(s, hold) do
+    case Intake.grant(s.intake, hold, :read, timeout: @timeout) do
+      {:ok, times} -> Map.take(times, [:deadline, :until])
+      _no_answer -> %{}
     end
   end
 
@@ -891,13 +932,13 @@ defmodule CodingAgentFramework.Refusals do
 
   # AllowOnce.tla's Arm and Close on a cue: `{:delivered, ids}` from Mailbox arms each grant whose
   # message is delivered and ends one whose message was given up; `:spent` from Intake ends each
-  # grant that ran.
+  # grant that ran, and asks again what became of a cut press.
   defp grants(s, what) do
     Enum.reduce(s.grants, s, fn {hold, grant}, s ->
       case what do
         {:delivered, :all} -> grant_due(s, hold, false)
         {:delivered, ids} -> if grant.row in ids, do: grant_due(s, hold, false), else: s
-        :spent -> spent(s, hold)
+        :spent -> if grant[:cut], do: cut_press(s, hold), else: spent(s, hold)
       end
     end)
   end
@@ -912,12 +953,13 @@ defmodule CodingAgentFramework.Refusals do
 
   # The message's state decides: delivered arms the grant once; a message still on its way
   # waits until `timer` (the delivery bound); a message given up, or none, ends the grant. An
-  # armed grant ends at its timer, the deadline.
+  # armed grant ends at its timer, the deadline. The timer of a cut press asks what became of it.
   defp grant_due(s, hold, timer) do
     grant = s.grants[hold]
 
     case {grant.armed, message(s, grant.row)} do
-      {true, _} -> if timer, do: end_grant(s, hold), else: s
+      {true, _} when is_map_key(grant, :cut) -> if timer, do: cut_press(s, hold), else: s
+      {true, _} -> if timer, do: end_grant(s, hold, is_map_key(grant, :last)), else: s
       {false, :delivered} -> arm_delivered(s, hold, grant)
       {false, :on_its_way} -> if timer, do: end_grant(s, hold), else: s
       {false, :given_up} -> end_grant(s, hold)
@@ -949,8 +991,9 @@ defmodule CodingAgentFramework.Refusals do
       {:ok, %{spent: true}} ->
         end_grant(s, hold)
 
-      {:ok, %{deadline: deadline}} ->
-        watch_grant(s, hold, %{grant | armed: true}, deadline - now())
+      {:ok, %{deadline: deadline, until: until}} ->
+        grant = Map.merge(grant, %{armed: true, deadline: deadline, until: until})
+        watch_grant(s, hold, grant, deadline - now())
 
       {:refused, :no_grant} ->
         end_grant(s, hold)
@@ -962,19 +1005,36 @@ defmodule CodingAgentFramework.Refusals do
 
   # AllowOnce.tla's Close: the grant is ended in Intake. One whose `allow` is on its way is not yet
   # (F-1020): Intake's cue of that answer's end, or the grant's deadline, comes back here. A grant
-  # Intake no longer has (a restart of Intake) ends `unknown`, never a guess.
-  defp end_grant(s, hold) do
+  # Intake no longer has (a restart of Intake) ends `unknown`, never a guess. So does one whose end
+  # Intake did not answer, but only with the `last` ask.
+  defp end_grant(s, hold, last \\ false) do
+    grant = s.grants[hold]
+
     case Intake.grant(s.intake, hold, :end, timeout: @timeout) do
       {:refused, {:answering, deadline}} ->
-        watch_grant(s, hold, %{s.grants[hold] | armed: true}, deadline - now())
+        watch_grant(s, hold, %{grant | armed: true}, deadline - now())
+
+      {:unknown, _} when not last and is_map_key(grant, :until) ->
+        ask_again(s, hold, %{grant | armed: true})
 
       {:ok, ended} when ended != :unknown ->
         write_end(s, hold, :verified, Atom.to_string(ended))
 
       _unknown ->
-        tell_unknown(s, s.grants[hold])
+        tell_unknown(s, grant)
         write_end(s, hold, :unknown, "unknown")
     end
+  end
+
+  # AllowOnce.tla's Unheard (F-1020): Intake keeps the grant's word until its backstop. So the end is
+  # asked again on an intake cue, at the deadline, and last while an answer can still come before
+  # the backstop.
+  defp ask_again(s, hold, grant) do
+    now = now()
+
+    if now < grant.deadline,
+      do: watch_grant(s, hold, grant, grant.deadline - now),
+      else: watch_grant(s, hold, Map.put(grant, :last, true), grant.until - @timeout - now)
   end
 
   # AllowOnce.tla's Write. The end is a fact in Acts, keyed `grant:<refusal_id>` so it is written
