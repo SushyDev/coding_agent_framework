@@ -6603,6 +6603,11 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   a link that is down end nothing: the wrapper asks again with the count of the lines it printed. On the instance
   `Runs.Elsewhere` asks the pool for the run and copies its log. A command goes there when its entry in the app's list
   has `pool: true`; any other stays on its agent's host.
+- **A stop of a run that an agent on a node asked for** (F-891, `HostLog.tla`, `Runs.NodeOwn`). Its wrapper is ended: by
+  Ctrl-C, by Claude Code's own timeout, or by `kill_own` with the run's id. `kill_own` signals only a process that has the
+  pid and the start time of the run's row, and that is proven to be in the caller's scope. The node then stores that
+  the run is over, and the instance ends the ask first and cancels the job second. With the link down that comes once
+  the link is back. The answer has `job:`, which says so. It never says that the job has ended.
 - **The files that such a run brings back** (F-891, `RunBack.tla`, `Runs.RunBack`). They come to the instance first, as
   for its own runs, then over ssh to the agent's worktree, and the end is told after that. The snapshot keeps what each
   path was, and a path is replaced only if it is still so. Else it is a conflict and the agent's version stays.
@@ -6654,7 +6659,7 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
 - **Where a call of a node's agent is made** (F-891, `MCP.OnNode`). A node has an MCP listener and an `MCP` of
   its own, whose tables are in the node's one file. An agent's config names that listener and has the token
   of its start. A start that is made twice keeps its token. The node itself makes `reload_tools`,
-  `deps_bump`, `test_db_reset`, `kill_own` by pid, and an app's tool with `place: :node`. That tool gets nil for each part
+  `deps_bump`, `test_db_reset`, `kill_own`, and an app's tool with `place: :node`. That tool gets nil for each part
   that only an instance has. What a host can't do yet is refused by name. The operator's tools
   are refused before anything is stored, since a login's code is among their arguments. All else goes to
   the instance. Once the link is down for 15 s, a read of caf's own and a call of the moment are refused,
@@ -7633,7 +7638,7 @@ agent it makes no new `<instance>`: with the file gone or damaged it refuses the
 |---|---|---|---|
 | `unit_git` | `unit_git: {UnitGit, t}` | the tool home's git environment, the agent rows, each project's trunk and remote | refused `:no_unit_git` |
 | `deps_bump` | `deps_bump: {DepsBump, t}` | each project's `env` over the launch's `HOME` and `PATH` | refused `:no_deps_bump` |
-| `kill_own` | `own: {Own, t}` | `Own.new/2` over the holder the agents are held by, with `Jobs` and `Runs.Follow` for a run by id | refused `:no_own` |
+| `kill_own` | `own: {Own, t}` | `Own.new/2` over the holder the agents are held by, with `Jobs` and `Runs.Follow` for a run by id. On a node `{Runs.NodeOwn, t}`, which ends the run's wrapper | refused `:no_own` |
 | `test_db_reset` | `test_dbs: {TestDbs, t}` or `{TestDbs.Projects, t}` | each project's `test_dbs` config: `%{psql:, socket:, port:, timeout:}`, on the workstation, under `Jobs`' instance name | not listed; a call is refused `:no_test_dbs` |
 
 `Own.new/2` never refuses. On a host with no systemd user scope per agent, the surface still

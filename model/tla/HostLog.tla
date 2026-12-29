@@ -31,13 +31,21 @@
 (* 8. Once the instance stored that the wrapper is gone, it ends the run's *)
 (*    job. It looks for such runs in its rows, so a restart forgets none.  *)
 (*    Nothing else ends a job: no cut, no silence and no restart.          *)
+(* 9. A stop of the run, by a signal or by `kill_own`, ends its wrapper,   *)
+(*    and rule 8 does the rest. It may come at each stage. The node tells  *)
+(*    of a run only while its row is open. An ask that may still place the *)
+(*    job ends first, and only then is the job canceled. So none starts    *)
+(*    after the cancel found none.                                         *)
 (*                                                                         *)
 (* Models CodingAgentFramework.Runs.HostAsker and Runs.HostRuns on the     *)
 (* instance, and Runs.NodeAsker, NodeRuns and NodePlug on the node.        *)
 (*                                                                         *)
 (* What it abstracts. The ask, its row and the Scheduler are HostRun.tla's *)
-(* and Pool.tla's: here the run is asked for, and one step grants it. That *)
-(* orders and facts are stored, and come once and in turn, is Link.tla's.  *)
+(* and Pool.tla's: here the ask is out until one step grants it. An ask    *)
+(* for the second job, after a lost one, is one step (KeptCancel.tla).     *)
+(* The files that come back are RunBack.tla's: they are there or given up  *)
+(* before the end is given. That orders and facts are stored, and come     *)
+(* once and in turn, is Link.tla's.                                        *)
 (* The job's own end, and that it is always read, is RunFollow.tla's. Its  *)
 (* lease on the other host is held by its row in Jobs, and goes only when  *)
 (* the job reads ended (`NoRunUnleased` in RemoteRun.tla). The cancel that *)
@@ -47,11 +55,13 @@
 (* file's lock. A loss of power may leave a wrong end in the file, and     *)
 (* that is not here either.                                                *)
 (*                                                                         *)
-(* Fairness: every step of the framework and of the job, and a link that   *)
-(* comes back. None for a cut, a restart, a lost store, log or file, a     *)
-(* lost job, or a wrapper that is killed. An append without an answer has *)
-(* a bound here. In the code one that fails for long ends the copy, and    *)
-(* the end then says that some is missing.                                 *)
+(* Fairness: every step of the framework, a link that comes back, and the  *)
+(* job's end while its wrapper is there. A job whose wrapper is gone may   *)
+(* run for ever, so only a cancel is sure to end it. None for a cut, a     *)
+(* restart, a lost store, log or file, a lost job, or a wrapper that is    *)
+(* killed. An append without an answer has a bound here. In the code one   *)
+(* that fails for long ends the copy, and the end then says that some is   *)
+(* missing.                                                                *)
 (*                                                                         *)
 (* Break: "none" is the design. Every other value changes one rule and has *)
 (* a Break_HostLog_<value>.cfg that TLC must fail.                         *)
@@ -81,7 +91,9 @@ Breaks == {
     "RemovedEarly",   \* the node removes a file with no row in its store
     "OverUntold",     \* a wrapper that goes with the link down is told to nobody
     "OverForgotten",  \* an instance that starts again does not look for jobs to end
-    "SilenceEnds"     \* the instance ends the job when the link is down
+    "SilenceEnds",    \* the instance ends the job when the link is down
+    "CancelFirst",    \* the job is canceled while the ask may still place one
+    "ReadyReopens"    \* the node tells of a run whose snapshot is ready, also when the run is over
 }
 
 ASSUME Break \in Breaks /\ {Lines, MaxCuts, MaxStarts, MaxUnheard} \subseteq Nat /\ {MayLose, MayMiss} \subseteq BOOLEAN
@@ -100,13 +112,16 @@ VARIABLES
     hurt,    \* a log or a file was lost
     stopped, \* the instance ended a job
     \* The instance.
-    grant,   \* "none", "own" or "away"
+    run,     \* the fact of the run: "none", "told" by the node or "heard"; and with a rule removed "late",
+             \* told once it was over, and "again", heard then
+    grant,   \* "none", "asks" (the ask is out), "own" or "away"
     job,     \* the run's job elsewhere, or 0
     lease,   \* the lease of the wrapper's own host, never the job's: "none", "held" or "released"
     at,      \* the length of the file as the instance knows it, or NotKnown
     late,    \* an append that has not come yet: its job and offset, or job 0
     gone,    \* the instance was told that the file is not there: nobody reads
     over,    \* it stored `run_over`: the wrapper is gone
+    closed,  \* it stored that the job of such a run was ended, or that there is none: it looks no more
     ord,     \* the order: [kind, job, size], and whether it was taken
     \* The node.
     row,     \* "open", "none" (its store was lost) or "over"
@@ -121,7 +136,7 @@ VARIABLES
     cuts, starts, unheard
 
 world == <<log, ended, unread, hurt, stopped>>
-inst == <<grant, job, lease, at, late, gone, over, ord>>
+inst == <<run, grant, job, lease, at, late, gone, over, closed, ord>>
 node == <<row, line, file, conn, pos>>
 wrapper == <<wrap, out, said>>
 bounds == <<cuts, starts, unheard>>
@@ -137,7 +152,7 @@ Init ==
     /\ link = TRUE
     /\ log = [j \in Jobs |-> 0] /\ ended = [j \in Jobs |-> FALSE]
     /\ unread = [j \in Jobs |-> FALSE] /\ hurt = FALSE /\ stopped = FALSE /\ late = [job |-> 0, at |-> 0]
-    /\ grant = "none" /\ job = 0 /\ lease = "none" /\ at = NotKnown /\ gone = FALSE /\ over = FALSE
+    /\ run = "none" /\ closed = FALSE /\ grant = "none" /\ job = 0 /\ lease = "none" /\ at = NotKnown /\ gone = FALSE /\ over = FALSE
     /\ ord = Empty
     /\ row = "open" /\ line = Empty /\ file = [j \in Jobs |-> Nothing]
     /\ conn = TRUE /\ pos = [j \in Jobs |-> 0]
@@ -168,20 +183,39 @@ LoseFile ==
 -----------------------------------------------------------------------------
 \* The instance.
 
-GrantOwn ==
-    /\ grant = "none" /\ ~over /\ link /\ grant' = "own" /\ lease' = "held"
-    /\ ord' = Order("granted", 0, 0)
-    /\ UNCHANGED <<link, world, job, at, late, gone, over, node, wrapper, bounds>>
+HearRun ==
+    /\ link
+    /\ \/ run = "told" /\ run' = "heard" /\ UNCHANGED <<over, closed>>
+       \* It came after `run_over`, so to the instance it is a run that is open.
+       \/ run = "late" /\ over /\ over' = FALSE /\ closed' = FALSE /\ run' = "again"
+    /\ UNCHANGED <<link, world, grant, job, lease, at, late, gone, ord, node, wrapper, bounds>>
 
+Ask ==
+    /\ grant = "none" /\ run \in {"heard", "again"} /\ ~over /\ grant' = "asks"
+    /\ UNCHANGED <<link, world, run, job, lease, at, late, gone, over, closed, ord, node, wrapper, bounds>>
+
+\* Rule 9.
+EndAsk ==
+    /\ grant = "asks" /\ over /\ grant' = "none"
+    /\ UNCHANGED <<link, world, run, job, lease, at, late, gone, over, closed, ord, node, wrapper, bounds>>
+
+GrantOwn ==
+    /\ grant = "asks" /\ ~over /\ link /\ grant' = "own" /\ lease' = "held"
+    /\ ord' = Order("granted", 0, 0)
+    /\ UNCHANGED <<link, world, run, job, at, late, gone, over, closed, node, wrapper, bounds>>
+
+\* The job is sent. The ask does not look whether the run is over by now: only its end stops it. A run
+\* that is over gets no order.
 GrantAway ==
-    /\ grant = "none" /\ ~over /\ grant' = "away" /\ job' = 1 /\ ord' = Order("started", 1, 0)
-    /\ UNCHANGED <<link, world, lease, at, late, gone, over, node, wrapper, bounds>>
+    /\ grant = "asks" /\ grant' = "away" /\ job' = 1
+    /\ ord' = IF over THEN ord ELSE Order("started", 1, 0)
+    /\ UNCHANGED <<link, world, run, lease, at, late, gone, over, closed, node, wrapper, bounds>>
 
 \* The first job is lost with its host, and the run gets another.
 Again ==
     /\ MayLose /\ job = 1 /\ ~ended[1] /\ ~over /\ job' = 2 /\ ord' = Order("started", 2, 0)
     /\ at' = NotKnown /\ gone' = FALSE
-    /\ UNCHANGED <<link, world, grant, lease, late, over, node, wrapper, bounds>>
+    /\ UNCHANGED <<link, world, run, grant, lease, late, over, closed, node, wrapper, bounds>>
 
 Copies == job # 0 /\ ~over /\ ~gone /\ link /\ ord.kind = "started" /\ ~ord.new
 
@@ -192,7 +226,7 @@ ReadLength ==
          IF f = Nothing
            THEN IF Break = "AppendMakes" THEN at' = 0 /\ UNCHANGED gone ELSE gone' = TRUE /\ UNCHANGED at
            ELSE at' = (IF Len(f) > Lines THEN Lines ELSE Len(f)) /\ UNCHANGED gone
-    /\ UNCHANGED <<link, world, grant, job, lease, late, over, ord, node, wrapper, bounds>>
+    /\ UNCHANGED <<link, world, run, grant, job, lease, late, over, closed, ord, node, wrapper, bounds>>
 
 \* The file of job j once `n` lines were appended at offset `o`.
 Fits(j, o) ==
@@ -208,7 +242,7 @@ Put ==
     /\ Copies /\ at # NotKnown /\ Unread > 0 /\ ~unread[job]
     /\ IF Fits(job, at) THEN file' = Grown(job, at, Unread) /\ at' = log[job]
                         ELSE at' = NotKnown /\ UNCHANGED file
-    /\ UNCHANGED <<link, world, grant, job, lease, late, gone, over, ord, row, line, conn, pos, wrapper, bounds>>
+    /\ UNCHANGED <<link, world, run, grant, job, lease, late, gone, over, closed, ord, row, line, conn, pos, wrapper, bounds>>
 
 \* No answer: `n` lines were written, or none yet, and then the append may come later.
 PutUnheard(n) ==
@@ -217,12 +251,12 @@ PutUnheard(n) ==
     /\ file' = IF n = 0 THEN file ELSE Grown(job, at, n)
     /\ late' = IF n = 0 THEN [job |-> job, at |-> at] ELSE late
     /\ at' = NotKnown
-    /\ UNCHANGED <<link, world, grant, job, lease, gone, over, ord, row, line, conn, pos, wrapper, cuts, starts>>
+    /\ UNCHANGED <<link, world, run, grant, job, lease, gone, over, closed, ord, row, line, conn, pos, wrapper, cuts, starts>>
 
 LatePut ==
     /\ late.job # 0 /\ late' = [job |-> 0, at |-> 0]
     /\ file' = IF Fits(late.job, late.at) THEN Grown(late.job, late.at, 1) ELSE file
-    /\ UNCHANGED <<link, world, grant, job, lease, at, gone, over, ord, row, line, conn, pos, wrapper, bounds>>
+    /\ UNCHANGED <<link, world, run, grant, job, lease, at, gone, over, closed, ord, row, line, conn, pos, wrapper, bounds>>
 
 \* Rule 3.
 GiveEnd ==
@@ -232,27 +266,37 @@ GiveEnd ==
            size == IF gone THEN 0 ELSE at
        IN /\ whole \/ short \/ (Break = "EndWithJob" /\ at # NotKnown)
           /\ ord' = Order(IF short /\ Break # "HidesGap" THEN "short" ELSE "ended", job, size)
-    /\ UNCHANGED <<link, world, grant, job, lease, at, late, gone, over, node, wrapper, bounds>>
+    /\ UNCHANGED <<link, world, run, grant, job, lease, at, late, gone, over, closed, node, wrapper, bounds>>
 
 CutIsEnd ==
     /\ Break = "CutIsEnd" /\ job # 0 /\ ~link /\ ord.kind = "started" /\ ord' = Order("unknown", job, 0)
-    /\ UNCHANGED <<link, world, grant, job, lease, at, late, gone, over, node, wrapper, bounds>>
+    /\ UNCHANGED <<link, world, run, grant, job, lease, at, late, gone, over, closed, node, wrapper, bounds>>
 
-\* `run_over`, and the lease's owner that answers by it.
+\* `run_over`, and the lease's owner that answers by it. It comes once, and after the fact `run`. One of a
+\* run that the instance never heard of changes nothing.
 HearOver ==
-    /\ link /\ row = "over" /\ ~over /\ over' = TRUE
+    /\ link /\ row = "over" /\ ~over /\ over' = TRUE /\ run \notin {"told", "again"}
     /\ lease' = IF lease = "held" THEN "released" ELSE lease
-    /\ UNCHANGED <<link, world, grant, job, at, late, gone, ord, node, wrapper, bounds>>
+    /\ UNCHANGED <<link, world, run, grant, job, at, late, gone, closed, ord, node, wrapper, bounds>>
 
-\* Rule 8.
+\* Rules 8 and 9. When there is no job, there is nothing to end, and it looks no more.
 EndJob ==
-    /\ over \/ (Break = "SilenceEnds" /\ ~link)
-    /\ job # 0 /\ ~ended[job] /\ (Break = "OverForgotten" => starts = 0)
-    /\ ended' = [ended EXCEPT ![job] = TRUE] /\ stopped' = TRUE
-    /\ UNCHANGED <<link, log, unread, hurt, inst, node, wrapper, bounds>>
+    /\ ~closed /\ (over \/ (Break = "SilenceEnds" /\ ~link /\ job # 0))
+    /\ (grant # "asks" \/ Break = "CancelFirst") /\ (Break = "OverForgotten" => starts = 0)
+    /\ closed' = TRUE
+    /\ IF job # 0 /\ ~ended[job] THEN ended' = [ended EXCEPT ![job] = TRUE] /\ stopped' = TRUE
+                                 ELSE UNCHANGED <<ended, stopped>>
+    /\ UNCHANGED <<link, log, unread, hurt, run, grant, job, lease, at, late, gone, over, ord, node, wrapper, bounds>>
 
 -----------------------------------------------------------------------------
 \* The node.
+
+\* The snapshot is made, or there is none: the instance is told of the run (rule 9).
+Ready ==
+    /\ run = "none"
+    /\ \/ row = "open" /\ run' = "told"
+       \/ Break = "ReadyReopens" /\ row = "over" /\ run' = "late"
+    /\ UNCHANGED <<link, world, grant, job, lease, at, late, gone, over, closed, ord, node, wrapper, bounds>>
 
 \* Rule 1. An order for a run that the node lost gives it its row back, and its file is still there.
 TakeOrder ==
@@ -261,7 +305,7 @@ TakeOrder ==
        ELSE /\ row' = "open" /\ line' = ord'
             /\ file' = IF ord.kind = "started" /\ file[FileOf(ord.job)] = Nothing
                          THEN [file EXCEPT ![FileOf(ord.job)] = <<>>] ELSE file
-    /\ UNCHANGED <<link, world, grant, job, lease, at, late, gone, over, conn, pos, wrapper, bounds>>
+    /\ UNCHANGED <<link, world, run, grant, job, lease, at, late, gone, over, closed, conn, pos, wrapper, bounds>>
 
 \* The wrapper's process prints what its connection brings: one line of its current job.
 Send ==
@@ -315,25 +359,28 @@ SweepUnknown ==
 
 Cut ==
     /\ link /\ cuts < MaxCuts /\ link' = FALSE /\ cuts' = cuts + 1 /\ at' = NotKnown
-    /\ UNCHANGED <<world, grant, job, lease, late, gone, over, ord, node, wrapper, starts, unheard>>
+    /\ UNCHANGED <<world, run, grant, job, lease, late, gone, over, closed, ord, node, wrapper, starts, unheard>>
 
 LinkBack ==
     /\ ~link /\ link' = TRUE
     /\ UNCHANGED <<world, inst, node, wrapper, bounds>>
 
+\* The ask ends with it, and is made again.
 RestartInstance ==
     /\ starts < MaxStarts /\ starts' = starts + 1 /\ at' = NotKnown
-    /\ UNCHANGED <<link, world, grant, job, lease, late, gone, over, ord, node, wrapper, cuts, unheard>>
+    /\ grant' = IF grant = "asks" THEN "none" ELSE grant
+    /\ UNCHANGED <<link, world, run, job, lease, late, gone, over, closed, ord, node, wrapper, cuts, unheard>>
 
 RestartNode ==
     /\ starts < MaxStarts /\ starts' = starts + 1 /\ conn' = FALSE
     /\ UNCHANGED <<link, world, inst, row, line, file, pos, wrapper, cuts, unheard>>
 
-\* With its store the node loses the row. The instance writes the order again (HostRun.tla's rule 6).
+\* With its store the node loses the row, and a fact that was not sent. The instance writes the order again (HostRun.tla's rule 6).
 Wipe ==
     /\ starts < MaxStarts /\ starts' = starts + 1 /\ row # "over" /\ row' = "none" /\ line' = Empty
     /\ conn' = FALSE /\ ord' = [ord EXCEPT !.new = ord.kind # "none"]
-    /\ UNCHANGED <<link, world, grant, job, lease, at, late, gone, over, file, pos, wrapper, cuts, unheard>>
+    /\ run' = IF run = "told" THEN "none" ELSE run
+    /\ UNCHANGED <<link, world, grant, job, lease, at, late, gone, over, closed, file, pos, wrapper, cuts, unheard>>
 
 Killed ==
     /\ wrap = "waits" /\ wrap' = "over"
@@ -346,19 +393,20 @@ CommandEnds ==
 -----------------------------------------------------------------------------
 
 Framework ==
-    \/ Write \/ JobEnds \/ GrantOwn \/ GrantAway \/ ReadLength \/ Put \/ GiveEnd \/ HearOver \/ EndJob
+    \/ Ready \/ HearRun \/ Ask \/ EndAsk
+    \/ Write \/ (wrap # "over" /\ JobEnds) \/ GrantOwn \/ GrantAway \/ ReadLength \/ Put \/ GiveEnd \/ HearOver \/ EndJob
     \/ LatePut \/ TakeOrder \/ Send \/ SayEnd \/ SayShort \/ SayGrant \/ Join \/ SeeOver \/ LinkBack
 
 Next ==
-    \/ Framework \/ (\E n \in 0..Lines : PutUnheard(n)) \/ LoseLog \/ LoseFile \/ Again \/ CutIsEnd
+    \/ Framework \/ JobEnds \/ (\E n \in 0..Lines : PutUnheard(n)) \/ LoseLog \/ LoseFile \/ Again \/ CutIsEnd
     \/ SweepUnknown \/ Cut \/ RestartInstance \/ RestartNode \/ Wipe \/ Killed \/ CommandEnds
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Framework)
 
 TypeOK ==
-    /\ {link, gone, over, conn, hurt} \subseteq BOOLEAN
+    /\ {link, gone, over, closed, conn, hurt} \subseteq BOOLEAN /\ run \in {"none", "told", "heard", "late", "again"}
     /\ log \in [Jobs -> 0..Lines] /\ ended \in [Jobs -> BOOLEAN]
-    /\ grant \in {"none", "own", "away"} /\ job \in 0..2 /\ lease \in {"none", "held", "released"}
+    /\ grant \in {"none", "asks", "own", "away"} /\ job \in 0..2 /\ lease \in {"none", "held", "released"}
     /\ at \in 0..NotKnown /\ row \in {"open", "none", "over"} /\ wrap \in {"waits", "runs", "over"}
     /\ said \in {"none", "ended", "short", "unknown"}
 
@@ -388,7 +436,7 @@ LeaseEnds == wrap = "over" ~> lease # "held"
 OnlyOver == stopped => over
 
 \* No job runs on for a wrapper that is gone.
-JobGoes == over ~> (job = 0 \/ ended[job])
+JobGoes == wrap = "over" ~> [](job = 0 \/ ended[job])
 
 \* No file stays once the wrapper is gone.
 LogGoes == wrap = "over" ~> [](\A j \in Jobs : file[j] = Nothing)

@@ -11,6 +11,14 @@ defmodule CodingAgentFramework.MCPOnNodeTest do
 
   doctest CodingAgentFramework.MCP.OnNode
 
+  defmodule Checker do
+    @moduledoc false
+    def prove(test, caller, target) do
+      send(test, {:prove, caller, target})
+      {:refused, :not_own}
+    end
+  end
+
   # How long the link is down before a call is told so.
   @subject_down 1
 
@@ -35,7 +43,11 @@ defmodule CodingAgentFramework.MCPOnNodeTest do
       last_run: fn _ -> nil end
     ]
 
-    mcp = start_supervised!({MCP, none ++ opts ++ timing ++ [extensions: bundles]})
+    mcp =
+      start_supervised!(
+        {MCP, none ++ opts ++ timing ++ [extensions: bundles, own: {Checker, me}]}
+      )
+
     {:ok, app} = MCP.extensions(bundles, 600_000, 60_000)
 
     path = Path.join(test_dir(), "node.db")
@@ -230,11 +242,25 @@ defmodule CodingAgentFramework.MCPOnNodeTest do
     assert {:refused, _} = call(c.on, "no_such_tool")
   end
 
+  # The names are the schema's own, so that the tool and this place can't differ.
+  test "`kill_own` is made here, by each of the targets that its schema names", c do
+    %{inputSchema: %{properties: named}} = Enum.find(MCP.tools(["low"]), &(&1.name == "kill_own"))
+    targets = Map.keys(named) -- [:signal]
+    assert Enum.sort(targets) == [:pid, :run_id]
+
+    for target <- targets do
+      value = if target == :pid, do: 7, else: "run-r1"
+      assert call(c.on, "kill_own", %{Atom.to_string(target) => value}) == {:refused, :not_own}
+      assert_received {:prove, "d1", {_pid_or_run, ^value}}
+    end
+
+    refute_received {:fact, _}
+  end
+
   test "what a host can't do yet is refused by name, and nothing is stored", c do
     for {tool, args, what} <- [
           {"service_start", %{}, "service_start"},
           {"keep_background", %{}, "keep_background"},
-          {"kill_own", %{"run" => "r1"}, "kill_own by run"},
           {"stop_background", %{"task" => "b1"}, "your own stop_background"},
           {"stop_background", %{"agent" => "d1", "task" => "b1"}, "your own stop_background"},
           {"unit_git", %{"op" => "sync"}, "unit_git sync"}
@@ -242,9 +268,7 @@ defmodule CodingAgentFramework.MCPOnNodeTest do
       assert {:refused, %{reason: :not_on_this_host, what: ^what, text: text}} =
                call(c.on, tool, args)
 
-      no = "caf can't do `#{what}` for an agent on this host yet. Nothing was done."
-      pid = " Call `kill_own` with the `pid` of the command instead."
-      assert text == if(tool == "kill_own", do: no <> pid, else: no)
+      assert text == "caf can't do `#{what}` for an agent on this host yet. Nothing was done."
     end
 
     assert call(c.on, "app_old") == {:refused, {:no_place, "app_old"}}

@@ -3,8 +3,7 @@ defmodule CodingAgentFramework.MCP.OnNode do
   Where a tool call of a node's agent is made (F-891, unit 8): `CodingAgentFramework.MCP.Plug`'s `call:` on a
   node. The node's own `MCP` lists the tools, holds the tokens and makes the calls of this host.
 
-  - **Here:** `reload_tools`, `deps_bump`, `test_db_reset`, `kill_own` by pid, and an app's tool with
-    `place: :node`.
+  - **Here:** `reload_tools`, `deps_bump`, `test_db_reset`, `kill_own`, and an app's tool with `place: :node`.
   - **Refused by name:** what this host can't do yet, and an app's tool with no place.
   - **Refused `:operator_only`:** the operator's tools, as on the workstation. Nothing of the call is stored.
   - **At the instance:** all others, through `CodingAgentFramework.MCP.NodeCaller`. A read of caf's own and a
@@ -29,7 +28,7 @@ defmodule CodingAgentFramework.MCP.OnNode do
   alias CodingAgentFramework.MCP
   alias CodingAgentFramework.MCP.{NodeCaller, Renamed}
 
-  @here ~w(reload_tools deps_bump test_db_reset)
+  @here ~w(reload_tools deps_bump test_db_reset kill_own)
   @reads ~w(agents look transcript screen waits leases cost services service_logs)
   # Each needs a part that no node has yet, or the workstation's checkout or login.
   @not_yet ~w(keep_background service_start)
@@ -75,7 +74,6 @@ defmodule CodingAgentFramework.MCP.OnNode do
       # Before anything is stored: the arguments may have a login's code.
       tool in MCP.operator_tools() -> {:refused, :operator_only}
       tool in @not_yet -> not_yet(tool)
-      tool == "kill_own" -> if args["run"], do: not_yet("kill_own by run"), else: :here
       tool == "stop_background" and args["agent"] in [nil, agent] -> not_yet("your own #{tool}")
       tool == "unit_git" and args["op"] in ~w(push sync) -> not_yet("unit_git #{args["op"]}")
       tool in @reads -> {:instance, :read}
@@ -233,15 +231,9 @@ defmodule CodingAgentFramework.MCP.OnNode do
   defp said(other, _how), do: other
 
   defp not_here(what) do
-    text =
-      "caf can't do `#{what}` for an agent on this host yet. Nothing was done." <> instead(what)
-
+    text = "caf can't do `#{what}` for an agent on this host yet. Nothing was done."
     {:refused, %{reason: :not_on_this_host, what: what, text: text}}
   end
-
-  # A heavy command on a node is a process of the agent's own.
-  defp instead("kill_own by run"), do: " Call `kill_own` with the `pid` of the command instead."
-  defp instead(_what), do: ""
 
   defp not_by_command(tool) do
     text =

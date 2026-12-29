@@ -7,11 +7,26 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Runs, Shell, Store}
-  alias CodingAgentFramework.Runs.{LogLines, NodeAsker, NodePlug, NodeRuns}
+  alias CodingAgentFramework.Runs.{LogLines, NodeAsker, NodeOwn, NodePlug, NodeRuns}
 
   doctest LogLines
   doctest NodeRuns
   doctest NodePlug
+
+  # `Own`, whose proof needs a scope of systemd. The processes and the signal are real.
+  defmodule OwnStandIn do
+    @moduledoc false
+    def prove(at, caller, {:pid, pid}),
+      do: if(caller == at.owner, do: {:ok, %{pid: pid, start: 1}}, else: {:refused, :not_own})
+
+    def owner(at, key), do: tap({:ok, at.owner}, fn _ -> send(at.test, {:owner, key}) end)
+
+    def signal(at, %{pid: pid}, :term) do
+      if at[:stays], do: nil, else: {_, 0} = System.cmd(at.kill, ["-TERM", "#{pid}"])
+      send(at.test, {:signal, pid})
+      {:ok, %{pid: pid, signal: :term, sent: true, gone: !at[:stays]}}
+    end
+  end
 
   @secret "node-s3cret"
   # Longer than a wrapper takes to ask, and short enough to wait for.
@@ -477,6 +492,79 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
   end
 
   # The snapshot of the agent's worktree, named after the rules of `model/tla/RunTree.tla`.
+  defp killer(more \\ %{}) do
+    at = Map.merge(%{owner: "app-fix", kill: program!(:kill), test: self()}, more)
+    test = self()
+    %{own: {OwnStandIn, at}, runs: fn -> find(test) end}
+  end
+
+  # HostLog.tla's rule 9.
+  test "`kill_own` by run ends the wrapper that waits, once, and the run is told over", ctx do
+    run = wrapped(ctx, "toolu_1", "echo ran")
+    asked = fact(ctx, "run", "toolu_1")
+    own = killer()
+    other = killer(%{owner: "app-two"})
+    assert NodeOwn.prove(own, "app-two", {:run, "toolu_1"}) == {:refused, :not_own}
+    # The row says "app-fix", as the wrapper typed it. The process is another's.
+    assert NodeOwn.prove(other, "app-fix", {:run, "toolu_1"}) == {:refused, :not_own}
+
+    {:ok, proof} = NodeOwn.prove(own, "app-fix", {:run, "run-toolu_1"})
+    key = "#{asked.body["pid"]} #{asked.body["start"]}"
+    assert_received {:owner, ^key}
+    assert NodeOwn.signal(own, proof, :kill) == {:refused, {:bad, :signal}}
+    refute_received {:signal, _}
+
+    pid = String.to_integer(asked.body["pid"])
+    # No job on another host is known, so nothing is said of one.
+    assert NodeOwn.signal(own, proof, :term) ==
+             {:ok, %{run: "run-toolu_1", pid: pid, signal: :term, sent: true, gone: true}}
+
+    assert_received {:signal, ^pid}
+    assert {status, ""} = ended(run)
+    assert status != 0
+    no_run = {:refused, {:no_run, "run-toolu_1"}}
+    assert NodeOwn.prove(own, "app-fix", {:run, "run-toolu_1"}) == no_run
+    fact(ctx, "run_over", "toolu_1")
+    assert NodeOwn.prove(own, "app-fix", {:run, "run-toolu_1"}) == no_run
+    assert [_only] = facts(ctx, "run_over")
+    refute_received {:signal, _}
+  end
+
+  test "`kill_own` of a run elsewhere says what comes next, and promises nothing while it is there",
+       ctx do
+    {run, asked} = elsewhere(ctx, "toolu_1")
+    started(ctx, asked)
+    # By its job's id too, as the wrapper printed it.
+    job = job(asked)
+    stays = killer(%{stays: true})
+    {:ok, proof} = NodeOwn.prove(stays, "app-fix", {:run, job})
+    assert {:ok, %{gone: false} = said} = NodeOwn.signal(stays, proof, :term)
+    refute is_map_key(said, :job)
+
+    own = killer()
+    assert {:ok, %{linked: true} = proof} = NodeOwn.prove(own, "app-fix", {:run, job})
+    up(ctx, false)
+    assert {:ok, %{linked: false} = later} = NodeOwn.prove(own, "app-fix", {:run, job})
+    assert {:ok, %{job: "will be asked to end"}} = NodeOwn.signal(stays_gone(), proof, :term)
+
+    # The node ends between the signal and the fact. The next one tells it, from the row.
+    :ok = stop_supervised(:asker)
+
+    assert {:ok, %{gone: true, job: "will be asked to end once the link is back"}} =
+             NodeOwn.signal(own, later, :term)
+
+    assert {status, ""} = ended(run)
+    assert status != 0
+    assert facts(ctx, "run_over") == []
+    assert NodeOwn.prove(own, "app-fix", {:run, job}) == {:unknown, :no_asker}
+    asker!(ctx)
+    fact(ctx, "run_over", "toolu_1")
+    assert [_only] = facts(ctx, "run_over")
+  end
+
+  # Its signal reaches a process that is gone already.
+  defp stays_gone, do: killer(%{kill: program!(true)})
+
   defp worktree(ctx, more \\ %{}) do
     tree = Path.join(ctx.dir, "tree")
     File.mkdir!(tree)

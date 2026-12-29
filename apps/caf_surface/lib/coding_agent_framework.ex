@@ -2876,7 +2876,7 @@ defmodule CodingAgentFramework do
            extensions: extensions,
            deps_bump: deps_bumper(c, w.programs, pid),
            unit_git: git,
-           own: {Own, own},
+           own: {Runs.NodeOwn, %{own: {Own, own}, runs: fn -> pid.(:node_runs) end}},
            test_dbs: w.test_dbs && {TestDbs.Projects, w.test_dbs}
          ]}
     end

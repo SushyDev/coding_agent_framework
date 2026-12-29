@@ -175,6 +175,13 @@ defmodule CodingAgentFramework.Runs.NodeRuns do
   def get(db, run),
     do: db |> Store.select("node_runs", @columns, "run = ?1", [run]) |> List.first()
 
+  @doc "The open run that `id` names: by its own id, by `run-<id>`, as the wrapper prints it, or by its job. Or nil."
+  @spec named(Store.db(), String.t()) :: row | nil
+  def named(db, id) do
+    where = "state = 'open' AND ?1 IN (run, 'run-' || run, job) ORDER BY run = ?1 DESC"
+    db |> Store.select("node_runs", @columns, where, [id]) |> List.first()
+  end
+
   @doc "The runs whose process was there at the last look."
   @spec live(Store.db()) :: [row]
   def live(db), do: Store.select(db, "node_runs", @columns, "state = 'open' ORDER BY rowid", [])

@@ -213,8 +213,8 @@ defmodule CodingAgentFramework.MCP do
     `:no_owner`, `:self`, `:unsupported`, …) with nothing sent; then an act `kill_own` in `Acts`, its
     detail the proof and the signal, and `signal/3`, whose answer settles it and is the
     tool's: `%{pid, signal, sent, gone}`, or a run's `%{run, ended}`, with `kept: true` once
-    the run's row holds its cancel (F-879). Refused `:no_own`
-    without `own:`.
+    the run's row holds its cancel (F-879). On a node a run's is a pid's with `run`, and with `job`,
+    what comes next for its job on another host (`Runs.NodeOwn`). Refused `:no_own` without `own:`.
   - `answer_startup(agent, kind, label)`: the operator's alone (F-140); any other caller is
     refused `:operator_only`. The startup dialog an interactive start waits on (`kind`
     `trust` or `imports`, as the agent row shows it, `Sessions.Agents.dialog/1`), answered by
