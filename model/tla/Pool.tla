@@ -311,6 +311,30 @@
 (* Models CodingAgentFramework.Pool.Turn (the request and the host) and    *)
 (* CodingAgentFramework.Scheduler (the grant that reads it).               *)
 (*                                                                         *)
+(* A whole run that accepts a share (F-1030, the shapes "share" and        *)
+(* "shares"). Run 2 may give, beside its whole need, the share it takes    *)
+(* instead (`HasShare`). It closes a host to every other run, so it may do *)
+(* that only while the others have somewhere to go (`Closable`): another   *)
+(* host takes runs (`TakesRuns`), and each other waiting run that fits the *)
+(* host fits such another one too. A host that is held, late, away or      *)
+(* quiet, that a whole run has, or that is kept for another request, takes *)
+(* none. Only then is a host kept for run 2 or granted to it whole. While  *)
+(* no host can be, the run takes its share at once, and past its bound it  *)
+(* takes it too when another request has the turn (`ShareDue`). Nothing of *)
+(* this is stored but the grant's own answer, the lease's `whole`, by which*)
+(* its room is counted. Runs 1 and 3 ask for ever and fit both hosts, run 4*)
+(* asks for ever and names host a, and either host may be held. In "shares"*)
+(* run 3 is a strict whole run instead, ahead of run 2. Checked:           *)
+(* `AloneTakesOthers` (Breaks KeptAlone and LeftOut), `WholeNeedsOther`    *)
+(* (Break WholeAnyway), `ShareNotHeldUp` (Break ShareWaits), `ShareIsLast` *)
+(* (Break ShareFirst), `StrictIsWhole` (Break StrictShared), `GrantStays`  *)
+(* (Break WholeCut) and `ShareIsServed`. The queue's order is not in the   *)
+(* model: that run 2 is served is under strong fairness of its grant, which*)
+(* stands for the pass that asks the oldest request first. A host under    *)
+(* pressure or full from outside the pool, and the workstation, are left to*)
+(* the tests. Models CodingAgentFramework.Pool.Turn (who takes runs, and the*)
+(* turn) and CodingAgentFramework.Scheduler (the grant's needs).           *)
+(*                                                                         *)
 (* A host's own run (F-891, the shape "own"). A command that an agent on a *)
 (* pool host runs there itself holds a lease of that host, and it has no   *)
 (* timeout (HostRun.tla). So the promise of the bound above does not hold  *)
@@ -389,6 +413,8 @@ CONSTANTS
                \* "turn": a whole run on host a beside small runs that never stop asking (F-969);
                \* "turns": the same on two hosts, one of which may be held; "load": two hosts, one
                \* with load from outside the pool; "own": run 1 is host a's own, with no timeout;
+               \* "share": a whole run that accepts a share, on two hosts, either of which may
+               \* be held; "shares": the same beside a strict whole run (F-1030);
               \* "elsewhere": run 1 only, whose wrapper is on host a, and which fits b too;
                \* "elsewherews": the same, and the workstation may take it as a job;
                \* "elsewhereoff": the same, and the config does not let it;
@@ -432,6 +458,13 @@ Breaks == {
     "NoTurn",           \* no host is kept for a whole run past its bound (F-969)
     "TurnOutlives",     \* a host stays kept when the whole run's request is gone
     "LoadHeld",         \* a host with load from outside the pool stays kept
+    "KeptAlone",        \* a host is kept for a run with a share while no other takes runs (F-1030)
+    "LeftOut",          \* one is kept though a waiting run fits no other host that takes runs
+    "WholeAnyway",      \* a run with a share is granted whole without reading the other hosts
+    "ShareWaits",       \* it takes its share only past its bound
+    "ShareFirst",       \* it takes its share while a host may still be had whole
+    "StrictShared",     \* a run that gave no share is granted a host that is not its alone
+    "WholeCut",         \* a whole lease becomes a share when the other host is held
     "OwnReleased",      \* a lost lease of a host's own run is released past the bound (F-891)
     "OwnForOther",      \* a grant on another host is held by the wrapper too, as its own host's is
     "OwnUnlinked",      \* the own host is granted while its link is down
@@ -453,7 +486,7 @@ Breaks == {
 ASSUME Break \in Breaks
 ASSUME MaxGrants \in Nat
 ASSUME Shape \in {"whole", "shared", "copy", "mixed", "held", "labels", "ws", "wswhole", "named",
-                  "member", "runs", "faster", "turn", "turns", "load", "own", "elsewhere",
+                  "member", "runs", "faster", "turn", "turns", "load", "share", "shares", "own", "elsewhere",
                   "elsewherews", "elsewhereoff", "wsone", "wsmark"}
 
 \* The shape "held" (F-465): host a may be held by the operator. The shape "member" (F-635)
@@ -492,7 +525,9 @@ WithHistory == IF FasterShape THEN {2} ELSE {}
 \* drained, and one thing at a time (a veto, a hold, a quiet window) bars the fast host. The other
 \* shapes check those steps.
 \* The shapes "turn", "turns" and "load" send none: a job there is one step (F-969).
-TurnShape == Shape \in {"turn", "turns", "load"}
+\* So do "share" and "shares", where a whole run accepts a share (F-1030).
+ShareShape == Shape \in {"share", "shares"}
+TurnShape == Shape \in {"turn", "turns", "load"} \/ ShareShape
 Sends(r) == (FasterShape => r = 1) /\ ~TurnShape
 
 \* The remote members, which beat. The workstation is none of them.
@@ -521,8 +556,10 @@ RunsOf == [h \in Limited |-> 1]
 \* (Break_Pool_LabelsIgnored).
 \* In the shapes of a whole run's turn (F-969) run 2 is whole, 1 and 3 ask for ever, 4 is a landing.
 Runs == IF FasterShape \/ Shape = "load" THEN 1..3 ELSE IF TurnShape THEN 1..4 ELSE 1..2
-Again == IF TurnShape THEN {1, 3} ELSE {}
-Landing(r) == TurnShape /\ r = 4
+\* In "share" 4 is no landing: it asks for ever too, and names host a. In "shares" 3 is whole.
+Again == CASE Shape = "share" -> {1, 3, 4} [] Shape = "shares" -> {1, 4}
+           [] OTHER -> IF TurnShape THEN {1, 3} ELSE {}
+Landing(r) == TurnShape /\ ~ShareShape /\ r = 4
 \* The cores of host h that work from outside the pool takes.
 Load(h) == IF Shape = "load" /\ h = "a" THEN 1 ELSE 0
 WholeShape == Shape = "whole"
@@ -533,11 +570,18 @@ NeedOs == [r \in Runs |-> IF r = 2 /\ WholeShape THEN "linux" ELSE "any"]
 \* In the shape "faster" run 1 names the fast host, and run 3 the slow one (F-904).
 NeedHost == [r \in Runs |->
     IF FasterShape THEN (CASE r = 1 -> FastHost [] r = 3 -> SlowHost [] OTHER -> "any")
-    ELSE IF OwnShape \/ (r = 2 /\ (WholeShape \/ RunsShape)) THEN "a" ELSE "any"]
-Whole == [r \in Runs |-> r = 2 /\ (WholeShape \/ TurnShape \/ WsWholeShape)]
-NeedCores == [r \in Runs |-> IF r = 2 /\ TurnShape THEN 2 ELSE 1]
+    ELSE IF OwnShape \/ (r = 2 /\ (WholeShape \/ RunsShape)) \/ (r = 4 /\ ShareShape) THEN "a"
+    ELSE "any"]
+Whole == [r \in Runs |->
+    (r = 2 /\ (WholeShape \/ TurnShape \/ WsWholeShape)) \/ (r = 3 /\ Shape = "shares")]
+NeedCores == [r \in Runs |-> IF Whole[r] /\ TurnShape THEN 2 ELSE 1]
+\* Run 2 accepts a share of one core (F-1030).
+HasShare(r) == ShareShape /\ r = 2
+\* The cores run r takes when it is granted whole, or not.
+CoresAs(r, whole) == IF HasShare(r) /\ ~whole THEN 1 ELSE NeedCores[r]
 NeedMemPerCore == [r \in Runs |-> IF r = 1 \/ ~WholeShape THEN 2 ELSE 1]
 NeedMem(r) == NeedCores[r] * NeedMemPerCore[r]
+MemAs(r, whole) == CoresAs(r, whole) * NeedMemPerCore[r]
 NeedHas == [r \in Runs |-> IF r = 1 /\ (Shape \in {"labels", "member"} \/ WsShape)
                              THEN {"postgres"} ELSE {}]
 
@@ -578,9 +622,9 @@ HostStates == {"none", "live", "expired", "gone"}
 \* host) or ended (its job ended there, its end not yet read); `lost` once its host expired
 \* after its job was sent; `stop` once a hold that asked `end` marked it (F-465); `ws` when it
 \* holds a unit of the workstation's too, which only the break RemoteTakesWs writes (F-623); `own`
-\* when the run's wrapper holds it, not a job (F-891).
+\* when the run's wrapper holds it, not a job (F-891); `whole` when it was granted its host whole.
 Leases == [r : Runs, h : Hosts, f : 1..MaxGrants, st : {"granted", "running", "ended"},
-           lost : BOOLEAN, stop : BOOLEAN, ws : BOOLEAN, own : BOOLEAN]
+           lost : BOOLEAN, stop : BOOLEAN, ws : BOOLEAN, own : BOOLEAN, whole : BOOLEAN]
 
 \* What bars every run from a host: nothing, a host that did not answer, or, only under
 \* PairMarksHost and WsPairMarks, a refusal of one run.
@@ -628,9 +672,9 @@ On(h) == {l \in leases : l.h = h}
 
 RECURSIVE CoresIn(_), MemIn(_)
 CoresIn(S) == IF S = {} THEN 0 ELSE LET l == CHOOSE l \in S : TRUE IN
-              NeedCores[l.r] + CoresIn(S \ {l})
+              CoresAs(l.r, l.whole) + CoresIn(S \ {l})
 MemIn(S) == IF S = {} THEN 0 ELSE LET l == CHOOSE l \in S : TRUE IN
-            NeedMem(l.r) + MemIn(S \ {l})
+            MemAs(l.r, l.whole) + MemIn(S \ {l})
 
 \* Host h declares every label run r needs (F-613).
 Covers(r, h) == NeedHas[r] \subseteq HasOf[h]
@@ -647,19 +691,23 @@ Fits(r, h) == FitsBare(r, h) /\ Covers(r, h)
 
 \* The declared room: the host's unreleased leases, lost ones included, leave room for r, and,
 \* on a host that names its most runs, are fewer than that (F-820; not under RunsIgnored).
-DeclaredRoom(r, h) ==
-    /\ CoresIn(On(h)) + NeedCores[r] <= CoresOf[h]
-    /\ MemIn(On(h)) + NeedMem(r) <= MemOf[h]
+DeclaredRoomAs(r, h, whole) ==
+    /\ CoresIn(On(h)) + CoresAs(r, whole) <= CoresOf[h]
+    /\ MemIn(On(h)) + MemAs(r, whole) <= MemOf[h]
     /\ h \in Limited /\ Break # "RunsIgnored" => Cardinality(On(h)) + 1 <= RunsOf[h]
+DeclaredRoom(r, h) == DeclaredRoomAs(r, h, Whole[r])
 
 \* The measured room: the beat's free cores, less those granted since, hold r. A host that
 \* names its most runs has that limit in its place (F-902; not under MeasureBars).
-MeasuredRoom(r, h) == NeedCores[r] <= meas[h] \/ (h \in Limited /\ Break # "MeasureBars")
+MeasuredRoomAs(r, h, whole) ==
+    CoresAs(r, whole) <= meas[h] \/ (h \in Limited /\ Break # "MeasureBars")
+MeasuredRoom(r, h) == MeasuredRoomAs(r, h, Whole[r])
 
 \* A whole run takes a host with nothing else on it, and nothing goes beside one.
-Alone(r, h) ==
-    /\ Whole[r] => On(h) = {}
-    /\ \A l \in On(h) : ~Whole[l.r]
+AloneAs(h, whole) ==
+    /\ whole => On(h) = {}
+    /\ \A l \in On(h) : ~l.whole
+Alone(r, h) == AloneAs(h, Whole[r])
 
 \* The copy a lease carries: its run's, whether the run is alone or not (F-402); under
 \* CopyUnwritten, none (0) for a run not alone, as F-400 wrote it.
@@ -836,12 +884,35 @@ HeldBack(r, h) ==
 \* A run asked before r is held back, which bars r only under HeldBackBlocks.
 BehindHeld(r) == \E q \in Runs, h \in Hosts : q < r /\ rq[q] = "queued" /\ MayWait(q, h)
 
+\* Host h takes runs (F-1030): it answers, nobody holds it, no whole run has it, and it is not in
+\* `kept`, the hosts kept for another request. A full one does: its runs end.
+TakesRuns(h, kept) ==
+    /\ hs[h] = "live" /\ age[h] = 0 /\ away[h] = "no" /\ ~seen[h] /\ quiet[h] = "no"
+    /\ h \notin kept
+    /\ \A l \in On(h) : ~l.whole
+
+\* Run r may close host h to every other run: another host takes runs, and so does one for each
+\* other waiting run that fits h.
+Closable(r, h, kept) ==
+    LET others == {g \in Hosts \ {h} : TakesRuns(g, kept)} IN
+    /\ others # {}
+    /\ \A p \in Runs \ {r} : rq[p] = "queued" /\ Fits(p, h) => \E g \in others : Fits(p, g)
+
+\* The turn's own reading of it.
+MayClose(r, h, kept) ==
+    CASE ~HasShare(r) \/ Break = "KeptAlone" -> TRUE
+      [] Break = "LeftOut" -> \E g \in Hosts \ {h} : TakesRuns(g, kept)
+      [] OTHER -> Closable(r, h, kept)
+
 \* Host h may be kept for the whole run q: it fits, and is out for its room alone, or not at all.
 \* One with no lease for long and still no room by its measure has load from outside the pool.
-MayKeep(q, h) ==
+MayKeepBut(q, h, kept) ==
+    /\ h \notin kept
+    /\ MayClose(q, h, kept)
     /\ hs[h] = "live" /\ age[h] = 0 /\ ~veto[h] /\ away[h] = "no" /\ ~seen[h] /\ quiet[h] = "no"
     /\ Fits(q, h) /\ CopyFree(q, h) /\ q \notin tried[h]
     /\ On(h) = {} /\ idle[h] /\ Break # "LoadHeld" => MeasuredRoom(q, h)
+MayKeep(q, h) == MayKeepBut(q, h, {})
 
 \* The place in `ord` of host h's newest grant that is not a landing's, 0 with none.
 Newest(h) ==
@@ -855,21 +926,47 @@ Pick(q, h) ==
 
 \* Host h is kept for a whole run past its bound that still waits (F-969): the design's rule.
 WaitsPast(q) == TurnShape /\ Whole[q] /\ past[q] /\ rq[q] = "queued"
-Kept(h) == \E q \in Runs : WaitsPast(q) /\ Pick(q, h)
+\* The turn is the first one's that has such a host. Run 3 is ahead of run 2 (F-1030).
+HasTurn(q) ==
+    /\ WaitsPast(q) /\ \E h \in Hosts : MayKeep(q, h)
+    /\ ~\E p \in Runs : p > q /\ WaitsPast(p) /\ \E h \in Hosts : MayKeep(p, h)
+Kept(h) == \E q \in Runs : HasTurn(q) /\ Pick(q, h)
+\* The hosts kept from run r: another run's.
+KeptOff(r) == {h \in Hosts : \E q \in Runs \ {r} : HasTurn(q) /\ Pick(q, h)}
+
+\* The run r with a share takes it (F-1030): no host can be had whole, or its bound has passed
+\* and the turn is another run's.
+ShareDue(r) ==
+    \/ ~\E h \in Hosts : MayKeepBut(r, h, KeptOff(r))
+    \/ past[r] /\ ~HasTurn(r)
+
+\* A run is granted host h whole: one with a share when it may close h and h is free for it whole.
+WholeHere(r, h) ==
+    IF HasShare(r)
+      THEN /\ Closable(r, h, KeptOff(r)) \/ Break = "WholeAnyway"
+           /\ MeasuredRoomAs(r, h, TRUE) /\ DeclaredRoomAs(r, h, TRUE) /\ AloneAs(h, TRUE)
+      ELSE Whole[r] /\ (Break = "StrictShared" => Closable(r, h, KeptOff(r)))
+
+\* The grant's own reading of when a run takes no whole host.
+ShareGiven(r) ==
+    CASE Break = "ShareWaits" -> ShareDue(r) /\ past[r]
+      [] Break = "ShareFirst" -> TRUE
+      [] OTHER -> ShareDue(r)
 
 \* The grant's own reading of it.
 KeptFrom(r, h) ==
-    /\ TurnShape /\ ~Whole[r] /\ ~Landing(r)
+    /\ TurnShape /\ ~Landing(r)
     /\ CASE Break = "NoTurn" -> FALSE
-         [] Break = "TurnOutlives" -> \E q \in Runs : Whole[q] /\ past[q] /\ Pick(q, h)
-         [] OTHER -> Kept(h)
+         [] Break = "TurnOutlives" ->
+              ~Whole[r] /\ \E q \in Runs : Whole[q] /\ past[q] /\ Pick(q, h)
+         [] OTHER -> h \in KeptOff(r)
 
 \* A lease's id. A run that asks for ever has one lease at a time, so its number serves (F-969).
 Id(r) == IF TurnShape THEN r ELSE next
 
 \* The grant: one step that reads the host's state and last beat, the run's needs, and the
 \* host's leases, and writes the lease with its host and a new fence. Only a fresh beat counts.
-Grant(r, h) ==
+Grant(r, h) == LET whole == WholeHere(r, h) IN
     /\ rq[r] = "queued"
     /\ waits[r]
     /\ next <= MaxGrants
@@ -882,9 +979,10 @@ Grant(r, h) ==
     /\ r \notin tried[h] \/ Break \in {"AwayUnmarked", "PairUnread"}
     /\ ~seen[h] \/ Break = "GrantWhileHeld"
     /\ quiet[h] = "no"
-    /\ MeasuredRoom(r, h)
-    /\ DeclaredRoom(r, h) \/ Break = "RoomIgnored"
-    /\ Alone(r, h) \/ Break = "WholeShared"
+    /\ HasShare(r) /\ ~whole => ShareGiven(r)
+    /\ MeasuredRoomAs(r, h, whole)
+    /\ DeclaredRoomAs(r, h, whole) \/ Break = "RoomIgnored"
+    /\ AloneAs(h, whole) \/ Break = "WholeShared"
     /\ CopyFree(r, h) \/ Break = "BesideOwn"
     /\ h = Home(r) => link \/ Break = "OwnUnlinked"
     /\ ~HeldBack(r, h)
@@ -896,9 +994,9 @@ Grant(r, h) ==
     /\ fence' = [fence EXCEPT ![r] = Id(r)]
     /\ next' = IF TurnShape THEN next ELSE next + 1
     /\ leases' = leases \cup {[r |-> r, h |-> h, f |-> Id(r), st |-> "granted", lost |-> FALSE,
-                                stop |-> FALSE, ws |-> Break = "RemoteTakesWs",
+                                stop |-> FALSE, ws |-> Break = "RemoteTakesWs", whole |-> whole,
                                 own |-> h = Home(r) \/ (Break = "OwnForOther" /\ HasHome(r))]}
-    /\ meas' = [meas EXCEPT ![h] = IF @ < NeedCores[r] THEN 0 ELSE @ - NeedCores[r]]
+    /\ meas' = [meas EXCEPT ![h] = IF @ < CoresAs(r, whole) THEN 0 ELSE @ - CoresAs(r, whole)]
     /\ idle' = [idle EXCEPT ![h] = FALSE]
     /\ ord' = IF TurnShape /\ ~Landing(r) THEN Append(SelectSeq(ord, LAMBDA g : g # h), h) ELSE ord
     /\ UNCHANGED <<wsp, lq, wsveto, quiet, worth, past, link, wsjob, mark, held, seen, said, waits, result, hs, age, veto, away, tried>>
@@ -995,12 +1093,13 @@ Leave(r) ==
 \* `how` "end" also marks to end every lease on the host not yet released (every one `leases`
 \* holds); "keep" changes no lease.
 Hold(h, how) ==
-    /\ (OneRun /\ ~ElsewhereShape /\ h = "a") \/ (Shape = "turns" /\ h = "a" /\ how = "keep") \/ (FasterShape /\ h = FastHost /\ how = "keep" /\ ~veto[h] /\ quiet[h] = "no")
+    /\ (OneRun /\ ~ElsewhereShape /\ h = "a") \/ (Shape = "turns" /\ h = "a" /\ how = "keep") \/ (ShareShape /\ how = "keep") \/ (FasterShape /\ h = FastHost /\ how = "keep" /\ ~veto[h] /\ quiet[h] = "no")
     /\ held[h] = "no"
     /\ held' = [held EXCEPT ![h] = how]
     /\ seen' = [seen EXCEPT ![h] = TRUE]
     /\ leases' = IF how = "end"
                    THEN {IF l.h = h THEN [l EXCEPT !.stop = TRUE] ELSE l : l \in leases}
+                   ELSE IF Break = "WholeCut" THEN {[l EXCEPT !.whole = FALSE] : l \in leases}
                    ELSE leases
     /\ UNCHANGED <<said, wsp, lq, wsveto, quiet, fvars, rq, waits, fence, result, next, hs, age, meas, veto, away, tried>>
 
@@ -1117,7 +1216,7 @@ Finish(l) ==
 
 \* Host h has had no lease for long: longer than a beat's period, so its measure shows its last end.
 IdleLong(h) ==
-    /\ TurnShape /\ hs[h] = "live" /\ On(h) = {} /\ ~idle[h]
+    /\ TurnShape /\ ~ShareShape /\ hs[h] = "live" /\ On(h) = {} /\ ~idle[h]
     /\ meas[h] = CoresOf[h] - Load(h)
     /\ idle' = [idle EXCEPT ![h] = TRUE]
     /\ UNCHANGED <<worth, past, ord, link, wsjob, mark, quiet>>
@@ -1354,6 +1453,7 @@ MarkSpec == Spec /\ WF_vars(WsMarkEnds)
 TurnSpec ==
     /\ Init /\ [][Next]_vars
     /\ \A r \in Runs : WF_vars(\E h \in Hosts : Grant(r, h)) /\ WF_vars(PastBound(r))
+    /\ \A r \in {q \in Runs : HasShare(q)} : SF_vars(\E h \in Hosts : Grant(r, h))
     /\ \A r \in Runs : WF_vars(\E l \in leases : l.r = r /\ Finish(l))
     /\ \A h \in Hosts : WF_vars(Register(h)) /\ WF_vars(Beat(h)) /\ WF_vars(IdleLong(h))
 
@@ -1395,7 +1495,7 @@ ResultIsNewest == \A r \in Runs : result[r] \in {0, fence[r]}
 FitsNeeds == \A l \in leases : Fits(l.r, l.h)
 
 \* A whole run's lease is the only one on its host.
-WholeAlone == \A l \in leases : Whole[l.r] => On(l.h) = {l}
+WholeAlone == \A l \in leases : l.whole => On(l.h) = {l}
 
 \* The run of a slot request naming host h, as one core on h while its lease is held (F-623).
 NamedOn(h) == IF h = NamedHost /\ lq["named"] = "held" THEN 1 ELSE 0
@@ -1601,7 +1701,7 @@ NoMemberOnlyNoneInTime ==
     [][\A r \in Runs : rq[r] # "nomember" /\ rq'[r] = "nomember" => NoneInTime(r)]_vars
 
 \* A kept host takes no new run but a landing and the whole run itself (F-969).
-KeptTakesNone == [][\A l \in New : Kept(l.h) => Whole[l.r] \/ Landing(l.r)]_vars
+KeptTakesNone == [][\A l \in New : l.h \in KeptOff(l.r) => Landing(l.r)]_vars
 
 \* From some time on host a is held for good, or free for good.
 Settles == <>[](held["a"] = "no") \/ <>[](held["a"] # "no")
@@ -1609,5 +1709,44 @@ Settles == <>[](held["a"] = "no") \/ <>[](held["a"] # "no")
 \* A whole run that fits a host is served, while others never stop asking (F-969).
 WholeIsServed ==
     Settles => \A r \in Runs : Whole[r] /\ rq[r] = "queued" ~> rq[r] # "queued"
+
+-----------------------------------------------------------------------------
+\* A whole run that accepts a share (F-1030).
+
+\* A run that gave no share is granted its host whole, whatever the other hosts do.
+StrictIsWhole == \A l \in leases : Whole[l.r] /\ ~HasShare(l.r) => l.whole
+
+\* No host is kept from a run that has no other one to go to, for a run that accepts a share.
+AloneTakesOthers ==
+    \A r \in Runs, h \in Hosts :
+        /\ ShareShape /\ ~Whole[r] /\ Free(r, h)
+        /\ ~\E q \in Runs : ~HasShare(q) /\ WaitsPast(q)
+        /\ ~\E g \in Hosts \ {h} : TakesRuns(g, {}) /\ Fits(r, g)
+        => ENABLED Grant(r, h)
+
+\* A run that accepts a share closes a host only while every other waiting run has another.
+WholeNeedsOther ==
+    [][\A l \in New : HasShare(l.r) /\ l.whole => Closable(l.r, l.h, KeptOff(l.r))]_vars
+
+\* Where the rule gives the share and a host has room for it, nothing holds the run up.
+ShareNotHeldUp ==
+    \A r \in Runs, h \in Hosts :
+        /\ HasShare(r) /\ rq[r] = "queued" /\ ShareDue(r)
+        /\ TakesRuns(h, KeptOff(r)) /\ Fits(r, h)
+        /\ DeclaredRoomAs(r, h, FALSE) /\ MeasuredRoomAs(r, h, FALSE)
+        => ENABLED Grant(r, h)
+
+\* It gets its share only then: while a host can be had whole within its bound, it waits for it.
+ShareIsLast == [][\A l \in New : HasShare(l.r) /\ ~l.whole => ShareDue(l.r)]_vars
+
+\* What a lease was granted as stays until its release, whatever the other host does.
+GrantStays == [][\A l \in leases, m \in leases' : m.f = l.f => m.whole = l.whole]_vars
+
+\* From some time on the holds stay as they are, and leave one host free.
+OneStays == \E off \in {{}, {"a"}, {"b"}} : <>[]({h \in Hosts : held[h] # "no"} = off)
+
+\* A whole run is served, with a share or without, while small runs never stop asking.
+ShareIsServed ==
+    OneStays => \A r \in Runs : Whole[r] /\ rq[r] = "queued" ~> rq[r] # "queued"
 
 =============================================================================

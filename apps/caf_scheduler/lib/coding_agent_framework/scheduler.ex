@@ -106,7 +106,7 @@ defmodule CodingAgentFramework.Scheduler do
   their slots alone.
 
   **The pool** (F-370, `model/tla/Pool.tla`). A request `where: :pool` carries `needs:`
-  (`Pool.Place.needs/1`'s shape; refused `{:bad, :needs}`) and `key:` (its run's history key,
+  (`Pool.Place.needs/1`'s shape; refused `{:bad, :needs}`, or `{:bad, :share}`) and `key:` (its run's history key,
   or nil), and its `units` may be empty or name shared resources only. Its grant is one step:
   the pool hosts' beat rows are read (only a fresh one, before its `late_at`, counts), then one
   transaction reads the unreleased leases (so work granted and not yet running counts), ranks
@@ -184,6 +184,17 @@ defmodule CodingAgentFramework.Scheduler do
   `whole_after:`, the longest run on the host and the landings granted there meanwhile. A host that
   goes out, or a restart, starts the last two again, and landings without end leave no bound.
   This host is never kept: its room is its units.
+
+  **A whole run that accepts a share** (F-1030, `Pool.tla`'s shapes "share" and "shares";
+  `Pool.Turn.stays/4`). Its needs may name a `share:`. Then a host is kept for it, or granted
+  to it whole, only while every other run has somewhere to go. A host it may not close reads
+  `:needed` or `:last` while it waits for one that it may. When it may close none, before its bound too, it
+  takes its share of any host with room, ranked as any run, and a full one reads `{:full,
+  :share}`. Past its bound it takes its share too when another request has the turn. A share is
+  granted for good: one missed beat of the only other host is enough. A lease granted whole
+  stays whole when the other host goes. This host is closed only while two pool hosts take runs.
+  All of it is worked out again by each pass and grant; only the lease's `needs` say what was
+  granted: `whole`, or the share's cores and memory.
 
   **A check that skips its pass** (F-941, `model/tla/PassSkip.tla`, `Scheduler.Mark`). A pass reads
   each table once, for all the requests that wait, and decides by that one value and the
@@ -2045,7 +2056,7 @@ defmodule CodingAgentFramework.Scheduler do
     accounts = for %{account: account} when account != nil <- reqs, uniq: true, do: account
     rooms = Map.new(accounts, &{&1, room(s, &1)})
     times = Map.new(estimated_keys(s, reqs), &{&1, Table.times(s.db, &1, Short.keep())})
-    whole? = Enum.any?(s.entries, &whole?/1)
+    whole? = Enum.any?(reqs, &match?(%{host: :pool, needs: %{whole: true}}, &1))
     last = if whole?, do: Map.new(s.pool.hosts, &{&1, Table.last_on(s.db, &1)}), else: %{}
 
     silent =
@@ -2108,8 +2119,11 @@ defmodule CodingAgentFramework.Scheduler do
           for %{req: req} <- Enum.sort_by(past, &{&1.asked_at, &1.seq}),
               reserved = Queue.reserved(w.entries, req.class, held, w.capacity, turn(w)),
               Queue.fits?(Map.get(req, :check, req.units), held, reserved, w.capacity) do
-            members = remote(w, req, w.read.beats, {leases, holds}, t, quiet)
-            %{id: req.id, whys: for(m <- members, do: {m.name, Place.why_not(req.needs, m)})}
+            {beats, read} = {w.read.beats, {leases, holds}}
+            stays = stays(w, req, beats, read, t, quiet)
+            why = &(stays.(&1, 1) || Place.why_not(req.needs, &1))
+            members = remote(w, req, beats, read, t, quiet)
+            %{id: req.id, whys: for(m <- members, do: {m.name, why.(m)})}
           end
 
         %{w | whole_turn: Turn.of(requests, leases, w.read.last, t)}
@@ -2175,11 +2189,13 @@ defmodule CodingAgentFramework.Scheduler do
     {whys, wait}
   end
 
-  # A member's reason. A whole run's own on the host kept for it says so (F-969).
+  # A member's reason. A whole run's own on the host kept for it says so (F-969), as does one that
+  # waits for its share there (F-1030).
   defp why_not(%{whole_turn: turn}, %{id: id} = req, %{name: name} = m) do
     case {Place.why_not(req.needs, m), turn} do
       {:full, %{id: ^id, host: ^name, landing: true}} -> {:full, :kept_landing}
       {:full, %{id: ^id, host: ^name}} -> {:full, :kept}
+      {:full, _turn} when is_map_key(m, :needs) and not m.needs.whole -> {:full, :share}
       {why, _turn} -> why
     end
   end
@@ -2202,7 +2218,7 @@ defmodule CodingAgentFramework.Scheduler do
       for m <- members,
           m.name != s.host and times[m.name] != nil,
           Place.why_not(req.needs, m) == :full,
-          do: m.name
+          do: m
 
     with [_ | _] <- full,
          [{best, _estimate} | _] <- ranked(s, req, members, history),
@@ -2210,7 +2226,7 @@ defmodule CodingAgentFramework.Scheduler do
          false <- best == s.host and from_other_host?(req),
          free when free != nil <- times[best] do
       beats = Map.new(beats, &{&1.host, &1})
-      request = %{needs: req.needs, times: times, hosts: full}
+      request = %{needs: taken(req, full), times: times, hosts: Enum.map(full, & &1.name)}
       ahead = ahead(s, e, beats, {leases, holds, histories}, t)
       leases = expected(s, leases, histories, t)
       takes? = &Place.takes?(&1, declared(s, Pool.host(beats[&2], &3)))
@@ -2228,12 +2244,15 @@ defmodule CodingAgentFramework.Scheduler do
     quiet = quiet_now(s, t)
 
     for %{req: req} <- Queue.ahead(entries, e, s.rot, t, s.age) do
-      hosts =
-        for m <- remote(s, req, Map.values(beats), {leases, holds}, t, quiet),
-            Place.why_not(req.needs, m) in [nil, :full],
-            do: m.name
+      none = fn _req -> [] end
 
-      %{needs: req.needs, times: Place.times(Map.get(histories, req.key, [])), hosts: hosts}
+      open =
+        for m <- offered(s, req, Map.values(beats), {leases, holds}, t, quiet, none),
+            Place.why_not(req.needs, m) in [nil, :full],
+            do: m
+
+      times = Place.times(Map.get(histories, req.key, []))
+      %{needs: taken(req, open), times: times, hosts: Enum.map(open, & &1.name)}
     end
   end
 
@@ -2373,10 +2392,19 @@ defmodule CodingAgentFramework.Scheduler do
     members = members(s, req, beats, {leases, holds}, t, room)
 
     case ranked(s, req, members, Map.get(histories, req.key, [])) do
-      [] -> nil
-      [{name, _estimate} | _] -> if !faster(s, e, members, beats, read, t), do: on(s, req, name)
+      [] ->
+        nil
+
+      [{name, _estimate} | _] ->
+        req = %{req | needs: taken(req, Enum.filter(members, &(&1.name == name)))}
+
+        if !faster(s, e, members, beats, read, t),
+          do: Map.put(on(s, req, name), :needs, req.needs)
     end
   end
+
+  # What the request takes on the first of `members`: its needs, or what `offered/7` gave it there.
+  defp taken(req, members), do: List.first(members, %{})[:needs] || req.needs
 
   # F-959, `Pool.tla`'s WsIsLast: a whole run takes the workstation, however fast, only when no
   # remote member can take it now, since every landing here waits for its end. So does a run whose
@@ -2407,10 +2435,70 @@ defmodule CodingAgentFramework.Scheduler do
   defp members(s, req, beats, {leases, holds}, t, room) do
     quiet = quiet_now(s, t)
     own = own(s, req)
-
-    remote(s, req, beats, {leases, holds}, t, quiet) ++
-      held_member(member(s, req, leases, own, room, quiet), holds)
+    ws = &held_member(member(s, &1, leases, own, room, quiet), holds)
+    offered(s, req, beats, {leases, holds}, t, quiet, ws)
   end
+
+  # The pool hosts, and this host as `ws` reads it for a request. For one that accepts a share
+  # (F-1030, `Pool.tla`'s WholeHere and ShareDue), each with what it takes there, `needs`: the
+  # whole host while it may close it and it is free, its share once that is due, else nothing
+  # yet. It is due when no pool host can be had whole, or past its bound when another has the turn.
+  defp offered(s, %{needs: %{share: nil}} = req, beats, read, t, quiet, ws),
+    do: remote(s, req, beats, read, t, quiet) ++ ws.(req)
+
+  defp offered(s, req, beats, {leases, _holds} = read, t, quiet, ws) do
+    remote = remote(s, req, beats, read, t, quiet)
+    stays = stays(s, req, beats, read, t, quiet)
+    on = Enum.group_by(leases, & &1.host)
+    open? = &Turn.open?(&1.name, Place.why_not(req.needs, &1), on, s.read.last, t)
+    due? = not Enum.any?(remote, &(stays.(&1, 1) == nil and open?.(&1))) or passed?(s, req, t)
+    share = Place.share(req.needs)
+
+    # The whole workstation is taken only while two pool hosts take runs.
+    here = Enum.zip_with(ws.(req), ws.(%{req | needs: share}), &{&1, &2, 2})
+
+    for {whole, shared, least} <- Enum.map(remote, &{&1, &1, 1}) ++ here do
+      stays = stays.(whole, least)
+
+      cond do
+        stays == nil and Place.why_not(req.needs, whole) == nil ->
+          Map.put(whole, :needs, req.needs)
+
+        due? ->
+          Map.put(shared, :needs, share)
+
+        stays == nil ->
+          whole
+
+        true ->
+          Map.put_new(whole, :out, stays)
+      end
+    end
+  end
+
+  # `Pool.tla`'s Closable: why a member stays open to the other runs, or nil when `req` may close
+  # it, with at least so many other pool hosts that take runs. One with no share may close any.
+  defp stays(_s, %{needs: %{share: nil}}, _beats, _read, _t, _quiet),
+    do: fn _m, _least -> nil end
+
+  defp stays(s, req, beats, {leases, _holds} = read, t, quiet) do
+    # The members as any run finds them: not out for this run's own lease, copy or link.
+    any = Map.merge(req, %{class: nil, run: nil, copy: nil, local: nil})
+    takers = s |> remote(any, beats, read, t, quiet) |> Turn.takers(leases, s.read.last, t)
+
+    waiting =
+      for %{req: %{host: :pool} = other} <- s.entries,
+          other.id != req.id,
+          do: Place.share(other.needs)
+
+    &Turn.stays(&1, takers, waiting, &2)
+  end
+
+  # Whether the request waited past its bound while another one has the turn (F-969).
+  defp passed?(%{whole_turn: %{id: turn}} = s, %{id: id}, t) when turn != id,
+    do: Enum.any?(s.entries, &(&1.req.id == id and t >= &1.asked_at + s.pool.whole_after))
+
+  defp passed?(_s, _req, _t), do: false
 
   defp remote(s, req, beats, {leases, holds}, t, quiet) do
     for m <- Pool.members(beats, leases, s.pool.hosts, t, s.away, own(s, req)) do
@@ -3275,6 +3363,9 @@ defmodule CodingAgentFramework.Scheduler do
     case {Place.needs(req[:needs]), req[:key]} do
       {:bad, _} ->
         {:refused, {:bad, :needs}}
+
+      {{:bad, :share}, _} ->
+        {:refused, {:bad, :share}}
 
       {{:ok, _}, key} when not (is_nil(key) or is_binary(key)) ->
         {:refused, {:bad, :key}}

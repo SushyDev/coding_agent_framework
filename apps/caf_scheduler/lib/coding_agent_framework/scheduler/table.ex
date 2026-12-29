@@ -122,7 +122,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
   CREATE INDEX IF NOT EXISTS leases_ended ON leases (host, released_at) WHERE host IS NOT NULL;
   CREATE INDEX IF NOT EXISTS leases_host ON leases (host, id) WHERE host IS NOT NULL;
   """
-  @needs [:os, :host, :whole, :cores, :mem_per_core, :has]
+  @needs [:os, :host, :whole, :cores, :mem_per_core, :has, :share]
 
   @type db :: Store.db()
 
@@ -387,10 +387,11 @@ defmodule CodingAgentFramework.Scheduler.Table do
   @doc """
   A pool request's grant (F-370, `Pool.tla`'s `Grant`): in one immediate transaction, its shared
   units fit as in `grant/5`, then `choose` gets every unreleased lease and the units they hold,
-  and answers where to grant, `%{host: name, units: units, holder: holder}`, or nil. The lease
-  is written with that host, units and holder (the workstation's own, F-619), the `estimate`
-  and `short` it was checked by when `choose` gives them (the workstation's, F-747), and the
-  request's `needs`, `run` and `copy`. Answers `{:ok, lease}`, or `{:full, resource}` with
+  and answers where to grant, `%{host: name, units: units, holder: holder, needs: needs}`, or nil.
+  The lease is written with that host, units and holder (the workstation's own, F-619), the
+  `estimate` and `short` it was checked by when `choose` gives them (the workstation's, F-747),
+  the `needs` as granted, a whole host or the run's share (F-1030), and the request's `run` and
+  `copy`. Answers `{:ok, lease}`, or `{:full, resource}` with
   `:pool` when no host was chosen.
   """
   @spec grant_pool(db, map, map, map, integer, [atom], ([map], map -> map | nil)) ::
@@ -415,7 +416,9 @@ defmodule CodingAgentFramework.Scheduler.Table do
 
         true ->
           # F-747: a grant on the workstation keeps the estimate it was checked by.
-          request = Map.merge(request, Map.take(place, [:units, :holder, :estimate, :short]))
+          request =
+            Map.merge(request, Map.take(place, [:units, :holder, :estimate, :short, :needs]))
+
           own = [run: request[:run], copy: request[:copy]]
           extra = [waited: now - request.asked_at, host: place.host, needs: request.needs]
           {:ok, insert(db, request, "granted", now, extra ++ own)}
@@ -766,7 +769,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
     needs =
       with n when is_binary(n) <- row.needs,
            {:ok, %{} = m} <- JSON.decode(n),
-           do: Map.new(@needs, &{&1, m[Atom.to_string(&1)]}),
+           do: @needs |> Map.new(&{&1, m[Atom.to_string(&1)]}) |> Map.update!(:share, &share/1),
            else: (_ -> nil)
 
     short = if is_integer(row.short), do: row.short == 1
@@ -774,4 +777,8 @@ defmodule CodingAgentFramework.Scheduler.Table do
 
     %{row | units: units, holder: holder, needs: needs, short: short, in_reserve: in_reserve}
   end
+
+  # A row written before F-1030 names no share.
+  defp share(%{"cores" => cores, "mem_per_core" => mem}), do: %{cores: cores, mem_per_core: mem}
+  defp share(_none), do: nil
 end

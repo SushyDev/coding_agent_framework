@@ -574,7 +574,10 @@ framework's hooks deciding:
     boolean, cores: n, mem_per_core: bytes, has: [label]}`, each optional (any OS, any host, not
     whole, one core, no memory, no label by default), and a `name:`, its history key (its
     pattern's source without one); either out of shape is `{:bad, :heavy, {:needs, i}}` or
-    `{:name, i}`. A run that needs labels goes only to a pool host whose `has:` declares each
+    `{:name, i}`. A whole run may also name the share it takes instead, `share: %{cores: n,
+    mem_per_core: bytes}`, both keys required (F-1030, "The pool"). A share out of shape, without
+    `whole: true`, or of more cores or more memory in all than the whole need is `{:bad, :heavy,
+    {:share, i}}`. A run that needs labels goes only to a pool host whose `has:` declares each
     one (F-613, `Pool.tla`'s `GrantCoversLabels`), and a label no configured pool host declares
     is `{:bad, :heavy, {:unmet, label, i}}` when the config is checked, since no run of the
     entry could be granted. A pool entry whose named `host` and labels no one pool host meets
@@ -3627,6 +3630,28 @@ any reply does (new-4).
     pool's. A landing still goes to the kept host. So the wait is at most the bound, the longest run there and the
     landings granted meanwhile. It has no limit under landings without end, and a host that
     goes out, or a restart, starts all but the bound again. The workstation is never kept.
+    **A whole run that accepts a share** (F-1030, `Pool.Turn.stays/4`). A whole run closes its
+    host to every other run. When it is the only host that is up, all of them wait. So a whole
+    run may name a share, and one without a share is strict: nothing changes for it. With a share,
+    a host is kept for it or granted whole only while the others have somewhere to go. That means
+    two things. Another pool host takes runs. And each other waiting pool request that fits this
+    host by OS, name, labels, cores and memory fits such another host too. One request with
+    nowhere else to go is enough for the share. A host does not count as one that takes runs when
+    it is late, away, held, quiet, behind in its revision, kept for another run, or has a whole
+    run. A host that is full or under pressure counts only with a pool lease now or in the last
+    10 minutes, as before that the load is most likely the pool's own. The workstation never
+    counts. When no host may be closed, the run takes its share at once, before the bound too, of
+    any host with room. When one may, it waits for that host. Past the bound it takes its share
+    too while another run has the turn. The share is the last choice: a free host that it may
+    close is granted whole. All of this is worked out again at each pass and grant, and nothing is
+    stored. The lease's `needs` say what was granted, so its room is counted right, and that never
+    changes: a run that has its whole host keeps it when the other hosts go.
+    A host it may not close reads `:needed` (a waiting run fits no other) or `:last` (too few
+    others take runs) while it waits for another. A full host where it waits for its share reads
+    `{:full, :share}`. **The price**: one missed beat of the only other host is enough for the
+    share, and the run does not get the whole host back. That is accepted, as a wrong share costs
+    one slower run, and a wrong whole host stops every other run. And with one host taken whole
+    and one free, the run waits for the first, up to its bound, and leaves the free one open.
     **Pressure is per host**: a pool grant is vetoed by
     its host's beat (its PSI or memory level, or a revision behind), never by the
     workstation's pressure, which the pressure check reads only for requests on the workstation, as
@@ -3861,7 +3886,8 @@ any reply does (new-4).
     choice: it goes there only when no remote member can take it now, however fast the
     workstation is, or when its needs name the workstation. While it waits for a faster remote
     host (F-904) it does not go to the workstation either. When it waits there, it holds no slot
-    from anyone.
+    from anyone. A run that accepts a share (F-1030) takes the whole workstation only while two
+    pool hosts take runs. Its share there is one slot, as any run's, and still its last choice.
   - **Accounts.** Holding several Claude accounts and moving work between them is allowed
     (decided), so the account is a resource with several entries; a start's account is
     chosen when it is admitted, and `Mover` moves a session later.
@@ -10245,6 +10271,18 @@ Invariants `KeptForWaiting` (a host is kept only while a whole run past its boun
 assumes that the holds settle and that one landing comes. Breaks: `NoTurn` (no host is kept),
 `TurnOutlives` (one stays kept when its request is gone) and `LoadHeld` (the loaded host stays
 kept).
+A whole run that accepts a share (F-1030) has two shapes, both on two hosts of which either may be
+held: `"share"` (`Pool_Share`, three small runs ask for ever, one of which fits host a alone) and
+`"shares"` (`Pool_Shares`, a strict whole run is ahead of it). Invariants `StrictIsWhole` (a run
+with no share is granted whole), `AloneTakesOthers` (no host is kept for a run with a share while
+another run needs it) and `ShareNotHeldUp` (such a run takes its share when no host may be
+closed). Action properties `WholeNeedsOther` (a whole grant to it leaves the others a host),
+`ShareIsLast` (no share while it can have a host whole) and `GrantStays` (a lease never changes
+between whole and share). Liveness `ShareIsServed`: a whole run is served while small runs ask for
+ever. It assumes strong fairness for the grant of the share, which in the code is the queue's
+order, the oldest first. Breaks: `KeptAlone`, `LeftOut`, `WholeAnyway`, `ShareWaits`,
+`ShareFirst`, `StrictShared` and `WholeCut`. Load from outside, the workstation and the queue's
+order are not in these shapes; tests cover them.
 Each host declares labels (`HasOf`: `"postgres"` on a, `"browser"` on b) and each run needs
 some (`NeedHas`), part of `Fits` as `Covers` (F-613). The shape `"labels"` (`Pool_Labels`,
 one lease id; `slow/Pool_Labels`, two) is `"shared"` with run 1 needing the label only a

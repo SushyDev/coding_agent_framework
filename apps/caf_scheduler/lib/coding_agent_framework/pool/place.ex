@@ -12,6 +12,12 @@ defmodule CodingAgentFramework.Pool.Place do
   is a non-empty string, such as `"browser"` or `"postgres"`, and a run goes only to a host
   that declares every label it names (F-613, `Pool.tla`'s `Covers`).
 
+  **A share instead of a whole host** (F-1030). A `whole` run may add `share: %{cores: n,
+  mem_per_core: bytes}`, what it takes instead while no host can be closed to the other runs
+  (`Pool.Turn`). Both keys are given, and the share is no larger than the run's own `cores` and
+  memory, so a host that fits the whole run fits its share. By default `cores` is one and the
+  memory none, so such a run names its own. Without a share, nil, it takes a whole host or none.
+
   **A host** is a map with the fields of its last beat:
 
     * `name`, `os` (`"linux"` or `"darwin"`), `cores` and `mem` (bytes): what it has;
@@ -23,6 +29,8 @@ defmodule CodingAgentFramework.Pool.Place do
     * `veto`: nil or false, or why its pressure bars new work;
     * `granted` (optional, none by default): `%{cores: n, mem: bytes, runs: n, whole: boolean}`,
       the host's unreleased leases, lost ones included, counted against what it has;
+    * `needs` (optional): what the run takes on this very host, in place of its needs, when it
+      accepts a share (F-1030);
     * `since` (optional, none by default): `%{cores: n, mem: bytes}`, what was granted there
       since its last beat, counted against what it measured, since a measure misses work
       granted but not yet running (F-366's new-2).
@@ -36,7 +44,7 @@ defmodule CodingAgentFramework.Pool.Place do
   """
 
   @os ["linux", "darwin"]
-  @defaults %{os: nil, host: nil, whole: false, cores: 1, mem_per_core: 0, has: []}
+  @defaults %{os: nil, host: nil, whole: false, cores: 1, mem_per_core: 0, has: [], share: nil}
   @none %{cores: 0, mem: 0, runs: 0, whole: false}
 
   @type needs :: %{
@@ -45,18 +53,20 @@ defmodule CodingAgentFramework.Pool.Place do
           whole: boolean,
           cores: pos_integer,
           mem_per_core: non_neg_integer,
-          has: [String.t()]
+          has: [String.t()],
+          share: %{cores: pos_integer, mem_per_core: non_neg_integer} | nil
         }
   @type host :: %{required(:name) => String.t(), optional(atom) => term}
 
   @doc """
-  A run's needs with every default filled in, or `:bad` for a value out of shape or a key it
-  does not know. nil is no needs.
+  A run's needs with every default filled in, `:bad` for a value out of shape or a key it does
+  not know, or `{:bad, :share}` for a share out of shape, larger than the whole need, or of a run
+  that is not whole. nil is no needs.
 
       iex> CodingAgentFramework.Pool.Place.needs(%{os: "darwin", cores: 2})
-      {:ok, %{os: "darwin", host: nil, whole: false, cores: 2, mem_per_core: 0, has: []}}
+      {:ok, %{os: "darwin", host: nil, whole: false, cores: 2, mem_per_core: 0, has: [], share: nil}}
       iex> CodingAgentFramework.Pool.Place.needs(nil)
-      {:ok, %{os: nil, host: nil, whole: false, cores: 1, mem_per_core: 0, has: []}}
+      {:ok, %{os: nil, host: nil, whole: false, cores: 1, mem_per_core: 0, has: [], share: nil}}
       iex> CodingAgentFramework.Pool.Place.needs(%{has: ["browser"]}) |> elem(1) |> Map.get(:has)
       ["browser"]
       iex> CodingAgentFramework.Pool.Place.needs(%{os: "windows"})
@@ -65,16 +75,23 @@ defmodule CodingAgentFramework.Pool.Place do
       :bad
       iex> CodingAgentFramework.Pool.Place.needs(%{has: [""]})
       :bad
+      iex> share = %{cores: 4, mem_per_core: 0}
+      iex> {:ok, _} = CodingAgentFramework.Pool.Place.needs(%{whole: true, cores: 8, share: share})
+      iex> CodingAgentFramework.Pool.Place.needs(%{whole: true, share: share})
+      {:bad, :share}
   """
-  @spec needs(term) :: {:ok, needs} | :bad
+  @spec needs(term) :: {:ok, needs} | :bad | {:bad, :share}
   def needs(nil), do: {:ok, @defaults}
 
   def needs(%{} = given) do
     needs = Map.merge(@defaults, given)
 
-    if map_size(needs) == map_size(@defaults) and Enum.all?(needs, &field?/1),
-      do: {:ok, needs},
-      else: :bad
+    cond do
+      map_size(needs) != map_size(@defaults) -> :bad
+      not Enum.all?(Map.delete(needs, :share), &field?/1) -> :bad
+      not share?(needs) -> {:bad, :share}
+      true -> {:ok, needs}
+    end
   end
 
   def needs(_), do: :bad
@@ -85,6 +102,41 @@ defmodule CodingAgentFramework.Pool.Place do
   defp field?({:cores, n}), do: is_integer(n) and n > 0
   defp field?({:mem_per_core, n}), do: is_integer(n) and n >= 0
   defp field?({:has, labels}), do: labels?(labels)
+
+  defp share?(%{share: nil}), do: true
+
+  defp share?(%{whole: true, share: %{cores: _, mem_per_core: _} = share} = needs),
+    do:
+      map_size(share) == 2 and Enum.all?(share, &field?/1) and share.cores <= needs.cores and
+        mem(share) <= mem(needs)
+
+  defp share?(_needs), do: false
+
+  @doc """
+  The least a run takes: its share when it accepts one, else its needs as they are (F-1030). The
+  `share` stays beside it, so a lease's needs say that its run accepted one, and `whole` which of
+  the two it got.
+
+      iex> alias CodingAgentFramework.Pool.Place
+      iex> whole = %{whole: true, cores: 8, mem_per_core: 2}
+      iex> {:ok, needs} = Place.needs(Map.put(whole, :share, %{cores: 4, mem_per_core: 2}))
+      iex> Place.share(needs) |> Map.take([:whole, :cores, :mem_per_core])
+      %{whole: false, cores: 4, mem_per_core: 2}
+  """
+  @spec share(needs) :: needs
+  def share(%{share: %{} = share} = needs), do: Map.merge(%{needs | whole: false}, share)
+  def share(needs), do: needs
+
+  @doc """
+  Whether `host` has what a run needs, its room aside: nothing is `{:lacks, _}` of it.
+
+      iex> alias CodingAgentFramework.Pool.Place
+      iex> {:ok, needs} = Place.needs(%{cores: 4})
+      iex> for n <- [2, 4], do: Place.fits?(needs, %{name: "a", os: "linux", cores: n, mem: 8})
+      [false, true]
+  """
+  @spec fits?(needs, host) :: boolean
+  def fits?(needs, host), do: lacks(Map.merge(@defaults, needs), host) == []
 
   @doc """
   Whether `labels` is a list of labels, each a non-empty string: the shape of a need's `has`
@@ -167,7 +219,7 @@ defmodule CodingAgentFramework.Pool.Place do
       read for the named host and the labels alone;
     * the member's `out`, which the grant set before (`{:held, why}`, `{:quiet, until_ms}`,
       `:no_beat`, `:no_reply`, `:refused`, `:no_link`, `:busy`, `:full`, `{:kept, id}`,
-      `{:lacks, [:local]}`);
+      `:needed`, `:last`, `{:lacks, [:local]}`);
     * `{:vetoed, veto}` for a veto that names `{:revision, read, expected}`, which no time
       clears, or `{:pressure, veto}` for any other veto;
     * `:full`: no room by its leases or its measure, a whole run's rule, or as many leases as
@@ -197,7 +249,7 @@ defmodule CodingAgentFramework.Pool.Place do
   """
   @spec why_not(needs, host) :: term | nil
   def why_not(needs, host) do
-    needs = Map.merge(@defaults, needs)
+    needs = Map.merge(@defaults, host[:needs] || needs)
 
     cond do
       (lacks = lacks(needs, host)) != [] -> {:lacks, lacks}
@@ -216,7 +268,8 @@ defmodule CodingAgentFramework.Pool.Place do
   room frees, pressure falls, and the next beat,
   the app's start or a `Scheduler` restart may bring a member back. Nor is `{:slower,
   faster_host, until_ms}` (F-904), a free host the `Scheduler` passes over for a faster one, nor
-  `{:kept, id}` and `{:full, _}` (F-969), a host kept for a whole run until it starts.
+  `{:kept, id}` and `{:full, _}` (F-969), a host kept for a whole run until it starts, nor
+  `:needed` or `:last` (F-1030), one that stays open to the other runs.
 
       iex> alias CodingAgentFramework.Pool.Place
       iex> Place.final?({:quiet, 2_000}, 1_000)

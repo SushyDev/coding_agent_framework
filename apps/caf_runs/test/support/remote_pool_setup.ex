@@ -159,6 +159,12 @@ defmodule CodingAgentFramework.RemotePoolSetup do
         db: %{template: ["migrations"], migrate: [program!(:sh), "-c", migrate]}
       },
       %{match: ~r/^: all\b/, class: :heavy, pool: true, needs: %{whole: true}},
+      %{
+        match: ~r/^: either\b/,
+        class: :heavy,
+        pool: true,
+        needs: %{whole: true, cores: 8, share: %{cores: 8, mem_per_core: 0}}
+      },
       %{match: ~r/^: pinned\b/, class: :heavy, host: "a"},
       %{match: ~r/\A: light\b.*\z/, class: :light, pool: true, name: "light", timeout: 60_000},
       %{match: ~r/\A: short\b.*\z/, class: :light, pool: true, name: "short", timeout: 1_000},
