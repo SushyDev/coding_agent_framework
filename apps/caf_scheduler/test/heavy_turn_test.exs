@@ -15,6 +15,9 @@ defmodule CodingAgentFramework.HeavyTurnTest do
 
   alias CodingAgentFramework.Scheduler
 
+  # A heavy run waited half of this when the cpu line stops holding it. The tests move their own clock.
+  @subject_max_wait 60_000
+
   setup do
     dir = test_dir()
     {:ok, work} = Agent.start_link(fn -> %{} end)
@@ -27,7 +30,7 @@ defmodule CodingAgentFramework.HeavyTurnTest do
       holders: %{"work" => each_key(&owner(work, &1))},
       notify: &send(test, {:cue, &1}),
       queue_bound: 4,
-      max_wait: scaled(60_000)
+      max_wait: @subject_max_wait
     ]
 
     %{opts: opts, work: work, dir: dir}
