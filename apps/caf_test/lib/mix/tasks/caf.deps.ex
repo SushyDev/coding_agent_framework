@@ -12,6 +12,8 @@ defmodule Mix.Tasks.Caf.Deps do
   with the host's load, by file and line. `CodingAgentFramework.BoundsGate` decides that. It fails
   too when a test names `ExUnit.CaptureLog` instead of `CodingAgentFramework.TestLog` (F-1047);
   `CodingAgentFramework.LogGate` decides that.
+  And it fails when a test writes to a named pipe with `File` instead of `TestHost.write_pipe!/2`
+  (F-1041); `CodingAgentFramework.PipeGate` decides that.
 
   Run it from the umbrella root, in the test env, so that `caf_test` and its own code compile:
 
@@ -27,7 +29,7 @@ defmodule Mix.Tasks.Caf.Deps do
   use Mix.Task
 
   require Mix.Compilers.Elixir, as: Manifest
-  alias CodingAgentFramework.{BoundsGate, DepsGate, LogGate}
+  alias CodingAgentFramework.{BoundsGate, DepsGate, LogGate, PipeGate}
 
   @impl Mix.Task
   def run(_args) do
@@ -40,7 +42,7 @@ defmodule Mix.Tasks.Caf.Deps do
       [] ->
         Mix.shell().info(
           "caf.deps: each of #{length(apps)} apps declares the apps it uses, " <>
-            "its tests' waits grow with the load, and they capture the log with TestLog"
+            "its tests' waits grow with the load, they capture the log with TestLog, and write to pipes with write_pipe!"
         )
 
       problems ->
@@ -98,7 +100,8 @@ defmodule Mix.Tasks.Caf.Deps do
           BoundsGate.check(for {file, quoted} <- test_files, do: {Path.join(path, file), quoted}) ++
             BoundsGate.scripts(sources(test_files, path)) ++
             BoundsGate.options(sources(test_files, path)) ++
-            LogGate.check(for {file, quoted} <- test_files, do: {Path.join(path, file), quoted})
+            LogGate.check(for {file, quoted} <- test_files, do: {Path.join(path, file), quoted}) ++
+            PipeGate.check(for {file, quoted} <- test_files, do: {Path.join(path, file), quoted})
       }
     end)
   end
@@ -160,6 +163,11 @@ defmodule Mix.Tasks.Caf.Deps do
 
   defp describe({:exunit_log, file, line}),
     do: "#{file}:#{line}: names ExUnit.CaptureLog; use CodingAgentFramework.TestLog"
+
+  defp describe({:pipe_write, file, line, call}),
+    do:
+      "#{file}:#{line}: File.#{call} to a named pipe blocks the test VM until a reader comes; " <>
+        "use TestHost.write_pipe!/2"
 
   defp describe({:fixed_option, file, line, key}),
     do:
