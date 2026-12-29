@@ -1264,7 +1264,24 @@ What is so now:
   once no host of the config has a node. A choice needs the host's place, which `HostSeats.Moves.place/3` answers.
 - An agent on a host is ended by the tool `end`, so there is no second way here.
 - The tests are in `host_start_test`, with a real instance and a real node. One follows a lost login from the node to the
-  notice of the parent and the symptom. In one the branch moves between the end and its fetch.
+  notice of the parent and the symptom. In one the branch moves after its end was fetched.
+
+## 7f, twenty-second commit. A person finds each word on their message
+
+- new-12, as it was accepted. `Mailbox.reply/2` answers the notice that stands for a reply, by what the message is now:
+
+| the message | the notice |
+|---|---|
+| `ended` | not delivered, or not sent since its host was removed |
+| `undelivered` | not read, or given up on at the deliver bound |
+| `unknown` | not known whether it was read |
+| `delivered` | read, and no reply came |
+
+- The reply itself comes first. A message that was read after all has no notice until its reply comes.
+- `held`, `away` and `read after all` stand for no answer, since a reply may still come.
+- The deliver bound told a sender of all its messages in one notice, with no key. The operator now gets one for each.
+  `Delivery.tla`'s `TellExpired` has one for each message already. An agent still gets one for all, as each costs a turn.
+- A message that is `unknown` on this host has no notice at all, before and after this commit. Its status says it.
 
 ## What was checked
 
@@ -1401,6 +1418,10 @@ Of the nineteenth, each of these was taken out, and a test failed. With nothing 
 | the column in an older store | `host_seats_test`, a store of an older build |
 | a config's bound | `caf_surface`'s `node_test`, an instance tells a parent the report |
 
+After the twenty-second commit I took out eight guards, and each time a test failed: the notice for a removed host, an ended
+agent, a refusal of the host, the deliver bound, an unknown outcome and no reply, that only what the message is now counts,
+and one notice for each message of the operator.
+
 After the twenty-first commit I took out seven guards, and each time a test failed: the look after an act, the cue after
 a word, the give-up on a removed host, the numbers of a removal, no node in the config, the outcome of an act, and a row
 for each ask.
@@ -1408,8 +1429,8 @@ for each ask.
 `bin/check-model HostIdle` after the twentieth commit: 19 of 19. New: `Break_HostIdle_PassingCounts`. I took out each of
 its nine guards, and each time a test failed: the login as a cause, only for an agent at rest, the word `passing`, that
 it counts for nothing, that it ends nothing, the count of the login, its words, the older node, and the look that takes no
-write lock. The test that runs
-the lost login from a node to the instance in one piece is in the twenty-first commit.
+write lock. The test that runs the lost login from a node to the instance in one piece is in the
+twenty-first commit.
 
 `bin/check-model HostIdle`: 18 of 18. The largest has 33,407 states and takes 3 seconds. New: `HostIdle_Hangs` (a
 command that never ends) and `HostIdle_Unsaid` (a node that names none). The breaks: `NoteEarly` fails
@@ -1520,7 +1541,8 @@ needs `Acts` and `Watch`, which a node does not start. What the design should ch
 `Mailbox.reply/2` is how an app reads the answer to a person's message. A notice on a message that is `unknown`,
 `undelivered` or not sent has a key of its own (`key:host-out:`, `key:host-unknown:` and others), or none at the deliver
 bound. So `reply/2` says `no_answer`, and the person sees the status alone. This unit repaired it for `ended`. The
-design should say which of the others stand in the place of an answer.
+design should say which of the others stand in the place of an answer. Built in the twenty-second commit, and the design
+says it.
 
 ### new-13. A parent is not told where the commit of its agent on a host is
 

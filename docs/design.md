@@ -6655,7 +6655,9 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   symptom names, and `host_removal/2`, `remove_host/4`, `take_back_host/3`, `removed_hosts/1` and
   `close_removed_host/3` on a host. Each act is a row of `Acts` on `host:<host>` with the person's name, and every ask
   has its own row. The rules above decide in the store's transaction. The list of the removed hosts, and the give-up of
-  a start there, need no node in the config.
+  a start there, need no node in the config. A panel should offer `:ask_again` also for a start that
+  reads `kept` with a later commit: its branch moved after the end was fetched. Only after that ask does the start read
+  `moved`, and then the choice is offered.
 - **A build that has told a new kind of fact is not gone back from** (F-891). A fact stays on its
   node until the instance took it. An older build refuses a kind that it does not know, and the link is
   stuck until a person passes over the fact. So no build from before the newest kind of fact in use may
@@ -8096,7 +8098,11 @@ person through `ask`. A reply to the operator's message, or the notice in its pl
 addressed to the operator, `kept` from its store (F-138's new-1, as `Delivery.tla`'s `StoreRow`
 keeps a row to no session), so no settle reads it again, and never delivered: the app reads it
 by the message's id (`Mailbox.reply/2`, built in F-142), which answers the reply's text with
-its status (F-146's new-4, built in F-147). The operator's `run_delegate` hands the report to the operator, who
+its status (F-146's new-4, built in F-147). While no reply is there, a notice stands in its place, by what the message
+is now (F-891): `ended` has the one that it was not delivered or not sent, `undelivered` the one that it was not read or
+that the deliver bound gave up on it, `unknown` the one of its host, and `delivered` the one that no reply came. A
+message that waits has none, and neither has one that is `unknown` on this host. At the deliver bound the operator gets
+one notice for each message. The operator's `run_delegate` hands the report to the operator, who
 waited for it. Either way the main session sees the act as it sees any act on its child: in the
 log, not as a message. Some tools are the operator's alone and listed to no agent: among them
 `allow_action`, `remove_allowed` and `allowed_actions` (F-385, "An allowed call" under

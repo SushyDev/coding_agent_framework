@@ -135,7 +135,8 @@ defmodule CodingAgentFramework.Mailbox do
   `queued` again once that sign is gone, and the bound takes it then. An expired row's
   `attempt` is `["deliver_bound", %{"status", "via", "attempt"}]`, the row as it was then. Each
   sender gets one notice per pass from `"framework"`, with a key of its own and no `reply_to`,
-  naming its rows: ``undelivered after <n> s: message <id> to <agent>, …``. A reply that comes
+  naming its rows: ``undelivered after <n> s: message <id> to <agent>, …``. The
+  operator gets one for each row, which `reply/2` finds. A reply that comes
   later still lands. A reply, a notice or an answer tells no one. A row a hand-on holds waits
   for that answer, and is read again five minutes later. The first pass after a start expires
   every row past its bound, after settling the launch rows whose reports were stored.
@@ -960,8 +961,11 @@ defmodule CodingAgentFramework.Mailbox do
   @doc """
   The reply to message `id`, or the notice in its place, as `status/3` answers a row and with
   its `text`: how the app reads the answer to the operator's message, which is `kept` for it
-  and never delivered ("Agents working together"). For a message that its agent ended without
-  taking, it is the notice that says so. `{:refused, :no_message}` for no such row,
+  and never delivered ("Agents working together"). The notice says that
+  the message was not delivered or not sent, that it is not known whether it was read, or that it
+  was read and no reply came. What the message is now decides: once it was read after all,
+  only its reply answers it. A message that waits has none, also when its sender was told that it
+  waits. One that is `unknown` on this host has no notice, and its `status/3` alone says it. `{:refused, :no_message}` for no such row,
   `{:refused, :no_answer}` while none has come.
 
       Mailbox.reply(mailbox, 12)
@@ -2084,7 +2088,7 @@ defmodule CodingAgentFramework.Mailbox do
   defp handle_request({:reply, id}, _from, s) do
     case Table.get(s.db, id) do
       %{uuid: uuid} = m ->
-        case Table.answer(s.db, uuid) || never_taken(s, m) do
+        case Table.answer(s.db, uuid) || in_place(s, m) do
           nil -> {:reply, {:refused, :no_answer}, s}
           answer -> {:reply, with_text(shown(answer), answer), s}
         end
@@ -2517,11 +2521,20 @@ defmodule CodingAgentFramework.Mailbox do
      |> Map.merge(%{from: m.from_agent, to: m.to_agent, is_error: bool(m.is_error)})}
   end
 
-  # The notice of `end_row/3`. A row that was read after all is `ended` no more, and only a reply answers it.
-  defp never_taken(s, %{status: "ended", uuid: uuid}),
-    do: Table.answer(s.db, "key:ended:" <> uuid)
+  # The notice that stands for a reply, by what the row is now. One that was read after all waits for its reply, so an
+  # earlier notice counts no more. `held`, `host-away` and `host-in` stand for none: a reply may still come.
+  defp in_place(s, m) do
+    words =
+      case m.status do
+        "ended" -> ["ended", "host-removed"]
+        "undelivered" -> ["host-out", "expired"]
+        "unknown" -> ["host-unknown"]
+        "delivered" -> ["host-none"]
+        _ -> []
+      end
 
-  defp never_taken(_s, _m), do: nil
+    Enum.find_value(words, &Table.answer(s.db, "key:#{&1}:" <> m.uuid))
+  end
 
   defp with_text({:ok, shown}, m), do: {:ok, Map.put(shown, :text, m.text)}
 
@@ -3268,16 +3281,24 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
-  # The notice to one sender of its rows the bound gave up on, with a key of its own: never in
-  # a row's `reply_to`, so a reply that comes later still lands (`Delivery.tla`'s
-  # `TellExpired`).
+  # The notice to one sender of its rows the bound gave up on, never under a row's own uuid, so a
+  # reply that comes later still lands (`Delivery.tla`'s `TellExpired`). A person reads by their
+  # message's id (`reply/2`), so each of theirs has its own.
   defp tell_expired(_s, nil, _rows), do: :ok
 
   defp tell_expired(s, to, rows) do
+    if to == Grants.operator(s.grants) do
+      for m <- rows, do: tell_expired(s, to, [m], "key:expired:" <> m.uuid)
+    else
+      tell_expired(s, to, rows, nil)
+    end
+  end
+
+  defp tell_expired(s, to, rows, key) do
     named = Enum.map_join(rows, ", ", &"message #{&1.id} to #{&1.to_agent}")
     text = "undelivered after #{div(s.deliver_bound, 1000)} s: #{named}"
     row = %{from: @framework, to: to, text: text, uuid: Stream.uuid(), kind: "notice"}
-    stored_quietly(s, put(s, row))
+    stored_quietly(s, put(s, Map.put(row, :reply_to, key)))
   end
 
   # One timer for the next queued row to reach the bound. A row past it that a hand-on holds is
