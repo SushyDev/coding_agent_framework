@@ -1192,8 +1192,7 @@ tool of the instance". It runs a real instance and a real node.
 - A repeated start is answered with its `brief_uuid` too. Without it `run_delegate` had no clause for that answer.
 - `host_start_test` runs a real instance and a real node, from the start to the end. Claude Code and ssh are
   played. The ssh runs each command here, with the host's fixed folders put under the test's own.
-- Not in this commit: a person's functions for hosts' starts and removals (`HostSeats.Acts`, `Removals`, with
-  `calls: &HostLinks.removed/2`). The surface has no caller of either.
+- Not in this commit: a person's functions for hosts' starts and removals. They are in the twenty-first commit.
 
 ## 7f, eighteenth commit. A parent is told where the commit is
 
@@ -1249,6 +1248,23 @@ What is so now:
 - A look that changes nothing in `busy` opens no write transaction.
 - `HostIdle.tla`, rule 10: a passing refusal changes nothing. The new break `PassingCounts` lets it count, and
   `NoteIsTrue` fails. The lost login is a command that never quits there.
+
+## 7f, twenty-first commit. A person's functions for hosts' starts and removals
+
+- `host_start/4` does one act about a start that a symptom names: `:ask_again`, `{:choose, …}`, `:seen`, `:word` or
+  `:give_up`. `host_removal/2`, `remove_host/4`, `take_back_host/3`, `removed_hosts/1` and `close_removed_host/3` are for a
+  host that does not come back. A panel has none of them yet.
+- `HostActs` finds the parts. `HostSeats.Acts` and `Removals` decide, as before. Each act runs in the caller, on a
+  connection of its own.
+- Each act is a row of `Acts` on `host:<host>`, claimed before it and settled by its answer. Every ask has a row of its
+  own, so a caller that died in the middle blocks no later one. The store refuses what may not be done twice.
+- After an act the starts of that host are looked at once, without a wait for the next pass. `HostSeats.word/2` sends no
+  cue, so `HostActs` does.
+- The path of the store is the config's, so a removed host's list is read and closed, and its starts are given up, also
+  once no host of the config has a node. A choice needs the host's place, which `HostSeats.Moves.place/3` answers.
+- An agent on a host is ended by the tool `end`, so there is no second way here.
+- The tests are in `host_start_test`, with a real instance and a real node. One follows a lost login from the node to the
+  notice of the parent and the symptom. In one the branch moves between the end and its fetch.
 
 ## What was checked
 
@@ -1385,10 +1401,15 @@ Of the nineteenth, each of these was taken out, and a test failed. With nothing 
 | the column in an older store | `host_seats_test`, a store of an older build |
 | a config's bound | `caf_surface`'s `node_test`, an instance tells a parent the report |
 
+After the twenty-first commit I took out seven guards, and each time a test failed: the look after an act, the cue after
+a word, the give-up on a removed host, the numbers of a removal, no node in the config, the outcome of an act, and a row
+for each ask.
+
 `bin/check-model HostIdle` after the twentieth commit: 19 of 19. New: `Break_HostIdle_PassingCounts`. I took out each of
 its nine guards, and each time a test failed: the login as a cause, only for an agent at rest, the word `passing`, that
 it counts for nothing, that it ends nothing, the count of the login, its words, the older node, and the look that takes no
-write lock. No test yet runs the lost login from a node to the instance in one piece. Each side has one, on the same body.
+write lock. The test that runs
+the lost login from a node to the instance in one piece is in the twenty-first commit.
 
 `bin/check-model HostIdle`: 18 of 18. The largest has 33,407 states and takes 3 seconds. New: `HostIdle_Hangs` (a
 command that never ends) and `HostIdle_Unsaid` (a node that names none). The breaks: `NoteEarly` fails

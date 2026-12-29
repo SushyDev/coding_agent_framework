@@ -6646,6 +6646,11 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   Behind those goes one new end for each noted agent, and only the answer to that one clears it. An agent
   whose host had lost its store gets none, and waits for a person's word. The host takes no start until
   each is cleared. Work left there is fetched, and the list tells the person of each end.
+- **What a person calls for these** (F-891, `CodingAgentFramework.HostActs`). `host_start/4` acts on one start that a
+  symptom names, and `host_removal/2`, `remove_host/4`, `take_back_host/3`, `removed_hosts/1` and
+  `close_removed_host/3` on a host. Each act is a row of `Acts` on `host:<host>` with the person's name, and every ask
+  has its own row. The rules above decide in the store's transaction. The list of the removed hosts, and the give-up of
+  a start there, need no node in the config.
 - **A build that has told a new kind of fact is not gone back from** (F-891). A fact stays on its
   node until the instance took it. An older build refuses a kind that it does not know, and the link is
   stuck until a person passes over the fact. So no build from before the newest kind of fact in use may

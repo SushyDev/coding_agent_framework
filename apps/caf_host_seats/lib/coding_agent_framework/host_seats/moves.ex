@@ -94,6 +94,25 @@ defmodule CodingAgentFramework.HostSeats.Moves do
   def look(server, host), do: GenServer.cast(server, {:look, host})
 
   @doc """
+  Where `project` is on `host`, as `CodingAgentFramework.HostGit` takes it, and the bound of one git step there: what
+  `HostSeats.Acts.choose/5` needs. The host is asked in the caller's process.
+  """
+  @spec place(GenServer.server(), String.t(), String.t()) ::
+          {:ok, HostGit.at(), pos_integer} | {:refused, term} | {:unknown, term}
+  def place(server, host, project) do
+    {now, timeout} = GenServer.call(server, :place)
+
+    with {:ok, %{projects: projects}} <- now.(host) do
+      case projects do
+        %{^project => at} -> {:ok, at, timeout}
+        _ -> {:refused, {:no_project, project}}
+      end
+    end
+  catch
+    :exit, _ -> {:unknown, :no_answer}
+  end
+
+  @doc """
   What it reads, for `Cues`: a host that a person holds or releases, and a quiet window lifted or resumed.
   """
   @spec reads() :: %{topics: [String.t()], cue: (pid, map -> :ok)}
@@ -113,6 +132,10 @@ defmodule CodingAgentFramework.HostSeats.Moves do
 
   @impl true
   def handle_continue(:all, s), do: {:noreply, all(s)}
+
+  @impl true
+  def handle_call(:place, _from, %{given: given} = s),
+    do: {:reply, {given.host, given.timeout}, s}
 
   @impl true
   def handle_cast({:look, host}, s), do: {:noreply, pass(s, host)}

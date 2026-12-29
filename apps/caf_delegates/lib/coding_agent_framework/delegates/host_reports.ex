@@ -35,8 +35,7 @@ defmodule CodingAgentFramework.Delegates.HostReports do
 
   A command that the agent left running keeps it, and so does a lost login: the node refuses the end. Once one has
   done so for `stay_bound:` ms, the parent is told, once for each (`HostSeats.Busy`). It is looked at with each
-  refusal, so nothing wakes
-  for it.
+  refusal, so nothing wakes for it.
 
   **An interrupt that nobody waits for any more** gets its outcome here too (`HostSeats.Interrupts.due/3`): its call
   answered `late`, or was cut. `acts:` is the `CodingAgentFramework.Acts` that has the calls' rows.

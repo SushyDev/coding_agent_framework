@@ -202,7 +202,7 @@ Fact ==
        /\ over' = (over \/ f[1] = "ended")
        /\ fault' = (fault \/ f[1] = "fault")
        \* A refusal of an end from before newer work counts for nothing.
-       /\ held' = IF f[1] = "stale" /\ since = {} 
+       /\ held' = IF f[1] = "stale" /\ since = {}
                           THEN held \/ f[2] = 1 \/ ~Says \/ Break = "PassingCounts"
                           ELSE held
        /\ UNCHANGED <<noted, early>>

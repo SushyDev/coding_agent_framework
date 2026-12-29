@@ -117,7 +117,17 @@ defmodule CodingAgentFramework do
     Limits
   }
 
-  alias CodingAgentFramework.{Backgrounds, HostLinks, Link, LoginEvents, Logins, PaneWatch, Waits}
+  alias CodingAgentFramework.{
+    Backgrounds,
+    HostActs,
+    HostLinks,
+    Link,
+    LoginEvents,
+    Logins,
+    PaneWatch,
+    Waits
+  }
+
   alias CodingAgentFramework.{Records, RepoActs, StuckLinks}
 
   alias CodingAgentFramework.{
@@ -1977,6 +1987,112 @@ defmodule CodingAgentFramework do
   def passed_facts(instance, host, limit) when is_binary(host) and is_integer(limit) do
     with {:ok, links} <- linked(instance, host),
          do: HostLinks.ask(links, host, &Link.passed(&1, limit))
+  end
+
+  @doc """
+  What `who`, a person, does about start `id` of an agent on another host (F-891). `symptoms/2` names the start in its
+  `evidence`. `act` is one of:
+
+  - `:ask_again`: the host is asked once more, for a `host_work`;
+  - `{:choose, %{told: commit, fetched: commit, take: commit}}`: which commit is the end, where the branch moved after
+    its end was told. The answer has the `end`, the `other` one and how many commits are only in that. Git runs for it,
+    in the caller, for up to five minutes a step;
+  - `:seen`: a `host_tree_gone` was read;
+  - `:word`: they looked on the host, and nothing of the agent runs there (`HostSeats.word/2`);
+  - `:give_up`: the start is given up, and its seat and its branch are free. Nothing on the host is deleted. On a
+    removed host the answer names the commit that was `told` and the newest one that was `fetched`.
+
+  Else the answer is `{:ok, :done}`. The refusals are those of `CodingAgentFramework.HostSeats.Acts`. The act is a row of
+  `Acts` on `host:<host>`. An agent is ended by the tool `end`, on every host.
+
+      {:ok, :done} = CodingAgentFramework.host_start("a", 7, :ask_again, "sam")
+  """
+  @spec host_start(String.t(), pos_integer, HostActs.act(), String.t()) ::
+          {:ok, :done | map} | {:refused, term} | {:unknown, term}
+  def host_start(instance, id, act, who) when is_integer(id) and is_binary(who),
+    do: with({:ok, on} <- host_parts(instance), do: HostActs.start(on, id, act, who))
+
+  @doc """
+  What a removal of `host` would close now (F-891): the `starts` that are not over, the agents that have `seats`, and
+  the `orders` with no outcome. A person reads it before `remove_host/4`.
+
+      {:ok, %{starts: [%{id: 7}], seats: ["app-unit"], orders: []}} = CodingAgentFramework.host_removal("a", "mac")
+  """
+  @spec host_removal(String.t(), String.t()) ::
+          {:ok, HostSeats.Removals.closes()} | {:refused, term} | {:unknown, term}
+  def host_removal(instance, host) when is_binary(host),
+    do: with({:ok, on} <- host_parts(instance), do: HostActs.removal(on, host))
+
+  @doc """
+  `who`, a person, removes a host that does not come back (F-891, `CodingAgentFramework.HostSeats.Removals`). `counts` are
+  the numbers of what `host_removal/2` answered. When one of them is another by then, it is refused with what there is
+  now, `{:changed, closes}`, and nothing has changed.
+
+  Nothing on the host is called or deleted, so its agents may still run there: `removed_hosts/1` names them. After an
+  `{:unknown, reason}`, that list says whether it was done.
+
+      {:ok, closes} = CodingAgentFramework.host_removal("a", "mac")
+      counts = Map.new(closes, fn {kind, items} -> {kind, length(items)} end)
+      {:ok, ^closes} = CodingAgentFramework.remove_host("a", "mac", counts, "sam")
+  """
+  @spec remove_host(String.t(), String.t(), HostSeats.Removals.counts(), String.t()) ::
+          {:ok, HostSeats.Removals.closes()} | {:refused, term} | {:unknown, term}
+  def remove_host(instance, host, counts, who) when is_binary(host) and is_binary(who),
+    do: with({:ok, on} <- host_parts(instance), do: HostActs.remove(on, host, counts, who))
+
+  @doc """
+  `who`, a person, takes a removed host back (F-891). Each agent that may still run there gets a new end, `ends`, and
+  the host takes no start until each is over. Those in `word` wait for `host_start/4` with `:word`.
+
+      {:ok, %{ends: ["app-unit"], word: []}} = CodingAgentFramework.take_back_host("a", "mac", "sam")
+  """
+  @spec take_back_host(String.t(), String.t(), String.t()) ::
+          {:ok, %{ends: [String.t()], word: [String.t()]}} | {:refused, term} | {:unknown, term}
+  def take_back_host(instance, host, who) when is_binary(host) and is_binary(who),
+    do: with({:ok, on} <- host_parts(instance), do: HostActs.take_back(on, host, who))
+
+  @doc """
+  The removed hosts whose list no person has closed, the oldest first, each with the agents that may still run there
+  (F-891, `CodingAgentFramework.HostSeats.Removals.list/1`). A host that has left the config is among them.
+
+      {:ok, [%{host: "mac", who: "sam", noted: [%{agent: "app-unit"}]}]} = CodingAgentFramework.removed_hosts("a")
+  """
+  @spec removed_hosts(String.t()) :: {:ok, [map]} | {:refused, term}
+  def removed_hosts(instance),
+    do: with({:ok, c} <- config(instance), do: HostActs.removed(Config.path(c, Places.caf_db())))
+
+  @doc """
+  `who`, a person, has read the list of the removed `host`, so `removed_hosts/1` shows it no more. Its agents stay
+  noted. Refused `:not_shown` when no such list is open.
+
+      {:ok, :done} = CodingAgentFramework.close_removed_host("a", "mac", "sam")
+  """
+  @spec close_removed_host(String.t(), String.t(), String.t()) ::
+          {:ok, :done} | {:refused, term} | {:unknown, term}
+  def close_removed_host(instance, host, who) when is_binary(host) and is_binary(who),
+    do: with({:ok, on} <- host_parts(instance), do: HostActs.close(on, host, who))
+
+  # `links` and `moves` are there only while a host of the config has a node.
+  defp host_parts(instance) do
+    with {:ok, c} <- config(instance),
+         {:ok, acts} <- tree_part(instance, :acts),
+         {:ok, cues} <- tree_part(instance, :cues) do
+      on = %{
+        path: Config.path(c, Places.caf_db()),
+        acts: acts,
+        cues: cues,
+        links: nil,
+        moves: nil
+      }
+
+      if HostLinks.hosts(c.hosts) == [] do
+        {:ok, on}
+      else
+        with {:ok, links} <- tree_part(instance, :links),
+             {:ok, moves} <- tree_part(instance, :host_moves),
+             do: {:ok, %{on | links: links, moves: moves}}
+      end
+    end
   end
 
   defp linked(instance, host) do
