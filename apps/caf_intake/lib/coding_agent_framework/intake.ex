@@ -1044,11 +1044,33 @@ defmodule CodingAgentFramework.Intake do
   response is written. A row that is not `held` for that answer is refused with
   `{:refused, {:not_held, hold}}`. Option `by:`, who answered, is the row's `actor` (the inbox
   names the person, F-179); without it a permission's row has none and a cap's says `person`.
+  Option `act:`, the id of the asker's act: an act voided by `void/4` is refused
+  `{:refused, {:void, act}}`.
   """
   @spec answer(GenServer.server(), integer, term, keyword) ::
           {:ok, :sent} | {:refused, term} | {:unknown, term}
   def answer(intake, id, decision, opts \\ []),
-    do: call(intake, {:answer, id, decision, Keyword.get(opts, :by)}, opts)
+    do: call(intake, {:answer, id, decision, Keyword.get(opts, :by), opts[:act]}, opts)
+
+  @doc """
+  What became of the answer of act `act` (`answer/4`'s `act:`) to held denial `hold`, for an asker
+  that does not know whether it came (F-1020, `AllowOnce.tla`'s Look):
+
+  - `{:ok, :given}`: the hold was answered with a retry;
+  - `{:ok, :held}`: it is still held, with no answer;
+  - `{:ok, :over}`: it ended with no retry.
+
+  A hold still held takes no answer of that act, or of an older one, from then on: one that was
+  still on its way is refused. So the two calls may arrive in any order.
+
+      Intake.void(intake, 41, 12)
+      #=> {:ok, :held}
+      Intake.answer(intake, 41, {:retry_once, 600_000}, act: 12)
+      #=> {:refused, {:void, 12}}
+  """
+  @spec void(GenServer.server(), integer, integer, keyword) ::
+          {:ok, :given | :held | :over} | {:refused, term} | {:unknown, term}
+  def void(intake, hold, act, opts \\ []), do: call(intake, {:void, hold, act}, opts)
 
   @doc """
   Whether this `Intake` holds each `PreToolUse`: `{:ok, true}` with the app's `pre_tool_use:`
@@ -1061,7 +1083,8 @@ defmodule CodingAgentFramework.Intake do
   @doc """
   The allow once's grant of held denial `hold` (F-691, `model/tla/AllowOnce.tla`), by `action`:
 
-  - `:read`: `{:ok, %{spent: boolean, deadline: ms}}`, `deadline` wall-clock ms;
+  - `:read`: `{:ok, %{spent: boolean, deadline: ms, until: ms}}`, wall-clock ms; `until` is its
+    backstop, when this process forgets the grant and how it ended;
   - `:arm`: its window starts now, as `Refusals` saw the agent read the message that names the
     call: the deadline becomes now plus `grant_deadline:`. Answers as `:read`; a spent grant
     is left as it is;
@@ -1075,12 +1098,16 @@ defmodule CodingAgentFramework.Intake do
   backstop dropped it, or this process restarted).
 
       Intake.grant(intake, 41, :arm)
-      #=> {:ok, %{spent: false, deadline: 1797078720000}}
+      #=> {:ok, %{spent: false, deadline: 1797078720000, until: 1797078840000}}
       Intake.grant(intake, 41, :end)
       #=> {:ok, :expired_unused}
   """
   @spec grant(GenServer.server(), integer, :read | :arm | :end, keyword) ::
-          {:ok, %{spent: boolean, deadline: integer} | :ran | :expired_unused | :unknown}
+          {:ok,
+           %{spent: boolean, deadline: integer, until: integer}
+           | :ran
+           | :expired_unused
+           | :unknown}
           | {:refused, term}
           | {:unknown, term}
   def grant(intake, hold, action, opts \\ []) when action in [:read, :arm, :end],
@@ -1481,10 +1508,27 @@ defmodule CodingAgentFramework.Intake do
 
       {%{spent: false} = grant, :arm} ->
         state = arm_grant(state, hold, grant, now() + state.grant_deadline)
-        {:reply, {:ok, Map.take(state.grants[hold], [:spent, :deadline])}, state}
+        {:reply, {:ok, times(state, state.grants[hold])}, state}
 
       {grant, _read_or_spent} ->
-        {:reply, {:ok, Map.take(grant, [:spent, :deadline])}, state}
+        {:reply, {:ok, times(state, grant)}, state}
+    end
+  end
+
+  # The row says that a retry was given, also after a restart: it is written before the answer goes.
+  defp handle_request({:void, id, act}, _from, state) do
+    {:ok, retry} = denied_response(:retry)
+
+    case {state.holds[id], Table.rows_by_id(state.db, [id])} do
+      {_, [%{decision: ^retry}]} ->
+        {:reply, {:ok, :given}, state}
+
+      {%{kind: :denied} = hold, _} when not is_map_key(hold, :deciding) ->
+        {:reply, {:ok, :held}, put_in(state.holds[id][:void], act)}
+
+      # A decision that is owed here is a callback's, never a press's.
+      _ ->
+        {:reply, {:ok, :over}, state}
     end
   end
 
@@ -1498,8 +1542,11 @@ defmodule CodingAgentFramework.Intake do
     end
   end
 
-  defp handle_request({:answer, id, decision, by}, from, state) do
+  defp handle_request({:answer, id, decision, by, act}, from, state) do
     case state.holds[id] do
+      %{void: void} when is_integer(act) and act <= void ->
+        {:reply, {:refused, {:void, act}}, state}
+
       # A decision owed for the hold waits for the busy store, and its row still says held:
       # the answer is unknown, as any answer that meets the busy store, not refused (F-808).
       %{deciding: :owed} ->
@@ -2994,10 +3041,15 @@ defmodule CodingAgentFramework.Intake do
   defp arm_grant(state, hold, grant, deadline) do
     if grant.timer, do: Process.cancel_timer(grant.timer)
     ref = make_ref()
-    after_ms = deadline - now() + state.grant_deadline
+    after_ms = until(state, deadline) - now()
     timer = Process.send_after(self(), {:grant_expire, hold, ref}, after_ms)
     put_in(state.grants[hold], %{grant | deadline: deadline, ref: ref, timer: timer})
   end
+
+  defp until(state, deadline), do: deadline + state.grant_deadline
+
+  defp times(state, %{spent: spent, deadline: deadline}),
+    do: %{spent: spent, deadline: deadline, until: until(state, deadline)}
 
   # AllowOnce.tla's End (F-1020): only an answer that the plug marked as written is a sure one.
   defp grant_word(%{answer: :written} = grant),

@@ -344,6 +344,27 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
     assert out(intake, "PermissionRequest") == ""
   end
 
+  # F-1020, `AllowOnce.tla`'s Look.
+  test "a held denial takes no answer of a voided act, or of an older one, and one of the next",
+       %{intake: intake} do
+    denied = call("PermissionDenied", %{"tool_use_id" => "t1", "reason" => "No."})
+    task = Task.async(fn -> post(intake, denied) end)
+    hold = held(intake, :denied)
+    once = {:retry_once, 600_000}
+
+    assert {:ok, :held} = Intake.void(intake, hold, 7)
+    for act <- [6, 7], do: assert({:refused, {:void, ^act}} = answer(intake, hold, once, act))
+    assert {:refused, :no_grant} = Intake.grant(intake, hold, :read)
+
+    assert {:ok, :sent} = answer(intake, hold, once, 8)
+    assert output(Task.await(task, scaled(5_000)))["retry"] == true
+    assert {:ok, :given} = Intake.void(intake, hold, 8)
+    assert {:ok, %{spent: false}} = Intake.grant(intake, hold, :read)
+  end
+
+  defp answer(intake, hold, decision, act),
+    do: Intake.answer(intake, hold, decision, by: "op", act: act)
+
   # F-1020, `AllowOnce.tla`'s End: only what the plug marked as written is sure.
   describe "a grant's end" do
     test "is expired_unused with no repeat, the same word again, and no later repeat runs on it",

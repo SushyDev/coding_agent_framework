@@ -2354,6 +2354,17 @@ watches each grant to the deadline that `Intake` has. `Intake` keeps the word of
 until that grant's timer, so a restart before the end is written reads the same word. The limit is
 F-1006's: a client that closed its connection plainly is not seen, and its grant says `ran`.
 
+F-1020: a press may be cut between its claim and its settle, or hear no answer (`AllowOnce.tla`'s
+`Send` to `Look`). Its act then stays claimed, and `Refusals` asks `Intake` what became of it
+(`Intake.void/4`): at once, or at its next start. The answer to the hold carries the act's id. In
+one step `Intake` says what the hold has, and refuses that act's answer from then on. So an answer
+that is still on its way gives nothing later, and no order of the two messages is needed. A grant
+that was given is watched like any other, with no second message to the agent. A hold still held
+frees the key, and the person may press again. Until `Intake` has answered, a press is refused
+`:press_again`, never as one that another person decides. One that ended with no retry had no
+grant: its card has no `grant` end, and nobody is told. An `:end` that gets no answer is asked
+again, last 5 s before the grant's backstop (`Unheard`), and only then is it `unknown`.
+
 F-995: a subagent's denied call. The hook's `retry` reaches the subagent, in its own
 conversation, and only its own repeat spends the grant (`AllowOnce.tla`'s input is the grant's
 whole key, the subagent's id included). A message reaches only the session's main agent. So of

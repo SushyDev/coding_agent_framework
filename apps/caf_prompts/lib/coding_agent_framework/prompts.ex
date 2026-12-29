@@ -563,7 +563,9 @@ defmodule CodingAgentFramework.Prompts do
   `{:ok, value}`; `{:refused, :settled}` for a prompt answered, withdrawn, expired or gone since
   it opened, or answered on the pane first; `{:refused, :no_prompt}` for an id no owner has;
   `{:refused, {:bad, :choice}}` or `{:refused, {:bad, :who}}`; `{:refused, {:status, status}}`
-  for a dialog's press a restart cut; or the owner's other answers. Option `:timeout` (ms) for
+  for a dialog's press a restart cut; `{:refused, :press_again}` for a denial whose last press is
+  not settled yet, so an app tells the person to press again in a moment (F-1020); or the
+  owner's other answers. Option `:timeout` (ms) for
   the read; the owner's call has its own bound.
 
   Every step before the owner takes it lies inside one clock of 15 000 ms (F-828, `Menu.tla`):

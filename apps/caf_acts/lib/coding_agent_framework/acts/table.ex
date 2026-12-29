@@ -169,7 +169,8 @@ defmodule CodingAgentFramework.Acts.Table do
 
   @doc """
   The `allow_once` rows claimed at or after `since` (ms) that a grant was or may have been given for
-  (`verified`, `unknown`) and that have no `grant_end` row, oldest first (F-1020). An `allow_once`
+  (`verified`, `unknown`, or no outcome: `Refusals` ended before it settled the row) and that have no
+  `grant_end` row, oldest first (F-1020). An `allow_once`
   row's state is `allow:<refusal id>`, its end's `grant:<refusal id>`, of the same target.
   """
   @spec unended(db, integer) :: [map]
@@ -178,7 +179,8 @@ defmodule CodingAgentFramework.Acts.Table do
   @doc false
   # Public for the test that reads its query plan.
   def unended_where do
-    "act = 'allow_once' AND claimed_at >= ?1 AND outcome IN ('verified', 'unknown') AND NOT EXISTS (" <>
+    "act = 'allow_once' AND claimed_at >= ?1 AND " <>
+      "COALESCE(outcome, 'unknown') IN ('verified', 'unknown') AND NOT EXISTS (" <>
       "SELECT 1 FROM acts AS ended WHERE ended.target = acts.target " <>
       "AND ended.state = 'grant:' || substr(acts.state, length('allow:') + 1)) ORDER BY claimed_at, id"
   end
