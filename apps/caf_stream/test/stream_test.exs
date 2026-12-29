@@ -96,6 +96,75 @@ defmodule CodingAgentFramework.StreamTest do
     assert HeadlessStandIn.taken(ctx.dir) == ["message #{u1}", "message u-marked"]
   end
 
+  # Stream.tla: a claim that ended at its bound changed nothing, and the line is claimed later. A
+  # process that waits for its first line prints nothing, so only `Stream`'s own timer looks again.
+  test "a line whose process opens its FIFO after the write's bound goes in by the timer", ctx do
+    :ok = GenServer.stop(ctx.stream)
+    s = start!(ctx, interval: 50)
+    gate = Path.join(ctx.dir, "gate")
+    {_, 0} = System.cmd(program!(:mkfifo), [gate])
+    {:ok, %{dir: dir, fifo: fifo}} = Stream.follow(s, "g1", "g1", "/none")
+    %{argv: argv, env: env} = stand_in(ctx, session_id: "g1")
+    slow = [program!(:sh), "-c", ~S(read _ < "$1"; shift; exec "$@"), "sh", gate]
+    argv = slow ++ ClaudeCLI.wrapper(wrap(), dir, fifo, argv)
+    {:ok, _} = Holder.Process.hold(ctx.procs, "g1", argv, env: env)
+    {:ok, :seen} = Stream.held(s, "g1")
+
+    # On a loaded host the write's own deadline may come before the claim's last look. Both say the
+    # same of the line: its file is still there, and nothing went in.
+    assert {:unknown, why} = Stream.write(s, "g1", {:message, "u1", "hi"}, timeout: scaled(1_000))
+    assert why == :pipe_not_open or match?({:timeout, _}, why)
+
+    assert File.exists?(Path.join([dir, "out", "u1.0.json"]))
+    assert HeadlessStandIn.taken(ctx.dir) == []
+
+    File.write!(gate, "go\n")
+
+    {:ok, _} =
+      await(fn ->
+        {:ok, %{rows: rows}} = Stream.rows(s)
+
+        case Enum.find(rows, &(&1.session == "g1")) do
+          %{messages: %{"u1" => %{state: :delivered}}, idle: true} = row -> {:ok, row}
+          row -> {:waiting, row}
+        end
+      end)
+
+    assert HeadlessStandIn.taken(ctx.dir) == ["message u1"]
+  end
+
+  # Stream.tla's StaleMark: a store that was lost, or a folder used again.
+  test "a follow removes the mark an earlier FIFO of that name left", ctx do
+    dir = Stream.dir(ctx.dir, "m1")
+    File.mkdir_p!(dir)
+    File.write!(Path.join(dir, "in.0.open"), "")
+    {:ok, %{fifo: fifo}} = Stream.follow(ctx.stream, "m1", "m1", "/none")
+    assert fifo == Path.join(dir, "in.0")
+    refute File.exists?(fifo <> ".open")
+  end
+
+  test "a line the release before spooled goes in to its process, which left no mark", ctx do
+    s = hold!(ctx, "o1")
+    :ok = GenServer.stop(s)
+    {:ok, db} = Table.open(ctx.db)
+    %{"o1" => d} = Table.delegates(db, "test")
+    {:ok, line} = Line.encode({:message, "u1", "hi"})
+    fold = Fold.mark(%{d.fold | marks: false}, {:message, "u1", "hi"}, line, 0)
+    Table.write(db, "test", [{"o1", %{d | fold: Fold.phase(fold, "u1", :spooled)}}], nil)
+    dir = Stream.dir(ctx.dir, "o1")
+    File.write!(Path.join([dir, "out", "u1.json"]), line)
+    # Its socket is live before the wrapper has opened the FIFO.
+    mark = Path.join(dir, "in.0.open")
+    {:ok, :open} = await(fn -> if File.exists?(mark), do: {:ok, :open}, else: :waiting end)
+    File.rm!(mark)
+
+    s = start!(ctx)
+    row!(ctx, s, &(&1.messages["u1"].state == :delivered and &1.idle))
+    {:ok, %{uuid: u2}} = Stream.write(s, "o1", {:message, "second"})
+    row!(ctx, s, &(&1.messages[u2].state == :delivered and &1.idle))
+    assert HeadlessStandIn.taken(ctx.dir) == ["message u1", "message #{u2}"]
+  end
+
   # F-891, StreamLink.tla's rule 5: `Stream` died after the rename and before it saved the row.
   test "a restart after a take-back's rename writes nothing and reads the message back", ctx do
     s = hold!(ctx, "b1")
@@ -105,7 +174,7 @@ defmodule CodingAgentFramework.StreamTest do
     {:ok, line} = Line.encode({:message, "u1", "hi"})
     fold = Fold.mark(d.fold, {:message, "u1", "hi"}, line, 0) |> Fold.phase("u1", :spooled)
     Table.write(db, "test", [{"b1", %{d | fold: fold}}], nil)
-    File.write!(Path.join([ctx.dir, "streams", "b1", "out", "u1.json.back"]), line)
+    File.write!(Path.join([ctx.dir, "streams", "b1", "out", "u1.0.json.back"]), line)
 
     s = start!(ctx)
     row!(ctx, s, &(&1.messages["u1"].state == :undelivered and &1.lines == %{}))
@@ -662,7 +731,7 @@ defmodule CodingAgentFramework.StreamTest do
           {:spooled, "k3", :open}
         ] do
       {:ok, line} = Line.encode({:interrupt, id})
-      out = Path.join([ctx.dir, "streams", "i2", "out", id <> ".json"])
+      out = Path.join([ctx.dir, "streams", "i2", "out", id <> ".0.json"])
       if id == "k2", do: File.write!(out, line)
       {:ok, fold} = Interrupt.ask(d.fold, id, u)
       fold = Fold.mark(fold, {:interrupt, id}, line, 0)

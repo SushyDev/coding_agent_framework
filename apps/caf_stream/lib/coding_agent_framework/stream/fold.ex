@@ -85,6 +85,7 @@ defmodule CodingAgentFramework.Stream.Fold do
           live_seen: boolean,
           gone: boolean,
           resumes: non_neg_integer,
+          marks: boolean,
           ending: boolean,
           messages: %{String.t() => map},
           requests: %{String.t() => map},
@@ -121,6 +122,7 @@ defmodule CodingAgentFramework.Stream.Fold do
       live_seen: false,
       gone: false,
       resumes: 0,
+      marks: false,
       ending: false,
       messages: %{},
       requests: %{},
@@ -655,7 +657,9 @@ defmodule CodingAgentFramework.Stream.Fold do
 
     case term do
       {:message, uuid, _} ->
-        %{fold | idle: false, messages: Map.put(fold.messages, uuid, message(at))}
+        # The run it is written to, which its spool file keeps after the run's exit (`spool/2`).
+        message = if fold.marks, do: Map.put(message(at), :run, fold.resumes), else: message(at)
+        %{fold | idle: false, messages: Map.put(fold.messages, uuid, message)}
 
       {:answer, id, _} ->
         settle(fold, :requests, id, :held, :answering)
@@ -862,6 +866,35 @@ defmodule CodingAgentFramework.Stream.Fold do
   @doc "The name of the current process's FIFO in the delegate's directory: `in.<resumes>`."
   @spec fifo(t) :: String.t()
   def fifo(fold), do: "in.#{fold.resumes}"
+
+  @doc """
+  The follow of a process whose wrapper marks its FIFO once it has opened it. `marks` is false in the
+  fold of a process that an earlier release started, whose claims find no mark.
+  """
+  @spec marks(t) :: t
+  def marks(fold), do: %{fold | marks: true}
+
+  @doc """
+  The name of line `id`'s spool file: it carries the run of the process the line is for, so a claim
+  still waiting for an earlier process never finds the line written again. A line of a process that
+  leaves no mark (`marks/1`) has the earlier releases' name.
+
+      iex> alias CodingAgentFramework.Stream.Fold
+      iex> old = Fold.mark(Fold.new(), {:message, "u1", "hi"}, "", 0)
+      iex> new = old |> Fold.again() |> Fold.marks() |> Fold.mark({:message, "u2", "hi"}, "", 0)
+      iex> {Fold.spool(new, "u1"), Fold.spool(new, "u2"), Fold.spool(new, "an-answer")}
+      {"u1.json", "u2.1.json", "an-answer.1.json"}
+  """
+  @spec spool(t, String.t()) :: String.t()
+  def spool(fold, id) do
+    run =
+      case fold.messages do
+        %{^id => message} -> message[:run]
+        _ -> if fold.marks, do: fold.resumes
+      end
+
+    if run, do: "#{id}.#{run}.json", else: "#{id}.json"
+  end
 
   @doc """
   What became of the message written under `uuid`, as each reader of a message's outcome reads

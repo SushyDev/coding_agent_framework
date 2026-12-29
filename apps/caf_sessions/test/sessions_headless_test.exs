@@ -246,7 +246,7 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
     assert length(String.split(log, ~s("subtype":"init"))) == 3
     # Each process read its own FIFO (new-1).
     fifos = Stream.dir(ctx.dir, id) |> File.ls!() |> Enum.filter(&(&1 =~ "in.")) |> Enum.sort()
-    assert fifos == ["in.0", "in.1"]
+    assert fifos == ["in.0", "in.0.open", "in.1", "in.1.open"]
     [s, r] = [start[:first].uuid, resume[:first].uuid]
 
     assert HeadlessStandIn.taken(ctx.dir) ==

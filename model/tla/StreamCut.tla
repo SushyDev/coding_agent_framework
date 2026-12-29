@@ -95,7 +95,7 @@ PowerLost ==
          /\ cutEnd' \in IF n < Len(log) THEN BOOLEAN ELSE {cutEnd \/ tail # None}
     /\ cat' = [l \in Lines |-> IF cat[l] = "none" THEN "none" ELSE "done"]
     /\ up' = FALSE /\ mine' = {} /\ telling' = FALSE /\ hand' = {} /\ forced' = FALSE
-    /\ UNCHANGED <<lives, turn, heard, turns, ansTaken, spool, cfifo, aspool, restarts, resumes,
+    /\ UNCHANGED <<lives, fifos, turn, heard, turns, ansTaken, spool, cfifo, aspool, restarts, resumes,
                    offset, idle, seen, gone, row, gen, hold, report, ending, reading, wmem, begun,
                    written, awritten, partialRead, malformed, dwrong, wrong, endCut, endEarly,
                    endLost, joined>>
@@ -106,7 +106,7 @@ PersonCuts ==
     /\ By = "person" /\ place = "whole"
     /\ \E n \in 0..(Len(log) - 1) : alive' = alive /\ Keeps(n)
     /\ cutEnd' \in BOOLEAN
-    /\ UNCHANGED <<lives, turn, pipe, tail, heard, turns, req, ansTaken, disk, fw, written,
+    /\ UNCHANGED <<lives, fifos, turn, pipe, tail, heard, turns, req, ansTaken, disk, fw, written,
                    awritten, partialRead, malformed, dwrong, wrong, endCut, endEarly, endLost,
                    joined, forced>>
 
@@ -130,7 +130,7 @@ StopForced ==
 StopEnds ==
     /\ up /\ alive /\ forced /\ (~Gone \/ CutBreak # "StopReads")
     /\ Die /\ forced' = FALSE
-    /\ UNCHANGED <<lives, turn, log, heard, turns, ansTaken, disk, fw, ghosts, place>>
+    /\ UNCHANGED <<lives, fifos, turn, log, heard, turns, ansTaken, disk, fw, ghosts, place>>
 
 ExitSeenCut ==
     /\ Gone /\ ExitSeenOnce(TRUE) /\ UNCHANGED <<place, forced>>

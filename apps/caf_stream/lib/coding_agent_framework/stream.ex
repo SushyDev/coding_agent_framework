@@ -45,9 +45,10 @@ defmodule CodingAgentFramework.Stream do
   @wake 30_000
   # The process's own FIFO ($4), and a last line a death cut ended with a newline, so the next
   # process's first event is a line of its own. `$(…)` drops a trailing newline, so it is empty
-  # when the log already ends with one.
+  # when the log already ends with one. A mark an earlier FIFO of that name left (a lost store, a
+  # folder used again) goes first: it would let a claim go before this process has opened its own.
   @follow ~S"""
-  "$2" -p "$1/out" && { [ -p "$1/$4" ] || "$3" "$1/$4"; } || exit
+  "$2" -p "$1/out" && "$6" -f "$1/$4.open" && { [ -p "$1/$4" ] || "$3" "$1/$4"; } || exit
   log="$1/events.jsonl"
   [ -s "$log" ] || exit 0
   [ -z "$("$5" -c 1 "$log")" ] || printf '\n' >> "$log"
@@ -64,7 +65,7 @@ defmodule CodingAgentFramework.Stream do
   and a new fold in its place would send them again. Every call that names it answers
   `{:unknown, {:row_unreadable, session}}`, and the host's other sessions are followed as before.
 
-  Options: `programs:` (naming sh, rm, mv, cat, tail, mkdir and mkfifo),
+  Options: `programs:` (naming sh, rm, mv, cat, tail, mkdir, mkfifo and sleep),
   `holder:` (the `Holder` whose sockets hold the delegates), `home:` (the framework home on the
   host), `db:`, and optionally `notify:`, `read_mark:` (`Reader.mark/3`), `interval:` (ms between reads, as `read/2` reads;
   without it, reads happen only on `read/2`, and a `Delegates` given this `Stream` refuses to
@@ -352,7 +353,8 @@ defmodule CodingAgentFramework.Stream do
     %Programs{host: host} = programs = Keyword.fetch!(opts, :programs)
 
     with :ok <- local(host),
-         {:ok, paths} <- Programs.take(programs, [:sh, :rm, :mv, :cat, :tail, :mkdir, :mkfifo]),
+         {:ok, paths} <-
+           Programs.take(programs, [:sh, :rm, :mv, :cat, :tail, :mkdir, :mkfifo, :sleep]),
          {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)) do
       {bad, delegates} =
         Map.split_with(Table.delegates(db, host.name), fn {_, d} -> d == :unreadable end)
@@ -419,11 +421,13 @@ defmodule CodingAgentFramework.Stream do
     # The old process is gone before the log's last line is ended: no one else writes it.
     with {:ok, delegate} <- again(s, session, s.delegates[session]),
          fifo = Fold.fifo(delegate.fold),
-         args = [d, s.p.mkdir, s.p.mkfifo, fifo, s.p.tail],
+         args = [d, s.p.mkdir, s.p.mkfifo, fifo, s.p.tail, s.p.rm],
          {:ok, %{status: 0}} <- sh(s, @follow, args, s.timeout),
          {:ok, delegate} <- from_end(log(s.home, session), session, delegate) do
+      new = %{socket: socket, transcript: transcript, fold: Fold.marks(delegate.fold)}
+
       {:reply, {:ok, %{dir: d, fifo: Path.join(d, fifo)}},
-       save(s, session, Map.merge(delegate, %{socket: socket, transcript: transcript}))}
+       save(s, session, Map.merge(delegate, new))}
     else
       other -> {:reply, failed(other), s}
     end
@@ -448,7 +452,7 @@ defmodule CodingAgentFramework.Stream do
       # Mark (AnswerAsked for an answer): the row first, before anything is written.
       d = put_in(d.fold, Fold.mark(d.fold, line_term, line, System.os_time(:millisecond)))
       s = save(s, session, d)
-      {reply, s} = claim(s, session, elem(line_term, 1), ends)
+      {reply, s} = claim(s, session, elem(line_term, 1), ends, looks(ends))
       {:reply, with({:ok, _} <- reply, do: {:ok, %{uuid: elem(line_term, 1)}}), s}
     else
       other -> {:reply, other, s}
@@ -523,7 +527,7 @@ defmodule CodingAgentFramework.Stream do
       case within?(ends) do
         :ok ->
           # Whether it was written or not, the row says what came of it from here on.
-          {_reply, s} = claim(s, session, id, ends)
+          {_reply, s} = claim(s, session, id, ends, looks(ends))
           {:reply, {:ok, :asked}, s}
 
         late ->
@@ -608,8 +612,9 @@ defmodule CodingAgentFramework.Stream do
     if written != [], do: s.notify.(%{topic: topic(s), ids: written})
     # Every read, idle or not, tells the `Tracker` its time (F-712).
     Reader.mark(s, topic(s), at)
-    # Claim again what a restart left marked or spooled, for a live delegate only. Each line's
-    # claim is a step (F-469): a busy store stops there and keeps the claims saved before it.
+    # Claim again what a restart, or a write whose process had not opened its FIFO in time, left
+    # marked or spooled, for a live delegate only. This read comes each interval, cue or not. Each
+    # line's claim is a step (F-469): a busy store stops there and keeps the claims saved before it.
     {_ok_or_busy, s} = Skip.steps(__MODULE__, s, reclaims(s), &reclaim(&2, &1))
     unreadable = for {session, _} <- s.unreadable, do: {session, unreadable(session)}
     {{:ok, %{ids: written, failed: Enum.reverse(failed, unreadable)}}, s}
@@ -770,7 +775,8 @@ defmodule CodingAgentFramework.Stream do
     end
   end
 
-  defp out(s, session, id), do: Path.join([dir(s.home, session), "out", id <> ".json"])
+  defp out(s, session, id),
+    do: Path.join([dir(s.home, session), "out", Fold.spool(s.delegates[session].fold, id)])
 
   # Each line to claim again, with its session's one deadline, read before the first claim.
   defp reclaims(s) do
@@ -784,7 +790,7 @@ defmodule CodingAgentFramework.Stream do
   defp reclaim(s, {session, id, ends}) do
     if Interrupt.asked?(s.delegates[session].fold, id),
       do: settle_line(s, session, id, ends),
-      else: elem(claim(s, session, id, ends), 1)
+      else: elem(claim(s, session, id, ends, 1), 1)
   end
 
   # The line of `interrupt_turn/5` is not claimed again: another turn may run by now (`HostInterrupt.tla`,
@@ -797,14 +803,16 @@ defmodule CodingAgentFramework.Stream do
   end
 
   # Claim: spool the line (again, whole, if no claim can have taken it), then run the claim
-  # command, which removes the spool before it writes. Answers the outcome and the state.
-  defp claim(s, session, id, ends) do
+  # command, which removes the spool before it writes. Answers the outcome and the state. Only a
+  # write waits for the FIFO's mark (`looks/1`). A claim made again looks once: a process that never
+  # opens its FIFO holds `Stream` up for one write's deadline, and not again at each read.
+  defp claim(s, session, id, ends, looks) do
     d = s.delegates[session]
     %{line: line, phase: phase} = d.fold.lines[id]
     out = out(s, session, id)
 
     with {:ok, s} <- spool(s, session, id, phase, out, line, ends),
-         {:ok, s} <- run_claim(s, session, id, out, ends) do
+         {:ok, s} <- run_claim(s, session, id, out, ends, looks) do
       {{:ok, :written}, s}
     end
   end
@@ -822,10 +830,10 @@ defmodule CodingAgentFramework.Stream do
 
   # The claim names the FIFO of the process this write found live; lines are dropped at its
   # exit, so a line never outlives the process it was marked for.
-  defp run_claim(s, session, id, out, ends) do
-    fifo = Path.join(dir(s.home, session), Fold.fifo(s.delegates[session].fold))
-
-    {script, args} = Spool.claim(s.p, out, fifo)
+  defp run_claim(s, session, id, out, ends, looks) do
+    fold = s.delegates[session].fold
+    fifo = Path.join(dir(s.home, session), Fold.fifo(fold))
+    {script, args} = Spool.claim(s.p, out, fifo, if(fold.marks, do: looks, else: :unmarked))
 
     case sh(s, script, args, left(ends)) do
       # CatWrites: the line is in the pipe, whole; or an earlier claim took it.
@@ -836,12 +844,20 @@ defmodule CodingAgentFramework.Stream do
       {:ok, %{status: 10}} ->
         {{:refused, :taken_back}, save(s, session, &Fold.taken_back(&1, id))}
 
+      # Nothing went in, and the file waits for the next read's claim.
+      {:ok, %{status: 11}} ->
+        {{:unknown, :pipe_not_open}, s}
+
       other ->
         {failed(other), s}
     end
   end
 
   defp left(ends), do: max(ends - System.monotonic_time(:millisecond), 1)
+
+  # The looks a write's claim takes for the FIFO's mark. They are 50 ms apart, so they use at least
+  # half of what is left, and a busy host has the rest for the shells they start.
+  defp looks(ends), do: max(div(left(ends), 100), 1)
 
   defp within?(ends),
     do: if(System.monotonic_time(:millisecond) < ends, do: :ok, else: {:refused, :late})

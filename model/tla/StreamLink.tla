@@ -145,7 +145,7 @@ Opens(m) ==
 
 \* It removes the file, whether or not the node still runs. That is the claim.
 Removes(m) ==
-    /\ m \in opened /\ m \notin back /\ opened' = opened \ {m}
+    /\ m \in opened /\ m \notin back /\ Marked(resumes) /\ opened' = opened \ {m}
     /\ spool' = [spool EXCEPT ![Line(m)] = "claimed"]
     /\ cat' = [cat EXCEPT ![Line(m)] = "running"]
     /\ cfifo' = [cfifo EXCEPT ![Line(m)] = resumes]
@@ -231,7 +231,7 @@ PowerOff ==
     /\ dark' = dark \union {o \in Orders : did[o] = "begun" /\ out[o] = "none"}
     /\ reading' = 0 /\ mine' = {} /\ wmem' = <<0, 0>> /\ begun' = {} /\ telling' = FALSE
     /\ hand' = {} /\ opened' = {}
-    /\ UNCHANGED <<lives, turn, turns, ansTaken, cfifo, aspool, restarts, resumes, offset, idle, seen,
+    /\ UNCHANGED <<lives, fifos, turn, turns, ansTaken, cfifo, aspool, restarts, resumes, offset, idle, seen,
                    gone, row, gen, hold, report, ending, written, awritten, partialRead, malformed,
                    dwrong, wrong, endCut, endEarly, endLost, joined, inbox, did, out, told, goneTold>>
 
@@ -253,8 +253,8 @@ LFairness ==
     /\ WF_lvars(F(FrameworkStarts)) /\ WF_lvars(F(Read)) /\ WF_lvars(F(EventWritten))
     /\ WF_lvars(F(LiveSeen)) /\ WF_lvars(F(HeldTold)) /\ WF_lvars(F(ExitSeen))
     /\ WF_lvars(F(MsgStored)) /\ WF_lvars(F(EndMarked)) /\ WF_lvars(F(EndClaimed))
-    /\ \A l \in Lines : /\ WF_lvars(F(CatBegins(l))) /\ WF_lvars(F(CatEnds(l)))
-                        /\ WF_lvars(F(ClaimTimesOut(l)))
+    /\ WF_lvars(F(PipeOpens))
+    /\ \A l \in Lines : WF_lvars(F(CatBegins(l))) /\ WF_lvars(F(CatEnds(l)))
     /\ \A m \in Msgs : /\ WF_lvars(F(Mark(m)))
                        /\ WF_lvars(Opens(m)) /\ WF_lvars(Removes(m)) /\ WF_lvars(RemoveFails(m))
                        /\ WF_lvars(BeginsMsg(m)) /\ WF_lvars(TakesBack(m)) /\ WF_lvars(SettlesMsg(m))
