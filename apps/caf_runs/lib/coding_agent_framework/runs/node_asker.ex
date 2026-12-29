@@ -98,11 +98,11 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
     :exit, _gone -> {:unknown, :no_asker}
   end
 
-  @doc "Whether this is the last that is said of a run. A place in the queue is not, nor a start elsewhere."
+  @doc "Whether this is the last that is said of a run. A place in the queue is not, nor a note or a start elsewhere."
   @spec answer?(said | NodeRuns.row()) :: boolean
   def answer?(%{line: nil}), do: false
   def answer?(%{job: job, size: size}) when job != nil, do: size != nil
-  def answer?(%{line: line}), do: not String.starts_with?(line, "queued")
+  def answer?(%{line: line}), do: not String.starts_with?(line, ["queued", "note "])
 
   @doc "Asks for a look without waiting for it: an order came."
   @spec look(pid) :: :ok

@@ -7,7 +7,7 @@ defmodule CodingAgentFramework.Runs.NodeRuns do
 
   A row has the wrapper's process, its pid and its start time. That process becomes the command. It is
   `open` until the process is gone, then `over`. `line` is the last thing the instance said: a place in
-  the queue, or the answer.
+  the queue, a note, or the answer.
 
   A run on another host has a `job`, on `on_host` (unit 10e; `model/tla/HostLog.tla`). `size` comes with its
   end: how long its log is here. `gap` says why that is not the whole log: `unread`, as the rest can't be read

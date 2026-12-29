@@ -25,6 +25,12 @@ defmodule CodingAgentFramework.Runs.HostAsker do
   the `Scheduler` refuses it `no_member`, when its wait ends before the host takes work again. Otherwise it
   waits on. A command that runs is left alone.
 
+  **A run whose steps fail** is asked for again each `again_after:` ms, and each failure is logged here. Its wrapper would
+  hear nothing. So once no step worked for `say:` ms, the node gets `note waits 60 s: fetch; asked again each 5 s`,
+  with one word of the last reason and no text of a program. It is said once, until a step works: one that ends well, or that
+  sends the node an order. The time is kept in memory alone, so it may be said again after a restart. A run that
+  has a job is not told so.
+
   Rows that are over go `keep:` ms after their end. The first look for them is `sweep:` ms after this
   process's start, when the `Scheduler` has read the ends.
 
@@ -37,7 +43,7 @@ defmodule CodingAgentFramework.Runs.HostAsker do
   function that answers the `Scheduler`'s pid or nil; `entry:`, a function of a row that answers `{:ok,
   %{needs, key, units}}` or a refusal, and with `away:` its `pool`, `db` and `forwards` too;
   `write:`, as `CodingAgentFramework.MCP.HostCaller` takes it; `max_wait:`,
-  `CodingAgentFramework.Runs.max_wait/0` by default; `again_after:`, 5,000; `keep:`, 7 days; `sweep:`, an hour; `away:`, as `Runs.Elsewhere` takes it, nil by default;
+  `CodingAgentFramework.Runs.max_wait/0` by default; `again_after:`, 5,000; `say:`, 60,000; `keep:`, 7 days; `sweep:`, an hour; `away:`, as `Runs.Elsewhere` takes it, nil by default;
   and `folders:`, `%{at: at, over: fun}`, with `RunFolder`'s `at`. `fun` is called once for
   each look. It answers `{:ok, over?}`, which says of an agent whether it is over, or a refusal.
   """
@@ -83,6 +89,7 @@ defmodule CodingAgentFramework.Runs.HostAsker do
         bounds = [
           max_wait: Runs.max_wait(),
           again_after: 5_000,
+          say: 60_000,
           keep: 7 * 24 * @hour,
           sweep: @hour,
           away: nil
@@ -95,7 +102,8 @@ defmodule CodingAgentFramework.Runs.HostAsker do
         if s.away, do: RunLog.clear(s.away.out)
 
         # `at`: the run that each process is at. `remover`: the process that removes folders, or nil.
-        {:ok, Map.merge(s, %{db: db, at: %{}, again: nil, remover: nil})}
+        # `silent`: for each run, since when no step of it worked, why the last one failed, and whether that was said.
+        {:ok, Map.merge(s, %{db: db, at: %{}, silent: %{}, again: nil, remover: nil})}
 
       {:refused, reason} ->
         {:stop, reason}
@@ -111,10 +119,28 @@ defmodule CodingAgentFramework.Runs.HostAsker do
     for {pid, key} <- s.at, key not in keys, do: send(pid, :over)
     left = if s.away, do: HostRuns.left(s.db), else: []
     rows = Enum.reject(due ++ left, &(HostRuns.key(&1) in Map.values(s.at)))
-    at = for row <- rows, into: s.at, do: {spawn_link(fn -> step(s, row) end), HostRuns.key(row)}
-    {:noreply, %{s | at: at}}
+    silent = Map.take(s.silent, keys ++ Enum.map(left, &HostRuns.key/1))
+    silent = for row <- rows, into: silent, do: with_silence(silent, HostRuns.key(row))
+    asker = self()
+
+    at =
+      for row <- rows, key = HostRuns.key(row), into: s.at do
+        {spawn_link(fn ->
+           say(s, row, silent[key], asker)
+           step(telling(s, key, asker), row)
+         end), key}
+      end
+
+    {:noreply, %{s | at: at, silent: silent}}
   rescue
     e in Store.Busy -> {:noreply, again(s, e)}
+  end
+
+  def handle_info({:told, key}, s), do: {:noreply, %{s | silent: Map.delete(s.silent, key)}}
+
+  def handle_info({:said, key}, s) do
+    silent = Map.replace_lazy(s.silent, key, &%{&1 | said: true})
+    {:noreply, %{s | silent: silent}}
   end
 
   def handle_info(:sweep, s) do
@@ -139,13 +165,64 @@ defmodule CodingAgentFramework.Runs.HostAsker do
   end
 
   def handle_info({:EXIT, pid, reason}, s) do
-    s = %{s | at: Map.delete(s.at, pid)}
+    {key, at} = Map.pop(s.at, pid)
+    s = %{s | at: at}
 
-    # A row may have become due while this process was at it.
-    if reason == :normal,
-      do: {:noreply, tap(s, fn _ -> send(self(), :look) end)},
-      else: {:noreply, again(s, reason)}
+    if reason == :normal do
+      # A row may have become due while this process was at it.
+      send(self(), :look)
+      {:noreply, %{s | silent: Map.delete(s.silent, key)}}
+    else
+      {_, silence} = with_silence(s.silent, key)
+      silent = Map.put(s.silent, key, %{silence | why: failed(reason)})
+      {:noreply, again(%{s | silent: silent}, reason)}
+    end
   end
+
+  defp with_silence(silent, key),
+    do: {key, Map.get(silent, key, %{since: mono(), why: nil, said: false})}
+
+  # With its own `write`, so the note itself is no step that worked. One that is not written is tried at the next step.
+  defp say(s, %{state: "open", job: nil} = row, %{why: why, said: false} = silence, asker)
+       when why != nil do
+    waited = mono() - silence.since
+
+    line =
+      "note waits #{div(waited, 1000)} s: #{why}; asked again each #{div(s.again_after, 1000)} s"
+
+    if waited >= s.say and
+         match?({:ok, _}, s.write.(row.host, fn _db -> HostRuns.queued(row, line) end)),
+       do: send(asker, {:said, HostRuns.key(row)})
+  end
+
+  defp say(_s, _row, _silence, _asker), do: nil
+
+  # Each order that a step sends the node ends the run's silence.
+  defp telling(s, key, asker) do
+    write = fn host, fun ->
+      answer = s.write.(host, fun)
+      if match?({:ok, [_ | _]}, answer), do: send(asker, {:told, key})
+      answer
+    end
+
+    %{s | write: write}
+  end
+
+  defp failed({:shutdown, {_key, why}}), do: reason(why)
+  defp failed(_crash), do: "crashed"
+
+  # One word for the wrapper, never a program's text: that may name a path or an address.
+  defp reason(%Store.Busy{}), do: "busy"
+  defp reason({:git, step, _text}) when is_binary(step), do: step
+
+  defp reason({kind, why}) when kind in [:unknown, :refused, :retry, :stream], do: reason(why)
+
+  # A line of `Runs.Remote`, whose first word is a reason of its own.
+  defp reason(line) when is_binary(line), do: ~r/\A[a-z_]*/ |> Regex.run(line) |> hd() |> word()
+  defp reason(why), do: Runs.Plug.word(why)
+
+  defp word(""), do: "other"
+  defp word(word), do: word
 
   defp again(s, why) do
     Logger.warning("Runs: a run on another host waits #{s.again_after} ms: #{inspect(why)}")
@@ -335,4 +412,5 @@ defmodule CodingAgentFramework.Runs.HostAsker do
   defp not_done(row, why), do: exit({:shutdown, {HostRuns.key(row), why}})
 
   defp now, do: System.system_time(:millisecond)
+  defp mono, do: System.monotonic_time(:millisecond)
 end
