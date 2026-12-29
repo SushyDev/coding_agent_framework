@@ -39,7 +39,13 @@ defmodule CodingAgentFramework.Runs.WeightsTest do
 
       programs = programs(own, paths)
       {:ok, holder} = Holder.new(programs, Path.join(dir, "d"))
-      {:ok, runs} = Runs.new(dir, programs, [%{match: ~r/^make\b/, class: :heavy}])
+
+      {:ok, runs} =
+        Runs.new(dir, programs, [
+          %{match: ~r/^make\b/, class: :heavy},
+          %{match: ~r/^\. "\S*command-toolu_1[02]"$/, class: :landing}
+        ])
+
       ctx = %{dir: dir, systemd: systemd, holder: holder, runs: runs, programs: programs}
 
       on_exit(fn ->
@@ -302,7 +308,7 @@ defmodule CodingAgentFramework.Runs.WeightsTest do
     s = start_supervised!(Supervisor.child_spec({Scheduler, opts}, id: {:scheduler, name}))
     secret = runs_secret()
     units = fn _class, _, _ -> {:ok, %{"slot" => 1}} end
-    plug = {Runs.Plug, scheduler: fn -> s end, units: units, secret: secret}
+    plug = {Runs.Plug, scheduler: fn -> s end, units: units, secret: secret, policy: ctx.runs}
     bandit = {Bandit, plug: plug, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
     server = start_supervised!(Supervisor.child_spec(bandit, id: {:http, name}))
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
