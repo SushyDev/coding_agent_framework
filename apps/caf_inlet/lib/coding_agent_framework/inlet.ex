@@ -49,7 +49,9 @@ defmodule CodingAgentFramework.Inlet do
   reading names no key, with nothing sent. That opens the session's spell, which this process
   keeps: until a typed write reads the session's screen recognized again, no second key goes,
   and an unrecognized screen is refused `{:screen, :unrecognized}` with no key. The spell is
-  this process's memory, so a restart of it opens a new one.
+  this process's memory, so a restart of it opens a new one. A permission menu taller than its
+  pane is recognized by what stands of it (`Screen.cut_menu/2`, F-1014), so it is refused
+  `{:screen, %{state: :dialog, kind: :cut_menu}}` as any menu is, and gets no key.
 
   **The queue** (F-249, `model/tla/Inlet.tla`). This process runs the calls on its host one at
   a time, each in a task, so it answers the others while one runs. Every call has a finite
@@ -751,7 +753,7 @@ defmodule CodingAgentFramework.Inlet do
 
   defp screen_read(tmux, pane, session, release) do
     with {:ok, %{text: screen}} <- Tmux.capture(tmux, pane, session) do
-      case Screen.read(screen, release) do
+      case read(screen, release, true) do
         {:ok, _reading} -> :recognized
         {:unknown, {:unrecognized, _}} -> :unrecognized
         other -> other
@@ -997,6 +999,8 @@ defmodule CodingAgentFramework.Inlet do
   defp asked(another, step, screen), do: another.(step, screen)
 
   # `Screen.read/2`, and for a caller that asks for it what stands of a menu taller than its pane.
+  # What comes before a key asks for it: to a write, an interrupt and a way out of an unreadable
+  # screen it is a menu as any other (F-1014, `Inlet.tla`'s `cut`).
   defp read(screen, release, false), do: Screen.read(screen, release)
 
   defp read(screen, release, true) do
@@ -1108,7 +1112,7 @@ defmodule CodingAgentFramework.Inlet do
 
   defp running(tmux, pane, session, release) do
     with {:ok, %{text: screen}} <- Tmux.capture(tmux, pane, session) do
-      case Screen.read(screen, release) do
+      case read(screen, release, true) do
         {:ok, %{state: :running}} -> :ok
         {:ok, reading} -> {:refused, {:screen, reading}}
         {:unknown, {:unrecognized, _}} -> {:refused, {:screen, :unrecognized}}
@@ -1228,7 +1232,7 @@ defmodule CodingAgentFramework.Inlet do
 
   defp empty_box(tmux, pane, session, release) do
     with {:ok, %{text: screen, width: width}} <- Tmux.capture(tmux, pane, session) do
-      case Screen.read(screen, release) do
+      case read(screen, release, true) do
         {:ok, %{state: :idle, box: :empty}} -> {:ok, width}
         {:ok, reading} -> {:refused, {:screen, reading}}
         {:unknown, {:unrecognized, _}} -> {:refused, {:screen, :unrecognized}}

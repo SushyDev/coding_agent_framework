@@ -7368,7 +7368,7 @@ behind it wait as long and no longer. A row the `Inlet` refused on its session's
 typed again, the wake line goes once, and the wait bound settles it. A pane whose redraw went
 wrong read unrecognized for 9 hours, and a row marked and refused at every pass, a few seconds
 apart, read `sending` to every stop, and its process ran, so the deliver bound never took it
-(`AliveNeverExpires`). Before that refusal, the `Inlet` sends its one redraw key (F-548): a pane it mends takes the row, and one still unrecognized answers unknown (`Delivery.tla`'s `ScreenUnknown`) and opens the agent's `unreadable` prompt (F-503c, "Prompts"). A turn refusal is not stuck: the turn changed between the pass's read
+(`AliveNeverExpires`). Before that refusal, the `Inlet` sends its one redraw key (F-548): a pane it mends takes the row, and one still unrecognized answers unknown (`Delivery.tla`'s `ScreenUnknown`) and opens the agent's `unreadable` prompt (F-503c, "Prompts"). A permission menu taller than its pane (F-1014) is refused as any menu is, with no redraw key and no such prompt: its own card asks for the answer (`Inlet.tla`'s `cut`). A turn refusal is not stuck: the turn changed between the pass's read
 and the `Inlet`'s, and the next pass reads it as it is now. A box wrapped over two lines would
 carry the pointer itself; it needs a captured fixture first (F-240's new-1). `Intake` cues a
 session's waiter coming and going on a topic of its own (`intake:<host>:<account>:waiters`, with
