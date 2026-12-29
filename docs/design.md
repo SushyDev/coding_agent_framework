@@ -2043,7 +2043,12 @@ key and right before Enter or Escape. Before the first key, `answer_menu/5` then
 `:another_menu`, takes the card off the row and reads the pane at once, so a fresh card comes.
 Right before Enter the marker has moved, so the press is unknown (`:not_selected`), and the next
 read brings the fresh card. After the Enter, the same sign
-says that the press was taken. Not every `PreToolUse` counts: a subagent posts its calls under the
+says that the press was taken. A denied or interrupted call never says that it ended, so other
+posts do (`Intake.Table.not_ended/5`): a subagent's `SubagentStop` for its calls, and for the main
+agent's a `Stop` that was not blocked, the `SessionEnd`, or its next call or prompt with another
+`prompt_id`. Such a post ends a call only when its row and its arrival are both later than the
+call's, since a busy store may write an earlier post after a later one. When unsure, the call still
+counts. Not every `PreToolUse` counts: a subagent posts its calls under the
 same session's id, so while one works each press would be refused. Two calls are equal when their
 menus may read the same: a wrong refusal costs one press, a wrong press runs a call nobody saw.
 The posts are kept only for an app with a `pre_tool_use:` callback. Without one, only the count
@@ -8727,7 +8732,8 @@ section.
   kept. A tool with no recording, each MCP tool included, counts by its name alone, so two of its
   calls are equal. A decision that gives the call another input writes that input's hash with it.
   When nobody knows whether that answer was read, the row loses its hash and is equal to any. No
-  view or log shows it, since a short command can be guessed from it. `PostToolUse` and
+  view or log shows it, since a short command can be guessed from it. Each row also has its post's
+  `prompt_id`, `agent_id` and `tool_name`, which tell which calls have ended. `PostToolUse` and
   `PostToolUseFailure` are always written (F-253), and their rows keep only `tool_name`,
   `tool_use_id`, `duration_ms` (the call's own time), the `agent_id` of a subagent's call, and
   the background command the call started (`background`, F-888: its task, kind, command and
@@ -9978,6 +9984,18 @@ had read). Liveness: `CardShown`, and `TextComes` (once the request is stored an
 may be the menu's, the card has the text). `Menu_Tall`, `Menu_TallEnds`, `Menu_TallPairs` and
 `Menu_TallCorrected` check the invariants with two calls, and `Menu_TallText` the liveness with
 one menu. `slow/Menu_Tall*` check both. The code follows in F-1014's next units.
+
+With `Turns`, calls that never ran end with their turn or their subagent (`TurnEnds`, `SubEnds`), and
+an end may be stored after a later call (`LateEnds`). Invariants: `RefusedLive` (once every call but
+the menu's has ended, no press on it is refused for the sign; `Break_Menu_NoEnd` fails it) and
+`EndedIsOver` (a call taken as ended has no menu on the pane). A wrong end lets a press go to a
+menu nobody read, so these fail `OnRead`: `EndAfter` (an end read after the pane counts for it),
+`PromptEnds` (a prompt queued into the turn ends it), `AnyId` (a late post of an older turn does),
+`LateEnd` (an end is judged by its row's id alone) and `TurnEndsAll` (the main agent's turn ends a
+subagent's calls). `MarkRefused` marks a call whose menu a press refused; `MarkLast` marks the last
+call instead, and fails `OnRead`. The code of that mark follows in a later unit. `Menu_EqualEnds`
+checks them with two menus, and `slow/Menu_EndsThree` with three. No configuration has `Turns` with
+`Tall`.
 
 `Checkout.tla` (F-141) models a project's checkout ("Main sessions"): the clone made once under
 a temporary name and renamed whole, the pull owed after a landing and at each start of `Mains`,

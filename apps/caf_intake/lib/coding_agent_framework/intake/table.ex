@@ -33,8 +33,8 @@ defmodule CodingAgentFramework.Intake.Table do
   made before gains them once, at the open that adds the columns.
 
   A `PreToolUse`'s row has `menu_hash`, a hash of what the call's menu draws, written with the row
-  (F-1011, `CodingAgentFramework.Intake.MenuHash`). Only `calls/6` returns it, for the comparison, so
-  that no view or log shows it. A decision that gives the call another input writes the hash of that
+  (F-1011, `CodingAgentFramework.Intake.MenuHash`). Only `calls/6` and `not_ended/5` return it, for
+  a comparison, so that no view or log shows it. A decision that gives the call another input writes the hash of that
   one with it. A row written before F-1011 has none.
 
   Each row has its post's `prompt_id` (the turn), `agent_id` (the subagent; none for the main agent)
