@@ -128,6 +128,8 @@ defmodule CodingAgentFramework.MoverTest do
   @moduletag :capture_log
 
   import CodingAgentFramework.TestHost
+  @subject_take_bound 3_000
+  @subject_launch_timeout 1_234
 
   alias CodingAgentFramework.{Accounts, Acts, Mailbox, MailboxGate, Mover, MoverSetup, Sessions}
   alias CodingAgentFramework.{HeadlessStandIn, Holder, Stream, Transcripts, WaiterStandIn, Watch}
@@ -290,7 +292,7 @@ defmodule CodingAgentFramework.MoverTest do
   # sending holds the end; no row is marked while the move is under way; each goes once, to the
   # new process, first the one made due again, as the resume's prompt, since the resumed
   # process has no waiter until a turn of it ends.
-  @tag take_bound: 3_000
+  @tag take_bound: @subject_take_bound
   test "rows to the session wait through the move and go once, to the new process", ctx do
     main = main(ctx)
     # Row one leaves `sending` at its take bound, whatever the test's pace, and the drain ends at
@@ -403,7 +405,7 @@ defmodule CodingAgentFramework.MoverTest do
   # take it wrote; the move goes on from the copy, and the resume waits for the row to settle
   # (no launch while a row is sending), from the transcript the agent row names, so it is
   # delivered once and never carried again as the resume's prompt.
-  @tag take_bound: 60_000
+  @tag take_bound: scaled(60_000)
   test "a row in flight when the old process ends by itself settles before the resume", ctx do
     main = main(ctx)
     # `Mailbox` settles the row at any cue it is routed, the `Registry`'s every 100 ms among
@@ -1020,7 +1022,11 @@ defmodule CodingAgentFramework.MoverTest do
     test = self()
     main(ctx)
     GenServer.stop(mover(), :shutdown)
-    MoverSetup.restart(%{ctx | mover_opts: Keyword.put(ctx.mover_opts, :launch_timeout, 1_234)})
+
+    MoverSetup.restart(%{
+      ctx
+      | mover_opts: Keyword.put(ctx.mover_opts, :launch_timeout, @subject_launch_timeout)
+    })
 
     MoverSetup.set_launch(ctx, fn row, opts ->
       send(test, {:launch_opts, opts})
@@ -1028,7 +1034,7 @@ defmodule CodingAgentFramework.MoverTest do
     end)
 
     assert {:ok, _} = move(ctx, "main")
-    assert_receive {:launch_opts, [timeout: 1_234]}, scaled(20_000)
+    assert_receive {:launch_opts, [timeout: @subject_launch_timeout]}, scaled(20_000)
     assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
   end
 

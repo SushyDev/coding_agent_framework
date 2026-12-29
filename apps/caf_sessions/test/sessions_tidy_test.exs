@@ -44,7 +44,7 @@ defmodule CodingAgentFramework.SessionsTidyTest do
          resources: %{"slot" => 1},
          holders: %{"work" => each_key(fn _ -> :live end)},
          queue_bound: 4,
-         max_wait: 60_000}
+         max_wait: scaled(60_000)}
       )
 
     project = %{repo: repo, trunk: "main", remote: "origin"}
@@ -484,7 +484,7 @@ defmodule CodingAgentFramework.SessionsTidyTest do
       trunk: "main",
       remote: "origin",
       setup: [[program!(:sh), "-c", "echo built >> built.log"]],
-      setup_timeout: 10_000,
+      setup_timeout: scaled(10_000),
       env: %{"HOME" => ctx.dir}
     }
 

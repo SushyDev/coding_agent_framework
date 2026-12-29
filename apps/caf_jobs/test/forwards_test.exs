@@ -47,7 +47,7 @@ defmodule CodingAgentFramework.Jobs.ForwardsTest do
   defp run(c, id, script, forwards) do
     where = %{host: "box", project: "p", name: "w"}
     argv = [program!(:sh), "-c", script]
-    Jobs.run(c.jobs, id, where, c.wt, argv, timeout: 30_000, forwards: forwards)
+    Jobs.run(c.jobs, id, where, c.wt, argv, timeout: scaled(30_000), forwards: forwards)
   end
 
   # A listener of the test's own: each connection's bytes, once it closes, come to the test.

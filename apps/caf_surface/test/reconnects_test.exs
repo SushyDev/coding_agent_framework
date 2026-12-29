@@ -42,6 +42,7 @@ defmodule CodingAgentFramework.ReconnectsTest do
   end
 
   import CodingAgentFramework.TestHost, only: [await: 1, scaled: 1, test_dir: 0]
+  @subject_bound 500
   import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Acts, Reconnects}
@@ -280,7 +281,7 @@ defmodule CodingAgentFramework.ReconnectsTest do
   test "a try that crashes or runs past its bound is unknown, and the part lives on", ctx do
     {reconnects, log} =
       with_log(fn ->
-        reconnects = start(ctx, Reconnects, bound: 500)
+        reconnects = start(ctx, Reconnects, bound: @subject_bound)
         answer(tried("app-a"), :raise)
         # app-b's try never answers: the bound kills it.
         tried("app-b")

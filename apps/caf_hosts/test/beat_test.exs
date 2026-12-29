@@ -12,6 +12,8 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
 
   alias CodingAgentFramework.{Hosts, Hosts.Beat, Hosts.Beats, Store, TestSshd}
 
+  @subject_timeout 10_000
+
   @revision "0123456789abcdef"
 
   setup do
@@ -60,7 +62,13 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
 
   defp hosts(c, decl \\ %{pool: true}, pool \\ %{}) do
     entry = Map.merge(%{host: c.sshd.host, dir: "/caf", env: [{"PATH", c.bin}]}, decl)
-    pool = Map.merge(%{revision: @revision, interval: 200, timeout: 10_000, expiry: 20_000}, pool)
+
+    pool =
+      Map.merge(
+        %{revision: @revision, interval: 200, timeout: @subject_timeout, expiry: 20_000},
+        pool
+      )
+
     opts = [hosts: %{"box" => entry}, dir: Path.join(c.dir, "hosts"), pool: pool]
     start_supervised!({Hosts, opts})
   end
@@ -98,7 +106,7 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
              revision: @revision
            } = row
 
-    assert row.late_at == row.beat_at + 200 + 10_000
+    assert row.late_at == row.beat_at + 200 + @subject_timeout
     assert row.expires_at == row.beat_at + 20_000
 
     assert %{"box" => %{pool: pool}} = Hosts.states(hosts, row.beat_at)
@@ -283,7 +291,7 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
   # F-982: a beat's names as a later build would have stored them.
   test "a stored beat with unknown names bars its own host, and no other host's beat", c do
     entry = %{host: c.sshd.host, dir: "/caf", env: [{"PATH", c.bin}], pool: true}
-    pool = %{revision: @revision, interval: 200, timeout: 10_000, expiry: 20_000}
+    pool = %{revision: @revision, interval: 200, timeout: @subject_timeout, expiry: 20_000}
     path = Path.join(c.dir, "hosts")
     opts = [hosts: %{"box" => entry, "new" => entry}, dir: path, pool: pool]
     File.mkdir_p!(path)

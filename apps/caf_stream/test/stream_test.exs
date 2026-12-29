@@ -11,6 +11,9 @@ defmodule CodingAgentFramework.StreamTest do
 
   alias CodingAgentFramework.{ClaudeCLI, HeadlessStandIn, Holder, Host, Store, Stream}
   alias CodingAgentFramework.Accounts.Account
+
+  @subject_write_deadline 2_000
+  @subject_read_cut 3_000
   alias CodingAgentFramework.Stream.{Fold, Interrupt, Line, Table}
 
   doctest Stream
@@ -54,9 +57,9 @@ defmodule CodingAgentFramework.StreamTest do
     started = System.monotonic_time(:millisecond)
 
     assert {:refused, {:not_live, :absent}} =
-             Stream.write(ctx.stream, "d2", {:message, "hi"}, timeout: 2_000)
+             Stream.write(ctx.stream, "d2", {:message, "hi"}, timeout: @subject_write_deadline)
 
-    assert System.monotonic_time(:millisecond) - started < 2_000
+    assert System.monotonic_time(:millisecond) - started < @subject_write_deadline
 
     s = hold!(ctx, "d3")
     assert {:ok, _} = Stream.end_session(s, "d3")
@@ -682,10 +685,10 @@ defmodule CodingAgentFramework.StreamTest do
     s = start!(%{ctx | holder: %{ctx.holder | dtach: hung}})
 
     began = System.monotonic_time(:millisecond)
-    assert {:unknown, {:timeout, run}} = Stream.read_session(s, "o1", timeout: 3_000)
+    assert {:unknown, {:timeout, run}} = Stream.read_session(s, "o1", timeout: @subject_read_cut)
     took = System.monotonic_time(:millisecond) - began
-    assert run < 3_000 and took < 3_000
-    assert {:ok, %{rows: [%{session: "o1"}]}} = Stream.rows(s, timeout: 1_000)
+    assert run < @subject_read_cut and took < @subject_read_cut
+    assert {:ok, %{rows: [%{session: "o1"}]}} = Stream.rows(s, timeout: scaled(1_000))
   end
 
   # HostNow.tla's FoldLags: a result that is written and not read yet is of the turn before.
@@ -702,7 +705,7 @@ defmodule CodingAgentFramework.StreamTest do
     assert Stream.hook(s, "h1", ["n2"], timeout: scaled(5_000)) == {:ok, :in}
     File.write!(log, result.("one", u), [:append])
     assert Stream.hook(s, "h1", ["n3"], timeout: scaled(5_000)) == {:refused, :no_turn}
-    assert Stream.hook(s, "nobody", ["n3"], timeout: 1_000) == {:refused, :not_followed}
+    assert Stream.hook(s, "nobody", ["n3"], timeout: scaled(1_000)) == {:refused, :not_followed}
 
     {:ok, _} = Stream.read(s)
     {:ok, %{rows: [row]}} = Stream.rows(s)
@@ -722,8 +725,8 @@ defmodule CodingAgentFramework.StreamTest do
     # The program never ends, and the bounds of `Stream` and of its holder are far off, so the answer
     # names the bound that ended the read: one inside the caller's. No clock is read here.
     bound = scaled(3_000)
-    holder = %{ctx.holder | dtach: hung, timeout: 100 * bound}
-    s = start!(%{ctx | holder: holder}, timeout: 100 * bound)
+    holder = %{ctx.holder | dtach: hung, timeout: bound * 100}
+    s = start!(%{ctx | holder: holder}, timeout: bound * 100)
 
     ends = System.monotonic_time(:millisecond) + bound
     answer = GenServer.call(s, {:hook, "h2", ["n1"], ends}, 10 * bound)
@@ -732,7 +735,7 @@ defmodule CodingAgentFramework.StreamTest do
     # A request that waited past its bound in the mailbox does nothing either.
     past = System.monotonic_time(:millisecond) - 1
     assert GenServer.call(s, {:hook, "h2", ["n1"], past}) == {:refused, :late}
-    {:ok, %{rows: [row]}} = Stream.rows(s, timeout: 1_000)
+    {:ok, %{rows: [row]}} = Stream.rows(s, timeout: scaled(1_000))
     refute is_map_key(row.messages, "n1")
   end
 
@@ -908,7 +911,7 @@ defmodule CodingAgentFramework.StreamTest do
     {:ok, launch} =
       ClaudeCLI.headless(
         account,
-        [claude: ctx.stand_in, model: "m", env: env, tool_timeout: 60_000] ++ start
+        [claude: ctx.stand_in, model: "m", env: env, tool_timeout: scaled(60_000)] ++ start
       )
 
     launch

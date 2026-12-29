@@ -403,7 +403,7 @@ defmodule CodingAgentFramework.LoginWindowTest do
     {:ok, logins} = Logins.start_link(opts)
     check = Task.async(fn -> Logins.check(logins, "work") end)
     assert_receive {:checking, checker}, scaled(5_000)
-    assert Logins.screen(logins, "work-0", timeout: 1_000) == {:refused, :unknown_login}
+    assert Logins.screen(logins, "work-0", timeout: scaled(1_000)) == {:refused, :unknown_login}
     send(checker, :answer)
     assert Task.await(check, scaled(5_000)) == {:refused, {:login, :logged_out}}
   end

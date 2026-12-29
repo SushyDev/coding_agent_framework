@@ -12,10 +12,13 @@ defmodule CodingAgentFramework.RepoActs.SpecTest do
     host = TestHost.host()
     sh = TestHost.program!(:sh)
 
-    assert Shell.run(host, sh, ["-c", "true"], timeout: 1_000, cd: "kb") ==
+    assert Shell.run(host, sh, ["-c", "true"], timeout: TestHost.scaled(1_000), cd: "kb") ==
              {:refused, {:cd, :not_dir}}
 
-    assert Shell.run(host, sh, ["-c", "true"], timeout: 1_000, cd: TestHost.program!(:sh)) ==
+    assert Shell.run(host, sh, ["-c", "true"],
+             timeout: TestHost.scaled(1_000),
+             cd: TestHost.program!(:sh)
+           ) ==
              {:refused, {:cd, :not_dir}}
 
     assert Shell.run(host, sh, ["-c", "printf abcdef"],

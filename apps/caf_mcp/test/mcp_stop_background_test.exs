@@ -8,6 +8,8 @@ defmodule CodingAgentFramework.MCPStopBackgroundTest do
 
   alias CodingAgentFramework.{Acts, Grants, MCP, Operator}
 
+  @subject_keep 9_000
+
   defmodule StandIn do
     @moduledoc false
     def keep(test, agent, task, by, ask) do
@@ -96,12 +98,12 @@ defmodule CodingAgentFramework.MCPStopBackgroundTest do
 
   test "an agent keeps its own command and the operator any agent's, each as an act" do
     {mcp, acts} = start(backgrounds: {StandIn, self()})
-    args = %{"task" => "b1", "timeout" => 9_000, "why" => "a soak"}
+    args = %{"task" => "b1", "timeout" => @subject_keep, "why" => "a soak"}
     kept = {:ok, %{kept: "b1", until: ~U[2026-11-21 13:00:00.000Z]}}
     assert MCP.call(mcp, "app-fix", "keep_background", args) == kept
-    assert_received {:keep, "app-fix", "b1", "app-fix", [timeout: 9_000, why: "a soak"]}
-    assert Operator.keep_background(mcp, "app-main", "b1", 9_000, "a soak") == kept
-    assert_received {:keep, "app-main", "b1", "op", [timeout: 9_000, why: "a soak"]}
+    assert_received {:keep, "app-fix", "b1", "app-fix", [timeout: @subject_keep, why: "a soak"]}
+    assert Operator.keep_background(mcp, "app-main", "b1", @subject_keep, "a soak") == kept
+    assert_received {:keep, "app-main", "b1", "op", [timeout: @subject_keep, why: "a soak"]}
 
     others = Map.put(args, "agent", "app-fix")
     assert MCP.call(mcp, "app-main", "keep_background", others) == {:refused, :only_own}

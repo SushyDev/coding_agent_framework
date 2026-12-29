@@ -8,6 +8,8 @@ defmodule CodingAgentFramework.ConversationTest do
 
   alias CodingAgentFramework.{Host, Programs, Transcripts}
 
+  @subject_cut 300
+
   setup do
     dir = test_dir()
     opts = [programs: programs(), accounts: ["a"], db: Path.join(dir, "t.db")]
@@ -401,7 +403,8 @@ defmodule CodingAgentFramework.ConversationTest do
     opts = Keyword.merge(ctx.opts, programs: programs(host(), %{sh: sh}))
     {:ok, t} = Transcripts.start_link(Keyword.put(opts, :db, Path.join(ctx.dir, "slow.db")))
 
-    assert {:unknown, {:timeout, 300}} = Transcripts.conversation(t, ctx.path, timeout: 300)
+    assert {:unknown, {:timeout, @subject_cut}} =
+             Transcripts.conversation(t, ctx.path, timeout: @subject_cut)
   end
 
   test "a first read of a long transcript reads only its end", ctx do

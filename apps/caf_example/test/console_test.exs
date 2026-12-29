@@ -11,6 +11,7 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
   alias CodingAgentFramework.{HeadlessStandIn, Host, Shell, Tmux, ToolHome}
   alias CodingAgentFramework.Config
   alias CodingAgentFramework.Example.{ConfigFile, Console, Run}
+  @subject_light_timeout 60_000
 
   @root Path.expand("../../..", __DIR__)
 
@@ -99,10 +100,17 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
     assert c.job_lease.landing == %{"slot" => 1}
     assert c.heavy == [] and c.hosts == %{} and c.workstation == "ws"
     # F-894: a light entry, its timeout passed on for `Runs.heavy/1` to check.
-    light = %{"match" => ~S"\Amake\z", "class" => "light", "name" => "make", "timeout" => 60_000}
+    light = %{
+      "match" => ~S"\Amake\z",
+      "class" => "light",
+      "name" => "make",
+      "timeout" => @subject_light_timeout
+    }
+
     data = put_in(ctx.data, ["scheduler"], %{"heavy" => [light]})
 
-    assert {:ok, %Config{heavy: [%{class: :light, name: "make", timeout: 60_000}]}} =
+    assert {:ok,
+            %Config{heavy: [%{class: :light, name: "make", timeout: @subject_light_timeout}]}} =
              ConfigFile.read(write!(ctx, data), ctx.env)
 
     heavy = [%{"match" => "^mix test", "class" => "delegate"}]

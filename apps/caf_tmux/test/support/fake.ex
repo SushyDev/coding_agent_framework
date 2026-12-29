@@ -17,8 +17,10 @@ defmodule CodingAgentFramework.Tmux.Fake do
 
   use Agent
 
+  @subject_timeout 5_000
+
   @enforce_keys [:pid, :key]
-  defstruct [:pid, :key, timeout: 5_000]
+  defstruct [:pid, :key, timeout: @subject_timeout]
 
   @type t :: %__MODULE__{pid: pid, key: CodingAgentFramework.Tmux.key(), timeout: pos_integer}
 

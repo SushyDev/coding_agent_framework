@@ -28,6 +28,8 @@ defmodule CodingAgentFramework.RemoteRestartSetup do
     TestSshd
   }
 
+  @subject_drain_timeout 2_000
+
   @gb 1_000_000_000
 
   @doc "An ExUnit setup: the test's folder, worktree, hosts and policy. The tree is not started."
@@ -105,7 +107,7 @@ defmodule CodingAgentFramework.RemoteRestartSetup do
       drain: if(Map.get(c, :follow, true), do: fn -> find.(:drain) end),
       poll: 50,
       beat: 200,
-      pool_timeout: 30_000,
+      pool_timeout: scaled(30_000),
       say: Map.get(c, :say, 60_000),
       lease_read: 300
     ]
@@ -116,7 +118,7 @@ defmodule CodingAgentFramework.RemoteRestartSetup do
        ip: {127, 0, 0, 1},
        port: port,
        startup_log: false,
-       thousand_island_options: [shutdown_timeout: 20_000]}
+       thousand_island_options: [shutdown_timeout: scaled(20_000)]}
 
     scheduler = [
       db: Path.join(c.dir, "leases.db"),
@@ -157,7 +159,7 @@ defmodule CodingAgentFramework.RemoteRestartSetup do
       child(c.tab, :scheduler, fn -> {Scheduler, scheduler} end),
       child(c.tab, :copies, copies),
       child(c.tab, :jobs, jobs),
-      child(c.tab, :drain, fn -> {Runs.Drain, timeout: 2_000} end, 8_000)
+      child(c.tab, :drain, fn -> {Runs.Drain, timeout: @subject_drain_timeout} end, 8_000)
     ]
 
     start = {Supervisor, :start_link, [children, [strategy: :rest_for_one]]}

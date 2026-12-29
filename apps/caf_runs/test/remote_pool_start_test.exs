@@ -9,6 +9,8 @@ defmodule CodingAgentFramework.Runs.RemotePoolStartTest do
 
   alias CodingAgentFramework.{Scheduler}
 
+  @subject_start_timeout 2_000
+
   setup {CodingAgentFramework.RemotePoolSetup, :pool}
 
   @tag :no_reply
@@ -32,7 +34,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolStartTest do
   end
 
   # Only b is granted, and its start is never answered, so no other start goes under this bound.
-  @tag no_reply: true, start_timeout: 2_000
+  @tag no_reply: true, start_timeout: @subject_start_timeout
   test "a run whose last grant never started says so when its wait is over", c do
     no_beat(c, "a")
     wait = "CAF_RUN_WAIT=#{div(scaled(6_000), 1000)}"

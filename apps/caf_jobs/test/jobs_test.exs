@@ -9,6 +9,9 @@ defmodule CodingAgentFramework.JobsTest do
 
   alias CodingAgentFramework.{Acts, Jobs, Programs, ScopeStandIn, Shell}
 
+  @subject_cut_timeout 500
+  @subject_dropped_timeout 1_000
+
   setup {CodingAgentFramework.JobsSetup, :hosts}
 
   doctest CodingAgentFramework.Jobs.Table
@@ -180,14 +183,16 @@ defmodule CodingAgentFramework.JobsTest do
   end
 
   test "JobEndsAtTimeout: the host ends a job at its timeout", c do
-    assert {:unknown, {:timeout, %{fetch: :none}}} = run(c, "jt", "box", ["wait"], timeout: 500)
+    assert {:unknown, {:timeout, %{fetch: :none}}} =
+             run(c, "jt", "box", ["wait"], timeout: @subject_cut_timeout)
+
     {:ok, [pid]} = pid(c, 1)
     assert {:ok, :gone} = gone(pid)
   end
 
   test "JobEndsAtTimeout: with the connection down, the call answers dropped and the host still ends the job",
        c do
-    task = Task.async(fn -> run(c, "jd", "box", ["wait"], timeout: 1_000) end)
+    task = Task.async(fn -> run(c, "jd", "box", ["wait"], timeout: @subject_dropped_timeout) end)
     {:ok, [pid]} = pid(c, 1)
     File.write!(Path.join(c.dir, "down"), "")
     assert {:unknown, :dropped} = Task.await(task, scaled(15_000))

@@ -8,6 +8,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
+  @subject_start_timeout 2_000
 
   alias CodingAgentFramework.{Config, Copies, Host, Hosts, Jobs, Programs, Runs, Scheduler, Shell}
 
@@ -91,7 +92,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
     where = %{host: host, project: "app", name: "app-" <> id}
     # A held job's bound covers the test's work while it waits on the gate, which load
     # lengthens (F-320). The start's bound stays: NotPlacedAway measures it.
-    opts = [timeout: scaled(10_000), start_timeout: 2_000, lease: c.lease]
+    opts = [timeout: scaled(10_000), start_timeout: @subject_start_timeout, lease: c.lease]
     Jobs.run(c.jobs, id, where, c.repo, argv, opts)
   end
 
@@ -324,7 +325,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
       units: %{"slot" => 1},
       holder: {"job", "m3"},
       where: %{host: "mac"},
-      wait: 60_000
+      wait: scaled(60_000)
     }
 
     assert {:queued, %{position: 1}} = Scheduler.request(c.scheduler, third)

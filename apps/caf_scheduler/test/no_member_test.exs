@@ -11,6 +11,8 @@ defmodule CodingAgentFramework.NoMemberTest do
 
   alias CodingAgentFramework.Scheduler
 
+  @subject_max_wait 60_000
+
   @gb 1_000_000_000
 
   # 23:00 to 07:30 UTC, across midnight.
@@ -36,7 +38,7 @@ defmodule CodingAgentFramework.NoMemberTest do
       pool: pool,
       interval: 3_600_000,
       # A deadline a minute after the ask.
-      max_wait: 60_000
+      max_wait: @subject_max_wait
     ]
 
     %{opts: opts, world: world}

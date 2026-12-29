@@ -25,6 +25,8 @@ defmodule CodingAgentFramework.PromptsTest do
 
   alias CodingAgentFramework.{Delegates, ScreenStandIn, Sessions, Tmux, Transcripts, Usage}
   alias CodingAgentFramework.{SessionsSetup, Stream, Watch}
+
+  @subject_read_bound 1_000
   alias CodingAgentFramework.PromptsTest.{LoseAct, SlowSettle}
 
   @trust "Yes, I trust this folder"
@@ -463,7 +465,7 @@ defmodule CodingAgentFramework.PromptsTest do
       trunk: "main",
       remote: nil,
       setup: [],
-      setup_timeout: 1_000
+      setup_timeout: scaled(1_000)
     }
 
     project = Map.merge(project, %{env: %{}, branches: ~r/\Aunit\//, cap: 1})
@@ -885,7 +887,7 @@ defmodule CodingAgentFramework.PromptsTest do
 
       lost = fn account, why, session ->
         send(me, {:lost, account, why})
-        Logins.lost(logins, account, why, session: session, timeout: 5_000)
+        Logins.lost(logins, account, why, session: session, timeout: scaled(5_000))
       end
 
       :ok = stop_supervised(:dialogs)
@@ -1844,7 +1846,9 @@ defmodule CodingAgentFramework.PromptsTest do
       :ok = :sys.suspend(ctx.mailbox)
       on_exit(fn -> if Process.alive?(ctx.mailbox), do: :sys.resume(ctx.mailbox) end)
 
-      {micros, read} = :timer.tc(fn -> Prompts.read(ctx.prompts, [], timeout: 1_000) end)
+      {micros, read} =
+        :timer.tc(fn -> Prompts.read(ctx.prompts, [], timeout: @subject_read_bound) end)
+
       assert {:ok, [%{id: "ask:" <> _, status: "open"}]} = read
       assert micros < 1_000_000
 
@@ -1857,7 +1861,10 @@ defmodule CodingAgentFramework.PromptsTest do
       Prompts.cue(ctx.prompts, %{topic: "mailbox"})
       assert_receive {:prompts, %{topic: "prompts", ids: [_] = ids}}, scaled(1_000)
       assert ids == ["ask:#{two}"]
-      assert {:ok, [_, _]} = Prompts.read(ctx.prompts, [kind: "ask"], timeout: 1_000)
+
+      assert {:ok, [_, _]} =
+               Prompts.read(ctx.prompts, [kind: "ask"], timeout: @subject_read_bound)
+
       :ok = :sys.resume(ctx.mailbox)
     end
 
@@ -1877,7 +1884,9 @@ defmodule CodingAgentFramework.PromptsTest do
       assert_receive {:trace, ^mailbox, :receive, {:"$gen_call", _, {:answer, ^n, _, _}}},
                      scaled(5_000)
 
-      assert {:ok, [%{id: ^id, status: "open"}]} = Prompts.read(ctx.prompts, [], timeout: 1_000)
+      assert {:ok, [%{id: ^id, status: "open"}]} =
+               Prompts.read(ctx.prompts, [], timeout: @subject_read_bound)
+
       assert {:ok, [%{status: "claimed"}]} = Acts.rows(ctx.acts, act: "answer")
 
       :ok = :sys.resume(mailbox)
@@ -1924,7 +1933,7 @@ defmodule CodingAgentFramework.PromptsTest do
 
       answer = [%{"labels" => ["Rebase"], "text" => ""}]
 
-      assert Prompts.answer(pid, "ask:#{id}", answer, "sam", timeout: 10_000) ==
+      assert Prompts.answer(pid, "ask:#{id}", answer, "sam", timeout: scaled(10_000)) ==
                {:refused, {:not_taken, :claim}}
 
       :ok = CodingAgentFramework.Store.let_go(held)

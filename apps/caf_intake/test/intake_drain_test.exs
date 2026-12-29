@@ -11,6 +11,8 @@ defmodule CodingAgentFramework.IntakeDrainTest do
 
   alias CodingAgentFramework.Intake
 
+  @subject_reopen 100
+
   setup {CodingAgentFramework.IntakeSetup, :intake}
 
   defp permission(t), do: body("PermissionRequest", %{"tool_use_id" => t})
@@ -131,11 +133,13 @@ defmodule CodingAgentFramework.IntakeDrainTest do
     test = self()
     intake = start.([])
     :ok = :sys.suspend(intake)
-    child = {Intake.Drain, intake: intake, timeout: 100, notify: &send(test, &1)}
+    child = {Intake.Drain, intake: intake, timeout: @subject_reopen, notify: &send(test, &1)}
 
     {:ok, sup} = Supervisor.start_link([child], strategy: :one_for_one)
-    assert_receive {:reopen, {:unknown, {:timeout, 100}}}, scaled(5_000)
-    assert {:unknown, {:timeout, 100}} = Intake.reopen(intake, timeout: 100)
+    assert_receive {:reopen, {:unknown, {:timeout, @subject_reopen}}}, scaled(5_000)
+
+    assert {:unknown, {:timeout, @subject_reopen}} =
+             Intake.reopen(intake, timeout: @subject_reopen)
 
     :ok = :sys.resume(intake)
     assert {:ok, :open} = Intake.reopen(intake)

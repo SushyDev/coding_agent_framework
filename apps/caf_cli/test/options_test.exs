@@ -1,6 +1,7 @@
 defmodule CodingAgentFramework.ClaudeCLI.OptionsTest do
   use ExUnit.Case, async: true
 
+  @subject_tool_timeout 1_000
   alias CodingAgentFramework.{ClaudeCLI, ClaudeCLI.Options, Accounts.Account}
 
   doctest Options
@@ -19,7 +20,15 @@ defmodule CodingAgentFramework.ClaudeCLI.OptionsTest do
     env = %{home: "/h", path: "/bin", term: "dumb", lang: "C.UTF-8"}
 
     opts =
-      more ++ [claude: "/c", model: "o", name: "u", tool_timeout: 1000, prompt: "p", env: env]
+      more ++
+        [
+          claude: "/c",
+          model: "o",
+          name: "u",
+          tool_timeout: @subject_tool_timeout,
+          prompt: "p",
+          env: env
+        ]
 
     account = Account.at("work", "/caf/work")
 

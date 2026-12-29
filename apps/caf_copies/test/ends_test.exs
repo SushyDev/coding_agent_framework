@@ -11,6 +11,7 @@ defmodule CodingAgentFramework.Copies.EndsTest do
 
   alias CodingAgentFramework.{Copies, Host, Programs, TestSshd}
   alias CodingAgentFramework.Copies.Ends
+  @subject_told_timeout 100
 
   defp script(dir, name, text) do
     path = Path.join(dir, name)
@@ -120,7 +121,7 @@ defmodule CodingAgentFramework.Copies.EndsTest do
         answer
       end
 
-      told = Ends.told([timeout: 100, look: 50], looks, send)
+      told = Ends.told([timeout: @subject_told_timeout, look: 50], looks, send)
 
       if answer == {:cut, {:timeout, 9}},
         do:

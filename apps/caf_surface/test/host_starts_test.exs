@@ -44,7 +44,7 @@ defmodule CodingAgentFramework.HostStartsTest do
     File.mkdir_p!(Path.dirname(checkout))
     git(dir, ["clone", "-q", origin, checkout])
 
-    app = %{origin: origin, trunk: "main", setup: [], setup_timeout: 1_000, env: %{}}
+    app = %{origin: origin, trunk: "main", setup: [], setup_timeout: scaled(1_000), env: %{}}
     host = Host.ssh("mac", "/nonexistent/ssh", "caf@mac", program!(:kill))
     mac = %{host: host, dir: "/srv/fw", node: %{home: "/srv/node", cap: 2}, lend: ["work"]}
     hosts = %{"mac" => mac, "box" => Map.take(mac, [:host, :dir])}

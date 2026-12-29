@@ -13,6 +13,7 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
   @press 60_000
 
   import CodingAgentFramework.TestHost
+  @subject_wait 500
 
   alias CodingAgentFramework.{Accounts, Grants, Inlet, Intake, Mailbox, ScreenStandIn}
   alias CodingAgentFramework.{Sessions, SessionsSetup, Store, Transcripts, WaiterStandIn}
@@ -111,7 +112,7 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
     # With no `claude` path no look reads the release again.
     Store.query(ctx.table, "UPDATE agents SET release = NULL, claude = NULL", [])
 
-    assert {:refused, :no_release} = Mailbox.set_effort(m, "main", "high", wait: 500)
+    assert {:refused, :no_release} = Mailbox.set_effort(m, "main", "high", wait: @subject_wait)
     assert {:ok, true} = Intake.waiter?(ctx.intake, "work", main.sid)
 
     # The release is read once the switch waits, long after its checks read the row.
@@ -141,7 +142,7 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
     main(ctx, ctx.sessions, status_line: :draw, screen: "running")
     m = mailbox(ctx, ctx.sessions)
 
-    assert {:refused, :busy} = Mailbox.set_effort(m, "main", "low", wait: 500)
+    assert {:refused, :busy} = Mailbox.set_effort(m, "main", "low", wait: @subject_wait)
     assert ScreenStandIn.submitted(ctx.dir) == []
 
     switch = Task.async(fn -> Mailbox.set_effort(m, "main", "low") end)

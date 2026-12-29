@@ -8,6 +8,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
+  @subject_stop_timeout 300
 
   alias CodingAgentFramework.{Acts, Inlet, Registry, ScreenStandIn, Sessions, SessionsSetup}
   alias CodingAgentFramework.{Holder, Shell, Tmux}
@@ -125,7 +126,10 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     %{sessions: sessions, registry: registry, pid: pid} = ticks = ticks_main(ctx, kind: :main)
     assert {:ok, _} = await(fn -> running(ctx, sessions, registry, "alpha") end)
     settled!(ticks)
-    assert {:ok, :ended} = Sessions.end_main(sessions, "alpha", press: @press, timeout: 30_000)
+
+    assert {:ok, :ended} =
+             Sessions.end_main(sessions, "alpha", press: @press, timeout: scaled(30_000))
+
     assert %{status: "ended"} = Agents.get(ctx.agents, "alpha")
     assert {:ok, %{status: 1}} = kill(pid, "-0")
   end
@@ -329,7 +333,9 @@ defmodule CodingAgentFramework.SessionsDialogTest do
 
     # The stop's own steps, 300 ms, are shorter than the redraw: the press, not the steps,
     # bounds the exit.
-    assert {:ok, :stopped} = Sessions.stop(sessions, "alpha", press: @press, timeout: 300)
+    assert {:ok, :stopped} =
+             Sessions.stop(sessions, "alpha", press: @press, timeout: @subject_stop_timeout)
+
     assert %{status: "stopped"} = Agents.get(ctx.agents, "alpha")
   end
 
@@ -344,7 +350,11 @@ defmodule CodingAgentFramework.SessionsDialogTest do
 
     {took, answer} =
       :timer.tc(fn ->
-        Sessions.stop(sessions, "alpha", press: @press, timeout: 300, within: 300)
+        Sessions.stop(sessions, "alpha",
+          press: @press,
+          timeout: @subject_stop_timeout,
+          within: 300
+        )
       end)
 
     assert {:unknown, {:cut, :end_press}} = answer
@@ -367,7 +377,11 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     assert {:unknown, {:dialog, :trust}} = Sessions.start(sessions, "alpha", ctx.account, launch)
 
     assert {:ok, :ended} =
-             Sessions.end_main(sessions, "alpha", press: @press, force: true, timeout: 30_000)
+             Sessions.end_main(sessions, "alpha",
+               press: @press,
+               force: true,
+               timeout: scaled(30_000)
+             )
 
     row = Agents.get(ctx.agents, "alpha")
     assert row.status == "ended"
@@ -395,7 +409,9 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     assert {:unknown, {:dialog, :imports}} =
              Sessions.start(sessions, "alpha", ctx.account, launch)
 
-    assert {:ok, :ended} = Sessions.end_main(sessions, "alpha", press: @press, timeout: 30_000)
+    assert {:ok, :ended} =
+             Sessions.end_main(sessions, "alpha", press: @press, timeout: scaled(30_000))
+
     assert %{status: "ended"} = row = Agents.get(ctx.agents, "alpha")
     refute Map.has_key?(Dialog.answers(row), :imports)
     refute File.exists?(Path.join(ctx.dir, "imports"))
@@ -470,7 +486,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
                if Map.has_key?(peeking, "alpha"), do: {:ok, peeking}, else: :none
              end)
 
-    assert {:ok, []} = Sessions.ends_owed(sessions, timeout: 1_000)
+    assert {:ok, []} = Sessions.ends_owed(sessions, timeout: scaled(1_000))
     assert Agents.get(ctx.agents, "alpha").status == "unknown"
 
     :sys.resume(ctx.inlet)

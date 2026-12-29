@@ -8,6 +8,9 @@ defmodule CodingAgentFramework.ShowWidgetsTest do
 
   alias CodingAgentFramework.{AppWidgets, Transcripts}
 
+  @subject_bound 500
+  @subject_budget 2_000
+
   doctest CodingAgentFramework.Transcripts.Shows
   doctest CodingAgentFramework.WidgetRules
 
@@ -357,7 +360,7 @@ defmodule CodingAgentFramework.ShowWidgetsTest do
     alias CodingAgentFramework.Transcripts.Shows
 
     tables = Shows.tables()
-    bounds = %{bound: 500, budget: 2_000, path: "s.jsonl", tables: tables}
+    bounds = %{bound: @subject_bound, budget: @subject_budget, path: "s.jsonl", tables: tables}
     open = &%{kind: "tool_call", id: "tu-#{&1}", name: @tool, input: %{"n" => &1}, done: false}
     Shows.shown(Enum.map(1..2_001, open), {Fun, &image/2}, @context, bounds)
 
@@ -391,7 +394,7 @@ defmodule CodingAgentFramework.ShowWidgetsTest do
         ] do
       rules = {Versioned, {&image/2, version}}
       opts = [widget_rules: rules, widget_context: context]
-      opts = opts ++ [widget_bound: bound, widget_budget: 60_000]
+      opts = opts ++ [widget_bound: bound, widget_budget: scaled(60_000)]
       {:ok, %{entries: [entry]}} = read(ctx, opts)
       assert entry.widget_problems == [problem]
       refute Map.has_key?(entry, :widgets)
@@ -422,7 +425,11 @@ defmodule CodingAgentFramework.ShowWidgetsTest do
 
     caller =
       spawn(fn ->
-        read(ctx, widget_rules: {Fun, hang}, widget_bound: 60_000, widget_budget: 60_000)
+        read(ctx,
+          widget_rules: {Fun, hang},
+          widget_bound: scaled(60_000),
+          widget_budget: scaled(60_000)
+        )
       end)
 
     assert_receive {:running, rule}, scaled(5_000)

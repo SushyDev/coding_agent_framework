@@ -17,6 +17,9 @@ defmodule CodingAgentFramework.MoverSetup do
   """
 
   import CodingAgentFramework.TestHost
+
+  # The mover's own bound runs on the test's clock, so it stays a number.
+  @subject_timeout 60_000
   import ExUnit.Callbacks, only: [on_exit: 1, start_supervised!: 1]
 
   alias CodingAgentFramework.{Accounts, Acts, ClaudeStandIn, Cues, Grants}
@@ -152,7 +155,7 @@ defmodule CodingAgentFramework.MoverSetup do
       facts: fn row -> facts_with(Agent.get(facts, & &1), row) end,
       programs: fn _program -> :ok end,
       clock: now,
-      timeout: 60_000,
+      timeout: @subject_timeout,
       stop: 5_000,
       press: press
     ]

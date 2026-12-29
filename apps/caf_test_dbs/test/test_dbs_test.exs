@@ -22,7 +22,7 @@ defmodule CodingAgentFramework.TestDbsTest do
         port: pg.port,
         psql: program!(:psql),
         instance: @inst,
-        timeout: 30_000
+        timeout: scaled(30_000)
       )
 
     %{pg: pg, t: t, own: TestDbs.prefix(@inst, "app-fix"), other: TestDbs.prefix(@inst, "app-b")}

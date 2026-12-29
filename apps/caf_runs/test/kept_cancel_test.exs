@@ -91,7 +91,7 @@ defmodule CodingAgentFramework.Runs.KeptCancelTest do
          ip: {127, 0, 0, 1},
          port: 0,
          startup_log: false,
-         thousand_island_options: [shutdown_timeout: 100]}
+         thousand_island_options: [shutdown_timeout: scaled(100)]}
       )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)

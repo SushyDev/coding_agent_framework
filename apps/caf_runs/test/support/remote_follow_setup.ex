@@ -15,6 +15,9 @@ defmodule CodingAgentFramework.RemoteFollowSetup do
 
   alias CodingAgentFramework.{Copies, Jobs, Programs, Runs, Scheduler, Shell, TestSshd}
 
+  @subject_follow_wait 1_000
+  @subject_drain_timeout 2_000
+
   @doc "An ExUnit setup: the test's folder, worktree, host and policy. The tree is not started."
   def follow(_tags) do
     dir = test_dir()
@@ -119,7 +122,7 @@ defmodule CodingAgentFramework.RemoteFollowSetup do
           where: fn "fix-1", _cwd -> {:ok, %{project: "p", name: "fix-1", worktree: c.wt}} end,
           drain: fn -> find.(:drain) end,
           follow: fn -> find.(:follow) end,
-          follow_wait: 1_000,
+          follow_wait: @subject_follow_wait,
           poll: 50,
           beat: 200
         ],
@@ -132,7 +135,7 @@ defmodule CodingAgentFramework.RemoteFollowSetup do
        ip: {127, 0, 0, 1},
        port: port,
        startup_log: false,
-       thousand_island_options: [shutdown_timeout: 20_000]}
+       thousand_island_options: [shutdown_timeout: scaled(20_000)]}
 
     scheduler = [
       db: Path.join(c.dir, "leases.db"),
@@ -175,7 +178,7 @@ defmodule CodingAgentFramework.RemoteFollowSetup do
       child(c.tab, :copies, copies),
       child(c.tab, :jobs, jobs),
       child(c.tab, :follow, follow),
-      child(c.tab, :drain, fn -> {Runs.Drain, timeout: 2_000} end, 8_000)
+      child(c.tab, :drain, fn -> {Runs.Drain, timeout: @subject_drain_timeout} end, 8_000)
     ]
 
     start = {Supervisor, :start_link, [children, [strategy: :rest_for_one]]}

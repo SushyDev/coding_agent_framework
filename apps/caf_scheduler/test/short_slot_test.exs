@@ -9,6 +9,8 @@ defmodule CodingAgentFramework.ShortSlotTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.Scheduler
+
+  @subject_max_wait 60_000
   alias CodingAgentFramework.Scheduler.Short
 
   doctest Short
@@ -29,7 +31,7 @@ defmodule CodingAgentFramework.ShortSlotTest do
       clock: fn -> Agent.get(clock, & &1) end,
       notify: &send(test, {:cue, &1}),
       queue_bound: 4,
-      max_wait: 60_000,
+      max_wait: @subject_max_wait,
       short: @short
     ]
 

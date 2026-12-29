@@ -9,6 +9,9 @@ defmodule CodingAgentFramework.DelegatesInteractiveWalkTest do
   import CodingAgentFramework.DelegatesInteractiveSetup
   import CodingAgentFramework.TestHost
 
+  @subject_idle_bound 60_000
+  @subject_read_bound 1_000
+
   alias CodingAgentFramework.DelegatesInteractiveSetup
   alias CodingAgentFramework.Delegates
   alias CodingAgentFramework.{Registry, SessionsSetup, Transcripts}
@@ -24,7 +27,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveWalkTest do
     setup ctx do
       projects = %{"app" => %{ctx.dopts[:projects]["app"] | cap: 2}}
       registry = start_supervised!({DelegatesInteractiveSetup.Hold, {ctx.registry, self()}})
-      opts = [projects: projects, registry: registry, idle_bound: 60_000]
+      opts = [projects: projects, registry: registry, idle_bound: @subject_idle_bound]
       ctx = restart_with(ctx, Keyword.merge(ctx.dopts, opts))
       [one, two] = for branch <- ~w(unit/one unit/two), do: idle_delegate(ctx, branch)
       Map.merge(ctx, %{held: registry, one: one, two: two})
@@ -111,7 +114,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveWalkTest do
     # CutForgets: its step's read was not answered, so it is owed, with the timer to bring it.
     test "take in one whose step was cut, though nothing moved since", ctx do
       %{one: {one, sid}} = ctx
-      opts = [registry: ctx.held, read_bound: 1_000]
+      opts = [registry: ctx.held, read_bound: @subject_read_bound]
       ctx = restart_with(ctx, Keyword.merge(ctx.dopts, opts))
       still!(ctx)
       reader = GenServer.whereis(ctx.dopts[:transcripts])

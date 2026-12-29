@@ -14,6 +14,9 @@ defmodule CodingAgentFramework.ServicesTest do
 
   alias CodingAgentFramework.{Copies, Copies.Held, Grants, Host, Programs, ScopeStandIn, Services}
 
+  @subject_stop 500
+  @subject_forward_open 1_000
+
   setup do
     dir = test_dir()
     on_exit(fn -> end_recorded(dir) end)
@@ -310,7 +313,10 @@ defmodule CodingAgentFramework.ServicesTest do
        c do
     assert {:ok, %{pid: pid}} = start(c, "web-a", "db", "box")
     File.write!(Path.join(c.dir, "down"), "")
-    assert {:unknown, {:end, _}} = Services.stop(c.services, "web-a", "db", timeout: 500)
+
+    assert {:unknown, {:end, _}} =
+             Services.stop(c.services, "web-a", "db", timeout: @subject_stop)
+
     assert %{state: "ending", owner: "web-a"} = row(c, "db")
     assert alive?(pid)
     File.rm!(Path.join(c.dir, "down"))
@@ -397,7 +403,10 @@ defmodule CodingAgentFramework.ServicesTest do
   test "OneOwner (RestartRevives): a restart whose row the settle ended stays ended, with no owner",
        c do
     assert {:ok, %{pid: pid}} = start(c, "web-a", "db", "box", script: "stubborn")
-    restart = Task.async(fn -> Services.restart(c.services, "web-a", "db", timeout: 1_000) end)
+
+    restart =
+      Task.async(fn -> Services.restart(c.services, "web-a", "db", timeout: scaled(1_000)) end)
+
     assert {:ok, _} = await(fn -> if row(c, "db").state == "restarting", do: {:ok, :seen} end)
     # The settle's end of a restarting row it takes for one a restart cut.
     ended = %{state: "ended", pid: nil, started: nil, owner: nil}
@@ -496,15 +505,21 @@ defmodule CodingAgentFramework.ServicesTest do
     assert {:ok, %{pid: pid}} = start(c, "web-a", "db", "box", script: "stubborn")
     assert {:ok, _} = log(c, "box", "db")
     began = System.monotonic_time(:millisecond)
-    assert {:ok, %{state: "ended"}} = Services.stop(c.services, "web-a", "db", timeout: 500)
-    assert System.monotonic_time(:millisecond) - began >= 500
+
+    assert {:ok, %{state: "ended"}} =
+             Services.stop(c.services, "web-a", "db", timeout: @subject_stop)
+
+    assert System.monotonic_time(:millisecond) - began >= @subject_stop
     assert {:ok, :gone} = gone(pid)
   end
 
   test "EndedIsGone: a stop ends a child of the service that ignores TERM too", c do
     assert {:ok, %{pid: pid}} = start(c, "web-a", "db", "box", script: "nanny")
     child = child!(c)
-    assert {:ok, %{state: "ended"}} = Services.stop(c.services, "web-a", "db", timeout: 500)
+
+    assert {:ok, %{state: "ended"}} =
+             Services.stop(c.services, "web-a", "db", timeout: @subject_stop)
+
     refute alive?(pid)
     assert {:ok, :gone} = gone(child)
   end
@@ -515,7 +530,10 @@ defmodule CodingAgentFramework.ServicesTest do
     {_, 0} = System.cmd(program!(:kill), ["-KILL", to_string(pid)])
     assert {:ok, _} = settled(c, "db", &(&1.state == "gone"))
     assert alive?(child)
-    assert {:ok, %{state: "ended"}} = Services.stop(c.services, "web-a", "db", timeout: 500)
+
+    assert {:ok, %{state: "ended"}} =
+             Services.stop(c.services, "web-a", "db", timeout: @subject_stop)
+
     assert {:ok, :gone} = gone(child)
   end
 
@@ -523,7 +541,10 @@ defmodule CodingAgentFramework.ServicesTest do
     assert {:ok, %{pid: pid}} = start(c, "web-a", "db", "box", script: "nanny")
     child = child!(c)
     File.write!(Path.join(c.dir, "down"), "")
-    assert {:unknown, {:end, _}} = Services.stop(c.services, "web-a", "db", timeout: 500)
+
+    assert {:unknown, {:end, _}} =
+             Services.stop(c.services, "web-a", "db", timeout: @subject_stop)
+
     File.rm!(Path.join(c.dir, "down"))
     assert {:ok, _} = settled(c, "db", &(&1.state == "ended"))
     refute alive?(pid)
@@ -717,7 +738,7 @@ defmodule CodingAgentFramework.ServicesTest do
 
   defp start_forwarded(c, opts \\ []) do
     {port, local} = {free_port(), free_port()}
-    opts = Keyword.merge([forward: {port, local}, forward_timeout: 2_000], opts)
+    opts = Keyword.merge([forward: {port, local}, forward_timeout: scaled(2_000)], opts)
     {start(c, "web-a", "db", "box", opts), port, local}
   end
 
@@ -743,7 +764,10 @@ defmodule CodingAgentFramework.ServicesTest do
     port = free_port()
 
     assert {:refused, {:forward, :not_open}} =
-             start(c, "web-a", "db", "box", forward: {port, local}, forward_timeout: 1_000)
+             start(c, "web-a", "db", "box",
+               forward: {port, local},
+               forward_timeout: @subject_forward_open
+             )
 
     assert %{state: "ended", fwd: "failed", owner: nil} = row(c, "db")
     refute File.exists?(fwd_sock(c))
@@ -751,7 +775,10 @@ defmodule CodingAgentFramework.ServicesTest do
     File.rm!(Path.join(c.dir, "no-forward"))
 
     assert {:refused, {:forward, :exited}} =
-             start(c, "web-a", "db", "box", forward: {port, local}, forward_timeout: 2_000)
+             start(c, "web-a", "db", "box",
+               forward: {port, local},
+               forward_timeout: scaled(2_000)
+             )
 
     assert %{state: "ended", fwd: "failed"} = row(c, "db")
     {:ok, pid} = File.read(held(c, "box", "db", ".pid"))
@@ -920,7 +947,9 @@ defmodule CodingAgentFramework.ServicesTest do
       # An end the connection cut: the row stays `ending`, which a settle writes ended.
       assert {:ok, %{pid: service}} = start(c, "web-a", "db", "box")
       File.write!(Path.join(c.dir, "down"), "")
-      assert {:unknown, {:end, _}} = Services.stop(c.services, "web-a", "db", timeout: 500)
+
+      assert {:unknown, {:end, _}} =
+               Services.stop(c.services, "web-a", "db", timeout: @subject_stop)
 
       # A settle reads the process right after its signal, and writes only when that finds it dead.
       {_, 0} = System.cmd(program!(:kill), ["-KILL", "#{service}"])

@@ -8,6 +8,8 @@ defmodule CodingAgentFramework.MCPWaitsTest do
 
   alias CodingAgentFramework.{Acts, Grants, MCP, Operator}
 
+  @subject_hold 60_000
+
   @at 1_795_251_600_000
   @on %{"run" => "run-7"}
 
@@ -79,14 +81,14 @@ defmodule CodingAgentFramework.MCPWaitsTest do
   test "a main session holds a wait, lists its own and cancels it with no act" do
     {mcp, acts} = start(waits: {StandIn, self()})
     at = DateTime.from_unix!(@at, :millisecond)
-    args = %{"on" => @on, "timeout" => 60_000, "note" => "then land"}
+    args = %{"on" => @on, "timeout" => @subject_hold, "note" => "then land"}
 
     assert MCP.call(mcp, "app-main", "hold_wait", args) ==
              {:ok, %{held: %{id: 7, on: @on, until: at}}}
 
-    assert_received {:ask, "app-main", %{on: @on, timeout: 60_000, note: "then land"}}
+    assert_received {:ask, "app-main", %{on: @on, timeout: @subject_hold, note: "then land"}}
 
-    ended = %{"on" => %{"run" => "run-1"}, "timeout" => 60_000}
+    ended = %{"on" => %{"run" => "run-1"}, "timeout" => @subject_hold}
 
     assert {:ok, %{ended: %{text: "Its end: ended exit 0."}}} =
              MCP.call(mcp, "app-main", "hold_wait", ended)

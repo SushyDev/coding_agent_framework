@@ -395,7 +395,10 @@ defmodule CodingAgentFramework.SessionsSweepTest do
       assert {:ok, :taken} = Copies.take(ctx.copies, copy, "job")
 
       assert {:ok, _} =
-               Copies.sync(ctx.copies, copy, "job", path, timeout: 10_000, lock_wait: 5_000)
+               Copies.sync(ctx.copies, copy, "job", path,
+                 timeout: scaled(10_000),
+                 lock_wait: scaled(5_000)
+               )
 
       assert {:ok, :given} = Copies.give_back(ctx.copies, copy, "job")
     end
@@ -491,7 +494,7 @@ defmodule CodingAgentFramework.SessionsSweepTest do
       trunk: "main",
       remote: nil,
       setup: [[program!(:sh), "-c", "echo built >> built.log"]],
-      setup_timeout: 10_000,
+      setup_timeout: scaled(10_000),
       env: %{"HOME" => ctx.dir}
     }
 

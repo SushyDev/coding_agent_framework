@@ -62,10 +62,10 @@ defmodule CodingAgentFramework.Accounts.LiveKeysTest do
 
     # A removed row says only when, and the key declared again starts a new one.
     at = %{db: Path.join(TestHost.test_dir(), "removed.db"), host: "ws", account: "work"}
-    :ok = LiveKeys.store(at, %{}, LiveKeys.settled(going, 7), wait: 1_000)
+    :ok = LiveKeys.store(at, %{}, LiveKeys.settled(going, 7), wait: TestHost.scaled(1_000))
     assert {LiveKeys.read(at), LiveKeys.removed(at)} == {{:ok, %{}}, {:ok, %{@key => 7}}}
     {again, _} = LiveKeys.decide(%{}, %{}, declared(5, 4), 8)
-    :ok = LiveKeys.store(at, %{}, again, wait: 1_000)
+    :ok = LiveKeys.store(at, %{}, again, wait: TestHost.scaled(1_000))
     assert {LiveKeys.read(at), LiveKeys.removed(at)} == {{:ok, again}, {:ok, %{}}}
   end
 
@@ -85,10 +85,10 @@ defmodule CodingAgentFramework.Accounts.LiveKeysTest do
     # A `before` of any JSON value comes back as it was, a null too, and an absent one apart.
     for held <- [%{}, %{@key => nil}, %{@key => %{"a" => [1.5, "x"]}}] do
       {rows, _} = LiveKeys.decide(%{}, held, declared(1, false), 1)
-      assert :ok = LiveKeys.store(at, %{}, rows, wait: 1_000)
+      assert :ok = LiveKeys.store(at, %{}, rows, wait: TestHost.scaled(1_000))
       assert LiveKeys.read(at) == {:ok, rows}
       assert rows[@key].before == Map.fetch(held, @key)
-      assert :ok = LiveKeys.store(at, rows, %{}, wait: 1_000)
+      assert :ok = LiveKeys.store(at, rows, %{}, wait: TestHost.scaled(1_000))
       assert LiveKeys.read(at) == {:ok, %{}}
     end
   end
@@ -98,10 +98,13 @@ defmodule CodingAgentFramework.Accounts.LiveKeysTest do
     at = %{db: db, host: "ws", account: "work"}
     {rows, _} = LiveKeys.decide(%{}, %{}, declared(1, false), 1)
     seen = LiveKeys.settled(rows, 2)
-    :ok = LiveKeys.store(at, %{}, seen, wait: 1_000)
+    :ok = LiveKeys.store(at, %{}, seen, wait: TestHost.scaled(1_000))
 
     assert :ok = LiveKeys.imported(at, %{@key => true})
-    :ok = LiveKeys.store(at, seen, put_in(seen[@key].state, :writing), wait: 1_000)
+
+    :ok =
+      LiveKeys.store(at, seen, put_in(seen[@key].state, :writing), wait: TestHost.scaled(1_000))
+
     assert {:ok, %{@key => %{state: :writing, before: {:ok, true}}}} = LiveKeys.read(at)
 
     # Rows are one host's and one account's.

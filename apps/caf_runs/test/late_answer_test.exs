@@ -8,6 +8,9 @@ defmodule CodingAgentFramework.Runs.LateAnswerTest do
 
   alias CodingAgentFramework.{Runs, Shell}
 
+  @subject_long_wait 60_000
+  @subject_short_wait 1_000
+
   defmodule BusyJobs do
     use GenServer
 
@@ -74,8 +77,13 @@ defmodule CodingAgentFramework.Runs.LateAnswerTest do
        c do
     now = System.os_time(:millisecond)
     run = %{agent: "fix-1", key: nil, class: :heavy, command: ": suite", first: now - 10_000}
-    {:ok, long} = Runs.Follow.ask(c.follow, Map.merge(run, %{id: "run-long", wait: 60_000}))
-    {:ok, short} = Runs.Follow.ask(c.follow, Map.merge(run, %{id: "run-short", wait: 1_000}))
+
+    {:ok, long} =
+      Runs.Follow.ask(c.follow, Map.merge(run, %{id: "run-long", wait: @subject_long_wait}))
+
+    {:ok, short} =
+      Runs.Follow.ask(c.follow, Map.merge(run, %{id: "run-short", wait: @subject_short_wait}))
+
     assert long.deadline_at == run.first + 60_000
     assert short.deadline_at == run.first + 1_000
 

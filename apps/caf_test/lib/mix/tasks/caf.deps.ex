@@ -96,13 +96,15 @@ defmodule Mix.Tasks.Caf.Deps do
         resolved: resolved,
         bounds:
           BoundsGate.check(for {file, quoted} <- test_files, do: {Path.join(path, file), quoted}) ++
-            BoundsGate.scripts(
-              for {file, _} <- test_files, do: {Path.join(path, file), File.read!(file)}
-            ) ++
+            BoundsGate.scripts(sources(test_files, path)) ++
+            BoundsGate.options(sources(test_files, path)) ++
             LogGate.check(for {file, quoted} <- test_files, do: {Path.join(path, file), quoted})
       }
     end)
   end
+
+  defp sources(test_files, path),
+    do: for({file, _} <- test_files, do: {Path.join(path, file), File.read!(file)})
 
   defp quoted(file), do: file |> File.read!() |> Code.string_to_quoted!(file: file)
 
@@ -158,6 +160,10 @@ defmodule Mix.Tasks.Caf.Deps do
 
   defp describe({:exunit_log, file, line}),
     do: "#{file}:#{line}: names ExUnit.CaptureLog; use CodingAgentFramework.TestLog"
+
+  defp describe({:fixed_option, file, line, key}),
+    do:
+      "#{file}:#{line}: option #{key} with a fixed bound; give it TestHost.scaled/1" <> subject()
 
   defp subject, do: ", or name a bound the test is about @subject_..."
 end

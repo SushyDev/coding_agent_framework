@@ -43,7 +43,10 @@ defmodule CodingAgentFramework.AccountsLiveKeysTest do
     assert row(ctx).state == :written
     state = "UPDATE account_settings SET state = 'paused'"
     table = "CREATE TABLE IF NOT EXISTS agents (id INTEGER PRIMARY KEY);"
-    {:ok, _} = Store.write(ctx.live.db, table, &Store.query(&1, state, []), wait: 1_000)
+
+    {:ok, _} =
+      Store.write(ctx.live.db, table, &Store.query(&1, state, []), wait: TestHost.scaled(1_000))
+
     before = row(ctx)
     assert before.state == :unknown
 
@@ -62,7 +65,9 @@ defmodule CodingAgentFramework.AccountsLiveKeysTest do
     sql = "SELECT state FROM account_settings"
 
     assert {:ok, [["paused"]]} =
-             Store.write(ctx.live.db, table, &Store.query(&1, sql, []), wait: 1_000)
+             Store.write(ctx.live.db, table, &Store.query(&1, sql, []),
+               wait: TestHost.scaled(1_000)
+             )
   end
 
   # Another writer, who writes just before the reads whose numbers `at` names; the first is 1.
@@ -179,20 +184,25 @@ defmodule CodingAgentFramework.AccountsLiveKeysTest do
 
     # Cut before the file: the row is fresh. What the person sets meanwhile is `before`.
     {fresh, _} = LiveKeys.decide(%{}, %{@key => true}, %{rev: 1, keys: declared}, 1)
-    :ok = LiveKeys.store(ctx.at, %{}, fresh, wait: 1_000)
+    :ok = LiveKeys.store(ctx.at, %{}, fresh, wait: TestHost.scaled(1_000))
     write!(ctx.user, %{"theme" => "dark"})
     assert {:ok, _} = prepare(ctx, declared)
     assert %{state: :written, before: :error, rev: 1} = row(ctx)
 
     # Cut after the file: our own value is never taken as `before`.
     {:ok, written} = LiveKeys.read(ctx.at)
-    :ok = LiveKeys.store(ctx.at, written, fresh, wait: 1_000)
+    :ok = LiveKeys.store(ctx.at, written, fresh, wait: TestHost.scaled(1_000))
     assert {:ok, _} = prepare(ctx, declared)
     assert %{state: :written, before: {:ok, true}} = row(ctx)
 
     # A removal cut after its file, then declared again: `before` is what the file holds now.
     {:ok, written} = LiveKeys.read(ctx.at)
-    :ok = LiveKeys.store(ctx.at, written, put_in(written[@key].state, :removing), wait: 1_000)
+
+    :ok =
+      LiveKeys.store(ctx.at, written, put_in(written[@key].state, :removing),
+        wait: TestHost.scaled(1_000)
+      )
+
     write!(ctx.user, %{})
     assert {:ok, _} = prepare(ctx, declared)
     assert %{state: :written, before: :error} = row(ctx)
@@ -262,7 +272,7 @@ defmodule CodingAgentFramework.AccountsLiveKeysTest do
   defp cut!(ctx, declared) do
     {:ok, rows} = LiveKeys.read(ctx.at)
     {new, _} = LiveKeys.decide(rows, read!(ctx.user), %{rev: 2, keys: declared}, 1)
-    :ok = LiveKeys.store(ctx.at, rows, new, wait: 1_000)
+    :ok = LiveKeys.store(ctx.at, rows, new, wait: TestHost.scaled(1_000))
   end
 
   test "a linked settings.json leaves the key in the launch files, then takes it", ctx do

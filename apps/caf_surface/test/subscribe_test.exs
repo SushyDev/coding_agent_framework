@@ -4,6 +4,7 @@ defmodule CodingAgentFramework.SubscribeTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
+  @subject_restart_wait 100
 
   alias CodingAgentFramework.{Config, Cues, HeadlessStandIn, Tmux, Tracker}
 
@@ -148,7 +149,7 @@ defmodule CodingAgentFramework.SubscribeTest do
 
     # A second instance of the name is refused before it makes anything, once it has waited
     # its `restart_wait` for the first to end (F-195).
-    assert CodingAgentFramework.start_link(%{ctx.a | restart_wait: 100}) ==
+    assert CodingAgentFramework.start_link(%{ctx.a | restart_wait: @subject_restart_wait}) ==
              {:refused, {:instance_running, i}}
   end
 

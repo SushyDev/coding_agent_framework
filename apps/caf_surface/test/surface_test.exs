@@ -14,6 +14,9 @@ defmodule CodingAgentFramework.SurfaceTest do
     only: [child_spec: 1, resources: 1, job_units: 3, program_launch: 2, handover_safe: 1]
 
   import CodingAgentFramework.TestHost
+  @subject_restart_wait 100
+  @subject_intake_shutdown 20_000
+  @subject_mcp_shutdown 500
 
   alias CodingAgentFramework.{Accounts, ClaudeCLI, Cues, HeadlessStandIn, Jobs, Mailbox, MCP}
   alias CodingAgentFramework.{Mains, Services, ScopeStandIn, ScreenStandIn, Shell}
@@ -488,7 +491,10 @@ defmodule CodingAgentFramework.SurfaceTest do
     argv = [program!(:sh), "-c", "exit 0"]
 
     assert {:ok, %{exit: 0}} =
-             Jobs.run(parts.jobs, "land-2", where, checkout, argv, timeout: 10_000, lease: lease)
+             Jobs.run(parts.jobs, "land-2", where, checkout, argv,
+               timeout: scaled(10_000),
+               lease: lease
+             )
 
     # Schedule.tla: one lease of both, whose holder is the job's row, released by the monitor
     # once `Jobs` wrote the job's end.
@@ -534,7 +540,10 @@ defmodule CodingAgentFramework.SurfaceTest do
     repo = Path.join(ctx.dir, "repo")
 
     assert {:ok, %{exit: 0}} =
-             Jobs.run(parts.jobs, "heavy-1", where, repo, argv, timeout: 10_000, lease: lease)
+             Jobs.run(parts.jobs, "heavy-1", where, repo, argv,
+               timeout: scaled(10_000),
+               lease: lease
+             )
 
     {:ok, lease} =
       await(fn ->
@@ -638,7 +647,7 @@ defmodule CodingAgentFramework.SurfaceTest do
         argv = command.(n)
 
         Task.async(fn ->
-          Jobs.run(parts.jobs, n, where, repo, argv, timeout: 20_000, lease: lease)
+          Jobs.run(parts.jobs, n, where, repo, argv, timeout: scaled(20_000), lease: lease)
         end)
       end
 
@@ -750,7 +759,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert {:ok, %{tree: ^again}} = CodingAgentFramework.subscribe(ctx.i, ["sessions"])
 
     # An instance that runs on is still refused, once the bound has passed.
-    assert CodingAgentFramework.start_link(%{ctx.config | restart_wait: 100}) ==
+    assert CodingAgentFramework.start_link(%{ctx.config | restart_wait: @subject_restart_wait}) ==
              {:refused, {:instance_running, ctx.i}}
   end
 
@@ -1166,7 +1175,10 @@ defmodule CodingAgentFramework.SurfaceTest do
       body = %{"hook_event_name" => event, "session_id" => "s1", "tool_use_id" => id}
       body = JSON.encode!(Map.merge(body, %{"tool_name" => tool, "tool_input" => input}))
       request = {to_charlist(url), headers, ~c"application/json", body}
-      {:ok, {{_, 200, _}, _, answer}} = :httpc.request(:post, request, [timeout: 10_000], [])
+
+      {:ok, {{_, 200, _}, _, answer}} =
+        :httpc.request(:post, request, [timeout: scaled(10_000)], [])
+
       to_string(answer)
     end
 
@@ -1505,8 +1517,8 @@ defmodule CodingAgentFramework.SurfaceTest do
     %{
       path: checkout,
       remote_branch: "main",
-      timeout: 10_000,
-      wait: 30_000,
+      timeout: scaled(10_000),
+      wait: scaled(30_000),
       hold: 60_000,
       projects: ["app"],
       acts: %{"say" => %{argv: [script, {:arg, "words"}], args: %{"words" => {:list, :string}}}}
@@ -1668,7 +1680,7 @@ defmodule CodingAgentFramework.SurfaceTest do
   test "build_node asks the tree's builder, which knows only the hosts a node is to run on",
        ctx do
     commit = String.duplicate("a", 40)
-    times = %{timeout: 60_000, sync: 60_000, lease_wait: 60_000}
+    times = %{timeout: scaled(60_000), sync: 60_000, lease_wait: scaled(60_000)}
     build = Map.merge(times, %{project: "app", command: ["make"], out: "rel", cores: 2})
     mac = CodingAgentFramework.Host.ssh("mac", "/nonexistent/ssh", "caf@mac", program!(:kill))
     home = "/var/lib/caf/node"
@@ -2476,7 +2488,11 @@ defmodule CodingAgentFramework.SurfaceTest do
   # connection. With no request open, the listener does not wait out its bound.
   test "a tree stopped with a held hook open answers it with a pass, and the row says passed",
        ctx do
-    parts = %{intake_http: %{shutdown_timeout: 20_000}, mcp_http: %{shutdown_timeout: 500}}
+    parts = %{
+      intake_http: %{shutdown_timeout: @subject_intake_shutdown},
+      mcp_http: %{shutdown_timeout: @subject_mcp_shutdown}
+    }
+
     config = %{ctx.config | parts: parts}
     sup = start_supervised!({CodingAgentFramework, config})
 
@@ -2519,7 +2535,7 @@ defmodule CodingAgentFramework.SurfaceTest do
   # F-335, F-340: a stop with no hook held and no wrapper queued drains nothing and changes no
   # intake row and no lease row.
   test "a tree stopped with no held hook settles no row", ctx do
-    config = %{ctx.config | parts: %{intake_http: %{shutdown_timeout: 20_000}}}
+    config = %{ctx.config | parts: %{intake_http: %{shutdown_timeout: @subject_intake_shutdown}}}
     parts = CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, config}))
     {:ok, intake} = CodingAgentFramework.Intake.Table.open(Path.join(ctx.home, "caf.db"))
     {:ok, %{rows: before}} = CodingAgentFramework.Intake.Table.rows(intake, "ws", "work")
@@ -2565,7 +2581,11 @@ defmodule CodingAgentFramework.SurfaceTest do
   # start it is granted once and runs once.
   test "a tree stopped with a wrapper queued tells it to retry, and grants it once after",
        ctx do
-    parts = %{intake_http: %{shutdown_timeout: 20_000}, mcp_http: %{shutdown_timeout: 500}}
+    parts = %{
+      intake_http: %{shutdown_timeout: @subject_intake_shutdown},
+      mcp_http: %{shutdown_timeout: @subject_mcp_shutdown}
+    }
+
     heavy = [%{match: "^make", class: :heavy}]
     # One slot, so the second wrapper queues behind the first.
     resources = %{"seat" => 4, "slot" => 1}
@@ -2656,7 +2676,12 @@ defmodule CodingAgentFramework.SurfaceTest do
     hosts = %{"box" => entry}
     heavy = [%{match: "^: mix test", class: :heavy, host: "box"}]
     resources = %{"seat" => 4, "slot" => 1, {"slot", "box"} => 1}
-    parts = %{intake_http: %{shutdown_timeout: 20_000}, mcp_http: %{shutdown_timeout: 500}}
+
+    parts = %{
+      intake_http: %{shutdown_timeout: @subject_intake_shutdown},
+      mcp_http: %{shutdown_timeout: @subject_mcp_shutdown}
+    }
+
     fields = Keyword.merge(ctx.fields, hosts: hosts, heavy: heavy, resources: resources)
     {:ok, config} = Config.new(Keyword.put(fields, :parts, parts))
 

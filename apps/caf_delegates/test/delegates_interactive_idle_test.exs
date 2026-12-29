@@ -9,6 +9,9 @@ defmodule CodingAgentFramework.DelegatesInteractiveIdleTest do
   import CodingAgentFramework.DelegatesInteractiveSetup
   import CodingAgentFramework.TestHost
 
+  @subject_idle_bound 60_000
+  @subject_stall_bound 60_000
+
   alias CodingAgentFramework.DelegatesInteractiveSetup
   alias CodingAgentFramework.{Accounts, Delegates, Mailbox}
   alias CodingAgentFramework.{Scheduler, ScreenStandIn}
@@ -23,7 +26,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveIdleTest do
   # reply, its session file reads idle, and nothing is due to it.
   test "an interactive delegate idle with no report is told to its parent once", ctx do
     Process.exit(ctx.delegates, :kill)
-    opts = ctx.dopts ++ [idle_bound: 60_000]
+    opts = ctx.dopts ++ [idle_bound: @subject_idle_bound]
     child = Supervisor.child_spec({Delegates, opts}, id: make_ref(), restart: :temporary)
     delegates = start_supervised!(child)
 
@@ -62,7 +65,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveIdleTest do
   # F-960, `Watchdog.tla`'s WorkNotStall (Break WorkCounts): the open bound ends the wait for
   # work a turn left open, and its notice tells the parent. No stall is told before it.
   test "a delegate that waits for its background command is not stalled", ctx do
-    ctx = restart_with(ctx, ctx.dopts ++ [stall_bound: 60_000, open_bound: 300_000])
+    ctx = restart_with(ctx, ctx.dopts ++ [stall_bound: @subject_stall_bound, open_bound: 300_000])
     {id, name, _u, _path} = open_turn(ctx)
     shell!(ctx, Agents.get(ctx.agents, name).session_id)
     open_seen(ctx, id)
@@ -84,7 +87,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveIdleTest do
   # stall bound its parent is told once (StallToldOnce), a restart included; an event starts
   # the time again (StallOnlyPastBound); a later stall is a new one, told too.
   test "a stalled delegate is told to its parent once per stall", ctx do
-    opts = ctx.dopts ++ [stall_bound: 60_000]
+    opts = ctx.dopts ++ [stall_bound: @subject_stall_bound]
     ctx = restart_with(ctx, opts)
     {id, name, _u, _path} = open_turn(ctx)
     %{session_id: sid} = Agents.get(ctx.agents, name)
@@ -128,7 +131,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveIdleTest do
   # the settles it runs.
   test "ten offsets of a working delegate leave one timer, and one settle answers the queue",
        ctx do
-    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, stall_bound: 60_000))
+    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, stall_bound: @subject_stall_bound))
     {id, name, _u, _path} = open_turn(ctx)
     %{session_id: sid} = Agents.get(ctx.agents, name)
     shell!(ctx, sid, "busy")
@@ -174,7 +177,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveIdleTest do
   # F-860b: a stall is told at its bound by the one wake alone. 59 s in on the app's clock, a
   # settle arms the wake at the bound, the least wait from now; no cue comes after it.
   test "a stall is told at its bound by the one wake, with no cue", ctx do
-    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, stall_bound: 60_000))
+    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, stall_bound: @subject_stall_bound))
     {id, name, _u, _path} = open_turn(ctx)
     %{session_id: sid} = Agents.get(ctx.agents, name)
     shell!(ctx, sid, "busy")
@@ -216,7 +219,12 @@ defmodule CodingAgentFramework.DelegatesInteractiveIdleTest do
     standin =
       start_supervised!({DelegatesInteractiveSetup.NotTakenStall, {ctx.mailbox, self(), answer}})
 
-    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, stall_bound: 60_000, mailbox: standin))
+    ctx =
+      restart_with(
+        ctx,
+        Keyword.merge(ctx.dopts, stall_bound: @subject_stall_bound, mailbox: standin)
+      )
+
     {id, name, _u, _path} = open_turn(ctx)
     %{session_id: sid} = Agents.get(ctx.agents, name)
     shell!(ctx, sid, "busy")
@@ -266,7 +274,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveIdleTest do
            do: {:ok, %{read | open: Enum.map(open, & &1.id)}}
     end
 
-    opts = [stall_bound: 60_000, open_bound: 100_000, scheduler: sched, runs: runs]
+    opts = [stall_bound: @subject_stall_bound, open_bound: 100_000, scheduler: sched, runs: runs]
     opts = ctx.dopts ++ opts
     ctx = restart_with(ctx, opts)
     shell!(ctx, sid, "busy")
@@ -334,7 +342,12 @@ defmodule CodingAgentFramework.DelegatesInteractiveIdleTest do
     %{name: name} = Table.get(ctx.dtable, id)
     open = {:ok, %{open: ["run:tu-1"], ended: nil}}
     runs = start_supervised!({DelegatesInteractiveSetup.Waits, {self(), open}})
-    opts = [stall_bound: 60_000, runs: &DelegatesInteractiveSetup.Waits.agent(runs, &1, &2)]
+
+    opts = [
+      stall_bound: @subject_stall_bound,
+      runs: &DelegatesInteractiveSetup.Waits.agent(runs, &1, &2)
+    ]
+
     ctx = restart_with(ctx, Keyword.merge(ctx.dopts, opts))
     shell!(ctx, sid, "busy")
     hook!(ctx, sid)
@@ -368,7 +381,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveIdleTest do
   test "a delegate idle in the pass's first read and busy at its second is told nothing", ctx do
     alias DelegatesInteractiveSetup.Hold
     registry = start_supervised!({Hold, {ctx.registry, self()}})
-    opts = [idle_bound: 60_000, registry: registry]
+    opts = [idle_bound: @subject_idle_bound, registry: registry]
     ctx = restart_with(ctx, Keyword.merge(ctx.dopts, opts))
     {id, sid} = idle_delegate(ctx, "unit/one")
     {:ok, _} = await(fn -> if settle(ctx).idle[id], do: {:ok, 1} end)
@@ -399,7 +412,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveIdleTest do
 
     registry = start_supervised!({Hold, {ctx.registry, self()}})
     :ok = Hold.arm(registry, &(&1 == :read))
-    held = [projects: projects, idle_bound: 60_000, registry: registry]
+    held = [projects: projects, idle_bound: @subject_idle_bound, registry: registry]
     held = held ++ [read_bound: scaled(1_000)]
     ctx = restart_with(ctx, Keyword.merge(ctx.dopts, held))
     Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
@@ -423,7 +436,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveIdleTest do
   # F-877: one read of the session files for all the pass's rows, and one of each account's.
   test "a pass over two delegates reads the session files once", ctx do
     projects = %{"app" => %{ctx.dopts[:projects]["app"] | cap: 2}}
-    opts = [projects: projects, idle_bound: 60_000]
+    opts = [projects: projects, idle_bound: @subject_idle_bound]
     ctx = restart_with(ctx, Keyword.merge(ctx.dopts, opts))
     two = for branch <- ~w(unit/one unit/two), do: idle_delegate(ctx, branch)
 

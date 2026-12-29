@@ -12,6 +12,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveStartTest do
   import CodingAgentFramework.DelegatesInteractiveSetup
   import CodingAgentFramework.TestHost
 
+  @subject_idle_bound 60_000
+
   alias CodingAgentFramework.DelegatesInteractiveSetup
   alias CodingAgentFramework.{Accounts, Delegates, Intake, Mailbox}
   alias CodingAgentFramework.ScreenStandIn
@@ -172,7 +174,13 @@ defmodule CodingAgentFramework.DelegatesInteractiveStartTest do
     sessions = start_supervised!({Hold, {ctx.dopts[:sessions], self()}}, id: :hold_sessions)
     :ok = stop_supervised(Delegates)
     projects = %{"app" => %{ctx.dopts[:projects]["app"] | cap: 2}}
-    held = [mailbox: mailbox, sessions: sessions, idle_bound: 60_000, projects: projects]
+
+    held = [
+      mailbox: mailbox,
+      sessions: sessions,
+      idle_bound: @subject_idle_bound,
+      projects: projects
+    ]
 
     child =
       Supervisor.child_spec({Delegates, Keyword.merge(ctx.dopts, held)},
@@ -364,7 +372,14 @@ defmodule CodingAgentFramework.DelegatesInteractiveStartTest do
       ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), dialogs: [:trust, :menu])
 
     launch = Keyword.put(ctx.dopts[:launch], :claude, claude)
-    opts = Keyword.merge(ctx.dopts, sessions: sessions, idle_bound: 60_000, launch: launch)
+
+    opts =
+      Keyword.merge(ctx.dopts,
+        sessions: sessions,
+        idle_bound: @subject_idle_bound,
+        launch: launch
+      )
+
     child = Supervisor.child_spec({Delegates, opts}, id: make_ref(), restart: :temporary)
     delegates = start_supervised!(child)
 

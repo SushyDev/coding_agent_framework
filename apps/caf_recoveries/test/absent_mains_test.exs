@@ -225,7 +225,7 @@ defmodule CodingAgentFramework.AbsentMainsTest do
     {:ok, healer} = AbsentMains.start_link([mains_db: ctx.db, resume: resume] ++ opts)
 
     # Its first check and this one each wait out the cut's 5 s bound, then answer its outcome.
-    assert {:unknown, {:timeout, 5_000}} = AbsentMains.check(healer, timeout: 20_000)
+    assert {:unknown, {:timeout, 5_000}} = AbsentMains.check(healer, timeout: scaled(20_000))
     refute_received {:resumed, _}
 
     :ok = :sys.resume(ctx.acts)

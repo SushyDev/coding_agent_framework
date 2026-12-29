@@ -28,7 +28,7 @@ defmodule CodingAgentFramework.ReservesTest do
       holders: %{"work" => each_key(fn key -> Agent.get(work, &Map.get(&1, key, :live)) end)},
       notify: &send(test, {:cue, &1}),
       queue_bound: 8,
-      max_wait: 60_000,
+      max_wait: scaled(60_000),
       short: @short,
       landing_reserve: @keep
     ]

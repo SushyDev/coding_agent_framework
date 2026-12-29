@@ -9,6 +9,9 @@ defmodule CodingAgentFramework.JobsSettleTest do
 
   alias CodingAgentFramework.{Copies, Jobs}
 
+  @subject_cut_timeout 500
+  @subject_dropped_timeout 1_000
+
   setup {CodingAgentFramework.JobsSetup, :hosts}
 
   describe "run history (F-369)" do
@@ -44,11 +47,15 @@ defmodule CodingAgentFramework.JobsSettleTest do
 
     test "a timeout is a row with no code; an end read late writes none", c do
       assert {:unknown, {:timeout, _}} =
-               run(c, "ht", "box", ["wait"], timeout: 500, history: "suite")
+               run(c, "ht", "box", ["wait"], timeout: @subject_cut_timeout, history: "suite")
 
       assert [%{job: "ht", ended: "timedout", code: nil}] = Jobs.history(c.jobs, "suite")
 
-      task = Task.async(fn -> run(c, "hd", "box", ["wait"], timeout: 1_000, history: "suite") end)
+      task =
+        Task.async(fn ->
+          run(c, "hd", "box", ["wait"], timeout: @subject_dropped_timeout, history: "suite")
+        end)
+
       {:ok, _} = pid(c, 2)
       File.write!(Path.join(c.dir, "down"), "")
       assert {:unknown, :dropped} = Task.await(task, scaled(15_000))

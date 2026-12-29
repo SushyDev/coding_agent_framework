@@ -56,7 +56,7 @@ defmodule CodingAgentFramework.MCPCommandTest do
       caller: fn -> caller end,
       fence: fn _ -> 3 end,
       commit: fn _ -> {:ok, nil} end,
-      bound: 60_000
+      bound: scaled(60_000)
     }
 
     c = %{dir: dir, on: on, link: link, row: row, caller: caller, header: MCP.header(dir, "d1")}

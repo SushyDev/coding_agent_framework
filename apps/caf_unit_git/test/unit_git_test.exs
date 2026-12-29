@@ -56,7 +56,7 @@ defmodule CodingAgentFramework.UnitGitTest do
           send(test, {:remove, name})
           {:ok, [%{path: tree, name: name, verdict: {:keep, :dirty}}]}
         end,
-        timeout: 30_000
+        timeout: TestHost.scaled(30_000)
       )
 
     {:ok, dir: dir, remote: remote, repo: repo, tree: tree, acts: acts, git: git}

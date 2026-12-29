@@ -13,6 +13,8 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.Pool.Place
+
+  @subject_max_wait 60_000
   alias CodingAgentFramework.Scheduler
   alias CodingAgentFramework.Scheduler.Pool
 
@@ -39,7 +41,7 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
       notify: &send(test, {:cue, &1}),
       clock: fn -> Agent.get(world, & &1.now) end,
       pool: pool,
-      max_wait: 60_000
+      max_wait: @subject_max_wait
     ]
 
     %{opts: opts, world: world}

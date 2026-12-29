@@ -169,7 +169,7 @@ defmodule CodingAgentFramework.SessionsTreeTest do
   end
 
   defp launch(ctx) do
-    project = Map.merge(ctx.project, %{setup: [], setup_timeout: 10_000})
+    project = Map.merge(ctx.project, %{setup: [], setup_timeout: scaled(10_000)})
 
     SessionsSetup.launch(ctx, :at_start)
     |> Keyword.delete(:cwd)

@@ -11,6 +11,9 @@ defmodule CodingAgentFramework.HostGitTest do
   alias CodingAgentFramework.{Host, HostGit, Programs, Store}
   alias CodingAgentFramework.HostGit.Starts
 
+  @subject_cut 500
+  @subject_lock_wait 100
+
   @author ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
 
   setup do
@@ -763,7 +766,7 @@ defmodule CodingAgentFramework.HostGitTest do
           &HostGit.fetch(c.box, row, &1),
           &HostGit.remove(c.box, row, &1)
         ] do
-      assert {:unknown, {:timeout, 500}} = call.(timeout: 500)
+      assert {:unknown, {:timeout, @subject_cut}} = call.(timeout: @subject_cut)
     end
 
     free(c.box, "silent")
@@ -786,7 +789,7 @@ defmodule CodingAgentFramework.HostGitTest do
 
     up = Path.join(held, "up")
     {:ok, _} = await(fn -> if File.exists?(up), do: {:ok, :up}, else: {:not_yet, :starting} end)
-    assert {:refused, :busy} = HostGit.make(c.box, row, opts() ++ [lock_wait: 100])
+    assert {:refused, :busy} = HostGit.make(c.box, row, opts() ++ [lock_wait: @subject_lock_wait])
     refute host_refs(c.box) =~ "refs/heads/"
   end
 end

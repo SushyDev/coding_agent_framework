@@ -5,6 +5,8 @@ defmodule CodingAgentFramework.RepoActsTest do
 
   alias CodingAgentFramework.{Acts, HttpRemote, RepoActs, Shell, Store, TestHost}
 
+  @subject_repo_wait 200
+
   doctest CodingAgentFramework.RepoActs.Table
 
   setup do
@@ -277,7 +279,7 @@ defmodule CodingAgentFramework.RepoActsTest do
   end
 
   test "a call that waited past the repo's wait never runs", c do
-    repos = c.start.(%{wait: 200})
+    repos = c.start.(%{wait: @subject_repo_wait})
 
     first =
       Task.async(fn -> RepoActs.run(repos, "m1", [{"hold", %{"who" => "a", "for" => "1"}}]) end)

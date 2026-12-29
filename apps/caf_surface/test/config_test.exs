@@ -3,6 +3,15 @@ defmodule CodingAgentFramework.ConfigTest do
 
   alias CodingAgentFramework.{Config, Host}
 
+  @subject_timeout 10_000
+  @subject_wait 30_000
+  @subject_timeout_bound 60_000
+  @subject_setup_timeout 1_000
+  @subject_default_restart_wait 5_000
+  @subject_restart_wait 200
+  @subject_hold_bound 5_000
+  @subject_load_timeout 5_000
+
   @fields [
     home: "/srv/caf",
     instance: "a",
@@ -241,8 +250,8 @@ defmodule CodingAgentFramework.ConfigTest do
     repo = %{
       path: "/srv/kb",
       remote_branch: "main",
-      timeout: 10_000,
-      wait: 30_000,
+      timeout: @subject_timeout,
+      wait: @subject_wait,
       hold: 3_600_000,
       projects: ["app"],
       acts: %{"land" => act}
@@ -259,9 +268,16 @@ defmodule CodingAgentFramework.ConfigTest do
 
   test "node_build is checked whole by the build's own check, and names a declared project" do
     assert {:ok, %Config{node_build: nil}} = new([])
-    times = %{timeout: 60_000, sync: 60_000, lease_wait: 60_000}
+    times = %{timeout: @subject_timeout_bound, sync: 60_000, lease_wait: @subject_timeout_bound}
     build = Map.merge(times, %{project: "app", command: ["make"], out: "rel", cores: 2})
-    app = %{origin: "/src/app", trunk: "main", setup: [], setup_timeout: 1_000, env: %{}}
+
+    app = %{
+      origin: "/src/app",
+      trunk: "main",
+      setup: [],
+      setup_timeout: @subject_setup_timeout,
+      env: %{}
+    }
 
     assert {:ok, %Config{node_build: ^build}} = new(node_build: build, projects: %{"app" => app})
 
@@ -1063,10 +1079,10 @@ defmodule CodingAgentFramework.ConfigTest do
   end
 
   test "agents and restart_wait: an agentless tree on request; a bounded wait" do
-    assert {:ok, %Config{agents: true, restart_wait: 5_000}} = new([])
+    assert {:ok, %Config{agents: true, restart_wait: @subject_default_restart_wait}} = new([])
 
-    assert {:ok, %Config{agents: false, restart_wait: 200}} =
-             new(agents: false, restart_wait: 200)
+    assert {:ok, %Config{agents: false, restart_wait: @subject_restart_wait}} =
+             new(agents: false, restart_wait: @subject_restart_wait)
 
     for bad <- [nil, "false", 0], do: assert(new(agents: bad) == {:refused, {:bad, :agents}})
 
@@ -1084,7 +1100,7 @@ defmodule CodingAgentFramework.ConfigTest do
 
   test "hold_bound: how long a run nobody works for keeps its copy (F-923)" do
     assert {:ok, %Config{hold_bound: 1_800_000}} = new([])
-    assert {:ok, %Config{hold_bound: 5_000}} = new(hold_bound: 5_000)
+    assert {:ok, %Config{hold_bound: @subject_hold_bound}} = new(hold_bound: @subject_hold_bound)
 
     for bad <- [0, -1, 1.5, "60000", :infinity, nil],
         do: assert(new(hold_bound: bad) == {:refused, {:bad, :hold_bound}})
@@ -1299,8 +1315,12 @@ defmodule CodingAgentFramework.ConfigTest do
            ]
 
     assert {:ok, _} = new(parts: %{tracker: %{open_work: []}})
-    assert {:ok, c} = new(parts: %{tracker: %{load_timeout: 5_000}})
-    assert Config.options(c, :tracker, sources: []) == [sources: [], load_timeout: 5_000]
+    assert {:ok, c} = new(parts: %{tracker: %{load_timeout: @subject_load_timeout}})
+
+    assert Config.options(c, :tracker, sources: []) == [
+             sources: [],
+             load_timeout: @subject_load_timeout
+           ]
 
     for bad <- [
           [until_flags: [{"check", :timeout}]],

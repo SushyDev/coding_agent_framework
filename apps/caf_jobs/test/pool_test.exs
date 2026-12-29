@@ -9,6 +9,8 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
 
   alias CodingAgentFramework.{Jobs, Scheduler, TestSshd}
 
+  @subject_lease_wait 10_000
+
   setup {CodingAgentFramework.Jobs.PoolSetup, :pool_hosts}
 
   test "PoolGrant, Place: the row names the granted host, and the job runs there", c do
@@ -47,7 +49,8 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     late =
       spawn_link(fn ->
         receive do
-          {:"$gen_call", from, {:request, %{id: id, wait: 10_000}, _pid, {asked, by}}} ->
+          {:"$gen_call", from,
+           {:request, %{id: id, wait: @subject_lease_wait}, _pid, {asked, by}}} ->
             Process.send_after(self(), :answer, max(asked + 9_000 - mono(), 0))
             receive do: (:answer -> GenServer.reply(from, {:queued, %{id: id, position: 1}}))
             send(test, {:bound, by - asked})
@@ -67,7 +70,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     jobs = start_supervised!(Supervisor.child_spec({Jobs, opts}, id: :late_jobs))
     from = mono()
     tell = &send(test, {:told, &1})
-    ran = run(%{c | jobs: jobs}, "q1", pool(lease_wait: 10_000, tell: tell))
+    ran = run(%{c | jobs: jobs}, "q1", pool(lease_wait: @subject_lease_wait, tell: tell))
     waited = mono() - from
 
     assert {:refused, {:lease, {:unanswered, _at}}} = ran
@@ -221,7 +224,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     lease = %{class: :heavy, module: "p", units: %{"slot" => 1}}
     where = %{host: "test", project: "p", name: "w-s1"}
 
-    assert {:ok, %{exit: 0}} = run(c, "s1", lease: lease, timeout: 30_000, where: where)
+    assert {:ok, %{exit: 0}} = run(c, "s1", lease: lease, timeout: scaled(30_000), where: where)
     assert %{host: "test", state: "exited"} = row(c, "s1")
     assert %{host: nil} = lease_of(c, "s1")
   end

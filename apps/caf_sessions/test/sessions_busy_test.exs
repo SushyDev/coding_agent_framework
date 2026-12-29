@@ -741,7 +741,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
       trunk: "main",
       remote: "origin",
       setup: setup,
-      setup_timeout: 20_000,
+      setup_timeout: scaled(20_000),
       env: %{"HOME" => ctx.dir}
     }
 

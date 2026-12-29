@@ -8,6 +8,8 @@ defmodule CodingAgentFramework.MCPLeasesTest do
 
   alias CodingAgentFramework.{Grants, MCP}
 
+  @subject_step 5_000
+
   defmodule StandIn do
     @moduledoc false
     def view(test, opts) do
@@ -40,16 +42,25 @@ defmodule CodingAgentFramework.MCPLeasesTest do
 
   test "a main and the operator read the whole view; a delegate its own runs" do
     mcp = start(scheduler: {StandIn, self()})
-    whole = [owner: nil, timeout: 5_000, host: nil, class: nil, limit: 25]
+    whole = [owner: nil, timeout: @subject_step, host: nil, class: nil, limit: 25]
 
     assert {:ok, %{leases: []}} = MCP.call(mcp, "app-main", "leases", %{})
     assert_received {:view, ^whole}
     assert {:ok, _} = MCP.operate(mcp, "leases", %{"class" => "heavy", "limit" => 100})
-    assert_received {:view, [owner: nil, timeout: 5_000, host: nil, class: :heavy, limit: 100]}
+
+    assert_received {:view,
+                     [owner: nil, timeout: @subject_step, host: nil, class: :heavy, limit: 100]}
+
     assert {:ok, _} = MCP.call(mcp, "app-fix", "leases", %{"host" => "host_a"})
 
     assert_received {:view,
-                     [owner: "app-fix", timeout: 5_000, host: "host_a", class: nil, limit: 25]}
+                     [
+                       owner: "app-fix",
+                       timeout: @subject_step,
+                       host: "host_a",
+                       class: nil,
+                       limit: 25
+                     ]}
 
     assert "leases" in Enum.map(MCP.tools(mcp, "app-fix"), & &1.name)
   end

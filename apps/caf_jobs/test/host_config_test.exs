@@ -123,7 +123,7 @@ defmodule CodingAgentFramework.Jobs.GitConfigTest do
 
   defp run(c, id, host, script) do
     where = %{host: host, project: "p", name: "w"}
-    Jobs.run(c.jobs, id, where, c.wt, [program!(:sh), "-c", script], timeout: 30_000)
+    Jobs.run(c.jobs, id, where, c.wt, [program!(:sh), "-c", script], timeout: scaled(30_000))
   end
 
   test "a job on a host reached as caf reads caf's own config, and none is copied there (F-380)",

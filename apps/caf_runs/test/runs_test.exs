@@ -10,6 +10,13 @@ defmodule CodingAgentFramework.RunsTest do
 
   alias CodingAgentFramework.{Runs, Scheduler, Shell}
 
+  @subject_class_wait 60_000
+  @subject_plug_max_wait 10_000
+  @subject_plug_wait 300
+  @subject_deadline_wait 200
+  @subject_ask_wait 1_000
+  @subject_asked_wait 1_500
+
   doctest Runs
   doctest Runs.Plug
   doctest Runs.Follow
@@ -592,7 +599,11 @@ defmodule CodingAgentFramework.RunsTest do
     # one with none is refused at the plug's, and each is refused `caller_gone` at its own.
     test "a wrapper's own wait keeps its place past the plug's, and is refused caller_gone at it",
          ctx do
-      serve(ctx, max_wait: 60_000, plug: [wait: 300, max_wait: 10_000])
+      serve(ctx,
+        max_wait: @subject_class_wait,
+        plug: [wait: @subject_plug_wait, max_wait: @subject_plug_max_wait]
+      )
+
       gate = Path.join(ctx.dir, "gate")
       {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: scaled(5_000))
       held = ~s(echo held > '#{gate}.ran'; exec cat '#{gate}')
@@ -648,7 +659,7 @@ defmodule CodingAgentFramework.RunsTest do
     # F-451: a run with a place key whose wait ends is told its place is kept; its caller asks
     # again under the key (here from the environment) and goes before a run that asked after it.
     test "a run asked again under its place key keeps its place before a later run", ctx do
-      s = serve(ctx, max_wait: 60_000)
+      s = serve(ctx, max_wait: @subject_class_wait)
       gate = Path.join(ctx.dir, "gate")
       {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: scaled(5_000))
       held = ~s(echo held > '#{gate}.ran'; exec cat '#{gate}')
@@ -762,7 +773,7 @@ defmodule CodingAgentFramework.RunsTest do
     test "refused: one line with the whole reason and its time, exit 75, nothing run", ctx do
       serve(ctx,
         pressure: [source: {:level, fn -> {:ok, 4} end}, interval: 60_000],
-        max_wait: 200
+        max_wait: @subject_deadline_wait
       )
 
       ran = Path.join(ctx.dir, "ran")
@@ -840,7 +851,7 @@ defmodule CodingAgentFramework.RunsTest do
       File.write!(ps, "#!#{program!(:sh)}\n" <> ran)
       File.chmod!(ps, 0o755)
 
-      opts = [env: ctx.runs.env, ps: ctx.runs.ps, timeout: 5_000]
+      opts = [env: ctx.runs.env, ps: ctx.runs.ps, timeout: scaled(5_000)]
       pid = String.to_integer(System.pid())
       {:ok, start} = CodingAgentFramework.Holder.Process.started(host(), pid, opts)
       other = "Thu Jan  1 00:00:00 1970"
@@ -865,7 +876,7 @@ defmodule CodingAgentFramework.RunsTest do
 
     # F-957: ps fails for its whole list over one such pid, on macOS from 100 000 on.
     test "a pid no host gives hides no other holder, and the largest one is asked", ctx do
-      opts = [env: ctx.runs.env, ps: ctx.runs.ps, timeout: 5_000]
+      opts = [env: ctx.runs.env, ps: ctx.runs.ps, timeout: scaled(5_000)]
       pid = String.to_integer(System.pid())
       {:ok, start} = CodingAgentFramework.Holder.Process.started(host(), pid, opts)
       largest = CodingAgentFramework.Holder.Process.largest_pid(:os.type())
@@ -1005,7 +1016,11 @@ defmodule CodingAgentFramework.RunsTest do
       test = self()
       spawn_link(fn -> stall(listener, test, []) end)
       # A bound of 1 s and the 5 s past it: 6 s an ask.
-      :ok = Runs.prepare(ctx.runs, programs(), port, ctx.secret, wait: 1_000, unanswered: 1_000)
+      :ok =
+        Runs.prepare(ctx.runs, programs(), port, ctx.secret,
+          wait: @subject_ask_wait,
+          unanswered: 1_000
+        )
 
       from = System.monotonic_time(:millisecond)
 
@@ -1033,7 +1048,7 @@ defmodule CodingAgentFramework.RunsTest do
       :ok = Runs.prepare(ctx.runs, programs(), 4790, ctx.secret)
       assert File.read!(Runs.wrapper(ctx.runs)) =~ "asked='605.000'\n"
 
-      :ok = Runs.prepare(ctx.runs, programs(), 4790, ctx.secret, wait: 1_500)
+      :ok = Runs.prepare(ctx.runs, programs(), 4790, ctx.secret, wait: @subject_asked_wait)
       assert File.read!(Runs.wrapper(ctx.runs)) =~ "asked='6.500'\n"
 
       assert {:refused, :bad_wait} = Runs.prepare(ctx.runs, programs(), 4790, ctx.secret, wait: 0)

@@ -114,9 +114,9 @@ defmodule CodingAgentFramework.Deploy.BuilderTest do
       project: "web",
       command: ["sh", "build"],
       out: "out",
-      timeout: 30_000,
+      timeout: scaled(30_000),
       sync: 20_000,
-      lease_wait: 20_000,
+      lease_wait: scaled(20_000),
       cores: 2
     }
 

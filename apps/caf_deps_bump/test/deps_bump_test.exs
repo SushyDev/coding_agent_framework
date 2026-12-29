@@ -7,6 +7,7 @@ defmodule CodingAgentFramework.DepsBumpTest do
   import CodingAgentFramework.TestHost, only: [test_dir: 0, program!: 1]
 
   alias CodingAgentFramework.{Acts, DepsBump, TestHost}
+  @subject_hang_timeout 300
 
   doctest DepsBump
 
@@ -60,7 +61,7 @@ defmodule CodingAgentFramework.DepsBumpTest do
         programs: TestHost.programs(),
         acts: acts,
         projects: %{"app" => %{env: %{"PATH" => bin}}},
-        timeout: 5_000
+        timeout: TestHost.scaled(5_000)
       )
 
     %{dir: dir, work: work, bump: bump, acts: acts, old: old}
@@ -159,7 +160,7 @@ defmodule CodingAgentFramework.DepsBumpTest do
         programs: TestHost.programs(),
         acts: c.acts,
         projects: c.bump.projects,
-        timeout: 300
+        timeout: @subject_hang_timeout
       )
 
     assert DepsBump.bump(bump, "app-fix", "app", c.work, "jason", nil) == {:unknown, :timeout}

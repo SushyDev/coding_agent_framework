@@ -7,6 +7,8 @@ defmodule CodingAgentFramework.HostStartTest do
 
   import CodingAgentFramework.TestHost
 
+  @subject_stay_bound 1_000
+
   alias CodingAgentFramework.{
     Acts,
     Config,
@@ -33,7 +35,9 @@ defmodule CodingAgentFramework.HostStartTest do
   end
 
   defp bounds(nil), do: []
-  defp bounds(true), do: [parts: %{delegates: %{end_bound: scaled(3_000), stay_bound: 1_000}}]
+
+  defp bounds(true),
+    do: [parts: %{delegates: %{end_bound: scaled(3_000), stay_bound: @subject_stay_bound}}]
 
   defp author, do: ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
 
