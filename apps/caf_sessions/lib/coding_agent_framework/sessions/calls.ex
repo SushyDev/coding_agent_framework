@@ -92,7 +92,7 @@ defmodule CodingAgentFramework.Sessions.Calls do
   whole text, which a menu that shows all does not need. As `another/4`, ask `stored/2` before it.
   `read` is `{from, upto}`, the table's last rows before and after the read of the pane
   (`Intake.Table.menu_calls/5`); without it, a press's check, both are its last row now. `over` has
-  the ids of what a No of the framework's refused (`Menu.over/1`), which no row says. The answer's
+  the ids of what a No of the framework's refused (`Menu.over/1`), which no row may say yet. The answer's
   `over` has those of them that a later read still needs: not one that a row says has ended by now,
   nor one that the table no longer has.
   """
@@ -114,6 +114,29 @@ defmodule CodingAgentFramework.Sessions.Calls do
   defp needed(over, read) do
     open = for %{ended: false, id: id} <- read.calls, do: id
     Enum.filter(over, &(&1 in open or Enum.any?(read.requests, fn r -> r.id == &1 end)))
+  end
+
+  @doc """
+  The `tool_use_id` of the one call of `session` that a refused menu was of (`Menu.refused/1`), for
+  `Intake.refused_by_press/5` (`Menu.tla`'s MarkRefused). `place` is that of the card's read, as
+  `another/4` takes it, and `call` the row of a cut menu's one call, or nil for a menu that shows
+  all. That one is of a call posted by the end of the read that had not ended at its start, so with
+  two of them, or more than are read, it is `:none`: nobody knows which was refused.
+  """
+  @spec refused(String.t(), session, {integer, integer}, integer | nil) ::
+          {:ok, String.t()} | :none | {:unread, term}
+  def refused(path, {host, account, id}, place, call) do
+    empty = %{calls: [], all?: true}
+
+    with {:ok, read} <- read(path, empty, &Table.menu_calls(&1, host, account, id, place)) do
+      open = Enum.reject(read.calls, & &1.ended)
+
+      case {call, open} do
+        {nil, [%{tool_use_id: one}]} when read.all? -> {:ok, one}
+        {nil, _} -> :none
+        _ -> Enum.find_value(read.calls, :none, &(&1.id == call && {:ok, &1.tool_use_id}))
+      end
+    end
   end
 
   # The press asks from the `Inlet`'s process, which a raise would end.

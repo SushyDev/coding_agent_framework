@@ -21,7 +21,7 @@ defmodule CodingAgentFramework.PromptsEqualCallsTest do
     intake = start_supervised!({Intake, [db: db, host: "test"] ++ pass})
     inlet = start_supervised!({Inlet, tmux: ctx.server, see: scaled(2_000)})
     # A look comes only when the test asks for one.
-    opts = Keyword.merge(ctx.opts, inlet: inlet, look: 3_600_000)
+    opts = Keyword.merge(ctx.opts, inlet: inlet, intake: intake, look: 3_600_000)
     spec = Supervisor.child_spec({Sessions, opts}, id: :dialogs, restart: :temporary)
     sessions = start_supervised!(spec)
 
@@ -34,7 +34,8 @@ defmodule CodingAgentFramework.PromptsEqualCallsTest do
     popts = popts ++ [mailbox: mailbox, mailbox_db: db, watch: watch, watch_db: db]
     prompts = start_supervised!({Prompts, popts ++ [acts: acts, acts_db: db, press: 60_000]})
 
-    claude = ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), menu: true)
+    menu = ctx[:menu] || [menu: true]
+    claude = ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), menu)
     launch = SessionsSetup.launch(ctx, :at_start) |> Keyword.put(:claude, claude)
     assert {:ok, _} = Sessions.start(sessions, "alpha", ctx.account, launch)
     {:ok, agents} = Agents.open(db, "test")
@@ -65,6 +66,22 @@ defmodule CodingAgentFramework.PromptsEqualCallsTest do
     send(subagent.pid, :stop)
     # It posted on while the press went.
     assert Task.await(subagent, scaled(5_000)) > 20
+  end
+
+  # `Menu.tla`'s MarkRefused: the call never runs and posts nothing more. The other tests' menu has no
+  # No, so it may be no call's, and a press on it marks none.
+  @tag menu: [permission: true]
+  test "a No to the menu of one call ends that call for later reads", ctx do
+    card = card_since(ctx, call(ctx, "ls"))
+    assert [refused] = open(ctx)
+    assert {:ok, :sent} = Prompts.answer(ctx.prompts, card, "No", "sam")
+
+    # The mark is written after the answer, and counts for a read that began at a later row.
+    assert {:ok, :ended} =
+             await(fn ->
+               call(ctx, "pwd")
+               if refused not in open(ctx), do: {:ok, :ended}
+             end)
   end
 
   test "an equal call refuses the press, and one fresh card takes the card's place", ctx do
@@ -179,6 +196,13 @@ defmodule CodingAgentFramework.PromptsEqualCallsTest do
     after
       0 -> 0
     end
+  end
+
+  # The calls of the session that no post and no press has ended yet, by their `tool_use_id`.
+  defp open(ctx) do
+    {:ok, db} = Intake.Table.open(Path.join(ctx.dir, "caf.db"))
+    calls = Intake.Table.not_ended(db, "test", "work", ctx.session, Intake.Table.last_id(db))
+    Enum.map(calls, & &1.tool_use_id)
   end
 
   # Posts a call as a session's hook does, and returns its row's id once `Intake` passed it.

@@ -2548,6 +2548,13 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert {:ok, []} = OwedCalls.read(file)
   end
 
+  # F-1011: `Sessions` tells `Intake` which call a press refused.
+  test "the tree's Sessions has its Intake to tell", ctx do
+    parts = CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, ctx.config}))
+    told = GenServer.whereis(state_of(parts.sessions).intake)
+    assert is_pid(told) and told == GenServer.whereis(parts.intake)
+  end
+
   # F-335, F-340: a stop with no hook held and no wrapper queued drains nothing and changes no
   # intake row and no lease row.
   test "a tree stopped with no held hook settles no row", ctx do

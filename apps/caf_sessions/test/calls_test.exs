@@ -69,6 +69,28 @@ defmodule CodingAgentFramework.Sessions.CallsTest do
     assert needed.([one, 900]) == []
   end
 
+  # `Menu.tla`'s MarkLast: a mark on another call than the menu's lets a press go to a menu nobody
+  # read.
+  test "a refused call is told only when the menu could be of it alone", ctx do
+    refused = &Calls.refused(ctx.path, @session, &1, &2)
+    assert refused.({0, 0}, nil) == :none
+
+    one = post(ctx, "a", "ls")
+    # One that is posted after the read was not on the pane that was read.
+    two = post(ctx, "b", "ls")
+    assert refused.({one, one}, nil) == {:ok, "a"}
+    assert refused.({one, two}, nil) == :none
+    # A cut menu's card names its call.
+    assert refused.({one, two}, two) == {:ok, "b"}
+    assert refused.({one, two}, 900) == :none
+
+    # One that ended while the pane was read may have been on it.
+    ended = ran(ctx, "a", "PostToolUse")
+    assert refused.({two, ended}, nil) == :none
+    assert refused.({ended, ended}, nil) == {:ok, "b"}
+    assert {:unread, _} = Calls.refused(ctx.path <> ".none", @session, {one, one}, nil)
+  end
+
   # F-1031: the file that says which calls have no row.
   test "a call whose row is owed or lost is told for its own session alone", ctx do
     file = OwedCalls.path(ctx.path, "laptop")
