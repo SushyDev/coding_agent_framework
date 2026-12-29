@@ -147,7 +147,8 @@ defmodule CodingAgentFramework.Shell do
   caller (a job's forward connection, F-330), not one `run/4` waits on. The caller owns the
   port: its output comes to the caller as `{port, {:data, bytes}}` (stderr merged), and its end
   as a message that `ended/2` reads. The caller ends it with `finish/3`, never by its pid. A caller
-  that writes to it traps exits. Else a program that ends with input left takes its caller along.
+  that writes to it itself traps exits. Else a program that ends with input left takes its caller
+  along. `tell/2` writes the first line with no such danger.
   Options: `:ssh`, words an ssh to the host takes before its destination, after the host's own
   (`-R` forwards, for example; refused `{:not_ssh, name}` on a local host); `:reaper`, as for
   `run/4`, which ends the group if the caller or the VM dies first.
@@ -206,6 +207,40 @@ defmodule CodingAgentFramework.Shell do
   def ended(%{port: port}, {port, {:exit_status, status}}), do: {:exited, status}
   def ended(%{port: port}, {:EXIT, port, _}), do: {:exited, :input_left}
   def ended(_, _), do: :no
+
+  @doc """
+  Writes the first `line`, of at most 512 bytes, to a program `start/4` started, for the port's
+  owner. Any pipe takes that many bytes whole, so the program can read all of the line or none.
+
+  - `:ok`: the line is in the program's stdin. The program's end is told as before (`ended/2`).
+  - `{:refused, :input_left}`: the program was gone, or had closed its input, so it read nothing.
+    The owner lives on, whether it traps exits or not, and no message of the port is left or
+    comes. What still runs in the program's group is the owner's to end, and so is the reaper's hold.
+
+      {:ok, started} = Shell.start(host, "/run/bin/sh", ["-c", "read -r go && make"], [])
+      :ok = Shell.tell(started, "\n")
+  """
+  @spec tell(started, binary) :: :ok | {:refused, :input_left}
+  def tell(%{port: port}, line) when byte_size(line) <= 512 do
+    {watch, sent?} = send_input(port, line)
+
+    # A failed write has ended the port by now. An end by any other reason came after the write.
+    unread? =
+      receive do
+        {:DOWN, ^watch, :port, _, :epipe} -> true
+      after
+        0 -> not sent?
+      end
+
+    if unread? do
+      forget(port, watch)
+      drain(port)
+      {:refused, :input_left}
+    else
+      Process.demonitor(watch, [:flush])
+      :ok
+    end
+  end
 
   @doc """
   Ends what `start/4` started. It waits up to `wait` ms for the program's own exit, and
@@ -365,7 +400,7 @@ defmodule CodingAgentFramework.Shell do
 
     if reaper && pgid, do: Reaper.hold(reaper, pgid)
     said = if input, do: said(port, []), else: []
-    watch = if input, do: send_input(port, input)
+    {watch, _sent?} = if input, do: send_input(port, input), else: {nil, false}
     deadline = System.monotonic_time(:millisecond) + timeout
     outcome = collect(host, port, pgid, {deadline, timeout, most, watch}, said)
     if outcome == {:unknown, :input_left}, do: left_unread(host, exe, pgid, said)
@@ -385,16 +420,23 @@ defmodule CodingAgentFramework.Shell do
   defp send_input(port, input) do
     watch = Port.monitor(port)
     Process.unlink(port)
+    sent? = command?(port, input)
+    if sent? and Port.info(port, :queue_size) == {:queue_size, 0}, do: link(port)
+    {watch, sent?}
+  end
 
-    try do
-      Port.command(port, input)
-      if Port.info(port, :queue_size) == {:queue_size, 0}, do: Process.link(port)
-    rescue
-      # The port is closed, before the write or since: its last messages say why.
-      _ in [ArgumentError, ErlangError] -> :ok
-    end
+  # A port that is closed takes nothing: its last messages say why.
+  defp command?(port, input) do
+    Port.command(port, input)
+  rescue
+    ArgumentError -> false
+  end
 
-    watch
+  # The port may have closed since the write.
+  defp link(port) do
+    Process.link(port)
+  rescue
+    ErlangError -> false
   end
 
   # What the program printed so far.

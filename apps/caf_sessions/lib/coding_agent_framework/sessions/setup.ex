@@ -44,7 +44,8 @@ defmodule CodingAgentFramework.Sessions.Setup do
     TERM and KILL, and after KILL, 5 000 by default).
 
   Answers `:ok`, `{:refused, :given_up}`, `{:refused, {:setup, command, why, output}}` with `why` an exit
-  status or `:timeout`, or `{:unknown, reason}`.
+  status or `:timeout`, or `{:unknown, reason}`. With the reason `{:setup_not_begun, command}` the shell was
+  gone before `command` began: nothing of it ran, its group is gone, and the setup can be run again.
 
       Setup.run(programs, project, "/home/me/caf/worktrees/app/fix", until: until, keep: keep,
         stop?: fn -> false end, reaper: reaper)
@@ -83,8 +84,8 @@ defmodule CodingAgentFramework.Sessions.Setup do
       with pid when pid != nil <- started.pgid,
            {:ok, start} <- Held.started(host, pid, read),
            :ok <- s.keep.({pid, start}) do
-        Port.command(started.port, "\n")
-        started |> await(s, "") |> over(s, {pid, start}, command)
+        ran = with :ok <- Shell.tell(started, "\n"), do: await(started, s, "")
+        over(ran, s, {pid, start}, command)
       else
         # It got no line, so nothing of the command ran.
         why ->
@@ -114,6 +115,16 @@ defmodule CodingAgentFramework.Sessions.Setup do
   defp stop(started, why, out) do
     Shell.finish(started, 0, :kill)
     {why, out}
+  end
+
+  # The shell was gone before the line, so nothing of the command ran.
+  defp over({:refused, :input_left}, s, {pid, _start} = group, command) do
+    if s.reaper, do: Reaper.drop(s.reaper, pid)
+
+    with :ok <- end_group(s.programs, group, grace: Map.get(s, :grace, @grace)) do
+      s.keep.(nil)
+      {:unknown, {:setup_not_begun, command}}
+    end
   end
 
   defp over({why, out}, s, group, command) do

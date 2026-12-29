@@ -60,7 +60,9 @@
 (* 12. A setup outlives a restart of the node. The node then ends it, and  *)
 (*    begins the start again: it looks for an end and at the commit, and   *)
 (*    runs the setup from its first command. If it can't be ended, the     *)
-(*    start is unknown, as in rule 11.                                     *)
+(*    start is unknown, as in rule 11. A setup's shell may be gone before  *)
+(*    its command began. Nothing of that command ran, so the start is not  *)
+(*    refused: once the shell's group is gone, it is begun again too.      *)
 (*                                                                         *)
 (* Models CodingAgentFramework.HostSeats, the instance's record of a start *)
 (* on another host, whose row holds the seat, so that the seat and the     *)
@@ -109,7 +111,8 @@ CONSTANTS
     MaxRemoves, \* times a person removes the host
     Unsure,     \* TRUE: a start and an end may be unknown
     Setup,      \* TRUE: the project has setup commands
-    MaxRestarts, \* restarts of the node while a setup runs, beside those of its switch
+    MaxRestarts, \* restarts of the node while a setup runs, beside those of its switch, and
+                 \* setups whose shell was gone before its command began
     Break       \* "none", or the rule changed (see Breaks)
 
 Breaks == {
@@ -141,6 +144,7 @@ Breaks == {
     "LooksOnce",     \* the node looks for an end before the setup, and not after it
     "RefusedLive",   \* a start is refused while its setup's processes live
     "BesideOld",     \* a restarted node begins a setup beside the one that still runs
+    "MissedLives",   \* a setup is begun again though the one that began still runs
     "CutIsDone",     \* a setup that a restart cut counts as done
     "SetupResumed"   \* the end of a setup is taken for the end of an agent's process
 }
@@ -422,7 +426,7 @@ Take(a) ==
 SetupBegins(a) ==
     /\ Setup /\ a \notin mark /\ act[a] = "none" /\ did[a] < stored[a]
     /\ Turn(a).k = "start" /\ Turn(a).c = commit /\ ~Ends(a)
-    /\ crew[a] = 0 \/ Break = "BesideOld"
+    /\ crew[a] = 0 \/ Break \in {"BesideOld", "MissedLives"}
     /\ act' = [act EXCEPT ![a] = "runs"] /\ crew' = [crew EXCEPT ![a] = @ + 1]
     /\ UNCHANGED <<inst, host, counts, mark, whole, restarts>>
 
@@ -448,6 +452,14 @@ SetupFails(a) ==
 \* An end came meanwhile.
 SetupStops(a) ==
     /\ act[a] = "runs" /\ Ends(a) /\ Settles(a, "refused") /\ crew' = [crew EXCEPT ![a] = 0]
+
+\* The shell was gone before its command began: its group is ended, and the start begins again. A
+\* group that can't be ended is SetupFails. The start's deadline bounds these in the code.
+SetupMissed(a) ==
+    /\ act[a] = "runs" /\ restarts < MaxRestarts /\ restarts' = restarts + 1
+    /\ act' = [act EXCEPT ![a] = "none"]
+    /\ crew' = IF Break = "MissedLives" THEN crew ELSE [crew EXCEPT ![a] = 0]
+    /\ UNCHANGED <<inst, host, counts, mark, whole>>
 
 \* After a restart: the setup that still runs is ended, and the start begins again. The last
 \* disjunct: it can't be ended, or nobody can say whether it was.
@@ -499,7 +511,7 @@ Next ==
          \/ Store(a) \/ Take(a) \/ Die(a) \/ Heal(a) \/ Fail(a)
          \/ Again(a) \/ Look(a)
          \/ SetupBegins(a) \/ SetupDone(a) \/ SetupFails(a) \/ SetupStops(a) \/ Sweep(a)
-         \/ SetupGoes(a)
+         \/ SetupGoes(a) \/ SetupMissed(a)
 
 Spec ==
     /\ Init /\ [][Next]_vars

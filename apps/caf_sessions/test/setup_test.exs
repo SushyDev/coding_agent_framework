@@ -84,6 +84,34 @@ defmodule CodingAgentFramework.Sessions.SetupTest do
     refute File.exists?(log)
   end
 
+  # F-1028: this process does not trap exits, and the shell is dead when its line is written.
+  test "rule 12: a shell that is gone before its command began ran nothing, and a second try works",
+       ctx do
+    me = self()
+
+    keep = fn group ->
+      send(me, {:kept, group})
+
+      with {pid, _start} <- group do
+        kill(pid, "-KILL")
+        {:ok, :gone} = await(fn -> if alive?(pid), do: :alive, else: {:ok, :gone} end)
+      end
+
+      :ok
+    end
+
+    commands = [sh(ctx, "echo x >> log")]
+    assert {:unknown, {:setup_not_begun, text}} = run(ctx, commands, keep: keep)
+    assert text =~ "echo x"
+    refute File.exists?(Path.join(ctx.dir, "log"))
+    assert gone?(kept())
+    assert_received {:kept, nil}
+    refute_received _
+
+    assert run(ctx, commands) == :ok
+    assert read(ctx, "log") == "x\n"
+  end
+
   test "a caller that dies once the group is kept leaves nothing that ran", ctx do
     me = self()
 

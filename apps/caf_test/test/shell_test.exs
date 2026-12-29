@@ -211,6 +211,31 @@ defmodule CodingAgentFramework.ShellTest do
     assert :no = Shell.ended(started, {:EXIT, self(), :normal})
   end
 
+  # F-1028: the owner does not trap exits, so a failed write must not reach it by the link.
+  test "a line told to a started program is read, or surely was not" do
+    sh = program!(:sh)
+    {:ok, started} = Shell.start(host(), sh, ["-c", "read go; echo $go; exit 3"], [])
+    assert Shell.tell(started, "go\n") == :ok
+
+    assert {:ok, %{status: 3, output: "go\n"}} = Shell.finish(started, scaled(5_000), :kill)
+
+    # It closed its input and lives on: the write fails.
+    script = "exec <&-; echo closed; exec \"$0\" 60"
+    {:ok, started} = Shell.start(host(), sh, ["-c", script, program!(:sleep)], [])
+    port = started.port
+    assert_receive {^port, {:data, "closed\n"}}, scaled(5_000)
+    assert Shell.tell(started, "go\n") == {:refused, :input_left}
+    assert alive?(started.pgid)
+    kill(started.pgid)
+
+    # It ended, and its port is closed: there is no write.
+    {:ok, started} = Shell.start(host(), sh, ["-c", "exit 3"], [])
+    ended = fn -> if Port.info(started.port), do: {:not_yet, :open}, else: {:ok, :closed} end
+    assert {:ok, :closed} = await(ended)
+    assert Shell.tell(started, "go\n") == {:refused, :input_left}
+    refute_received _
+  end
+
   test "on this machine a program runs as given; over ssh every word is quoted, in a UTF-8 locale" do
     assert {:ok, {"/run/x", ["a;b"]}} = Shell.command(host(), "/run/x", ["a;b"])
     box = Host.ssh("box", "/run/bin/ssh", "agent@box", program!(:kill))
