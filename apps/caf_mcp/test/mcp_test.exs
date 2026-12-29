@@ -309,13 +309,13 @@ defmodule CodingAgentFramework.MCPTest do
     # Host "a" drains with one lease open (F-716).
     def held_hosts(_test, _opts), do: {:ok, [%{host: "a", why: "x", state: :draining, open: 1}]}
 
-    def release_host(test, host, _opts) do
-      send(test, {:release_host, host})
+    def release_host(test, host, opts) do
+      send(test, {:release_host, host, opts})
       {:ok, :released}
     end
 
-    def resume_quiet(test, host, _opts) do
-      send(test, {:resume_quiet, host})
+    def resume_quiet(test, host, opts) do
+      send(test, {:resume_quiet, host, opts})
       {:ok, {:quiet, 9}}
     end
 
@@ -1315,19 +1315,20 @@ defmodule CodingAgentFramework.MCPTest do
     end
 
     refute_received {:hold_host, _, _, _}
-    refute_received {:release_host, _}
-    refute_received {:resume_quiet, _}
+    refute_received {:release_host, _, _}
+    refute_received {:resume_quiet, _, _}
     refute "resume_quiet" in Enum.map(MCP.tools(operator, "app-main"), & &1.name)
     refute "hold_host" in Enum.map(MCP.tools(operator, "app-main"), & &1.name)
     assert "hold_host" in Enum.map(MCP.tools(operator, "op"), & &1.name)
 
-    # F-716: the answer carries the host's drain, read after the hold.
+    # F-716: the answer carries the host's drain, read after the hold. F-1022: each act names the
+    # operator to the `Scheduler`.
     assert {:ok, %{hold: :held, state: :draining, open: 1}} =
              Operator.hold_host(operator, "a", "the operator works on it", end: true)
 
-    assert_received {:hold_host, "a", "the operator works on it", [end: true]}
+    assert_received {:hold_host, "a", "the operator works on it", [end: true, by: "op"]}
     assert {:ok, %{hold: :held}} = Operator.hold_host(operator, "a", "again")
-    assert_received {:hold_host, "a", "again", [end: false]}
+    assert_received {:hold_host, "a", "again", [end: false, by: "op"]}
     assert {:ok, %{hold: :held, state: nil, open: nil}} = Operator.hold_host(operator, "b", "x")
     assert {:refused, {:unknown_host, "zz"}} = Operator.hold_host(operator, "zz", "no")
     assert {:refused, {:bad, {:option, :now}}} = Operator.hold_host(operator, "a", "x", now: 1)
@@ -1336,9 +1337,9 @@ defmodule CodingAgentFramework.MCPTest do
              MCP.operate(operator, "hold_host", %{"host" => "a", "why" => "x", "end" => "yes"})
 
     assert {:ok, :released} = Operator.release_host(operator, "a")
-    assert_received {:release_host, "a"}
+    assert_received {:release_host, "a", [by: "op"]}
     assert {:ok, {:quiet, 9}} = Operator.resume_quiet(operator, "a")
-    assert_received {:resume_quiet, "a"}
+    assert_received {:resume_quiet, "a", [by: "op"]}
 
     # Without `scheduler:` the tools are refused by name.
     assert {:refused, :no_scheduler} =

@@ -3629,8 +3629,12 @@ any reply does (new-4).
     deadline, waits (F-1003). This host's own leases are still granted. `end: true` is a remote
     pool host's alone,
     `{:no_end, host}` elsewhere: only a pool grant writes its lease's host. The hold
-    is a `host_holds` row with its `why` and `since`, which the grant reads in its own
+    is a `host_holds` row with its `why`, `since` and `held_by`, which the grant reads in its own
     transaction, so a restart keeps it; `Scheduler.held_hosts/2` is the hosts' view's read.
+    **Each hold, release and resume logs one line** (F-1022): the host, the reason, who asked,
+    and at a release who held the host and since when. An act that changed nothing says so. The
+    MCP passes the operator's name as `by:`; an app that calls `Scheduler` itself may leave it
+    out, and the line then says that no name was given. `leases` shows `held_by` and `held_since`.
     Work already granted there goes on, unless the hold asks `end: true`: then each unreleased
     lease on the host is marked (`end_asked`), and a pool job reads its lease at each slice of
     its wait, so within one `lease_read` its job is ended on its host as `Jobs.cancel/2` ends
