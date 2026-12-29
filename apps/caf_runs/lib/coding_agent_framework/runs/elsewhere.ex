@@ -355,11 +355,15 @@ defmodule CodingAgentFramework.Runs.Elsewhere do
   end
 
   defp bring(%{row: row} = at) do
-    from = RunFolder.worktree(at.folders, row.agent, row.folder)
-
-    with {:ok, trees} <- at.away.trees.(row.host) do
+    # `row` may be from before the run had its folder.
+    with %{folder: number} when number != nil <- HostRuns.get(at.db, row.host, row.run),
+         from = RunFolder.worktree(at.folders, row.agent, number),
+         {:ok, trees} <- at.away.trees.(row.host) do
       there = Map.merge(trees, %{here: at.folders.programs, out: at.away.out})
       RunBack.bring(there, row.run, {from, HostRuns.back(row)}, @back)
+    else
+      row when row == nil or is_map_key(row, :folder) -> {:refused, :no_folder}
+      not_there -> not_there
     end
   end
 

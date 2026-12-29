@@ -16,8 +16,8 @@ defmodule CodingAgentFramework.Runs.RunBack do
      Else that path is a conflict, and the agent's file stays. A path that has the run's file already is done.
 
   Only files and links come back, and only to the worktree, as `CodingAgentFramework.Copies.fetch/5` has it on the
-  instance's own host. A path that is a folder is refused, and so is one that a linked folder leads out. A file that
-  the run did not leave changes nothing.
+  instance's own host. A path that is a folder is refused, and so is one that a linked folder leads out, or that is on
+  another file system or in a repository of its own. A file that the run did not leave changes nothing.
 
   Between the comparison and the rename of one file the agent can still write it, and that write is lost. The two
   are two programs of one `sh` apart.
@@ -85,24 +85,29 @@ defmodule CodingAgentFramework.Runs.RunBack do
   [ -e "$f/lock" ] || { echo 'caf-run-back: gone' >&2; exit 1; }
   exec "$k" -E 75 -w "$s" "$f/lock" "$h" -c "$x" caf-run-back "$f" "$@"
   """
-  # `whole` is the last write, and only after an rsync that was not cut.
+  # `whole` is the last write, and only after an rsync that was not cut. It goes first, as a cut one may leave a part
+  # under a file's own name.
   @received ~S"""
-  f=$1 m=$2 c=$3; shift 3
+  f=$1 m=$2 r=$3 c=$4; shift 4
   [ -e "$f/back" ] || { echo 'caf-run-back: gone' >&2; exit 1; }
   { IFS= read -r w; IFS= read -r n; } < "$f/back" || exit 1
   b=$w/.caf-fetch-$n
-  "$m" -p "$b/files" && printf '*\n' > "$b/.gitignore" && cd "$b/files" || exit 1
+  "$m" -p "$b/files" && printf '*\n' > "$b/.gitignore" && cd "$b/files" && "$r" -f -- "$b/whole" || exit 1
   "$c" "$@" || exit
   : > "$b/whole"
   """
 
   @place ~S"""
-  m=$1 v=$2 q=$3
+  m=$1 v=$2
   [ -e "$f/back" ] || say gone
   { IFS= read -r w; IFS= read -r n; } < "$f/back" || say "failed back"
   d=.caf-fetch-$n b=$w/.caf-fetch-$n/files c=
   [ -e "$w/$d/whole" ] || say again
   root=$(cd -P -- "$w" && pwd -P) || say "failed folder"
+  # The worktree that git finds from a folder. git does not look past the end of a file system, so the same answer as
+  # from the worktree's top means the same file system. On another one `mv` would copy.
+  top() { "$g" -C "$1" rev-parse --show-toplevel; }
+  t=$(top "$w") || say "failed top"
   # The last folder on the way that is there, with its links followed.
   inside() {
     l=$w p=$1
@@ -117,10 +122,6 @@ defmodule CodingAgentFramework.Runs.RunBack do
     l=$(cd -P -- "$l" && pwd -P) || return 1
     case $l/ in "$root"/*) ;; *) return 1 ;; esac
   }
-  mount() { { read -r _; read -r _ _ _ _ _ m1; read -r _ _ _ _ _ m2; } <<E
-  $("$q" -P -- "$1" "$2")
-  E
-    [ -n "$m1" ] && [ "$m1" = "$m2" ]; }
   { read -r _; read -r _
     while IFS= read -r line; do
       was=${line%%"$tab"*} path=${line#*"$tab"}
@@ -134,9 +135,9 @@ defmodule CodingAgentFramework.Runs.RunBack do
       if [ "$now" != "$was" ] || [ "$now" = other ]; then c=1; continue; fi
       to=$w/$path
       "$m" -p -- "${to%/*}" >&2 || say "failed folder"
-      mount "$b/$path" "${to%/*}" || say "unfit mount"
-      # `mv` would go into the folder that a link names.
-      [ ! -L "$to" ] || "$r" -f -- "$to" || say "failed remove"
+      [ "$(top "${to%/*}")" = "$t" ] || say "unfit mount"
+      # `mv` would go into the folder that a link names. Any other link it replaces at once.
+      if [ -L "$to" ] && [ -d "$to" ]; then "$r" -f -- "$to" || say "failed remove"; fi
       "$v" -f -- "$b/$path" "$to" >&2 || say "failed rename"
     done; } < "$f/back"
   "$r" -rf -- "$w/$d" >&2 || say "failed remove"
@@ -158,6 +159,8 @@ defmodule CodingAgentFramework.Runs.RunBack do
 
     cond do
       not (run =~ @run) -> {:refused, {:bad, :run}}
+      # Else every path would read as one that the run did not leave.
+      not File.dir?(from) -> {:refused, {:no_folder, from}}
       left == [] -> :done
       true -> with :ok <- send_there(at, run, from, left, opts), do: place(at, run, opts)
     end
@@ -166,12 +169,12 @@ defmodule CodingAgentFramework.Runs.RunBack do
   defp send_there(at, run, from, paths, opts) do
     list = Path.join(at.out, "back-#{System.unique_integer([:positive])}")
 
-    with {:ok, p} <- Programs.take(at.programs, [:sh, :flock, :mkdir, :rsync]),
+    with {:ok, p} <- Programs.take(at.programs, [:sh, :flock, :mkdir, :rm, :rsync]),
          {:ok, here} <- Programs.take(at.here, [:rsync, :sh]),
          :ok <- File.mkdir_p(at.out),
          :ok <- File.write(list, Enum.join(paths, <<0>>)) do
       secs = :erlang.float_to_binary(lock_wait(opts) / 1000, decimals: 3)
-      words = [p.flock, Path.join(at.dir, run), secs, p.sh, @received, p.mkdir, p.rsync]
+      words = [p.flock, Path.join(at.dir, run), secs, p.sh, @received, p.mkdir, p.rm, p.rsync]
       side = Shell.remote_line(at.programs.host, [p.sh, "-c", @receive, "caf-run-back" | words])
       {shell, to} = reach(at.programs.host, here.sh)
 
@@ -210,8 +213,8 @@ defmodule CodingAgentFramework.Runs.RunBack do
   defp place(at, run, opts) do
     folder = Path.join(at.dir, run)
 
-    with {:ok, p} <- Programs.take(at.programs, [:mkdir, :mv, :df]) do
-      words = [p.mkdir, p.mv, p.df]
+    with {:ok, p} <- Programs.take(at.programs, [:mkdir, :mv]) do
+      words = [p.mkdir, p.mv]
 
       case LockedFolder.step(at.programs, folder, @state <> @place, words, at.dir, opts) do
         {:ok, "done"} -> :done

@@ -161,11 +161,11 @@ Begin(p) ==
                            ELSE Ends(p, "gone")
     /\ UNCHANGED <<file, edits, rec, dir, temp, seen, wrap, unheard, ghosts>>
 
-\* A file that is there whole stays so.
+\* A cut one leaves a part, also where one before it had brought the whole file.
 Bring(p) ==
     /\ proc[p] = [k |-> "bring", s |-> "live"]
     /\ \/ temp' = "whole" /\ Ends(p, "brought")
-       \/ temp' = (IF temp = "whole" THEN temp ELSE "part") /\ Ends(p, "cut")
+       \/ temp' = "part" /\ Ends(p, "cut")
     /\ UNCHANGED <<file, edits, rec, dir, seen, wrap, unheard, ghosts>>
 
 \* Rules 2, 3 and 4.

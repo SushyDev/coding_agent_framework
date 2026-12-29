@@ -551,7 +551,6 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
   # Rule 8.
   test "the paths to fetch go with the commit, and an older instance fetches nothing", ctx do
     ctx = worktree(ctx)
-    asker!(ctx)
     run = wrapped(ctx, "toolu_1", "make", "--fetch a.txt --fetch out/x")
     asked = fact(ctx, "run", "toolu_1")
     assert %{"fetch" => "a.txt\nout/x", "commit" => commit} = asked.body
@@ -564,7 +563,6 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
 
   test "a path that leads out of the worktree is refused, and the instance hears nothing", ctx do
     ctx = worktree(ctx)
-    asker!(ctx)
     File.ln_s!(ctx.dir, Path.join(ctx.tree, "way"))
 
     for {id, path} <- [{"a", "way/x"}, {"b", "../x"}] do
