@@ -1914,7 +1914,7 @@ defmodule CodingAgentFramework.Prompts do
         subagent: nil,
         # A start's menu names its title (F-203) and the lines under it, which may be all that
         # tells it from the next (F-997); the imports dialog its paths.
-        text: Enum.join(["#{d.kind} dialog" | menu_text(d) ++ d.paths], ": "),
+        text: Menu.seeable(Enum.join(["#{d.kind} dialog" | menu_text(d) ++ d.paths], ": ")),
         options: d.options,
         opened_at: row.updated_at,
         deadline: nil
