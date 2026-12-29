@@ -569,6 +569,13 @@ defmodule CodingAgentFramework.TestHost do
   def drop_run_settings, do: Enum.each(@run_settings, &System.delete_env/1)
 
   @doc """
+  Writes to a named pipe through a program of its own, with the arguments of `File.write!/2`;
+  raises `nobody reads <path>` when no reader comes within `scaled(10_000)`. See
+  `CodingAgentFramework.TestPipe`.
+  """
+  defdelegate write_pipe!(path, data), to: CodingAgentFramework.TestPipe, as: :write!
+
+  @doc """
   `ms`, the bound of work whose own length grows with the host's load (a cold VM's boot, a
   stand-in's redraw), times the factor `read_load!/0` read at the suite's start. A wait on an
   announced event still ends on the event; this only sizes the bound past which it gives up.
