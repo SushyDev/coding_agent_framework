@@ -137,10 +137,118 @@ defmodule CodingAgentFramework.StreamTest do
   # have 262,144.
   test "a message longer than one argument of a program goes in", ctx do
     s = hold!(ctx, "l1")
+    {:ok, empty} = Line.encode({:message, Stream.uuid(), ""})
+
+    sent =
+      for size <- [150_000, 262_144 - byte_size(empty)] do
+        text = String.duplicate("x", size)
+        assert {:ok, %{uuid: u}} = Stream.write(s, "l1", {:message, text})
+        row!(ctx, s, &(&1.messages[u].state == :delivered and &1.idle))
+        "message #{u}"
+      end
+
+    assert HeadlessStandIn.taken(ctx.dir) == sent
+  end
+
+  # Stream.tla's WriteFails. A folder that takes no new file stands for a full disk.
+  test "a line whose file can't be written is refused, and its row is as before", ctx do
+    s = hold!(ctx, "f1")
+    {:ok, %{uuid: u1}} = Stream.write(s, "f1", {:message, "ask once"})
+    req = "req-" <> u1
+    row!(ctx, s, &(&1.requests[req] != nil))
+    out = Path.join(Stream.dir(ctx.dir, "f1"), "out")
+
+    File.chmod!(out, 0o500)
+    assert Stream.write(s, "f1", {:answer, req, :allow}) == {:refused, {:spool, :eacces}}
+    File.chmod!(out, 0o700)
+    assert {:ok, _} = Stream.write(s, "f1", {:answer, req, :allow})
+    before = row!(ctx, s, & &1.idle)
+
+    File.chmod!(out, 0o500)
+    assert Stream.write(s, "f1", {:message, "u2", "hi"}) == {:refused, {:spool, :eacces}}
+    assert {:refused, {:spool, :eacces}} = Stream.end_session(s, "f1")
+    after_ = row!(ctx, s, & &1.idle)
+    assert Map.take(after_, [:messages, :lines]) == Map.take(before, [:messages, :lines])
+    File.chmod!(out, 0o700)
+
+    assert {:ok, _} = Stream.write(s, "f1", {:message, "u2", "hi"})
+    row!(ctx, s, &(&1.messages["u2"].state == :delivered and &1.idle))
+    assert HeadlessStandIn.taken(ctx.dir) == ["message #{u1}", "answer #{req}", "message u2"]
+  end
+
+  test "a line whose undo met a busy store stays marked, and a later read writes it", ctx do
+    s = hold!(ctx, "f2")
+    :ok = GenServer.stop(s)
+    {:ok, lock} = Table.open(ctx.db)
+
+    # The cue of the mark's write comes before the line's file: the store is held from there on.
+    test = self()
+
+    notify = fn _cue ->
+      if Process.get(:held) == nil do
+        Process.put(:held, true)
+        Store.query(lock, "BEGIN IMMEDIATE", [])
+        send(test, :held)
+      end
+    end
+
+    out = Path.join(Stream.dir(ctx.dir, "f2"), "out")
+    File.chmod!(out, 0o500)
+    s = start!(ctx, notify: notify)
+
+    log =
+      capture_log(fn ->
+        assert Stream.write(s, "f2", {:message, "u1", "hi"}, timeout: scaled(5_000)) ==
+                 {:unknown, {:spool, :eacces}}
+      end)
+
+    assert_received :held
+    assert log =~ "skipped a tick"
+    Store.query(lock, "ROLLBACK", [])
+    File.chmod!(out, 0o700)
+    row!(ctx, s, &(&1.messages["u1"].state == :delivered and &1.idle))
+    assert HeadlessStandIn.taken(ctx.dir) == ["message u1"]
+  end
+
+  test "a marked line whose file two reads can't write goes in at the third, once", ctx do
+    s = marked!(ctx, "f3", "hi")
+    out = Path.join(Stream.dir(ctx.dir, "f3"), "out")
+    File.chmod!(out, 0o500)
+
+    log = capture_log(fn -> for _ <- 1..2, do: {:ok, _} = Stream.read(s) end)
+    assert [_, _] = String.split(log, "line u1 to f3 waits: its file can't be written (:eacces)")
+    assert HeadlessStandIn.taken(ctx.dir) == []
+
+    File.chmod!(out, 0o700)
+
+    log =
+      capture_log(fn -> row!(ctx, s, &(&1.messages["u1"].state == :delivered and &1.idle)) end)
+
+    assert [_, _] = String.split(log, "line u1 to f3, whose file could not be written, went in")
+    assert HeadlessStandIn.taken(ctx.dir) == ["message u1"]
+  end
+
+  # The build before F-1024 marked such a line, and could not write its file.
+  test "a long line the build before left marked goes in at the next read, once", ctx do
+    s = marked!(ctx, "f4", String.duplicate("x", 150_000))
+    row!(ctx, s, &(&1.messages["u1"].state == :delivered and &1.idle))
+    {:ok, _} = Stream.read(s)
+    assert HeadlessStandIn.taken(ctx.dir) == ["message u1"]
+  end
+
+  test "a long line left marked by a process that is gone is sent again, and goes in once", ctx do
     text = String.duplicate("x", 150_000)
-    assert {:ok, %{uuid: u}} = Stream.write(s, "l1", {:message, text})
-    row!(ctx, s, &(&1.messages[u].state == :delivered and &1.idle))
-    assert HeadlessStandIn.taken(ctx.dir) == ["message #{u}"]
+    s = marked!(ctx, "f5", text)
+    kill_held!(ctx, "f5")
+    row!(ctx, s, & &1.gone)
+    assert %{messages: %{"u1" => %{state: :undelivered}}, lines: lines} = row!(ctx, s, & &1.gone)
+    assert lines == %{}
+
+    :ok = GenServer.stop(s)
+    s = hold!(%{ctx | stream: start!(ctx)}, "f5")
+    assert {:ok, _} = Stream.write(s, "f5", {:message, "u1", text})
+    row!(ctx, s, &(&1.messages["u1"].state == :delivered and &1.idle))
+    assert HeadlessStandIn.taken(ctx.dir) == ["message u1"]
   end
 
   # Stream.tla's StaleMark: a store that was lost, or a folder used again.
@@ -777,6 +885,18 @@ defmodule CodingAgentFramework.StreamTest do
   end
 
   # The stand-in's argv and environment for a start (`session_id:`) or a resume (`resume:`).
+  # A live delegate, and a `Stream` started on what one that died between the mark of message u1 and
+  # its file left.
+  defp marked!(ctx, session, text) do
+    :ok = GenServer.stop(hold!(ctx, session))
+    {:ok, db} = Table.open(ctx.db)
+    %{^session => d} = Table.delegates(db, "test")
+    {:ok, line} = Line.encode({:message, "u1", text})
+    fold = Fold.mark(d.fold, {:message, "u1", text}, line, 0)
+    Table.write(db, "test", [{session, %{d | fold: fold}}], nil)
+    start!(ctx)
+  end
+
   defp stand_in(ctx, start) do
     account = Account.at("work", Path.join(ctx.dir, "claude"))
     env = %{home: ctx.dir, path: "/nowhere", term: "dumb", lang: "C.UTF-8"}

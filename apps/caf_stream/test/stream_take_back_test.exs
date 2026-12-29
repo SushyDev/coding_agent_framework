@@ -43,7 +43,7 @@ defmodule CodingAgentFramework.StreamTakeBackTest do
     File.write!(rm, script)
     File.chmod!(rm, 0o700)
 
-    {"", 0} = sh(Spool.write(ctx.p, ctx.spool, @line))
+    :ok = Spool.write(ctx.spool, @line)
     claim = Task.async(fn -> sh(Spool.claim(%{ctx.p | rm: rm}, ctx.spool, ctx.pipe, 1)) end)
     assert {"open\n", 0} = System.cmd(program!(:cat), [at])
 
@@ -58,21 +58,34 @@ defmodule CodingAgentFramework.StreamTakeBackTest do
   end
 
   test "a line written again after it was taken back is a new one", ctx do
-    {"", 0} = sh(Spool.write(ctx.p, ctx.spool, @line))
+    :ok = Spool.write(ctx.spool, @line)
     assert {"", 0} = sh(Spool.take_back(ctx.p, ctx.spool, :spooled))
-    {"", 0} = sh(Spool.write(ctx.p, ctx.spool, @line))
+    :ok = Spool.write(ctx.spool, @line)
     assert {"", 0} = sh(Spool.claim(ctx.p, ctx.spool, ctx.pipe, 1))
     assert File.read!(ctx.pipe) == @line
     assert {"", 9} = sh(Spool.take_back(ctx.p, ctx.spool, nil))
   end
 
-  # Stream.tla: CatBegins with no reader. A pipe holds 64 KiB, and one argument, which
-  # `Spool.write/3` gives the line as, 128 KiB on Linux: the second line is between the two.
+  test "a line's file is for this user alone, and a write that failed leaves none", ctx do
+    File.write!(ctx.spool <> ".tmp", "a part of a line that a death cut")
+    File.chmod!(ctx.spool <> ".tmp", 0o644)
+    assert Spool.write(ctx.spool, @line) == :ok
+    assert File.read!(ctx.spool) == @line
+    assert Bitwise.band(File.stat!(ctx.spool).mode, 0o777) == 0o600
+
+    # A folder of the file's name lets the text be written, and the rename not.
+    taken = Path.join(ctx.dir, "u2.json")
+    File.mkdir_p!(taken)
+    assert {:error, _} = Spool.write(taken, @line)
+    refute File.exists?(taken <> ".tmp")
+  end
+
+  # Stream.tla: CatBegins with no reader. A pipe holds 64 KiB on Linux: the second line is longer.
   test "a claim whose process is gone breaks at once, and says so", ctx do
     fifo = fifo!(ctx, "in.0")
 
-    for line <- [@line, String.duplicate("x", 100_000)] do
-      {"", 0} = sh(Spool.write(ctx.p, ctx.spool, line))
+    for line <- [@line, String.duplicate("x", 250_000)] do
+      :ok = Spool.write(ctx.spool, line)
       assert {_, status} = sh(Spool.claim(ctx.p, ctx.spool, fifo, 1))
       refute status in [0, 9, 10, 11]
       refute File.exists?(ctx.spool)
@@ -81,17 +94,21 @@ defmodule CodingAgentFramework.StreamTakeBackTest do
 
   test "a claim writes a line longer than the pipe to a process that reads it", ctx do
     fifo = fifo!(ctx, "in.0")
-    line = String.duplicate("x", 100_000) <> "\n"
-    {"", 0} = sh(Spool.write(ctx.p, ctx.spool, line))
-    reader = Task.async(fn -> System.cmd(program!(:cat), [fifo]) end)
-    assert {"", 0} = sh(Spool.claim(ctx.p, ctx.spool, fifo, 1))
+    line = String.duplicate("x", 250_000) <> "\n"
+    :ok = Spool.write(ctx.spool, line)
+    # As the wrapper does: it has the FIFO open before it leaves the mark the claim looks for.
+    File.rm!(fifo <> ".open")
+    script = ~S(exec 3<>"$1" && : > "$1.open" && exec "$2" -c "$3" <&3)
+    args = ["-c", script, "sh", fifo, program!(:head), "#{byte_size(line)}"]
+    reader = Task.async(fn -> System.cmd(program!(:sh), args) end)
+    assert {"", 0} = sh(Spool.claim(ctx.p, ctx.spool, fifo, 100))
     assert {^line, 0} = Task.await(reader, scaled(5_000))
   end
 
   test "a claim leaves the line where it is until the FIFO has its mark", ctx do
     fifo = fifo!(ctx, "in.0")
     File.rm!(fifo <> ".open")
-    {"", 0} = sh(Spool.write(ctx.p, ctx.spool, @line))
+    :ok = Spool.write(ctx.spool, @line)
     assert {"", 11} = sh(Spool.claim(ctx.p, ctx.spool, fifo, 2))
     assert File.read!(ctx.spool) == @line
     assert {"", 0} = sh(Spool.take_back(ctx.p, ctx.spool, :spooled))
@@ -180,7 +197,7 @@ defmodule CodingAgentFramework.StreamTakeBackTest do
   defp race(ctx, wins, round) do
     [file, pipe] = for path <- [ctx.spool, ctx.pipe], do: "#{path}.#{round}"
     File.write!(pipe <> ".open", "")
-    {"", 0} = sh(Spool.write(ctx.p, file, @line))
+    :ok = Spool.write(file, @line)
 
     sides = [
       claim: Spool.claim(ctx.p, file, pipe, 1),
