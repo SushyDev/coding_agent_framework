@@ -1144,7 +1144,7 @@ defmodule CodingAgentFramework.MCPTest do
     {:ok, hold} =
       CodingAgentFramework.TestHost.await(fn -> CodingAgentFramework.Store.hold(path) end)
 
-    ExUnit.CaptureLog.capture_log(fn ->
+    CodingAgentFramework.TestLog.capture_log(fn ->
       send(held, :go)
       assert_receive {:done, ^held, {:ok, {:ok, {:queued, 7}}}}, scaled(15_000)
     end)

@@ -9,7 +9,9 @@ defmodule Mix.Tasks.Caf.Deps do
   every app's tests. `CodingAgentFramework.DepsGate` decides; this task gathers and prints.
 
   As it reads every test file, it also fails when a test waits with a bound that does not grow
-  with the host's load, by file and line. `CodingAgentFramework.BoundsGate` decides that.
+  with the host's load, by file and line. `CodingAgentFramework.BoundsGate` decides that. It fails
+  too when a test names `ExUnit.CaptureLog` instead of `CodingAgentFramework.TestLog` (F-1047);
+  `CodingAgentFramework.LogGate` decides that.
 
   Run it from the umbrella root, in the test env, so that `caf_test` and its own code compile:
 
@@ -25,7 +27,7 @@ defmodule Mix.Tasks.Caf.Deps do
   use Mix.Task
 
   require Mix.Compilers.Elixir, as: Manifest
-  alias CodingAgentFramework.{BoundsGate, DepsGate}
+  alias CodingAgentFramework.{BoundsGate, DepsGate, LogGate}
 
   @impl Mix.Task
   def run(_args) do
@@ -38,7 +40,7 @@ defmodule Mix.Tasks.Caf.Deps do
       [] ->
         Mix.shell().info(
           "caf.deps: each of #{length(apps)} apps declares the apps it uses, " <>
-            "and its tests' waits grow with the load"
+            "its tests' waits grow with the load, and they capture the log with TestLog"
         )
 
       problems ->
@@ -96,7 +98,8 @@ defmodule Mix.Tasks.Caf.Deps do
           BoundsGate.check(for {file, quoted} <- test_files, do: {Path.join(path, file), quoted}) ++
             BoundsGate.scripts(
               for {file, _} <- test_files, do: {Path.join(path, file), File.read!(file)}
-            )
+            ) ++
+            LogGate.check(for {file, quoted} <- test_files, do: {Path.join(path, file), quoted})
       }
     end)
   end
@@ -152,6 +155,9 @@ defmodule Mix.Tasks.Caf.Deps do
 
   defp describe({:fixed_bound, file, line, call}),
     do: "#{file}:#{line}: #{call} with a fixed bound; give it TestHost.scaled/1" <> subject()
+
+  defp describe({:exunit_log, file, line}),
+    do: "#{file}:#{line}: names ExUnit.CaptureLog; use CodingAgentFramework.TestLog"
 
   defp subject, do: ", or name a bound the test is about @subject_..."
 end

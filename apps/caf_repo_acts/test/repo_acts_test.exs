@@ -691,7 +691,7 @@ defmodule CodingAgentFramework.RepoActsTest do
       File.write!(draft, "one\r\ntwo\r\n")
 
       {answer, log} =
-        ExUnit.CaptureLog.with_log(fn ->
+        CodingAgentFramework.TestLog.with_log(fn ->
           land =
             Task.async(fn -> RepoActs.run(repos, "m1", [{"landgo", %{"files" => [draft]}}]) end)
 

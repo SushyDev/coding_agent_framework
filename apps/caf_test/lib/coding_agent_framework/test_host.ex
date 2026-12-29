@@ -691,14 +691,17 @@ defmodule CodingAgentFramework.TestHost do
 
   @doc """
   How many times the process `pid` logged that `part` skipped a tick (F-469) while `fun` ran: one for
-  each streak. `ExUnit.CaptureLog` takes the lines of the whole VM, so a test beside this one whose
+  each streak. `CodingAgentFramework.TestLog` takes the lines of the whole VM, so a test beside this one whose
   part skips a tick too is told apart by its pid (F-934).
 
       skips = skips_of(jobs, "Jobs", fn -> Jobs.cue(jobs, %{topic: :host}) end)
   """
   def skips_of(pid, part, fun) do
     log =
-      ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fun)
+      CodingAgentFramework.TestLog.capture_log(
+        [format: "$metadata$message\n", metadata: [:pid]],
+        fun
+      )
 
     from = "pid=#{:erlang.pid_to_list(pid)} "
     said = "#{part} skipped a tick"

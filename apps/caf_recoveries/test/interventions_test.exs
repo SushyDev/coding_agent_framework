@@ -134,7 +134,7 @@ defmodule CodingAgentFramework.InterventionsTest do
     assert IntakeTable.place(ctx.intake, "test", "interventions") == 0
 
     log =
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         send(ctx.owner, :prune)
         _ = state_of(ctx.owner)
       end)
@@ -151,7 +151,7 @@ defmodule CodingAgentFramework.InterventionsTest do
     log_opts = [format: "$metadata$message\n", metadata: [:pid]]
 
     {reader, log} =
-      ExUnit.CaptureLog.with_log(log_opts, fn ->
+      CodingAgentFramework.TestLog.with_log(log_opts, fn ->
         reader = start_supervised!(child)
         ref = Process.monitor(reader)
         Interventions.cue(reader)

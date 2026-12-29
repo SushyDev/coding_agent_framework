@@ -243,7 +243,7 @@ defmodule CodingAgentFramework.Runs.KeptCancelTest do
       []
     )
 
-    ExUnit.CaptureLog.capture_log(fn ->
+    CodingAgentFramework.TestLog.capture_log(fn ->
       assert {:unknown, {:exit, _}} = Follow.mark_cut(follow, ["41 x"])
       stop_supervised!(:follow)
     end)

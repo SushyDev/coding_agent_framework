@@ -7,7 +7,7 @@ defmodule CodingAgentFramework.LoginWindowTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Accounts, Logins, Store, Tmux}
   alias CodingAgentFramework.Logins.{Secret, Table, Window}

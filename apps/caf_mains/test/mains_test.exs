@@ -683,7 +683,7 @@ defmodule CodingAgentFramework.MainsTest do
       assert kept == want
 
       log =
-        ExUnit.CaptureLog.capture_log(fn ->
+        CodingAgentFramework.TestLog.capture_log(fn ->
           assert {:ok, request} = Starts.request(row)
           assert Map.take(request, Map.keys(kept)) == kept
         end)
@@ -723,7 +723,7 @@ defmodule CodingAgentFramework.MainsTest do
     bytes = :erlang.term_to_binary(%{project: "app", title: "Acme - app", gone: 1})
 
     log =
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         assert {:ok, %{project: "app", title: "Acme - app", brief: nil} = request} =
                  Starts.request(%{id: 41, start: bytes})
 
@@ -744,7 +744,7 @@ defmodule CodingAgentFramework.MainsTest do
     rows = for bytes <- bad, do: kept(ctx, bytes)
 
     log =
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         mains = mains(ctx)
 
         for id <- rows do
@@ -1666,7 +1666,7 @@ defmodule CodingAgentFramework.MainsTest do
       # once; under load one try can meet their transaction, so it tries until it takes it.
       assert {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(ctx.mailbox_db) end)
 
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         send(mains, :read)
 
         # The read's write comes with its task's answer, after the `:read` itself.
@@ -1705,29 +1705,38 @@ defmodule CodingAgentFramework.MainsTest do
       assert {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(ctx.mailbox_db) end)
 
       {mains, log} =
-        ExUnit.CaptureLog.with_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
-          mains = mains(%{ctx | mains_opts: opts})
-          ref = Process.monitor(mains)
-          wait = [timeout: scaled(20_000)]
+        CodingAgentFramework.TestLog.with_log(
+          [format: "$metadata$message\n", metadata: [:pid]],
+          fn ->
+            mains = mains(%{ctx | mains_opts: opts})
+            ref = Process.monitor(mains)
+            wait = [timeout: scaled(20_000)]
 
-          # The declared main has no row yet: unknown, never `:no_session`.
-          assert {:unknown, :store_busy} = Mains.fix_state(mains, "app-main", wait)
-          assert {:unknown, :store_busy} = Mains.start_main(mains, "app", "app-main", "Go.", wait)
-          assert Agents.get(ctx.agents, "app-main") == nil
+            # The declared main has no row yet: unknown, never `:no_session`.
+            assert {:unknown, :store_busy} = Mains.fix_state(mains, "app-main", wait)
 
-          # A second timer comes only after a second try met the held store.
-          :erlang.trace(mains, true, [:receive])
-          for _ <- 1..2, do: assert_receive({:trace, ^mains, :receive, :declare}, scaled(20_000))
-          :erlang.trace(mains, false, [:receive])
+            assert {:unknown, :store_busy} =
+                     Mains.start_main(mains, "app", "app-main", "Go.", wait)
 
-          :ok = CodingAgentFramework.Store.let_go(held)
+            assert Agents.get(ctx.agents, "app-main") == nil
 
-          assert {:ok, %{status: "declared"}} =
-                   await(fn -> Mains.fix_state(mains, "app-main", wait) end, scaled(20_000))
+            # A second timer comes only after a second try met the held store.
+            :erlang.trace(mains, true, [:receive])
 
-          refute_received {:DOWN, ^ref, _, _, _}
-          mains
-        end)
+            for _ <- 1..2,
+                do: assert_receive({:trace, ^mains, :receive, :declare}, scaled(20_000))
+
+            :erlang.trace(mains, false, [:receive])
+
+            :ok = CodingAgentFramework.Store.let_go(held)
+
+            assert {:ok, %{status: "declared"}} =
+                     await(fn -> Mains.fix_state(mains, "app-main", wait) end, scaled(20_000))
+
+            refute_received {:DOWN, ^ref, _, _, _}
+            mains
+          end
+        )
 
       # What the start owes after the declare is done too, with no `:read`: its clone.
       assert {:ok, _} = level(ctx, mains)
@@ -1754,7 +1763,7 @@ defmodule CodingAgentFramework.MainsTest do
       sessions = start_supervised!({CodingAgentFramework.MainsTest.Answers, {self(), answers}})
       opts = Keyword.merge(ctx.mains_opts, sessions: sessions, again_after: 50)
 
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         ref = Process.monitor(mains(%{ctx | mains_opts: opts}))
         assert_receive {:DOWN, ^ref, _, _, {:not_main, "delegate"}}, scaled(10_000)
       end)
@@ -1863,7 +1872,7 @@ defmodule CodingAgentFramework.MainsTest do
   defp under_hold(ctx, mains, work) do
     _ = state_of(mains)
     assert {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(ctx.mailbox_db) end)
-    ExUnit.CaptureLog.capture_log(work)
+    CodingAgentFramework.TestLog.capture_log(work)
     :ok = CodingAgentFramework.Store.let_go(held)
   end
 
@@ -2068,7 +2077,7 @@ defmodule CodingAgentFramework.MainsTest do
 
     assert {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(ctx.mailbox_db) end)
 
-    ExUnit.CaptureLog.capture_log(fn ->
+    CodingAgentFramework.TestLog.capture_log(fn ->
       Mains.cue(mains, %{topic: "sessions:test", ids: []})
 
       assert {:ok, _} =

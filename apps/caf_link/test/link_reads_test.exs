@@ -245,7 +245,7 @@ defmodule CodingAgentFramework.LinkReadsTest do
     pair = up(pair(%{"rule" => fails, "file" => long}))
 
     log =
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         asked = ask(pair, "rule", %{"text" => "a secret"})
         asks!(pair)
         bring(pair, answered(pair))

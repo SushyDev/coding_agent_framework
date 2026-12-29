@@ -792,7 +792,7 @@ defmodule CodingAgentFramework.HostSeatsTest do
     {id, start} = ordered(db)
     began(db, start, 1)
     head(db, 1, %{"commit" => @b})
-    log = ExUnit.CaptureLog.capture_log(fn -> head(db, 1, %{"commit" => @c}) end)
+    log = CodingAgentFramework.TestLog.capture_log(fn -> head(db, 1, %{"commit" => @c}) end)
     assert log =~ @b and log =~ @c
     assert %{ended: @b} = Starts.get(db, id)
   end

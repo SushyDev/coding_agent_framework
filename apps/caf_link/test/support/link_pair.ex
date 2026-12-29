@@ -7,7 +7,7 @@ defmodule CodingAgentFramework.LinkPair do
 
   import ExUnit.Assertions
   import ExUnit.Callbacks, only: [start_supervised!: 1, stop_supervised!: 1]
-  import ExUnit.CaptureLog, only: [capture_log: 1]
+  import CodingAgentFramework.TestLog, only: [capture_log: 1]
 
   alias CodingAgentFramework.{Link, Store, TestHost}
 

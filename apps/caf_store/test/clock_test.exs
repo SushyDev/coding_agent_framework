@@ -216,7 +216,7 @@ defmodule CodingAgentFramework.Store.ClockTest do
   test "a long write's log names the writer's own function, not the clock's" do
     db = open()
     put(db, 1, "x")
-    log = ExUnit.CaptureLog.capture_log(fn -> write_named(db) end)
+    log = CodingAgentFramework.TestLog.capture_log(fn -> write_named(db) end)
 
     assert [line] =
              for(l <- String.split(log, "\n"), l =~ "ClockTest.write_named/1", do: l)

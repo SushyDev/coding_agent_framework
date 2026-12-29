@@ -3,7 +3,7 @@ defmodule CodingAgentFramework.Accounts.DeclaredTest do
   # that a tree start replaces.
   use ExUnit.Case, async: true
 
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.Accounts.Declared
   alias CodingAgentFramework.{Store, TestHost}

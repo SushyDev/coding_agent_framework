@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.IntakeStopTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.IntakeSetup
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
   import CodingAgentFramework.TestHost, only: [scaled: 1]
 
   alias CodingAgentFramework.{Intake, Store}

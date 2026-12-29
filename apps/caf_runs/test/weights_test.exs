@@ -7,7 +7,7 @@ defmodule CodingAgentFramework.Runs.WeightsTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Holder, Host, Programs, Runs, Scheduler, ScopeStandIn}
   alias CodingAgentFramework.{Shell, SystemdUser}

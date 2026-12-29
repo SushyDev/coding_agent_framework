@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.ConvertMarkTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Store, TestHost}
 

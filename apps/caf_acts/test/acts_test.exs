@@ -160,7 +160,7 @@ defmodule CodingAgentFramework.ActsTest do
     {:ok, lock} = await(fn -> Store.hold(ctx.opts[:db]) end, scaled(10_000))
 
     {acts, log} =
-      ExUnit.CaptureLog.with_log(fn ->
+      CodingAgentFramework.TestLog.with_log(fn ->
         acts = start_supervised!({Acts, [start_id: "s2"] ++ ctx.opts})
         assert %{busy: %{skipped: 1}} = :sys.get_state(acts, scaled(30_000))
         acts

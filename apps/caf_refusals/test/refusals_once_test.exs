@@ -11,7 +11,7 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Acts, Grants, Intake, Mailbox, Refusals, Store}
   alias CodingAgentFramework.Refusals.{Rule, Settings}

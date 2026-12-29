@@ -7,7 +7,7 @@ defmodule CodingAgentFramework.SessionsRemoveSettingsTest do
 
   import CodingAgentFramework.SessionsSetup
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Accounts, Holder, Sessions, SessionsSetup}
   alias CodingAgentFramework.Sessions.{Agents, Table}

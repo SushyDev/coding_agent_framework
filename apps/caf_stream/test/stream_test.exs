@@ -7,7 +7,7 @@ defmodule CodingAgentFramework.StreamTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{ClaudeCLI, HeadlessStandIn, Holder, Host, Store, Stream}
   alias CodingAgentFramework.Accounts.Account

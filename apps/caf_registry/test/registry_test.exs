@@ -489,7 +489,7 @@ defmodule CodingAgentFramework.RegistryTest do
       File.touch!(Path.join(dir, "hold"))
 
       log =
-        ExUnit.CaptureLog.capture_log(fn ->
+        CodingAgentFramework.TestLog.capture_log(fn ->
           call = Task.async(fn -> Registry.read(reg) end)
           {:ok, 1} = took(dir, 1)
           %{reading: %{pid: reading}} = TestHost.state_of(reg)
@@ -547,7 +547,7 @@ defmodule CodingAgentFramework.RegistryTest do
       end
 
       {skips, log} =
-        ExUnit.CaptureLog.with_log(fn ->
+        CodingAgentFramework.TestLog.with_log(fn ->
           TestHost.skips_of(reg, "Registry", fn ->
             send(reg, :tick)
             {:ok, 1} = skipped.(1)

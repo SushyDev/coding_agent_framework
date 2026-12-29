@@ -13,7 +13,7 @@ defmodule CodingAgentFramework.SessionsTest do
 
   import CodingAgentFramework.SessionsSetup
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Acts, ClaudeStandIn, Holder, Registry, Sessions}
   alias CodingAgentFramework.SessionsSetup

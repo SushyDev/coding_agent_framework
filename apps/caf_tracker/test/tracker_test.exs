@@ -461,7 +461,7 @@ defmodule CodingAgentFramework.TrackerTest do
       write(table, unquote(fail), [agent(1, "running")])
 
       log =
-        ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+        CodingAgentFramework.TestLog.capture_log([level: :warning], fn ->
           Tracker.cue(t, %{topic: "sessions:h", ids: [1]})
           assert seen(t) == {%{"d1" => "starting"}, true, ["sessions:h"]}
         end)
@@ -484,7 +484,7 @@ defmodule CodingAgentFramework.TrackerTest do
 
     write(table, :unknown, [agent(1, "running"), agent(2, "running")])
 
-    ExUnit.CaptureLog.capture_log(fn ->
+    CodingAgentFramework.TestLog.capture_log(fn ->
       Tracker.cue(t, %{topic: "sessions:h"})
       assert seen(t) == {%{"d1" => "starting", "d2" => "starting"}, true, ["sessions:h"]}
     end)

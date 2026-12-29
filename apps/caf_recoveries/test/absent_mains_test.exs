@@ -258,7 +258,7 @@ defmodule CodingAgentFramework.AbsentMainsTest do
     assert {:ok, %{resumed: []}} = AbsentMains.check(healer)
     assert {:ok, held} = await(fn -> Store.hold(ctx.db) end)
 
-    ExUnit.CaptureLog.capture_log(fn ->
+    CodingAgentFramework.TestLog.capture_log(fn ->
       send(healer, {:free, id})
       _ = :sys.get_state(healer, scaled(20_000))
     end)
@@ -285,7 +285,7 @@ defmodule CodingAgentFramework.AbsentMainsTest do
     exit!(ctx, 1)
     assert {:ok, held} = await(fn -> Store.hold(ctx.db) end)
 
-    ExUnit.CaptureLog.capture_log(fn ->
+    CodingAgentFramework.TestLog.capture_log(fn ->
       assert AbsentMains.check(healer, timeout: scaled(20_000)) == {:unknown, :store_busy}
       AbsentMains.cue(healer)
       _ = :sys.get_state(healer, scaled(20_000))

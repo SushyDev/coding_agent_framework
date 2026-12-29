@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost, only: [scaled: 1]
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{
     Acts,

@@ -9,7 +9,7 @@ defmodule CodingAgentFramework.PassSkipTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Scheduler, Store}
   alias CodingAgentFramework.Scheduler.{Mark, Queue}

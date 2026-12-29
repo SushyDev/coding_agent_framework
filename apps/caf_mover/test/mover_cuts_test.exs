@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.MoverCutsTest do
   """
   use ExUnit.Case, async: true
 
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.Mover.Cuts
 

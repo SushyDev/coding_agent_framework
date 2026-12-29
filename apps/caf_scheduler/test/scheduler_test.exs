@@ -183,7 +183,7 @@ defmodule CodingAgentFramework.SchedulerTest do
 
       s = start(ctx.opts, interval: 20, notify: notify)
 
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         assert {:unknown, :store_busy} =
                  Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
       end)
@@ -259,7 +259,7 @@ defmodule CodingAgentFramework.SchedulerTest do
       answers(ctx, "a", {:unknown, {:not_mine, "old-host:12"}})
 
       log =
-        ExUnit.CaptureLog.capture_log(fn ->
+        CodingAgentFramework.TestLog.capture_log(fn ->
           assert %{unknown_since: nil, released_at: nil} = checked(s)[a]
           at(ctx, 5_000)
           assert %{unknown_since: nil, released_at: nil} = checked(s)[a]
@@ -1170,16 +1170,19 @@ defmodule CodingAgentFramework.SchedulerTest do
       end
 
       {three, log} =
-        ExUnit.CaptureLog.with_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
-          # The level falls: the pressure's serve would grant "b", and meets the held lock.
-          Agent.update(ctx.gates, &%{&1 | level: 0})
-          assert_receive {:cue, %{topic: "scheduler:ws", pressure: :ok}}, scaled(10_000)
-          one = more.(0)
-          send(s, :tick)
-          two = more.(one)
-          Scheduler.cue(s, %{topic: "sessions:ws"})
-          more.(two)
-        end)
+        CodingAgentFramework.TestLog.with_log(
+          [format: "$metadata$message\n", metadata: [:pid]],
+          fn ->
+            # The level falls: the pressure's serve would grant "b", and meets the held lock.
+            Agent.update(ctx.gates, &%{&1 | level: 0})
+            assert_receive {:cue, %{topic: "scheduler:ws", pressure: :ok}}, scaled(10_000)
+            one = more.(0)
+            send(s, :tick)
+            two = more.(one)
+            Scheduler.cue(s, %{topic: "sessions:ws"})
+            more.(two)
+          end
+        )
 
       # The capture holds every process's lines, and `lander_test.exs` holds a store's lock of its
       # own at the same time, so only this Scheduler's lines are counted.
@@ -1230,7 +1233,7 @@ defmodule CodingAgentFramework.SchedulerTest do
       assert {:queued, _} = Scheduler.request(s, req("r2", :delegate, %{"slot" => 1}))
       Agent.update(arm, fn _ -> :armed end)
 
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         Agent.update(ctx.gates, &%{&1 | level: 0})
         assert_receive {:held, held}, scaled(10_000)
         assert_receive {:lease, first, {:ok, %{id: id}}}, scaled(10_000)
@@ -1297,7 +1300,7 @@ defmodule CodingAgentFramework.SchedulerTest do
     db = ctx.opts[:db]
     {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(db) end, scaled(10_000))
 
-    ExUnit.CaptureLog.capture_log(fn ->
+    CodingAgentFramework.TestLog.capture_log(fn ->
       Scheduler.cue(s, %{topic: "sessions:ws"})
       assert {:ok, _} = await(fn -> streak(s) end, scaled(20_000))
     end)

@@ -9,7 +9,7 @@ defmodule CodingAgentFramework.LoginEventsTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Accounts, Intake, LoginEvents, Logins}
   alias CodingAgentFramework.Intake.{Event, Table}

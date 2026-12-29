@@ -4,7 +4,7 @@ defmodule CodingAgentFramework.SessionsHostsTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.LinkPair, except: [start: 0, start: 1, row: 1, row: 2]
-  import ExUnit.CaptureLog, only: [capture_log: 1]
+  import CodingAgentFramework.TestLog, only: [capture_log: 1]
 
   alias CodingAgentFramework.{Link, LinkPair, Store, TestHost}
   alias CodingAgentFramework.Sessions.Hosts
@@ -804,7 +804,7 @@ defmodule CodingAgentFramework.SessionsHostsTest do
 
       done = LinkPair.row("done", about: 1, body: %{"reason" => nil})
       {:ok, [1, 2]} = Link.Node.write(pair.node, [done, running()])
-      ExUnit.CaptureLog.capture_log(fn -> carry_all(pair) end)
+      CodingAgentFramework.TestLog.capture_log(fn -> carry_all(pair) end)
       assert %{status: nil, start_outcome: nil} = agent(db)
       assert read(pair, :link, "SELECT applied FROM link_nodes") == [[0]]
       assert word(db, "m1") == [{"mac", nil}]

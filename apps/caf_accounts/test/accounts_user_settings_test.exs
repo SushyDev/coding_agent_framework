@@ -3,7 +3,7 @@ defmodule CodingAgentFramework.AccountsUserSettingsTest do
   # so a prepare adds the managed rules to it, keeps the rest, and never removes a rule.
   use ExUnit.Case, async: true
 
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Accounts, TestHost}
 

@@ -4,7 +4,7 @@ defmodule CodingAgentFramework.PromptsReaderTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Acts, Intake, Mailbox, Prompts, Sessions, Store, Watch}
 

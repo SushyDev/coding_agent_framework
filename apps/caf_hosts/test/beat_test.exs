@@ -343,7 +343,7 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
     log_opts = [format: "$metadata$message\n", metadata: [:pid]]
 
     {pid, log} =
-      ExUnit.CaptureLog.with_log(log_opts, fn ->
+      CodingAgentFramework.TestLog.with_log(log_opts, fn ->
         pid = beat(c, hosts, again_after: 50)
         ref = Process.monitor(pid)
 

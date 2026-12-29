@@ -7,7 +7,7 @@ defmodule CodingAgentFramework.Copies.EndsTest do
   doctest CodingAgentFramework.Copies.Ends
 
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Copies, Host, Programs, TestSshd}
   alias CodingAgentFramework.Copies.Ends

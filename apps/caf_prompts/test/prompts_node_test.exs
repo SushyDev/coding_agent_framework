@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.Prompts.NodeTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Prompts, Sessions, Store, Stream}
   alias CodingAgentFramework.Stream.Fold

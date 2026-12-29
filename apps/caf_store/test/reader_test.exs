@@ -223,7 +223,7 @@ defmodule CodingAgentFramework.ReaderTest do
     {:ok, held} = Store.hold(path)
 
     log =
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         state = Reader.tick(__MODULE__, %{interval: 1, reads: 0}, read)
         assert %{reads: 0, busy: %{skipped: 1, streak: 1}} = state
         assert_receive :tick, TestHost.scaled(5_000)

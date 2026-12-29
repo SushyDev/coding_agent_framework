@@ -2976,7 +2976,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       restart(ctx, sessions: standin)
 
       log =
-        ExUnit.CaptureLog.capture_log(fn ->
+        CodingAgentFramework.TestLog.capture_log(fn ->
           assert {:ok, %{id: id}} = start(ctx, "app", "unit/one")
           assert %{status: "running"} = Table.get(ctx.dtable, id)
         end)
@@ -3153,7 +3153,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       assert {:ok, :ended} = Sessions.ended(ctx.sessions, name)
 
       log =
-        ExUnit.CaptureLog.capture_log(fn ->
+        CodingAgentFramework.TestLog.capture_log(fn ->
           restart(ctx, scheduler: scheduler)
           assert {:ok, _} = cue_until(ctx, id, &(&1.status == "failed"))
         end)
@@ -3183,7 +3183,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       assert [%{released_at: nil}] = for(%{holder: ^key} = l <- granted(scheduler), do: l)
 
       log =
-        ExUnit.CaptureLog.capture_log(fn ->
+        CodingAgentFramework.TestLog.capture_log(fn ->
           restart(ctx, scheduler: scheduler)
           state_of(current(ctx))
         end)
@@ -3652,7 +3652,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     bad = [:erlang.term_to_binary([:not, :a, :map]), "not a term"]
 
     {ids, log} =
-      ExUnit.CaptureLog.with_log(fn ->
+      CodingAgentFramework.TestLog.with_log(fn ->
         ids = for {bytes, n} <- Enum.with_index(bad), do: kept(ctx, "unit/u#{n}", bytes)
 
         for id <- ids do
@@ -3699,7 +3699,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     bytes = :erlang.term_to_binary(kept)
 
     log =
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         assert {:ok, ^kept} = Table.request(%{id: 51, start: bytes})
       end)
 
@@ -3707,7 +3707,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     bytes = :erlang.term_to_binary(Map.put(kept, :gone, 1))
 
     log =
-      ExUnit.CaptureLog.capture_log(fn ->
+      CodingAgentFramework.TestLog.capture_log(fn ->
         assert {:ok, ^kept} = Table.request(%{id: 52, start: bytes})
       end)
 
@@ -6924,7 +6924,11 @@ defmodule CodingAgentFramework.DelegatesTest do
   # The capture holds every process's lines, and the other files' tests run a `Delegates` of
   # their own at the same time, so a test that counts lines or refuses one reads only its own's.
   defp own_log(fun),
-    do: ExUnit.CaptureLog.with_log([format: "$metadata$message\n", metadata: [:pid]], fun)
+    do:
+      CodingAgentFramework.TestLog.with_log(
+        [format: "$metadata$message\n", metadata: [:pid]],
+        fun
+      )
 
   defp own(log, delegates) do
     from = "pid=#{:erlang.pid_to_list(delegates)} "
@@ -7102,7 +7106,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     {:ok, {:queued, mid}} = Mailbox.message(mailbox(ctx), "main", name, "Again.")
     {:ok, held} = await(fn -> Store.hold(ctx.dopts[:db]) end, scaled(10_000))
 
-    ExUnit.CaptureLog.capture_log(fn ->
+    CodingAgentFramework.TestLog.capture_log(fn ->
       GenServer.cast(delegates, :seats)
 
       assert {:ok, _} =

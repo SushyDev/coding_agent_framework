@@ -227,7 +227,7 @@ defmodule CodingAgentFramework.SessionsTidyTest do
   @tag tidy_retry: 600_000
   test "a pass whose worker dies serves its ends, logged, and Sessions goes on", ctx do
     {path, log} =
-      ExUnit.CaptureLog.with_log(fn ->
+      CodingAgentFramework.TestLog.with_log(fn ->
         asked!(ctx, "none")
         heavy!(fn -> exit(:boom) end)
         # The end it covered is served: no pass starts again for it.

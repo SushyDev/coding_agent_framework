@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.IntakeSecretPostsTest do
 
   import CodingAgentFramework.IntakeSetup, only: [body: 2, settled: 1]
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.Intake
   alias CodingAgentFramework.Intake.{RefusedPosts, SecretPosts, Secrets}

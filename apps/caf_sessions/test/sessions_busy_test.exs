@@ -39,7 +39,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
   @press 60_000
 
   import CodingAgentFramework.SessionsSetup
-  import ExUnit.CaptureLog, only: [capture_log: 1]
+  import CodingAgentFramework.TestLog, only: [capture_log: 1]
   import CodingAgentFramework.TestHost
 
   alias __MODULE__.Between

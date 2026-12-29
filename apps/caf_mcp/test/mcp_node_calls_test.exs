@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.MCPNodeCallsTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost, only: [await: 1, scaled: 1, state_of: 1, test_dir: 0]
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.MCP.{NodeCaller, NodeCalls}
   alias CodingAgentFramework.Store

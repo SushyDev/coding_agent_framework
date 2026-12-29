@@ -2,7 +2,7 @@ defmodule CodingAgentFramework.LinkHostsTest do
   # One host's failures and the others. No host is dialed: ssh is a script that ends at once.
   use ExUnit.Case, async: true
 
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   import CodingAgentFramework.LinkPair, only: [row: 1]
 

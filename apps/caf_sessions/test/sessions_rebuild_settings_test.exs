@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.SessionsRebuildSettingsTest do
   @moduletag :capture_log
 
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Accounts, Intake, Programs, Sessions}
   alias CodingAgentFramework.Sessions.{Agents, Table}

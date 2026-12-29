@@ -9,7 +9,7 @@ defmodule CodingAgentFramework.IntakeOnceRequestTest do
 
   import CodingAgentFramework.IntakeSetup
   import CodingAgentFramework.TestHost, only: [await: 2, scaled: 1, state_of: 1]
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Intake, Store}
 

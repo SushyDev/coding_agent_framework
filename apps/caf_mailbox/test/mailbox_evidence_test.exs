@@ -132,7 +132,7 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
-  import ExUnit.CaptureLog
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Accounts, Grants, Mailbox, Store, Transcripts}
   alias CodingAgentFramework.Mailbox.{Table, Transport}
