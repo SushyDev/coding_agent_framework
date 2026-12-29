@@ -4,7 +4,8 @@ defmodule CodingAgentFramework.IntakeKeptDenyTest do
   deny, however long one step holds `Intake`, and when `Intake` ends (F-851,
   `model/tla/HoldBusy.tla`). The callback's own process gives the deny to the plug too, which
   keeps it for its own bound and for `Intake`'s end. `:sys.suspend/1` holds `Intake` past the
-  plug's bound, as a write that meets the busy store does, but on every run.
+  plug's bound, as a write that meets the busy store does, but on every run. One test holds the
+  store itself (F-1029).
   """
   use ExUnit.Case, async: true
 
@@ -91,6 +92,34 @@ defmodule CodingAgentFramework.IntakeKeptDenyTest do
     :ok = Store.let_go(held)
     :ok = :sys.resume(intake)
     send(intake, :repay)
+    answered = fn -> with [%{hold: "answered"} = row] <- rows(db), do: {:ok, row} end
+    assert {:ok, %{id: ^id, decision: decision}} = await(answered, scaled(10_000))
+    assert decision == conn.resp_body
+  end
+
+  # F-1029: no suspend here, only the store. Each try of the owed deny waits out the store's
+  # busy bound, and enough of them are queued that the deadline is read after the plug's bound.
+  test "an owed deny goes out as the deny when its deadline falls inside a try on a held store",
+       %{db: db, start: start} do
+    deadline = scaled(3_000)
+    intake = start.(pre_tool_use: waiting(self()), tool_deadline: deadline, repay: 60_000)
+    {task, callback, id} = held(intake, "t1")
+
+    {:ok, held} = await(fn -> Store.hold(db) end, scaled(10_000))
+    answer(callback, {:deny, "not here"})
+    tries = div(deadline + 1_500, Store.busy_bound()) + 2
+    for _ <- 1..tries, do: send(intake, {:owed_decision, id})
+    conn = Task.await(task, scaled(10_000))
+
+    # The deadline's timer fired and `Intake` has not read it: the plug's own bound answered.
+    {:messages, unread} = Process.info(intake, :messages)
+    assert {:expire, id} in unread
+
+    assert %{"permissionDecision" => "deny", "permissionDecisionReason" => "not here"} =
+             output(conn)
+
+    # The row says what the agent got.
+    :ok = Store.let_go(held)
     answered = fn -> with [%{hold: "answered"} = row] <- rows(db), do: {:ok, row} end
     assert {:ok, %{id: ^id, decision: decision}} = await(answered, scaled(10_000))
     assert decision == conn.resp_body
