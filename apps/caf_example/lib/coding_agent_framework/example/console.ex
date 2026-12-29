@@ -336,7 +336,7 @@ defmodule CodingAgentFramework.Example.Console do
         for p <- prompts do
           aside = if p.hidden, do: ", hidden by #{p.hidden.by}", else: ""
           say("#{p.id}: #{p.kind} of #{p.agent || "no agent"}, #{p.status}#{aside}")
-          for line <- lines(p.text), do: say("  | " <> line)
+          for line <- prompt_lines(p.text), do: say("  | " <> line)
           say(~s|  answer(caf, "#{p.id}", #{choices(p)})|)
         end
 
@@ -346,6 +346,13 @@ defmodule CodingAgentFramework.Example.Console do
         show(other)
     end
   end
+
+  @doc """
+  Every line of an open prompt's text, never only the last ones as elsewhere here: a Yes may rest on
+  this text alone (F-1014).
+  """
+  @spec prompt_lines(String.t() | nil) :: [String.t()]
+  def prompt_lines(text), do: String.split(text || "", "\n", trim: text == nil)
 
   @doc """
   Answers prompt `id` with `choice` as the config's operator, once

@@ -57,7 +57,7 @@ defmodule CodingAgentFramework.PromptsCutMenuTest do
     call(ctx, "t1", @one)
     request(ctx, @one)
     card = card(ctx, &("Yes" in &1.options))
-    assert card.text =~ "command: " <> @one
+    assert card.text =~ "command: " <> String.replace(@one, "\n", "\n  ")
     assert {:ok, :sent} = Prompts.answer(ctx.prompts, card.id, "Yes", "sam")
     assert ScreenStandIn.menu_answer(ctx.dir) == "Yes"
   end

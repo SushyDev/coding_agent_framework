@@ -690,9 +690,10 @@ defmodule CodingAgentFramework.Sessions do
   Equal calls one after another draw equal menus (F-1011). An equal call posted since the card's
   read (`Sessions.Calls`) says that the menu is another one: the press is refused
   `:another_menu`, its card leaves the row at once, and the pane is read again, so a card of the
-  menu that stands comes. When those posts could not be read it is refused `{:unread_calls,
-  reason}`, and the card stays. So does the card of a menu whose box holds a person's text: the
-  press is refused `:text_in_box` until the person sends or clears it (F-1025).
+  menu that stands comes. So is a press of a menu taller than its pane, once another call may be the
+  menu's (F-1014, `Sessions.Menu.still/4`). When those posts could not be read it is refused
+  `{:unread_calls, reason}`, and the card stays. So does the card of a menu whose box holds a
+  person's text: the press is refused `:text_in_box` until the person sends or clears it (F-1025).
 
   A call of the session may have no row yet, though its menu stands (F-1031). Then no key goes and
   the card stays: refused `:store_busy` while the row is still to be written, so the answer may be

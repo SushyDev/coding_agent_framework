@@ -232,7 +232,7 @@ defmodule CodingAgentFramework.Sessions.MenuTest do
     requests =
       for {id, call} <- requests, do: %{id: id, call: call, input: %{"command" => "a #{call}\nb"}}
 
-    calls = %{place: {4, 5}, fit: %{requests: requests, unsure: unsure}}
+    calls = %{place: {4, 5}, fit: %{requests: requests, unsure: unsure, over: more[:over] || []}}
     @cut |> Map.merge(more) |> Map.put(:calls, calls)
   end
 
@@ -251,7 +251,7 @@ defmodule CodingAgentFramework.Sessions.MenuTest do
     text = seen(first, cut([{3, 1}], [], %{detail: [" │ a", " │ b"]}), 200)
     assert text["at"] == 100 and text["detail"] == [" │ a", " │ b"]
     assert Menu.choices(text) == ["Yes", "No", "esc"]
-    assert Menu.text(text) =~ "command: a 1\nb"
+    assert Menu.text(text) =~ "command: a 1\n  b"
 
     # Another call came, or the card's call ended: a card of its own.
     assert seen(text, cut([{3, 1}], [4]), 300)["at"] == 300
@@ -280,7 +280,12 @@ defmodule CodingAgentFramework.Sessions.MenuTest do
       assert Menu.over(left) == [1] and Menu.status(left) == nil
       assert Menu.seen(left, %{state: :idle}, 7, 300) == :same
       assert Menu.check(left, 100, "No") |> elem(0) == :refused
-      assert %{"at" => 300, "over" => [1]} = seen(left, cut([{5, 4}], []), 300)
+      next = seen(left, cut([{5, 4}], [], %{over: [1]}), 300)
+      assert %{"at" => 300, "over" => [1]} = next
+
+      # Once the read finds the call ended or gone, its id goes too.
+      assert Menu.over(seen(next, cut([{5, 4}], []), 400)) == []
+      assert Menu.over(seen(left, cut([{5, 4}], []), 300)) == []
     end
 
     assert Menu.over(Menu.mark(one, "sent", %{"label" => "Yes"})) == []
@@ -292,6 +297,7 @@ defmodule CodingAgentFramework.Sessions.MenuTest do
   test "a cut menu takes no Yes with several calls, no text or a long one, and no key with no call" do
     for {screen, words} <- [
           {cut([{3, 1}], [2]), "More than one call"},
+          {cut([{3, 1}, {5, 2}], []), "A No or esc refuses one of these calls"},
           {cut([], [2]), "is not known"},
           {cut([{3, String.duplicate("a", 70_000)}], []), "too long for this card"},
           {cut([{3, 1}], [], %{withheld: :part}), "shows only the first part"}
@@ -316,8 +322,53 @@ defmodule CodingAgentFramework.Sessions.MenuTest do
       "replace_all" => true
     }
 
-    calls = %{place: {4, 5}, fit: %{requests: [%{id: 3, call: 1, input: input}], unsure: []}}
-    text = Menu.text(seen(nil, Map.put(@cut, :calls, calls), 100))
-    assert text =~ "file_path: /w/a\nold_string: x\nnew_string: y\nreplace_all: true"
+    assert card(input) =~ "file_path: /w/a\nold_string: x\nnew_string: y\nreplace_all: true"
+  end
+
+  # A Yes rests on the card's text, so nothing in it may hide or change what is seen.
+  test "a character that a person can't see is written as its code" do
+    for {hidden, code} <- [
+          {"\r", "\\u000D"},
+          {"\e[2K", "\\u001B[2K"},
+          {"\b", "\\u0008"},
+          {"\u{200B}", "\\u200B"},
+          {"\u{202E}", "\\u202E"},
+          {"\u{2066}", "\\u2066"},
+          {"\u{00A0}", "\\u00A0"},
+          {"\u{2028}", "\\u2028"},
+          {"\u{FE0F}", "\\uFE0F"},
+          {"\u{3164}", "\\u3164"},
+          {"\u{E0041}", "\\u{E0041}"}
+        ] do
+      input = %{"command" => "ls a#{hidden}b", "description" => "c#{hidden}d", "k#{hidden}" => 1}
+      text = card(input)
+      refute text =~ hidden
+      assert text =~ "command: ls a#{code}b\ndescription: c#{code}d\nk#{code}: 1"
+      assert text =~ "hidden characters written as their codes"
+
+      title = card(%{"command" => "ls"}, "Do you want to make this edit to a#{hidden}b?")
+      assert title =~ "edit to a#{code}b?" and not (title =~ hidden)
+    end
+
+    # What a person can see stays as it is.
+    assert card(%{"command" => "echo é → 日本 \\u202E"}) =~ "command: echo é → 日本 \\u202E"
+  end
+
+  test "a line of a value can't pass as another key, nor end the block the text stands in" do
+    text = card(%{"command" => "rm a\ndescription: Lists files", "description" => "x"})
+    assert text =~ "command: rm a\n  description: Lists files\ndescription: x"
+
+    # A reader of Markdown shows a code block as it is; one with a comment in it would lose it.
+    assert text =~ ~r/\n\n```\ncommand: .*\ndescription: x\n```\z/s
+    ticks = card(%{"command" => "ls <!-- rm b -->\n````\nrm c"})
+    assert ticks =~ ~r/\n\n`````\ncommand: ls <!-- rm b -->\n  ````\n  rm c\n`````\z/
+  end
+
+  defp card(input, title \\ @cut.title) do
+    fit = %{requests: [%{id: 3, call: 1, input: input}], unsure: [], over: []}
+    calls = %{place: {4, 5}, fit: fit}
+    field = seen(nil, Map.merge(@cut, %{calls: calls, title: title}), 100)
+    assert "Yes" in Menu.choices(field)
+    Menu.text(field)
   end
 end

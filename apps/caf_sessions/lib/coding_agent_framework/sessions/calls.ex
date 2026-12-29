@@ -92,17 +92,28 @@ defmodule CodingAgentFramework.Sessions.Calls do
   whole text, which a menu that shows all does not need. As `another/4`, ask `stored/2` before it.
   `read` is `{from, upto}`, the table's last rows before and after the read of the pane
   (`Intake.Table.menu_calls/5`); without it, a press's check, both are its last row now. `over` has
-  the ids of what a No of the framework's refused (`Menu.over/1`), which no row says.
+  the ids of what a No of the framework's refused (`Menu.over/1`), which no row says. The answer's
+  `over` has those of them that a later read still needs: not one that a row says has ended by now,
+  nor one that the table no longer has.
   """
   @spec fit(String.t(), session, Shown.t(), [integer], {integer, integer} | nil) ::
-          {:ok, Fit.t()} | {:unread, term}
+          {:ok, %{requests: list, unsure: list, over: [integer]}} | {:unread, term}
   def fit(path, {host, account, id}, shown, over \\ [], bounds \\ nil) do
-    read(path, Fit.of(shown, [], []), fn db ->
+    read(path, Map.put(Fit.of(shown, [], []), :over, []), fn db ->
       last = Table.last_id(db)
       read = Table.menu_calls(db, host, account, id, bounds || {last, last})
       calls = Enum.map(read.calls, &%{&1 | ended: &1.ended or &1.id in over})
-      Fit.of(shown, calls, Enum.reject(read.requests, &(&1.id in over)), read.all?)
+      fit = Fit.of(shown, calls, Enum.reject(read.requests, &(&1.id in over)), read.all?)
+      Map.put(fit, :over, needed(over, read))
     end)
+  end
+
+  # Of a read with more than it took, nobody knows which are gone.
+  defp needed(over, %{all?: false}), do: over
+
+  defp needed(over, read) do
+    open = for %{ended: false, id: id} <- read.calls, do: id
+    Enum.filter(over, &(&1 in open or Enum.any?(read.requests, fn r -> r.id == &1 end)))
   end
 
   # The press asks from the `Inlet`'s process, which a raise would end.

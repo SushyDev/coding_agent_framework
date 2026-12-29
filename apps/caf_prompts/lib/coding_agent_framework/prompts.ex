@@ -527,7 +527,8 @@ defmodule CodingAgentFramework.Prompts do
     with the marker on its first option (F-681); else refused `{:status, "unknown"}`, or
     `Sessions`' `{:shown, screen}` or `{:moved, label}`. A menu that does not show all of its
     call's text takes only its No and `esc` (F-1014): its prompt's `refuses` has each other
-    label with why, and such an answer is refused `{:withheld, why}`;
+    label with why, and such an answer is refused `{:withheld, why}`. A host draws the text of a
+    dialog whole and as plain text, or offers no Yes: that may rest on the text alone;
   - `ask`: one answer per question, as `Mailbox.answer/4` takes them, or `{:withdraw, reason}`
     (a person dismissed it, `Mailbox.withdraw/4`: one more settle);
   - `remedy`: `"approve"` (its kind's remedy back on the allow-list, the operator's widening)

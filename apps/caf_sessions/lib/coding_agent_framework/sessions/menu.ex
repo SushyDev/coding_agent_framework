@@ -27,7 +27,8 @@ defmodule CodingAgentFramework.Sessions.Menu do
   call alone may be it, `request`, its stored request's row, and `whole`, that request's text. Else
   `why` says why there is no text, and no Yes is taken. Its rows don't say whose menu it is, so its
   calls do: `seen/4` keeps the card by them, and `still/4` checks a press by them. `over` has the
-  calls that a No of the framework's refused. It outlives its card, since no row says so.
+  calls that a No of the framework's refused. It outlives its card, since no row says so, and loses
+  a call at the look that finds it ended or no longer stored (`Sessions.Calls.fit/5`).
 
   A menu is one menu by its title, detail, options and count, as read:
   a permission menu's detail alone may name its call (F-997), and the count alone tells equal
@@ -55,6 +56,10 @@ defmodule CodingAgentFramework.Sessions.Menu do
 
   # The longest text a card has. The row is read whole by each reader of the agents.
   @longest 65_536
+
+  # What a person can't see, or what changes how the text around it is seen: control, format and
+  # bidirectional characters, marks, spaces other than " ", and the letters that are drawn blank.
+  @hidden ~r/[^\P{C}\n\t]|[^\P{Z} ]|\p{M}|[\x{115F}\x{1160}\x{2800}\x{3164}\x{FFA0}]/u
 
   alias CodingAgentFramework.Sessions.Fit
 
@@ -109,15 +114,18 @@ defmodule CodingAgentFramework.Sessions.Menu do
   # other call came to fit. One whose press is unknown stays until none of its calls fits.
   def seen(field, %{state: :dialog, kind: :cut_menu} = screen, start, now) do
     cut = cut(screen.calls.fit)
+    over = screen.calls.fit.over
 
     if field["cut"] == nil or field["mark"] == "sent" or moved?(field, cut) do
-      {:write, screen |> fresh(start, now) |> Map.put("cut", cut) |> refused(over(field))}
+      {:write, screen |> fresh(start, now) |> Map.put("cut", cut) |> refused(over)}
     else
       next =
         field
         |> Map.merge(%{"title" => screen.title, "detail" => screen.detail, "cut" => cut})
         |> Map.merge(%{"options" => screen.options, "selected" => screen.selected})
         |> Map.merge(withheld(screen))
+        |> Map.delete("over")
+        |> refused(over)
 
       if next == field, do: :same, else: {:write, next}
     end
@@ -156,15 +164,32 @@ defmodule CodingAgentFramework.Sessions.Menu do
     Enum.uniq(Enum.map(fit.requests, & &1.call) ++ unsure)
   end
 
-  # Every key of the input, since each may change what a Yes allows (an `Edit`'s `replace_all`).
+  # Every key of the input, since each may change what a Yes allows (an `Edit`'s `replace_all`). A
+  # value's later lines are indented, so none can pass as a key.
   defp whole(input) do
     first =
       Enum.filter(~w(file_path command content old_string new_string), &is_map_key(input, &1))
 
     Enum.map_join(first ++ Enum.sort(Map.keys(input) -- first), "\n", fn key ->
       value = input[key]
-      "#{key}: #{if is_binary(value), do: value, else: JSON.encode!(value)}"
+      text = "#{key}: #{if is_binary(value), do: value, else: JSON.encode!(value)}"
+      text |> seeable() |> String.replace("\n", "\n  ")
     end)
+  end
+
+  defp seeable(text) do
+    Regex.replace(@hidden, text, fn <<char::utf8>> ->
+      code = char |> Integer.to_string(16) |> String.pad_leading(4, "0")
+      if char > 0xFFFF, do: "\\u{#{code}}", else: "\\u" <> code
+    end)
+  end
+
+  # In a block that a reader of Markdown shows as it is: it would else leave out a comment, say. The
+  # fence is longer than any in the text.
+  defp block(text) do
+    ticks = for [run] <- Regex.scan(~r/`{3,}/, text), do: byte_size(run)
+    fence = String.duplicate("`", Enum.max(ticks, fn -> 2 end) + 1)
+    "\n\n#{fence}\n#{text}\n#{fence}"
   end
 
   @doc """
@@ -345,7 +370,12 @@ defmodule CodingAgentFramework.Sessions.Menu do
   defp words("all"), do: "Claude Code shows none of this text, #{@no_yes}"
   defp words("maybe"), do: "The end of this text may not be shown."
   defp words("none"), do: "The text of its call is not known, #{@no_yes}"
-  defp words("several"), do: "More than one call may be this menu's, #{@no_yes}"
+
+  defp words("several"),
+    do:
+      "More than one call may be this menu's, #{@no_yes} " <>
+        "A No or esc refuses one of these calls, and nobody can tell here which one."
+
   defp words("long"), do: "The text of its call is too long for this card, #{@no_yes}"
 
   defp words("no_call"),
@@ -497,18 +527,22 @@ defmodule CodingAgentFramework.Sessions.Menu do
       "Bash command · from the x agent"
 
   One whose text is withheld says so, and why it takes no Yes (F-1014). A cut menu's card has the
-  stored text of its call, whole, in place of the rows that stand:
+  stored text of its call, whole, in place of the rows that stand. A character that nobody can see,
+  or that changes how others are seen, is written as its code (`\\u202E`). A host draws this text
+  whole and as plain text, or offers no Yes:
 
       iex> field = %{"title" => "Do you want to proceed?", "detail" => ["b"],
       ...>   "options" => ["Yes", "No"], "cut" => %{"calls" => [1], "whole" => "command: a\\nb"}}
       iex> CodingAgentFramework.Sessions.Menu.text(field)
-      "Do you want to proceed? This menu is taller than its pane. The whole text of its call:\\ncommand: a\\nb"
+      "Do you want to proceed? This menu is taller than its pane. The whole text of its call, " <>
+        "hidden characters written as their codes:\\n\\n```\\ncommand: a\\nb\\n```"
   """
   @spec text(map) :: String.t()
   def text(%{"cut" => %{"whole" => whole}} = field) do
     Enum.join(
-      [field["title"], "This menu is taller than its pane."] ++
-        withholding(field) ++ ["The whole text of its call:\n" <> whole],
+      [seeable(field["title"]), "This menu is taller than its pane."] ++
+        withholding(field) ++
+        ["The whole text of its call, hidden characters written as their codes:" <> block(whole)],
       " "
     )
   end

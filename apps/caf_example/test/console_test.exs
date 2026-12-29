@@ -51,6 +51,12 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
     path
   end
 
+  test "an open prompt's text is shown whole" do
+    text = Enum.map_join(1..60, "\n", &"echo #{&1}")
+    assert text |> Console.prompt_lines() |> Enum.join("\n") == text
+    assert Console.prompt_lines(nil) == []
+  end
+
   # F-173: the OS user, which Claude Code's Keychain lookup needs on macOS.
   # F-467: the file names it, never the environment's USER.
   test "the launch's user is the file's, required, whatever the environment's USER", ctx do

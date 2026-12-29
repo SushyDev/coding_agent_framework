@@ -7213,7 +7213,10 @@ are its No and `esc`, its text says whether none or only the first part is shown
 the terminal, and `Sessions.Menu.check/3` refuses a Yes `{:withheld, words}` at the press too.
 A menu taller than its pane shows only the end of its text (F-1014). Its card has the whole text of
 the stored `PermissionRequest`, and a Yes, only when that request alone may be the menu's. Else the
-card says why it has no text, and takes No and `esc` alone. A press needs the same rows on the screen and
+card says why it has no text, and takes No and `esc` alone. That Yes rests on the card's text, so a
+character that nobody can see, or that changes how others are seen, is written there as its code
+(`\u202E`), and the text stands in a code block. A host that draws the text of a
+dialog draws it whole and as plain text, or offers no Yes. A press needs the same rows on the screen and
 the same call, before its first key and again before Enter (`model/tla/Menu.tla`'s `Tall`).
 So a permission dialog no
 reading names (a read outside the working directories, F-228) reaches a person as a menu, not an

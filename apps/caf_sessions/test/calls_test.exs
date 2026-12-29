@@ -51,7 +51,22 @@ defmodule CodingAgentFramework.Sessions.CallsTest do
     assert {:ok, %{id: ^id, input: %{"command" => "echo " <> ^long}}} = Fit.one(fit)
 
     assert {:ok, none} = Calls.fit(ctx.path, {"laptop", "work", "s2"}, menu)
-    assert none == Fit.of(menu, [], [])
+    assert none == Map.put(Fit.of(menu, [], []), :over, [])
+  end
+
+  # F-1014: what a No refused is kept only while a later read needs it.
+  test "a refused call is needed until its row says it ended, or it is gone", ctx do
+    menu = %{rows: [" │ ls"], question: "Do you want to proceed?"}
+    one = post(ctx, "a", "ls")
+    post(ctx, "b", "pwd")
+
+    needed = fn ids ->
+      with {:ok, fit} <- Calls.fit(ctx.path, @session, menu, ids), do: fit.over
+    end
+
+    assert needed.([one, 900]) == [one]
+    ran(ctx, "a", "PostToolUseFailure")
+    assert needed.([one, 900]) == []
   end
 
   # F-1031: the file that says which calls have no row.
