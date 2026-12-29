@@ -124,6 +124,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveWordTest do
     Registry.read(ctx.registry)
     lines(w.path, [reply("m2", "It runs; I'll tell you."), turn_end()])
     assert {:ok, %{kind: "reply", text: "It runs; I'll tell you."}} = answered(w, m)
+    # F-1033: its parent asks nothing of it, and the end of that work is told by the word.
+    assert reply_wake(ctx, m) == 2
   end
 
   # F-938 (`Owed.tla`), in the order it was found in: the parent's message is answered with a
@@ -184,6 +186,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveWordTest do
     m = message(w, "Is it green?", :idle)
     lines(w.path, [reply("m2", "Yes."), turn_end()])
     assert {:ok, %{kind: "reply"}} = answered(w, m)
+    assert reply_wake(ctx, m) == 1
     {:ok, _} = await(fn -> settled_word(ctx, w, m) end)
     lines(w.path, [user(@wake), Map.put(reply("m3", "Cleaned up."), "uuid", "r-own"), turn_end()])
     assert [%{wake: 0, reply_to: "key:turn:test:r-own"}] = heard(ctx, w)
@@ -339,6 +342,11 @@ defmodule CodingAgentFramework.DelegatesInteractiveWordTest do
     lines(w.path, [reply("m3", "Landed."), turn_end()])
     session!(ctx, w.sid, "idle")
     assert [%{status: "carried", replaced_by: ^sent}] = heard(ctx, w)
+  end
+
+  defp reply_wake(ctx, m) do
+    {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.dir, "caf.db"))
+    Mailbox.Table.answer(mtable, Mailbox.Table.get(mtable, m).uuid).wake
   end
 
   # A message answered, then a person's turn whose session file reads `status`.

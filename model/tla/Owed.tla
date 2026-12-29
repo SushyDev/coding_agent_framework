@@ -42,6 +42,14 @@
 (* the report, whose own turn came after (`Early`): the parent heard that *)
 (* turn as the report, so it is no word either.                           *)
 (*                                                                         *)
+(* What the parent is told is `now`, which wakes it, or `news` (F-1033),   *)
+(* which waits for the next row that wakes it, or for its bound            *)
+(* (Delivery.tla's NewsDue). Two rows are news. A reply whose turn ended   *)
+(* with background work open: the debt still tells the end of that work.   *)
+(* And a word to a parent that a message of the delegate's own woke since  *)
+(* the message it answers went in. A word to a parent that heard nothing,  *)
+(* and each notice of a process gone or of work past the bound, wake.      *)
+(*                                                                         *)
 (* Models `Mailbox`'s store of a reply (`answered/5`, and a headless      *)
 (* delegate's from its Stream fold) and its write of the word, and        *)
 (* `Delegates`' step of a finished row (`tell_turns` and the rest). Both  *)
@@ -88,6 +96,10 @@
 (*   ReportAgain  the word holds the report: ReportToldOnce               *)
 (*   ReportCloses the report stands for the reply to a message that is    *)
 (*                not answered yet: Heard                                 *)
+(*   FailureWaits a notice of a failure is stored as news: FailureWakes   *)
+(*   ReplyWaits   a reply with no work open is news: ReplyNewsHasEnd      *)
+(*   WordWaits    a word is news to a parent that heard nothing since it  *)
+(*                asked: SilentEndWakes                                   *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -106,7 +118,8 @@ CONSTANTS
 ASSUME Break \in {"none", "AnswerWaits", "OverTurn", "OverWork", "OverRun", "OverMail", "OwnOnly",
                   "LastQuiet", "PersonWakes", "DebtStays", "KeepOlder", "SendBoth", "MemoryDebt",
                   "ClearLater", "ExitSilent", "NoBound", "OverUntold", "MuteOwes", "EndWakes",
-                  "WakeTwice", "JoinedQuiet", "JoinUnread", "ReportAgain", "ReportCloses"}
+                  "WakeTwice", "JoinedQuiet", "JoinUnread", "ReportAgain", "ReportCloses",
+                  "FailureWaits", "ReplyWaits", "WordWaits"}
 ASSUME Early \in BOOLEAN /\ (Early => 1 \in Msgs \ Mutes)
 ASSUME Says \subseteq {"no", "same", "other"} /\ Says # {} /\ Mutes \subseteq Msgs
 
@@ -139,7 +152,8 @@ Last == Len(log)
 Running == Last > 0 /\ alive /\ ~log[Last].ended
 Turn(by, ms) == [by |-> by, ms |-> ms, ended |-> FALSE, said |-> "no"]
 Max(S) == CHOOSE x \in S : \A y \in S : x >= y
-Row(k, m, i) == [k |-> k, m |-> m, i |-> i]
+Row(k, m, i) == [k |-> k, m |-> m, i |-> i, w |-> "now"]
+As(r, news) == [r EXCEPT !.w = IF news THEN "news" ELSE "now"]
 
 -----------------------------------------------------------------------------
 (* The parent, somebody else, and the delegate *)
@@ -252,9 +266,10 @@ Answer(m) ==
     /\ LET i == TurnOf(m)
            older == IF Break = "KeepOlder" THEN owed ELSE {}
        IN IF log[i].ended
-            THEN /\ rows' = rows \cup {Row("reply", m, i)}
+            THEN /\ rows' = rows \cup {As(Row("reply", m, i),
+                                              (alive /\ work /\ i = Last) \/ Break = "ReplyWaits")}
                  /\ owed' = older \cup {m} /\ debts' = debts \cup {m}
-            ELSE /\ rows' = rows \cup {Row("gone", m, i)}
+            ELSE /\ rows' = rows \cup {As(Row("gone", m, i), Break = "FailureWaits")}
                  /\ owed' = older /\ UNCHANGED debts
     /\ paid' = 0
     /\ UNCHANGED <<delegate, past, restarts, words, closed>>
@@ -308,17 +323,21 @@ Close(m) ==
     /\ owed' = IF Break = "DebtStays" THEN owed ELSE owed \ {m}
     /\ UNCHANGED <<delegate, rows, memory, restarts, words, debts>>
 
+\* A message of the delegate's own woke the parent since m went in.
+SaidSince(m) == \E i \in TurnOf(m)..Last : log[i].said # "no"
+
 Word(m) ==
     /\ m \in owed /\ paid # m /\ AtRest /\ ~Done(m)
     /\ ~(Break = "OwnOnly" /\ log[Last].by = "other")
     /\ LET said == log[Final].said
            k == IF said = "same" /\ Break # "SendBoth" THEN "carried"
                 ELSE IF said = "other" /\ Break # "WakeTwice" THEN "hushed" ELSE "word"
-       IN Pay(m, Row(k, m, Final))
+       IN Pay(m, As(Row(k, m, Final), k = "word" /\ (SaidSince(m) \/ Break = "WordWaits")))
 
 \* The notice in the word's place, with the last reply, or none (0) when that turn was told
 \* quietly before: a turn that somebody else began closed it, and then the process ended.
-Notice(m) == Row("notice", m, IF ToldOf(Final) = {} THEN Final ELSE 0)
+Notice(m) ==
+    As(Row("notice", m, IF ToldOf(Final) = {} THEN Final ELSE 0), Break = "FailureWaits")
 
 \* The process is gone, and the delegate had gone on: the notice, unless the parent ended it.
 Gone(m) ==
@@ -392,6 +411,7 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 Kinds == {"reply", "gone", "quiet", "word", "hushed", "notice", "carried", "report"}
 TypeOK ==
     /\ \A r \in rows : r.k \in Kinds /\ r.m \in Msgs \cup {0} /\ r.i \in 0..Last
+                        /\ r.w \in {"now", "news"}
     /\ owed \subseteq debts /\ debts \subseteq Answered /\ closed \subseteq debts
     /\ paid \in owed \cup {0}
 
@@ -440,6 +460,16 @@ OneCopy == \A r \in rows : r.k \in {"word", "hushed"} => log[r.i].said # "same"
 
 \* The last turn's own message woke the parent: the word does not wake it again.
 OneWake == \A r \in rows : r.k = "word" => log[r.i].said # "other"
+
+\* What says that something failed wakes the parent, as the report does (F-1033).
+FailureWakes == \A r \in rows : r.k \in {"gone", "notice", "report"} => r.w = "now"
+
+\* A reply is news only while the delegate has work open, whose end the debt still tells.
+ReplyNewsHasEnd == [][\A r \in New("reply") : r.w = "news" => alive /\ work /\ r.m \in owed']_vars
+
+\* The end of the work wakes a parent that no message of the delegate's own woke since it asked.
+SilentEndWakes ==
+    \A r \in rows : r.k = "word" /\ r.w = "news" => \E i \in TurnOf(r.m)..r.i : log[i].said # "no"
 
 \* A message that asks for no reply makes no debt.
 MuteNoDebt == debts \cap Mutes = {}

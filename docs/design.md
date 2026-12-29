@@ -7498,6 +7498,31 @@ before (`Break_Delivery_QuietWakes`: a quiet row handed on by itself wakes its a
 `Break_Delivery_QuietDropped`: a ride settled at its carrier's mark is lost when the carrier is
 not).
 
+**News waits for a row that wakes, or for its bound** (F-1033, `Delivery.tla`'s NewsSpec). Some rows
+of the framework to a parent ask nothing and tell of no failure. Such a row is news: `wake` is 2 in
+its row, where 0 is quiet and 1 wakes. News rides the next waking row as a quiet row does, with its
+full text. It keeps its full text until the digest lands ("Digests and wakes"). Once `news_bound:`
+has passed since its store (15 minutes, `parts.mailbox.news_bound`), a pass writes `wake` 1. From
+then on it is a waking row, and it carries what else is due. The store time and the value are in the
+row, so a restart loses neither. NewsSeen checks that news goes in with no other row
+(`Break_Delivery_NewsWaits`: with no bound it is never seen). News goes in by itself in the end, so
+it holds its addressee's end, and no waiting call waits behind it, as with a waking row. News that
+carries or supersedes a waking row is made a waking row in that write.
+
+Two rows are news, by `Owed.tla`'s rules ("Agents working together" tells of the debt):
+
+- A reply whose turn ended with background work open, while the word that tells the end of that work
+  is owed (ReplyNewsHasEnd, `Break_Owed_ReplyWaits`). With no word owed, or with an error, it wakes.
+- That word, when a message of the delegate's own has woken the parent since the request went in
+  (SilentEndWakes, `Break_Owed_WordWaits`). A parent that heard nothing is woken by it.
+
+A notice that a process is gone, that work is open past its bound, or that no answer will come always
+wakes (FailureWakes, `Break_Owed_FailureWaits`). So does the end of the work with no reply in it.
+
+The end of the work never repeats a text that the parent has or is getting. When the report, a reply
+or a message of the delegate's since the request holds the same text, the word names that row by its
+delivery mark, with no text of its own.
+
 **Every row due rides one mark** (F-638, `Delivery.tla`'s `AllInOneTurn`;
 `Break_Delivery_OnePerTurn`). A waking row's mark carries every other row due to its addressee,
 waking or quiet, the same way a quiet row rides: so N rows due cost the agent one turn, not N.
@@ -7884,7 +7909,8 @@ has its own reply stored: a report never stands for a reply that did not come.
 `Delegates` reads the last turn from the place in the transcript for an interactive delegate, and
 from `Stream`'s fold for a headless one. When that turn began decides which messages of the
 delegate's were sent in it: the transcript has the time of the turn's first line, and the fold keeps
-the time of the read that saw the turn's `init` (`began`). With no such time the parent is woken. The
+the time of the read that saw the turn's `init` (`began`). With no such time the word is never
+carried or quiet, and only news or a waking row. The
 runs are asked at most once in 60 s for one ended turn, so a word that waited for a run may come up to
 60 s after it.
 
@@ -8410,7 +8436,7 @@ again. A main session was woken for each notice: a job's end, a delegate's repor
 a row went undelivered. So an agent is now woken at once only for a decision. Everything else
 is news: it is held, and goes in as one line of a digest that names where its full text is read.
 The units in "The digest's units" below build it. Until they land, "Delivery" describes what
-runs.
+runs: two kinds of row are news already, and go in with their full text (F-1033).
 
 ### Urgent and news
 

@@ -1555,6 +1555,8 @@ defmodule CodingAgentFramework.DelegatesTest do
       {:ok, _} = await(fn -> cue(ctx, current(ctx)) && if(reply.(), do: {:ok, 1}) end)
       cue(ctx, current(ctx))
       assert %{word_due: 1} = Mailbox.Table.get(ctx.mtable, m)
+      # F-1033: the word below tells the work's end, so its reply is news.
+      assert %{wake: 2} = reply.()
       assert turn_notices(ctx) == []
 
       if unquote(restart?), do: restart(ctx)

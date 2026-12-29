@@ -4589,16 +4589,22 @@ defmodule CodingAgentFramework.Delegates do
           answer != nil,
           mark <- t.marks,
           mark not in reports and not MapSet.member?(done, mark),
-          do: {mark, answer}
+          do: {mark, answer, not t.closed}
 
     # F-642: one read of its head for the replies stored now, and none when nothing is due.
     head = if due != [], do: head_now(s, agent)
 
+    # F-1033: whether the last turn left background work open; only a turn no other closed can.
+    open? =
+      Enum.any?(due, fn {_mark, _answer, last?} -> last? end) and not Agents.free?(agent) and
+        interactive_state(s, agent) == {:ok, :background}
+
     # F-842: within the step's reserve (`telling/3`); a mark is done only once answered.
     {done, s} =
-      for {mark, answer} <- due, reduce: {done, s} do
+      for {mark, answer, last?} <- due, reduce: {done, s} do
         {done, s} ->
-          answered = &Mailbox.answered(s.mailbox, row.name, mark, answer, head: head, timeout: &1)
+          opts = [head: head, open: last? and open?]
+          answered = &Mailbox.answered(s.mailbox, row.name, mark, answer, [timeout: &1] ++ opts)
           {reply, s} = telling(s, :mailbox_answered, answered)
           if settled?(reply), do: {MapSet.put(done, mark), s}, else: {done, s}
       end
