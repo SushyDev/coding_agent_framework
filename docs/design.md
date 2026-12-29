@@ -9808,10 +9808,13 @@ not ruled out. A stored `PermissionRequest` rules its call out when its text sho
 call with no stored request is ruled out only by its end, a hash of its last characters: against
 the end of a stored request that fits, and only when the pane shows both ends
 (`Break_Menu_EndHidden`, `Break_Menu_EndHiddenText`). A call whose input a hook corrected has no
-end, unless that of the new text is known (`Break_Menu_OldEnd`). A request names no call. It is a
-call's for certain only when no other call of that agent and tool was posted by then, ended ones
-included (`Break_Menu_PairLive`). The menus of calls side by side come in any order, and the pane
-may change size at any step.
+end, unless that of the new text is known (`Break_Menu_OldEnd`). A request names no call. It may
+be of any call of that agent with its input that was posted by then, ended ones included, and is a
+call's for certain only when that is one call (`Break_Menu_PairLive`). It is dropped once every
+call it may be of has ended (`Break_Menu_DropOne`, `Break_Menu_KeepUnsure`). One with no posted
+call's input is never dropped, and no end is trusted while there is one
+(`Break_Menu_DropUnmatched`). The menus of calls side by side come in any order, and the pane may
+change size at any step.
 
 The card comes at once, with or without the text. A Yes is taken only when one stored request fits
 and no other call may be the menu's. No and Escape are taken when every call that fits now was on
@@ -9820,12 +9823,13 @@ and an answer on its way to the old one is refused (`Break_Menu_OldCard`). A pre
 calls before its first key and again before Enter. After Enter the calls say whether the menu is
 gone, since another size of the pane draws other lines (`Break_Menu_SizeTells`). A No of the
 framework's that was read as sent ends its call, when the card named one call
-(`Break_Menu_KeepNo`). Invariants: `TextTrue` (a card with one text has that of the menu it was
-read from) and `OnRead` (a press goes only on a call the person had read). Liveness: `CardShown`,
-and `TextComes` (once the request is stored and no other call may be the menu's, the card has the
-text). `Menu_Tall`, `Menu_TallEnds`, `Menu_TallPairs` and `Menu_TallCorrected` check the
-invariants with two calls, and `Menu_TallText` the liveness with one menu. `slow/Menu_Tall*` check
-both. The code follows in F-1014's next units.
+(`Break_Menu_KeepNo`). Invariants: `OwnFits` (the menu's own stored request always fits),
+`ClearFits` (it alone does, once no other call may be the menu's), `TextTrue` (a card with one
+text has that of the menu it was read from) and `OnRead` (a press goes only on a call the person
+had read). Liveness: `CardShown`, and `TextComes` (once the request is stored and no other call
+may be the menu's, the card has the text). `Menu_Tall`, `Menu_TallEnds`, `Menu_TallPairs` and
+`Menu_TallCorrected` check the invariants with two calls, and `Menu_TallText` the liveness with
+one menu. `slow/Menu_Tall*` check both. The code follows in F-1014's next units.
 
 `Checkout.tla` (F-141) models a project's checkout ("Main sessions"): the clone made once under
 a temporary name and renamed whole, the pull owed after a landing and at each start of `Mains`,
