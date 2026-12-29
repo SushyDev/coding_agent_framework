@@ -62,9 +62,11 @@ defmodule CodingAgentFramework.Delegates.HostEnds do
       word = if row.resumed, do: HostReports.Rules.word(id)["text"]
       said = %{brief: HostSeats.first(db, id)["text"], word: word}
 
-      if row.state == "waiting" and row.reason,
-        do: Map.put(said, :waits, JSON.decode!(row.reason)),
-        else: said
+      # A plain word, as `new`, says only that no pass looked yet.
+      case row.state == "waiting" and JSON.decode(row.reason || "") do
+        {:ok, [_ | _] = why} -> Map.put(said, :waits, why)
+        _ -> said
+      end
     end
   end
 
