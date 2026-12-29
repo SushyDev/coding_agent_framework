@@ -331,7 +331,7 @@ defmodule CodingAgentFramework.MCP do
   use GenServer
 
   alias CodingAgentFramework.{Acts, Extension, Grants, Screen, Tmux}
-  alias CodingAgentFramework.MCP.{AgentView, Interrupted, Later, Renamed, Table}
+  alias CodingAgentFramework.MCP.{AgentView, HostWaits, Interrupted, Later, Renamed, Table}
   alias CodingAgentFramework.Store.Skip
 
   require Logger
@@ -440,6 +440,13 @@ defmodule CodingAgentFramework.MCP do
          |> Map.put(:keep, %{
            type: "boolean",
            description: "interactive only: never ends by itself once finished and quiet"
+         })
+         |> Map.put(:host, %{
+           type: "string",
+           description:
+             "another host that takes agents: it runs there, in a worktree of its own. Its answer has waits, " <>
+               "the reason, while that host is held or has quiet hours; the start then begins by itself, and " <>
+               "end takes it back. The options interactive and keep are refused there"
          })
   # F-915: said by each tool that takes a model.
   @model_refused "A model this instance does not allow is refused: model_refused, with its name."
@@ -2061,6 +2068,10 @@ defmodule CodingAgentFramework.MCP do
         %{waiting: until} ->
           {:ok, %{delegate: name, waiting: until}}
 
+        # So may a host that is closed now.
+        %{waits: _} ->
+          started({:ok, started})
+
         %{brief_uuid: key} ->
           mod |> await(server, parent, name, key, deadline - now()) |> so_far(ctx, parent)
       end
@@ -3118,7 +3129,7 @@ defmodule CodingAgentFramework.MCP do
 
   defp ends_there(ctx, host, a) do
     [a] = with_finished(ctx, [a])
-    Map.merge(ctx.host_ends.told.(host, a.name) || %{}, Map.take(a, [:finished]))
+    Map.merge(worded(ctx.host_ends.told.(host, a.name) || %{}), Map.take(a, [:finished]))
   end
 
   # A delegate on another host whose report was told, with nothing on its way, still holds its seat.
@@ -3926,9 +3937,8 @@ defmodule CodingAgentFramework.MCP do
     start = [parent | Enum.map(~w(project branch model brief), &Map.get(args, &1))]
 
     with true <- Enum.all?(start, &is_binary/1) or {:refused, {:bad, :args}},
-         # Until an agent on a host can be seen and ended by these tools, none is started there (F-891): a start
-         # that names one must not begin here without a word.
-         false <- Map.has_key?(args, "host") and {:refused, {:bad_option, :host, :not_yet}},
+         host = args["host"],
+         true <- is_nil(host) or is_binary(host) or {:refused, {:bad, :args}},
          {:ok, meta} <- app_meta(ctx, caller, args),
          do:
            {:ok,
@@ -3938,7 +3948,8 @@ defmodule CodingAgentFramework.MCP do
                 Map.get(args, "interactive") == true,
                 meta,
                 Map.get(args, "effort"),
-                Map.get(args, "keep", false)
+                Map.get(args, "keep", false),
+                host
               ]}
   end
 
@@ -3991,6 +4002,15 @@ defmodule CodingAgentFramework.MCP do
   # F-943: a wait that ran out while work of the delegate is open answers its last reply, never a
   # bare timeout. The read has the tool's margin. One that is not answered says why.
   defp so_far({:unknown, %{delegate: name, reason: :timeout} = said}, ctx, parent) do
+    # `Delegates` has no row of one on another host. `look` reads what that one does.
+    if Grants.on_host(ctx.grants, name) != nil,
+      do: {:unknown, said},
+      else: so_far_here(said, name, ctx, parent)
+  end
+
+  defp so_far(answer, _ctx, _parent), do: answer
+
+  defp so_far_here(said, name, ctx, parent) do
     {mod, server} = ctx.delegates
 
     case mod.open_work(server, parent, name) do
@@ -4009,8 +4029,6 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
-  defp so_far(answer, _ctx, _parent), do: answer
-
   # F-981: the settle that follows finishes its row, and a finished delegate with no process is
   # never resumed: a message to it, or a resume, is refused.
   defp gone(name) do
@@ -4023,7 +4041,7 @@ defmodule CodingAgentFramework.MCP do
   # The start's own wait is at most `timeout`. `Delegates` checks the options and the metadata,
   # and calls `claimed` with the row's id and the delegate's name once its row is written.
   defp start_delegate(ctx, caller, start, timeout, wait, claimed \\ fn _id, _name -> :ok end) do
-    [parent, project, branch, model, brief, options, i, m, effort, keep] = start
+    [parent, project, branch, model, brief, options, i, m, effort, keep, host] = start
     {mod, server} = ctx.delegates
 
     opts = [
@@ -4037,6 +4055,8 @@ defmodule CodingAgentFramework.MCP do
       claimed: claimed
     ]
 
+    opts = if host, do: Keyword.put(opts, :host, host), else: opts
+
     with :ok <- Grants.may_start_delegate?(ctx.grants, caller, parent),
          do: mod.start_delegate(server, parent, project, branch, model, brief, opts)
   end
@@ -4045,12 +4065,16 @@ defmodule CodingAgentFramework.MCP do
   defp start_wait(%{delegates: {mod, server}}), do: mod.start_wait(server)
 
   # A start's answer, as the tool gives it: the delegate's name and how it was answered.
-  defp started({:ok, %{name: name} = started}),
-    do:
-      {:ok,
-       Map.merge(%{delegate: name}, Map.take(started, [:already, :again, :queued, :waiting]))}
+  defp started({:ok, %{name: name} = started}) do
+    how = Map.take(started, [:already, :again, :queued, :waiting, :host, :waits])
+    {:ok, how |> worded() |> Map.put(:delegate, name)}
+  end
 
   defp started(not_started), do: not_started
+
+  # F-891: why a start on another host waits.
+  defp worded(%{waits: why} = said), do: %{said | waits: HostWaits.text(why)}
+  defp worded(said), do: said
 
   # Who reads the target's state and acts: `Delegates` for a delegate, as its parent; `Mains`
   # for the operator's resume, answer and interrupt of a main session. Its end is not a fix:

@@ -47,14 +47,24 @@ defmodule CodingAgentFramework.Delegates.HostEnds do
 
   @doc """
   What `agent`'s newest start on `host` was told first: `brief`, and `word`, the one its resume begins with, or
-  nil while it was not resumed. Nil for an agent with no start there.
+  nil while it was not resumed; and `waits`, only while the start waits, why (`HostSeats.waits/3`). Nil for an agent
+  with no start there.
   """
   @spec told(HostSeats.db(), String.t(), String.t()) ::
-          %{brief: String.t(), word: String.t() | nil} | nil
+          %{
+            required(:brief) => String.t(),
+            required(:word) => String.t() | nil,
+            optional(:waits) => list
+          }
+          | nil
   def told(db, host, agent) do
     with %{id: id} = row <- HostSeats.newest(db, host, agent) do
       word = if row.resumed, do: HostReports.Rules.word(id)["text"]
-      %{brief: HostSeats.first(db, id)["text"], word: word}
+      said = %{brief: HostSeats.first(db, id)["text"], word: word}
+
+      if row.state == "waiting" and row.reason,
+        do: Map.put(said, :waits, JSON.decode!(row.reason)),
+        else: said
     end
   end
 

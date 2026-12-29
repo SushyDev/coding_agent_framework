@@ -1011,7 +1011,10 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert session_row(ctx, "app-unit-one") == nil
 
     # The same start again is that one, and another parent's is not.
-    assert {:ok, %{start_id: ^id, already: true}} = start_with(ctx, host: "mac")
+    brief = started.brief_uuid
+
+    assert {:ok, %{start_id: ^id, already: true, brief_uuid: ^brief}} =
+             start_with(ctx, host: "mac")
 
     assert {:refused, {:other_parent, "app-unit-one"}} =
              Delegates.start_delegate(current(ctx), "x", "app", "unit/one", "opus", "Go.",
