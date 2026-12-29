@@ -7,12 +7,14 @@ defmodule CodingAgentFramework.Delegates.HostIdle do
   The agent is *at rest* when its report was told, every turn was read, no message to it is open or without a turn,
   and no end is ordered. **`host_idle`** has one row for each start that is: `since` when, in ms, and `key`, what
   the agent was at then. A message, a turn, or a change of its seat gives another key, and the bound begins again.
-  So it begins again in full after an end that came back `stale`: a link that flaps gets one order for each
+  So it begins again in full after an end that came back `stale`. The node answers so while a command of the agent
+  runs, and `HostSeats.Busy` keeps how long that goes on. A link that flaps gets one order for each
   bound at most. The row is in the store, so a restart does not begin the bound again.
   """
 
   alias CodingAgentFramework.{HostSeats, Store}
   alias CodingAgentFramework.Delegates.HostReports
+  alias CodingAgentFramework.HostSeats.Busy
   alias CodingAgentFramework.Mailbox.Table
   alias CodingAgentFramework.Sessions.Hosts
 
@@ -38,6 +40,7 @@ defmodule CodingAgentFramework.Delegates.HostIdle do
   @spec look(Store.db(), pos_integer, boolean, pos_integer, integer) :: {:due, String.t()} | :wait
   def look(db, id, busy?, bound, now) do
     key = if not busy?, do: key(db, id)
+    Busy.at(db, id, key)
 
     case {key, Store.select(db, "host_idle", [:key, :since], "id = ?1", [id])} do
       {nil, []} ->
@@ -68,7 +71,7 @@ defmodule CodingAgentFramework.Delegates.HostIdle do
   def order(db, id, key, connection) do
     if key(db, id) != key, do: throw({:refused, :changed})
     forget(db, id)
-    HostSeats.own_end(db, id, connection)
+    HostSeats.own_end(db, id, key, connection)
   end
 
   @typedoc "A finished agent on a host. `since`: the ms of its last turn. `ending`: its end that is on its way."

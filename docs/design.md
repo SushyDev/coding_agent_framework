@@ -6822,9 +6822,15 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   no run, wait or call of the agent is open. It begins again when a message is stored. A held report keeps
   the agent, so its seat is taken for at most `open_bound:` and `end_bound:` together after its last turn, with
   the link up. The instance names each connection in its hello, and an own end carries that name. The node
-  carries it out only in that connection, with no message stored behind it, and for an agent at rest. Else it refuses it as `stale`, which
-  is no fault, and the bound begins again. So an end from before a cut never ends an agent that got a newer
-  message. One gap is left: a message stored after the end was written, and not yet at the node. The end wins, and
+  carries it out only in that connection, with no message stored behind it, and for an agent at rest with no
+  command running, by `Sessions.Turn.stream/1` as here. Else it refuses it as `stale`, which is no fault, and the
+  bound begins again. So an end from before a cut never ends an agent that got a newer message.
+  The refusal says why: `commands`, with those that run, `login` when the last turn found the login lost, or
+  `passing` for a cut, a message behind the end or a turn. Once a command or the lost login has held the end for
+  `stay_bound:` of `Delegates` (an hour by default), the parent is told, once for each, and the symptom `host_busy`
+  names the agent and its host. A `passing` refusal is no part of that time and does not end it. The symptom passes
+  when the agent has new work or is over. Nothing ends the agent or the command but the parent or a person.
+  A node of an older build gives no cause, so there the time runs from its first refusal of any kind. One gap is left: a message stored after the end was written, and not yet at the node. The end wins, and
   the sender is told that the message was not taken, and why. A node whose hello does not say that it knows
   own ends is sent none. The end of a person or of the parent is never stale, and is ordered also while an own
   end is on its way. The second of two ends for one run is `done`. An end that is asked for goes out

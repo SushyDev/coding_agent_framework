@@ -73,13 +73,13 @@ defmodule CodingAgentFramework.HostSeats do
   require Logger
 
   alias CodingAgentFramework.HostGit.Starts
-  alias CodingAgentFramework.HostSeats.Removals
+  alias CodingAgentFramework.HostSeats.{Busy, Removals}
   alias CodingAgentFramework.Sessions.{Agents, Hosts, Orders, Table}
   alias CodingAgentFramework.Store
 
   @flags ~w(seat prepared resumed lost headless seen noted here skipped)a
   @columns ~w(id host agent project branch parent state reason since fence ending doubt run_n
-              doubted held asked stuck stuck_since at clears tried cleared began)a ++
+              doubted held asked stuck stuck_since at clears tried cleared began busy)a ++
              @flags
   @schema """
   CREATE TABLE IF NOT EXISTS host_seats (id INTEGER PRIMARY KEY, host TEXT NOT NULL,
@@ -93,6 +93,7 @@ defmodule CodingAgentFramework.HostSeats do
     noted INTEGER NOT NULL DEFAULT 0, clears INTEGER, tried TEXT, cleared INTEGER,
     here INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0,
     began INTEGER,
+    busy TEXT,
     body TEXT NOT NULL, at INTEGER NOT NULL);
   CREATE UNIQUE INDEX IF NOT EXISTS host_seats_name ON host_seats (agent)
     WHERE state IN ('waiting', 'ordered');
@@ -146,6 +147,7 @@ defmodule CodingAgentFramework.HostSeats do
           here: boolean,
           skipped: boolean,
           began: integer | nil,
+          busy: String.t() | nil,
           at: integer
         }
   @typedoc """
@@ -158,7 +160,10 @@ defmodule CodingAgentFramework.HostSeats do
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
   def open(path) do
     with {:ok, _} <- Hosts.open(path),
-         do: Store.open(path, Starts.schema() <> @schema <> Removals.schema())
+         do:
+           Store.open(path, Starts.schema() <> @schema <> Removals.schema(),
+             added: [host_seats: ["busy TEXT"]]
+           )
   end
 
   @doc "Start `id`'s row, or nil."
@@ -567,19 +572,28 @@ defmodule CodingAgentFramework.HostSeats do
   only because the node compares it, and refuses the end as `stale` in any other connection. Then no end is
   ordered any more, and nothing shows it.
 
+  `key` says what the agent is at (`HostSeats.Busy`).
+
   It throws `{:refused, :not_open}` when the agent does not run there for all this store knows, or another end is
   ordered. Whether the agent is finished is the caller's to look at, in the same transaction.
   """
-  @spec own_end(db, pos_integer, String.t()) :: [map]
-  def own_end(db, id, connection) do
+  @spec own_end(db, pos_integer, String.t(), String.t()) :: [map]
+  def own_end(db, id, key, connection) do
     case there!(db, id) do
       %{state: "ordered", ending: nil, lost: false, doubt: nil} = row ->
-        set(db, id, ending: "own")
+        set(db, id, ending: "own", busy: Busy.asked(row.busy, key))
         [send(db, row, "end", %{"how" => "own", "connection" => connection})]
 
       _row ->
         throw({:refused, :not_open})
     end
+  end
+
+  @doc "The agents there that something has kept from ending by themselves for long (`HostSeats.Busy`)."
+  @spec busy(db) :: [row]
+  def busy(db) do
+    rows = select(db, "state = 'ordered' AND busy IS NOT NULL ORDER BY id", [])
+    Enum.filter(rows, &(Busy.shown(&1.busy) != nil))
   end
 
   @doc """
@@ -786,9 +800,14 @@ defmodule CodingAgentFramework.HostSeats do
   defp told(db, row, %{kind: "refused", order: %{kind: "end"}, body: %{"reason" => "no_session"}}),
        do: ended(db, row, "ended")
 
-  # No fault, so nobody is told. The agent runs on, and one that was asked for meanwhile is still on its way.
-  defp told(db, row, %{kind: "refused", order: %{kind: "end"}, body: %{"reason" => "stale"}}) do
-    if row.ending == "own", do: set(db, row.id, ending: nil)
+  # No fault. The agent runs on, and one that was asked for meanwhile is still on its way.
+  defp told(db, row, %{
+         kind: "refused",
+         order: %{kind: "end"},
+         body: %{"reason" => "stale"} = body
+       }) do
+    if row.ending == "own",
+      do: set(db, row.id, ending: nil, busy: Busy.refused(row.busy, body, now()))
   end
 
   defp told(db, %{ending: nil} = row, %{kind: "refused", order: %{kind: "start"}, body: body}) do

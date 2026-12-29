@@ -991,6 +991,19 @@ defmodule CodingAgentFramework.MailboxHostsTest do
       assert %{status: "queued", head: nil} = Table.answer(ctx.table, m.uuid)
     end
 
+    test "of a turn that lost its login is what that turn said", ctx do
+      m = went_in(ctx, "one more")
+
+      body = %{
+        "error" => "authentication_failed",
+        "is_error" => true,
+        "report" => "Not logged in"
+      }
+
+      turn(ctx, 1, [m.uuid], body: body)
+      assert replied(ctx, 1) == [{m.uuid, "Not logged in"}]
+    end
+
     test "that its node cut says how long the whole is", ctx do
       m = went_in(ctx, "one")
       turn(ctx, 1, [m.uuid], body: %{"cut" => true, "size" => 200_000})

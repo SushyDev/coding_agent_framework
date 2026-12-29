@@ -55,7 +55,8 @@ defmodule CodingAgentFramework.Sessions.Node do
 
   **An own end** (`model/tla/HostIdle.tla`) is for an agent that finished and was idle for long. It names the
   connection that it was written in. The node refuses it, `stale`, in any other, while there is none, and with a
-  message or a start stored behind it. The look is in the transaction that begins the end.
+  message or a start stored behind it. The look is in the transaction that begins the end. It refuses it too while
+  a command of the agent runs, or after a turn that found the login lost, and says which.
 
       {:ok, node} = Sessions.Node.start_link(db: path, host: "linux-1", store: id, commit: commit,
         orders: fn -> Link.Node.orders(link, 0) end, behind: &Link.Node.behind/2,

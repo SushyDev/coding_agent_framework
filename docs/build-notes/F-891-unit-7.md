@@ -1031,8 +1031,8 @@ name and what is stored behind the end are of one moment. That transaction runs 
 be asked there, so `Link.Node.write/2` gives the connection to a function of two. The plan that the node makes
 before the transaction has no connection. It writes in either case, and is made again inside.
 
-It is stale also for an agent that is not at rest. `Fold` reads that from the log, with the commands that the agent
-left running. So a node can tell those, and the bound begins again once they are over. A person's or a parent's end names none, and is never stale. An end behind the own one does not make it stale.
+It is stale also for an agent that is not at rest, or that has a command running (since the nineteenth commit; new-14).
+A person's or a parent's end names none, and is never stale. An end behind the own one does not make it stale.
 A node says `own_end` in its hello (`Orders.knows/0`).
 
 | Guard, taken out | What fails |
@@ -1090,8 +1090,8 @@ What acts on idle or finished delegates here, and whether it sees one on a host:
 | the seat of a finished one (F-301) | it keeps its seat on that host until its end is told |
 | the cue at an ended delegate | yes, `host_agents:<host>` |
 | open runs, waits and calls hold it back | yes, `HostReports` |
-| a command that it left running holds it back | yes, by the node, which answers `stale` |
-| `StuckBackgrounds`, for such a command that hangs | no, see new-11 |
+| a command that it left running holds it back | yes, by the node, which answers `stale` (since the nineteenth commit) |
+| `StuckBackgrounds`, for such a command that hangs | no; the parent is told after an hour (new-11) |
 | `agents`, `look`, `wait` and `end` in `MCP` | with the wiring, by `finished/1` and `Acts.stop/4` |
 | `Waits`, `Services` and `Ends` at an ended agent | the thirteenth commit |
 
@@ -1146,8 +1146,8 @@ ran out.
 - `end` reaches such an agent. `Delegates.HostEnds` is a module with no process: its state, the check and the order,
   for `Acts.fix/6`. So the claim, the rights and the outcome's message are those of an end here.
 - An end that came to nothing leaves its claim behind: the state has `doubted`, so the next end is a new claim.
-- The order is `now`, for a parent too. `after_messages` waits for the agent's commands, so it never ends one whose
-  command hangs (new-11). The check has seen no turn and no open message. A message stored after it may not be taken,
+- The order is `now`, for a parent too. Whether `after_messages` would wait for a command that hangs was not measured
+  (new-14). The check has seen no turn and no open message. A message stored after it may not be taken,
   as `design.md` says of an own end.
 - `agents` and `look` show `HostIdle.finished/1`. `look` has the brief and the resume's word (`HostEnds.told/3`).
 - The links give each fact to `HostSeats` now, and it gives it to `Sessions.Hosts`, as 7d planned. Before, an end that
@@ -1207,6 +1207,48 @@ tool of the instance". It runs a real instance and a real node.
 - A commit before it: `look` crashed on a start with a plain reason, `new` or `gone`. `HostEnds.told/3` gives a list alone.
 - A commit after it, a test alone: on a node with scopes, a heavy command under another agent's name is refused, and
   one under its own is `proven`. It runs where the user's systemd starts a scope.
+
+## 7f, nineteenth commit. A command keeps a finished agent on a host, and its parent is told
+
+- The repair of new-14, with new-11. `Orders` asks `Turn.stream/1`, as `Delegates` does, so one rule holds on both
+  hosts. Each has a test with the same steps: there the end is refused, here the agent is kept.
+- So an agent that was logged out is kept on a node too, as here. What its parent is told is in the twentieth
+  commit.
+- The refusal `stale` of an end has `commands`, the open ones by id and name. It is an empty list when something else
+  is the cause. A node of an older build has no such key.
+- `HostSeats.Busy` keeps, in the new column `busy`, since when each command has held the end. The parent is told once
+  that is `stay_bound:` (an hour by default), once for each command, and the symptom `host_busy` begins. With an
+  older node all its refusals count from the first.
+- The time begins again when the command is not named any more, and with new work. No timer is new: the next refusal
+  brings the look. So the notice comes up to `end_bound:` after the hour.
+- Nothing is ended for it. The parent's `end` ends the agent and the command.
+- `HostIdle.tla` has rule 10: a finished agent is over in the end, or its parent is told. The notice may come at any
+  time after a refusal, never without one.
+
+## 7f, twentieth commit. A lost login keeps a finished agent there too, and its parent is told
+
+The nineteenth section first said that the parent was told of the lost login at that turn. That is wrong once the report was
+told, and an own end needs a told report. Measured, before this commit:
+
+- a finished agent on the instance's side got a later message, and that turn found the login lost. Three own ends were
+  refused with no command, over two hours. The parent had the report alone, no notice, and no symptom began;
+- the sender of that message got the turn's own text as the reply. The parent hears of it only when it is the sender.
+- the node told that turn with its `error` and with no `stopped`, which only a turn that a report waits for has.
+
+What is so now:
+
+- The refusal `stale` has a `cause`: `commands`, `login` or `passing`. `login` is a last turn that found the login
+  lost, for an agent at rest: the fold keeps its last result while the next turn runs. `passing` is another connection,
+  a message behind the end, or a turn that runs.
+- A lost login counts as a command does: after `stay_bound:` the parent is told that the account's login there is
+  lost, and `host_busy` begins with `login` as its `why`.
+- A `passing` refusal is no part of that time. It starts none, ends none and puts none off, so cuts never add up to a
+  notice. The rule before let such a refusal end the time of a command that still ran.
+- A node of an older build has no `cause`. There every refusal counts, those of a cut too, and the notice says that the
+  host gives no reason.
+- A look that changes nothing in `busy` opens no write transaction.
+- `HostIdle.tla`, rule 10: a passing refusal changes nothing. The new break `PassingCounts` lets it count, and
+  `NoteIsTrue` fails. The lost login is a command that never quits there.
 
 ## What was checked
 
@@ -1329,6 +1371,29 @@ Of the eighteenth, and the commits beside it, each of these was taken out, and a
 | the text is compared without the line | `mailbox_copy_test`, a line that the framework adds |
 | a node with scopes reads whose a wrapper is | `host_start_test`, on a node with scopes |
 
+Of the nineteenth, each of these was taken out, and a test failed. With nothing taken out both files passed.
+
+| Guard | The test that fails |
+|---|---|
+| a node wants no open command; the refusal names it | `node_test`, stale while a command of the agent runs |
+| this host wants no open command | `delegates_test`, a finished delegate is kept |
+| the bound; the parent was told, so the symptom begins | `host_reports_test`, rule 10, told once it held for the bound |
+| a command that is not named any more | the same, not named any more |
+| new work, at the look and at the next order; the notice's key | the same, new work begins the time again |
+| a node that names no command | the same, all its refusals count |
+| an agent that is over has no symptom | the same, the symptom passes |
+| the column in an older store | `host_seats_test`, a store of an older build |
+| a config's bound | `caf_surface`'s `node_test`, an instance tells a parent the report |
+
+`bin/check-model HostIdle` after the twentieth commit: 19 of 19. New: `Break_HostIdle_PassingCounts`. I took out each of
+its nine guards, and each time a test failed: the login as a cause, only for an agent at rest, the word `passing`, that
+it counts for nothing, that it ends nothing, the count of the login, its words, the older node, and the look that takes no
+write lock. No test yet runs the lost login from a node to the instance in one piece. Each side has one, on the same body.
+
+`bin/check-model HostIdle`: 18 of 18. The largest has 33,407 states and takes 3 seconds. New: `HostIdle_Hangs` (a
+command that never ends) and `HostIdle_Unsaid` (a node that names none). The breaks: `NoteEarly` fails
+`NoteHasCause`, `NoteNever` fails `LeftIsSaid`, and `HeldStays` fails `HeldIsCurrent`.
+
 ## Findings
 
 ### new-1. "Only after `refused`" does not keep a late removal off a tree
@@ -1420,14 +1485,14 @@ Done in the thirteenth commit of 7f.
 
 ### new-11. A command that hangs keeps a finished agent on a host for ever
 
-What happens: a finished agent left a command running that never ends. Its node reads it as not at rest, so each of
-its own ends is `stale`, and an end `after_messages` waits too. Only an end `now` gets it out. Why:
-`StuckBackgrounds` finds such commands from this host's processes and logs, and sees none on another host. What I
-did: named it. `finished/1` lists the agent with its idle time, so a parent sees it. What the design should change:
-the node runs that check for its own agents and tells it as a fact, and the symptom is shown here with the host.
+This was not so when it was written, and no test had shown it. It said that a node reads an agent with a command
+running as not at rest, so its own end is `stale`. What is so: `Fold` sets `idle` at the turn's result, also while a
+command runs. The node looked at `idle` alone. Measured on a node with the stand-in: a finished agent got a later
+message, and that turn left a command running. The own end was `done`, and it took the command with it (new-14).
 
-What remains of it: an `end` by a parent or a person goes out as `now`, so it gets such an agent out. Left is the
-finished one that nobody ends. It keeps its seat, and no symptom names it.
+It is so since the repair of new-14, and is built with it. What a node still lacks: `StuckBackgrounds`, which ends
+such a command on this host. It reads `/proc`, so it could serve nodes on Linux, never those on macOS. It
+needs `Acts` and `Watch`, which a node does not start. What the design should change: say whether nodes on Linux get it.
 
 ### new-12. A person does not find each word on their message
 
@@ -1443,3 +1508,14 @@ The commit is at `refs/caf/hosts/<host>/<start>/<branch>`. Why: a name under `re
 this host, so 7 gave each fetched commit a ref of its own. No answer, report or `look` names it. What I did: the test
 reads that ref. It was accepted, and the eighteenth commit builds it. What the design should change: `look` and the notice of the report name the
 ref, or the commit's id, once it was fetched.
+
+### new-14. A node ended a finished agent whose command still ran, and this host keeps one
+
+What happened: the same steps on both hosts, with a command that a later message's turn left running. On this host
+the delegate never became quiet, was `running` after its bound, and ended by itself once the command was over. On a
+node its own end was `done` at once. Why: `Delegates` asks `Turn.stream/1`, which wants no open command. The node asked
+for `idle` alone. An agent that reports, and then waits on a long run of its own, would have lost that run on a host.
+What I did: measured both, and the repair was accepted (the nineteenth commit). What the design should change: nothing more.
+
+Not measured: an end `after_messages` on a node while such a command runs. Nothing here orders one for an agent on a
+host, as `HostEnds` sends `now`.

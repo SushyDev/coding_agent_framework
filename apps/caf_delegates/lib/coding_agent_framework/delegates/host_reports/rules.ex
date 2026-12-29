@@ -259,6 +259,49 @@ defmodule CodingAgentFramework.Delegates.HostReports.Rules do
   end
 
   @doc """
+  The notice that a finished agent does not end by itself, as `held` has held its end for `bound` ms
+  (`HostSeats.Busy`). Its key names the command, so there is one for each. A lost login, and what the host does not
+  say, are told once for each time that they begin.
+
+      iex> alias CodingAgentFramework.Delegates.HostReports.Rules
+      iex> row = %{id: 7, agent: "a", host: "mac"}
+      iex> {:notice, "host-busy:7:t1", text} = Rules.stays(row, %{id: "t1", name: "mix test", since: 5}, 3_600_000)
+      iex> text
+      "Delegate a on host mac is finished and has not ended by itself for at least 60 minutes: its command `mix test` still runs there. `end` ends both."
+      iex> {:notice, "host-busy:7:unsaid:5", text} = Rules.stays(row, %{id: :unsaid, name: nil, since: 5}, 3_600_000)
+      iex> text
+      "Delegate a on host mac is finished and has not ended by itself for at least 60 minutes, for a reason the host does not say. `end` ends it."
+      iex> {:notice, "host-busy:7:login:5", text} = Rules.stays(row, %{id: :login, name: "login", since: 5}, 3_600_000)
+      iex> text
+      "Delegate a on host mac is finished and has not ended by itself for at least 60 minutes: its last turn found its account's login there lost. `end` ends it."
+  """
+  @spec stays(
+          map,
+          %{id: HostSeats.Busy.id(), name: String.t() | nil, since: integer},
+          pos_integer
+        ) ::
+          {:notice, String.t(), String.t()}
+  def stays(row, held, bound) do
+    text =
+      "Delegate #{row.agent} on host #{row.host} is finished and has not ended by itself for at least " <>
+        "#{div(bound, 60_000)} minutes"
+
+    case held do
+      %{id: :login, since: since} ->
+        why = ": its last turn found its account's login there lost. `end` ends it."
+        {:notice, "host-busy:#{row.id}:login:#{since}", text <> why}
+
+      %{id: :unsaid, since: since} ->
+        why = ", for a reason the host does not say. `end` ends it."
+        {:notice, "host-busy:#{row.id}:unsaid:#{since}", text <> why}
+
+      %{id: id, name: name} ->
+        why = ": its command `#{name || id}` still runs there. `end` ends both."
+        {:notice, "host-busy:#{row.id}:#{id}", text <> why}
+    end
+  end
+
+  @doc """
   The notice for a start that is over while the parent has no report (rules 4 to 8), or nil. `row` must be read
   before the turns were: a run's turns are stored before its end. `brief` is the text of the brief, which the
   notice names when no agent got it.

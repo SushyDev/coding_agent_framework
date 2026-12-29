@@ -836,6 +836,50 @@ defmodule CodingAgentFramework.HostSeatsTest do
 
   defp signs(db), do: for(s <- Symptoms.read(db), do: {s.kind, s.target, s.evidence.why})
 
+  # The table as the first release with agents on hosts made it.
+  @before """
+  CREATE TABLE IF NOT EXISTS host_seats (id INTEGER PRIMARY KEY, host TEXT NOT NULL,
+    agent TEXT NOT NULL, project TEXT NOT NULL, branch TEXT NOT NULL, parent TEXT NOT NULL,
+    state TEXT NOT NULL, reason TEXT, since INTEGER, seat INTEGER NOT NULL DEFAULT 0,
+    fence INTEGER NOT NULL, ending TEXT, doubt TEXT, prepared INTEGER NOT NULL DEFAULT 0,
+    resumed INTEGER NOT NULL DEFAULT 0, lost INTEGER NOT NULL DEFAULT 0,
+    headless INTEGER NOT NULL DEFAULT 0, run_n INTEGER,
+    asked TEXT NOT NULL DEFAULT '0:-:0', stuck TEXT, stuck_since INTEGER,
+    doubted INTEGER, held TEXT, seen INTEGER NOT NULL DEFAULT 0,
+    noted INTEGER NOT NULL DEFAULT 0, clears INTEGER, tried TEXT, cleared INTEGER,
+    here INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0,
+    began INTEGER,
+    body TEXT NOT NULL, at INTEGER NOT NULL);
+  """
+
+  test "a store of an older build gains the column of the commands, and keeps its rows" do
+    path = Path.join(test_dir(), "old.db")
+    {:ok, old} = Store.open(path, @before)
+
+    row = [host: "mac", agent: "a", project: "app", branch: "fix/one", parent: "main"]
+    row = row ++ [state: "ordered", ending: "own", fence: 1, body: "{}", at: 1]
+    Store.upsert(old, "host_seats", [id: 7] ++ row)
+
+    {:ok, db} = HostSeats.open(path)
+    assert %{agent: "a", ending: "own", busy: nil} = HostSeats.get(db, 7)
+    assert HostSeats.busy(db) == []
+    # Its end was ordered before, so the refusal has nothing to count from.
+    assert HostSeats.Busy.refused(nil, %{"cause" => "login"}, 5) == nil
+  end
+
+  test "a look that changes nothing in the column takes no write lock" do
+    path = Path.join(test_dir(), "looks.db")
+    {:ok, db} = HostSeats.open(path)
+    {:ok, other} = HostSeats.open(path)
+    row = [host: "mac", agent: "a", project: "app", branch: "fix/one", parent: "main"]
+    row = row ++ [state: "ordered", fence: 1, body: "{}", at: 1]
+    Store.upsert(db, "host_seats", [id: 7] ++ row)
+
+    Store.query(other, "BEGIN IMMEDIATE", [])
+    assert HostSeats.Busy.at(db, 7, nil) == :ok
+    Store.query(other, "ROLLBACK", [])
+  end
+
   test "each start that waits for a person is a symptom, until it is settled", %{db: db} do
     {id, start} = ordered(db)
     began(db, start, 1)

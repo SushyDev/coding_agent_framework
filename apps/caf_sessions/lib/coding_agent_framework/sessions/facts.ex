@@ -31,6 +31,9 @@ defmodule CodingAgentFramework.Sessions.Facts do
   (`CodingAgentFramework.Stream.Interrupt.outcome/2`), and names the `subagents` that it ended, with their
   `count`. Its refusal `commands_open` has the names and the count of what is `open`.
 
+  The refusal `stale` of an `end` has a `cause`: `commands`, those of the agent that run, each with its id and its
+  name or nil; `login`, which its last turn found lost; or `passing` for anything else.
+
   `CodingAgentFramework.Sessions.Heads` makes one more, `head`, which needs an answer of the host.
 
   `agent` and `gone` name the `run` they are of, by the key of the order that began it.
@@ -79,6 +82,8 @@ defmodule CodingAgentFramework.Sessions.Facts do
         {%{kind: "now"}, :done, :tool_call} -> {%{"way" => "tool_call"}, nil}
         {%{kind: "now"}, :done, reason} -> {%{"way" => "line"}, reason}
         {_, _, {:ran, reason}} -> {%{"ran" => true}, reason}
+        {%{kind: "end"}, :refused, {:stale, cause}} -> {cause(cause), :stale}
+        {%{kind: "end"}, :refused, :stale} -> {%{"cause" => "passing"}, :stale}
         {_, _, {:commands_open, open}} -> {named(open, "open"), :commands_open}
         {_, :done, %{interrupted: what} = i} -> {interrupted(what, i), nil}
         {_, _, reason} -> {%{}, reason}
@@ -91,6 +96,14 @@ defmodule CodingAgentFramework.Sessions.Facts do
       fence: order.fence,
       body: Map.put(more, "reason", reason(reason))
     }
+  end
+
+  # `HostIdle.tla`, rule 10. Without this key the node is of an older build.
+  defp cause(:login), do: %{"cause" => "login"}
+
+  defp cause(tasks) do
+    named = for {id, name} <- Enum.sort(tasks), do: [id, name && first(name, @name)]
+    %{"cause" => "commands", "commands" => Enum.take(named, @names)}
   end
 
   defp interrupted(what, i),

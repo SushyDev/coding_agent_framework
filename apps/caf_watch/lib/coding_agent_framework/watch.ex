@@ -84,8 +84,9 @@ defmodule CodingAgentFramework.Watch do
   `host_down` (F-958, `StuckLinks`) has no remedy: a host's processes ended for good, and `Prompts`
   shows its open row as a `restarts` prompt, whose answer starts them again.
 
-  `host_unsure`, `host_no_head`, `host_head_held`, `host_work` and `host_tree_gone` (F-891, `HostSeats.Symptoms`)
-  are shown only: a start on another host waits for a person, or lost work.
+  `host_unsure`, `host_no_head`, `host_head_held`, `host_work`, `host_tree_gone` and
+  `host_busy` (F-891, `HostSeats.Symptoms`) are shown only: a start on another host waits for a person, or lost
+  work.
 
   The usage limit's three phases (F-186, `Limits`), one kind each, so each acts once per limit:
   `limit_menu` (the menu shown, the account unable to spend) by `press_stop`, and `limit_reset`
@@ -118,7 +119,8 @@ defmodule CodingAgentFramework.Watch do
       "host_no_head" => %{remedy: nil, cap: 0},
       "host_head_held" => %{remedy: nil, cap: 0},
       "host_work" => %{remedy: nil, cap: 0},
-      "host_tree_gone" => %{remedy: nil, cap: 0}
+      "host_tree_gone" => %{remedy: nil, cap: 0},
+      "host_busy" => %{remedy: nil, cap: 0}
     }
   end
 

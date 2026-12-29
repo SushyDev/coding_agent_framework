@@ -4091,13 +4091,13 @@ defmodule CodingAgentFramework do
     HostSeats.Commits.look(w.host_seats, host, agent, commit, asked?, opts)
   end
 
-  # F-891, unit 7f: the reports of the agents there, and their ends once they are finished. Both bounds are those of
-  # an agent here, and a config may set `end_bound`.
+  # F-891, unit 7f: the reports of the agents there, and their ends once they are finished. The bounds are
+  # those of `Delegates`, and a config may set two of them.
   defp host_reports(c, w, pid) do
     bounds =
       Map.merge(
         Delegates.bounds(),
-        Map.take(c.parts[:delegates] || %{}, [:end_bound])
+        Map.take(c.parts[:delegates] || %{}, [:end_bound, :stay_bound])
       )
 
     {
@@ -4112,6 +4112,7 @@ defmodule CodingAgentFramework do
       calls: &MCP.HostCalls.open/4,
       end_bound: bounds.end_bound,
       open_bound: bounds.open_bound,
+      stay_bound: bounds.stay_bound,
       link: link_of(pid)
     }
   end

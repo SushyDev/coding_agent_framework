@@ -59,7 +59,7 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
     acts = start_supervised!({Acts, db: path, start_id: "s1", host: "ws", instance: "a"})
     given = Map.put(given, :acts, acts)
     # No host has a link but where a test starts one.
-    given = Map.merge(given, %{end_bound: 600_000, link: fn _ -> nil end})
+    given = Map.merge(given, %{end_bound: 600_000, stay_bound: 3_600_000, link: fn _ -> nil end})
     given = Map.merge(given, Map.new(none))
     {:ok, db: db, table: table, given: given}
   end
@@ -918,9 +918,18 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
       bodies
     end
 
-    defp stale(ctx) do
+    # `held` are the commands that the node names, or its other cause, nil for a node of an older build.
+    defp stale(ctx, held \\ nil) do
       order = %{agent: "a", kind: "end", fence: 1, body: %{"how" => "own"}}
-      fact(ctx, "refused", %{"reason" => "stale"}, order)
+
+      body =
+        case held do
+          nil -> %{}
+          cause when is_atom(cause) -> %{"cause" => to_string(cause)}
+          commands -> %{"cause" => "commands", "commands" => commands}
+        end
+
+      fact(ctx, "refused", Map.put(body, "reason", "stale"), order)
     end
 
     defp message(ctx) do
@@ -1097,6 +1106,137 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
       greet(ctx.link)
       pass(ctx)
       assert [_] = ends(ctx)
+    end
+
+    @subject_stay 3_600_000
+
+    # One more own end that the node refuses, and `ms` before it the last one.
+    defp again(ctx, ms, held) do
+      later(ctx)
+      pass(ctx)
+
+      for [id, busy] when busy != nil <-
+            Store.query(ctx.db, "SELECT id, busy FROM host_seats", []) do
+        back = fn {id, c} -> {id, %{c | "since" => c["since"] - ms, "at" => c["at"] - ms}} end
+        busy = Map.update!(JSON.decode!(busy), "of", &Map.new(&1, back))
+        Store.update(ctx.db, "host_seats", id, busy: JSON.encode!(busy))
+      end
+
+      stale(ctx, held)
+      pass(ctx)
+    end
+
+    defp notices(ctx), do: for(%{kind: "notice", text: text} <- told(ctx), do: text)
+
+    defp busy(ctx),
+      do: for(%{kind: "host_busy"} = s <- HostSeats.Symptoms.read(ctx.db), do: s.evidence.why)
+
+    @tests ["t1", "mix test"]
+
+    test "rule 10: the parent is told of a command once it held the end for the bound", ctx do
+      {ctx, _} = linked(ctx)
+      finished(ctx)
+      again(ctx, 0, [@tests])
+      again(ctx, @subject_stay - 1_000, [@tests])
+      assert {notices(ctx), busy(ctx)} == {[], []}
+
+      again(ctx, 1_000, [@tests])
+      assert [text] = notices(ctx)
+      assert text =~ "at least 60 minutes: its command `mix test` still runs there."
+      assert busy(ctx) == [["mix test"]]
+
+      again(ctx, @subject_stay, [@tests])
+      assert {[^text], [["mix test"]]} = {notices(ctx), busy(ctx)}
+    end
+
+    test "rule 10: a command that is not named any more, and another one, begin the time again",
+         ctx do
+      {ctx, _} = linked(ctx)
+      finished(ctx)
+      again(ctx, 0, [@tests])
+      again(ctx, 1_800_000, :login)
+      again(ctx, 1_800_000, [@tests])
+      again(ctx, 1_800_000, [["t2", nil]])
+      again(ctx, 1_800_000, [["t2", nil], @tests])
+      assert {notices(ctx), busy(ctx)} == {[], []}
+      again(ctx, 1_800_000, [["t2", nil], @tests])
+      assert [text] = notices(ctx)
+      assert text =~ "its command `t2` still runs"
+    end
+
+    test "rule 10: new work begins the time again, and a command is told once", ctx do
+      {ctx, _} = linked(ctx)
+      finished(ctx)
+      again(ctx, 0, [@tests])
+      again(ctx, @subject_stay, [@tests])
+      assert {[_], [_]} = {notices(ctx), busy(ctx)}
+
+      turn(ctx, 2, ["later"])
+      pass(ctx)
+      assert busy(ctx) == []
+
+      again(ctx, @subject_stay, [@tests])
+      again(ctx, @subject_stay - 1_000, [@tests])
+      assert busy(ctx) == []
+      again(ctx, 1_000, [@tests])
+      assert {[_], [["mix test"]]} = {notices(ctx), busy(ctx)}
+    end
+
+    test "rule 10: with a node that names no command, all its refusals count", ctx do
+      {ctx, _} = linked(ctx)
+      finished(ctx)
+      again(ctx, 0, nil)
+      again(ctx, @subject_stay - 1_000, nil)
+      assert {notices(ctx), busy(ctx)} == {[], []}
+      again(ctx, 1_000, nil)
+      assert [text] = notices(ctx)
+      assert text =~ "at least 60 minutes, for a reason the host does not say."
+      assert busy(ctx) == [[nil]]
+    end
+
+    test "rule 10, PassingCounts: cuts and messages behind the end never add up", ctx do
+      {ctx, _} = linked(ctx)
+      finished(ctx)
+      for _ <- 1..4, do: again(ctx, @subject_stay, :passing)
+      assert {notices(ctx), busy(ctx)} == {[], []}
+
+      # Nor do they put off what lasts.
+      again(ctx, 0, [@tests])
+      for _ <- 1..4, do: again(ctx, @subject_stay, :passing)
+      assert {notices(ctx), busy(ctx)} == {[], []}
+      again(ctx, 0, [@tests])
+      assert {[_], [["mix test"]]} = {notices(ctx), busy(ctx)}
+    end
+
+    test "rule 10: a login lost after the report is told once it held the end for the bound",
+         ctx do
+      {ctx, _} = linked(ctx)
+      finished(ctx)
+      turn(ctx, 2, ["later"], %{"error" => "authentication_failed", "is_error" => true})
+      pass(ctx)
+      again(ctx, 0, :login)
+      again(ctx, @subject_stay - 1_000, :login)
+      # Only the sender of that message got its turn.
+      assert {notices(ctx), busy(ctx)} == {[], []}
+
+      again(ctx, 1_000, :login)
+      assert [text] = notices(ctx)
+      assert text =~ "at least 60 minutes: its last turn found its account's login there lost."
+      assert busy(ctx) == [["login"]]
+
+      turn(ctx, 3, ["go on"])
+      pass(ctx)
+      assert {[_], []} = {notices(ctx), busy(ctx)}
+    end
+
+    test "rule 10: the symptom passes once the agent is over", ctx do
+      {ctx, _} = linked(ctx)
+      finished(ctx)
+      again(ctx, 0, [@tests])
+      again(ctx, @subject_stay, [@tests])
+      assert [_] = busy(ctx)
+      fact(ctx, "done", %{}, %{agent: "a", kind: "end", fence: 1, body: %{"how" => "now"}})
+      assert busy(ctx) == []
     end
 
     test "rule 8, OwnSwallows: an end that is asked for goes out beside an own one", ctx do

@@ -255,6 +255,8 @@ defmodule CodingAgentFramework.Delegates do
   @check_wait 300_000
   # F-437: how long a finished delegate stays quiet before it ends by itself, by default.
   @end_bound 600_000
+  # F-891: how long a command or a lost login keeps a finished delegate on another host before its parent is told.
+  @stay_bound 3_600_000
   # F-834a: how long a finished delegate whose transcript read was cut rests before that read is
   # made again: the first time, and at most, each cut after it doubling the last.
   @rest 60_000
@@ -289,9 +291,12 @@ defmodule CodingAgentFramework.Delegates do
   # The word a delegate failed on a lost login goes on with, once its parent resumes it (F-582).
   @login_back "The account is logged in again. Go on with your task where it stopped."
 
-  @doc "The defaults of `end_bound:` and `open_bound:`, in ms, which its agents on other hosts have too (`HostReports`)."
-  @spec bounds() :: %{end_bound: pos_integer, open_bound: pos_integer}
-  def bounds, do: %{end_bound: @end_bound, open_bound: @open_bound}
+  @doc """
+  The defaults, in ms, of the bounds that its agents on other hosts have (`HostReports`): `end_bound:` and
+  `open_bound:`, as here, and `stay_bound:`, which only those have.
+  """
+  @spec bounds() :: %{end_bound: pos_integer, open_bound: pos_integer, stay_bound: pos_integer}
+  def bounds, do: %{end_bound: @end_bound, open_bound: @open_bound, stay_bound: @stay_bound}
 
   @doc """
   Starts a `Delegates`. Options: `host:` (the name of the host `sessions:` and `stream:` run

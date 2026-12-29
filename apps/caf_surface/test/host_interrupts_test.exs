@@ -133,7 +133,7 @@ defmodule CodingAgentFramework.HostInterruptsTest do
       open_bound: 1
     ]
 
-    none = none ++ [end_bound: 1, link: fn _ -> nil end]
+    none = none ++ [end_bound: 1, stay_bound: 1, link: fn _ -> nil end]
     :passed = HostReports.pass(Map.merge(Map.new(none), %{path: ctx.at.path, acts: ctx.acts}))
   end
 

@@ -1230,15 +1230,63 @@ defmodule CodingAgentFramework.SessionsNodeTest do
       assert "end" in HeadlessStandIn.taken(ctx.dir)
     end
 
+    # As `Delegates` keeps such an agent on the instance's own host. That rule's test has the same steps.
+    test "is stale while a command of the agent runs, and names it", ctx do
+      fifo = Path.join(ctx.dir, "bg.fifo")
+      {_, 0} = System.cmd(program!(:mkfifo), [fifo])
+      named(ctx, "one")
+      node = finished(ctx)
+      uuid = Stream.uuid()
+      order(ctx, 2, "message", %{"uuid" => uuid, "text" => "bg go"})
+      facts_until(ctx, node, &told?(&1, "turn", 2))
+
+      order(ctx, 3, "end", own("one"))
+      facts = facts_until(ctx, node, &fact(&1, 3))
+      assert %{kind: "refused", body: body} = fact(facts, 3)
+      named = [["t-#{uuid}", "wait"]]
+      assert body == %{"reason" => "stale", "cause" => "commands", "commands" => named}
+
+      for line <- ["end\n", "init\n", "end\n"], do: File.write!(fifo, line)
+      facts_until(ctx, node, &told?(&1, "turn", 3))
+      order(ctx, 4, "end", own("one"))
+      assert %{outcome: {4, "done"}} = fact(facts_until(ctx, node, &fact(&1, 4)), 4)
+    end
+
+    test "is stale for an agent that lost its login, and says so", ctx do
+      named(ctx, "one")
+      node = finished(ctx)
+      # Its process stays, as `HeadlessStandIn` plays it. One that exits needs no end.
+      File.write!(Path.join(ctx.dir, "logged_out"), "logged_out stays")
+      order(ctx, 2, "message", %{"uuid" => Stream.uuid(), "text" => "One more."})
+      facts = facts_until(ctx, node, &told?(&1, "turn", 2))
+      # Not `stopped`: that is told of the turns that a report waits for.
+      assert [_, %{body: %{"error" => "authentication_failed"} = lost}] =
+               Enum.filter(facts, &(&1.kind == "turn"))
+
+      refute lost["stopped"]
+      order(ctx, 3, "end", own("one"))
+      assert %{kind: "refused", body: body} = fact(facts_until(ctx, node, &fact(&1, 3)), 3)
+      assert body == %{"reason" => "stale", "cause" => "login"}
+
+      # The next turn runs, and the last result is still that one.
+      File.rm!(Path.join(ctx.dir, "logged_out"))
+      order(ctx, 4, "message", %{"uuid" => Stream.uuid(), "text" => "ask"})
+      facts_until(ctx, node, &fact(&1, 4))
+      order(ctx, 5, "end", own("one"))
+      assert %{body: body} = fact(facts_until(ctx, node, &fact(&1, 5)), 5)
+      assert body == %{"reason" => "stale", "cause" => "passing"}
+    end
+
     test "NoName: is stale in a later connection, and while there is none", ctx do
       node = finished(ctx)
       order(ctx, 2, "end", own("one"))
       named(ctx, "two")
       order(ctx, 3, "end", own("one"))
       facts = facts_until(ctx, node, &(fact(&1, 2) && fact(&1, 3)))
+      passing = %{"reason" => "stale", "cause" => "passing"}
 
       for n <- [2, 3],
-          do: assert(%{kind: "refused", body: %{"reason" => "stale"}} = fact(facts, n))
+          do: assert(%{kind: "refused", body: ^passing} = fact(facts, n))
 
       refute told?(facts, "gone", 1)
       assert row(ctx).status == "running"
@@ -1252,7 +1300,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
       order_row(ctx, 3, "message", %{"uuid" => uuid, "text" => "One more."})
       order(ctx, 2, "end", own("one"))
       facts = facts_until(ctx, node, &(fact(&1, 2) && fact(&1, 3)))
-      assert %{kind: "refused", body: %{"reason" => "stale"}} = fact(facts, 2)
+      assert %{kind: "refused", body: %{"cause" => "passing"}} = fact(facts, 2)
       assert %{kind: "done"} = fact(facts, 3)
       assert "message #{uuid}" in HeadlessStandIn.taken(ctx.dir)
     end
