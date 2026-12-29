@@ -1061,6 +1061,35 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     assert Setups.all(ctx.db) == []
   end
 
+  test "HostSeat rule 12: a setup whose shell was gone before its command is begun again", ctx do
+    me = self()
+    log = Path.join(ctx.dir, "log")
+    killed = :counters.new(1, [])
+
+    # The first group that is kept is dead before the setup goes on.
+    write = fn fun ->
+      answer = Link.Node.write(ctx.link, fun)
+
+      with %{pid: pid} <- Setups.get(ctx.db, "d1"), 0 <- :counters.get(killed, 1) do
+        :counters.add(killed, 1, 1)
+        kill(pid, "-KILL")
+        {:ok, :gone} = await(fn -> if alive?(pid), do: :alive, else: {:ok, :gone} end)
+      end
+
+      send(me, :wrote)
+      answer
+    end
+
+    setup = setup_of(ctx, "echo setup >> #{log}")
+    node = start_node(ctx, setup: setup, write: write, again_after: 20)
+    order(ctx, 1, "start", start(Stream.uuid()))
+    facts = facts_until(ctx, node, &fact(&1, 1))
+    assert %{outcome: {1, "done"}} = fact(facts, 1)
+    assert :counters.get(killed, 1) == 1
+    assert File.read!(log) == "setup\n"
+    assert Setups.all(ctx.db) == []
+  end
+
   test "HostSeat rule 11: a setup that can't be ended is told left, and gone in the end", ctx do
     # This host's `kill` reaches nothing, as for a process that can't die.
     deaf = put_in(programs().host.kill, program!(true))

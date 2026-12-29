@@ -6476,7 +6476,10 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   the branch is still at that commit. That the mark is missing proves nothing: an agent may have
   worked there.
   The node stores each command's process group before the command runs. An end `now` stops the setup,
-  and so does a restart of the node, which then begins it again. A start is refused only once nothing
+  and so does a restart of the node, which then begins it again. The shell that waits to run a command
+  may be gone before its line is written. Nothing of the command ran then, so that is no failed
+  command: the answer is `{:unknown, {:setup_not_begun, command}}`, and the node makes the start again
+  until its deadline (F-1028). A start is refused only once nothing
   of its setup runs. When that can't be reached, the start is `unknown` and the node carries out no
   other order of that agent. Only an end is answered, `unknown`, after one more try. The node tries
   three times, 60 s apart, then tells `left` as below, and looks on. Once the group is gone it tells
@@ -11074,6 +11077,8 @@ without it.
   `{:unknown, :input_left}` (F-1023). A program that only closed its input still runs, so its group
   is ended as at a timeout. Its exit can't be heard, so the KILL comes a half second after the
   TERM, unless the TERM found no group. What it printed before the write is logged, never input.
+  `Shell.tell/2` writes the first line to a program of `Shell.start/4` in the same way (F-1028). It
+  answers `{:refused, :input_left}` only when the program surely read nothing of the line.
 - The embedding app starts each host's reaper before every process that runs commands with it, under
   one supervisor that restarts them together: the reaper's death ends every group it holds.
 - A command that must outlive the framework but is not held, such as a delegate's claim
