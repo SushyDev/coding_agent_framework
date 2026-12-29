@@ -39,7 +39,13 @@ defmodule CodingAgentFramework.Runs.WeightsTest do
 
       programs = programs(own, paths)
       {:ok, holder} = Holder.new(programs, Path.join(dir, "d"))
-      {:ok, runs} = Runs.new(dir, programs, [%{match: ~r/^make\b/, class: :heavy}])
+
+      {:ok, runs} =
+        Runs.new(dir, programs, [
+          %{match: ~r/^make\b/, class: :heavy},
+          %{match: ~r/^\. "\S*command-toolu_1[02]"$/, class: :landing}
+        ])
+
       ctx = %{dir: dir, systemd: systemd, holder: holder, runs: runs, programs: programs}
 
       on_exit(fn ->
@@ -110,6 +116,23 @@ defmodule CodingAgentFramework.Runs.WeightsTest do
     end
 
     # `Own.signal/3` signals one pid, the one that holds the lease.
+    test "a landing's run has its own weight, and none when only another class has one", ctx do
+      s = serve(ctx, "both", %{heavy: 200, landing: 300})
+      ctl = "'#{ctx.programs.paths.systemctl}' --user show --property=CPUWeight --value -- "
+      own = ctl <> "\"$(sed 's|.*/||' /proc/$$/cgroup)\""
+
+      assert {:ok, %{output: "300\nended 0\n"}} = in_agent(ctx, "toolu_10", own, "", "landing")
+      free = fn -> gone(ctx, unit(ctx.holder)) end
+      assert {:ok, _} = await(free, scaled(15_000))
+      assert {:ok, %{output: "200\nended 0\n"}} = in_agent(ctx, "toolu_11", own)
+      assert {:ok, _} = await(free, scaled(15_000))
+      assert [_, _] = Scheduler.leases(s)
+
+      serve(ctx, "heavy")
+      assert {:ok, %{output: out}} = in_agent(ctx, "toolu_12", own, "", "landing")
+      assert out == "[not set]\nended 0\n"
+    end
+
     test "a TERM to the run's own pid alone reaches its command", ctx do
       s = serve(ctx)
       up = Path.join(ctx.dir, "up")
@@ -279,23 +302,23 @@ defmodule CodingAgentFramework.Runs.WeightsTest do
   end
 
   # The `Scheduler` with the plug before it, and the wrapper written for them with a weight.
-  defp serve(ctx, name \\ "leases") do
+  defp serve(ctx, name \\ "leases", weight \\ %{heavy: 200}) do
     opts = [db: Path.join(ctx.dir, name <> ".db"), host: "ws", resources: %{"slot" => 1}]
     opts = opts ++ [holders: %{"run" => &Runs.states(ctx.runs, &1)}, interval: 50]
     s = start_supervised!(Supervisor.child_spec({Scheduler, opts}, id: {:scheduler, name}))
     secret = runs_secret()
-    units = fn :heavy, _, _ -> {:ok, %{"slot" => 1}} end
-    plug = {Runs.Plug, scheduler: fn -> s end, units: units, secret: secret}
+    units = fn _class, _, _ -> {:ok, %{"slot" => 1}} end
+    plug = {Runs.Plug, scheduler: fn -> s end, units: units, secret: secret, policy: ctx.runs}
     bandit = {Bandit, plug: plug, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
     server = start_supervised!(Supervisor.child_spec(bandit, id: {:http, name}))
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
-    opts = [weight: %{heavy: 200}, scopes: Holder.unit(ctx.holder, "")]
+    opts = [weight: weight, scopes: Holder.unit(ctx.holder, "")]
     :ok = Runs.prepare(ctx.runs, ctx.programs, port, secret, opts)
     s
   end
 
   # A shell plays the agent, in a scope of its name, and starts the wrapper as its child.
-  defp in_agent(ctx, id, command, more \\ "") do
+  defp in_agent(ctx, id, command, more \\ "", class \\ "heavy") do
     path = Path.join(ctx.dir, "command-" <> id)
     File.write!(path, command)
     wrapper = Runs.wrapper(ctx.runs)
@@ -303,7 +326,7 @@ defmodule CodingAgentFramework.Runs.WeightsTest do
     scope(ctx, [
       program!(:sh),
       "-c",
-      "'#{wrapper}' heavy #{id} fix-1 -- '. \"#{path}\"' 2>&1\necho \"ended $?\"\n" <> more
+      "'#{wrapper}' #{class} #{id} fix-1 -- '. \"#{path}\"' 2>&1\necho \"ended $?\"\n" <> more
     ])
   end
 
