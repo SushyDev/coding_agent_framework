@@ -3831,7 +3831,9 @@ any reply does (new-4).
     the terminal's hang-up runs on when only its wrapper is killed. Such a job reads `running`
     and holds its lease while any process of its group runs. The group is the job's own while it
     has no leader and the host has not booted since the job was held; the record names that boot.
-    A cancel ends the group with TERM, then KILL. Its timer died with the wrapper, so past the
+    A cancel ends the group with TERM, then KILL. A busy host may cut that stop at any step
+    (F-1042), so a TERM that went leaves a mark beside the exit file, and the next try goes on
+    to the KILL. The group is read anew before each signal. Its timer died with the wrapper, so past the
     row's deadline and 5 s the settle ends the group the same way, and the row reads `timedout`.
     A record with no boot, written before F-921, is read by its process and socket alone.
   - **The workstation as a pool member** (F-619, `Pool.tla`'s shape "ws", `GrantWs`,
@@ -10064,7 +10066,7 @@ once a newer job was sent), `LastIsKept` (no job is stopped for one not sent), `
 `RunningHoldsRoom` hold in each state. `LostIsFollowed` and `OldStops` hold in time. A job may
 also leave no end, or lose its wrapper alone (F-920, F-921): `LostIsDead` (nothing runs of a job
 read lost), `LostWaits`, `LostIsGiven`, `GoneIsTold` and `OrphanEnds` (a job with no wrapper ends
-at its timeout). Its twenty-two Breaks each remove one rule. `RunOwner.tla` (F-879) models the two reads that prove a run's owner while
+at its timeout). `TermFirst` (F-1042): such a job is sent TERM before its KILL. Its twenty-four Breaks each remove one rule. `RunOwner.tla` (F-879) models the two reads that prove a run's owner while
 the wrapper may end and its pid be used again: `EndedByOwner` (only the true owner's `kill_own`
 ends the run) and `OwnerKnown` (a wrapper there at both reads has its owner). Its Breaks take the
 copy's name, the typed name, or the pid with no start time. It has a node's ask too (F-891): `ProvenIsTrue` and
