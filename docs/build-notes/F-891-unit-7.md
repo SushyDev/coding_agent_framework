@@ -1226,6 +1226,29 @@ start and at a move, the settled claim, the three calls of `tell`, the name that
 `ended_names/3`, the two cues of `Moves`, the instance's `on_hosts:`, and the cue of `Ends`. One of them, an agent
 here that has not ended wins, first had no test: it is reached by a main session that is declared and has no start.
 
+Of the fourteenth commit, each guard was taken out, and a test failed: where a name lives, for the mail; the cues
+that wake the reports; the bounds of an agent here; no link for a host with none; an outcome that stays with a caller
+on a host; the tool's `host` argument; a cue of a whole host in `ended_names`, and in the ends.
+
+Of the fifteenth, each of these was taken out, and a test failed:
+
+| Guard | The test that fails |
+|---|---|
+| no end in a turn, with a message on its way, or without a report; no link | `host_reports_test`, an end by the parent |
+| none with a held report, but by `force` | an end waits for a report that is held |
+| a new claim after an end that came to nothing; a lost store; one that is over | a finished one ends, and again |
+| a second end orders nothing; the order is `now` | an end beside an own one |
+| a start that was given up | the doctest of `HostEnds.check/2` |
+| the resume's word only after a resume | what it was told first |
+| the tool lets `end` through, and takes the host's functions; `finished=` and `host=` for one there | `mcp_host_reads_test` |
+| the tool is wired; a forced end leaves this host's mail alone | `node_test`, ended by the tool |
+| the link gives a fact, a lost store and a fact passed over to the seats | `node_test`, a link moves the seat |
+| a person reads the notice, and not of a message that was read after all | `mailbox_hosts_test`, a person reads |
+
+A test of `delegates_test` failed once in a run of five apps, "a call of Sessions answered store_busy is made again,
+and the start runs". It read `finished` where it expects `running`: the stand-in had answered 83 ms after the row was
+stored, before the test read it. The stand-in now holds its answer in that test.
+
 ## Findings
 
 ### new-1. "Only after `refused`" does not keep a late removal off a tree
