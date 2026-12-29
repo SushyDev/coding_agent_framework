@@ -17,6 +17,9 @@
 (*           which is final, and the row is due again first. A restart     *)
 (*           leaves the claim on disk; a line not yet claimed is claimed   *)
 (*           again (Reclaim).                                              *)
+(*           A row in Long (its line past `Stream.Line`'s bound) goes as a *)
+(*           line naming its file, as a typed one does; one in Wide ends   *)
+(*           by WaitBound at once (F-1026).                                *)
 (*   waiter  the answer to an interactive session's waiting Stop hook      *)
 (*           (Hold.tla's waiter kind in Intake). Claude Code queues it and *)
 (*           takes it: into a turn of its own once its turn has ended, or  *)
@@ -354,8 +357,8 @@ CONSTANTS
     MaxEnds,       \* alone: processes that end by themselves (a crash, a kill)
     MaxPrompts,    \* alone: a person's prompts
     MaxStops,      \* alone: stops by SIGTERM
-    Long,          \* rows past the bound of the typed write's paste (F-279)
-    Wide,          \* the Long rows with no pointer line to paste (F-240)
+    Long,          \* rows past the bound of the typed write's paste (F-279) or of a stream line
+    Wide,          \* the Long rows with no pointer line to send (F-240, F-1026)
     Launched,      \* alone: sessions with no process at first, started with their first row
     Shells,        \* alone: interactive sessions with no waiter whose turn may end with a
                    \* background command still running (F-406)
