@@ -933,12 +933,14 @@ defmodule CodingAgentFramework.ScreenStandIn do
     # next `idle` is the turn's end, not the one before it.
     # Once that turn has ended (or at once, with no prompt), `<dir>/settled/<pid>` holds the
     # `updatedAt` of the session file's `idle` that ended it (`settled/2`), renamed into place.
+    # The prompt too is renamed into place: a test that lists the prompts would read an empty one.
     first() {
       announce idle
       statusline
       if [ -n "$prompt" ]; then
         announce busy
-        printf '%s' "$prompt" > "#{dir}/prompts/$$"
+        printf '%s' "$prompt" > "#{dir}/prompt.$$.tmp"
+        #{program!(:mv)} -f "#{dir}/prompt.$$.tmp" "#{dir}/prompts/$$"
         tx
         announce idle
       fi

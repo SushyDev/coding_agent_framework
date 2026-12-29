@@ -246,6 +246,8 @@ defmodule CodingAgentFramework.MoverRefreshTest do
 
     assert {:ok, :sent} = MoverSetup.type(ctx, "main", "idle")
     assert {:ok, _} = await(says.("idle"))
+    # The refused act is settled before its row is free.
+    assert {:ok, _} = row_when(ctx, &(&1.move == nil))
     assert {:ok, %{act: act}} = refresh()
     reads = fn -> if ScopeStandIn.reads(ctx.dir) != before, do: {:ok, :read} end
     assert {:ok, :read} = await(reads, scaled(20_000))

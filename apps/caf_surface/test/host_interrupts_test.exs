@@ -124,7 +124,15 @@ defmodule CodingAgentFramework.HostInterruptsTest do
     do: for(r <- rows(ctx), do: {r.actor, r.status, r.outcome && to_string(r.outcome)})
 
   defp pass(ctx) do
-    none = [mailbox: nil, timeout: 1, runs: nil, run_ends: nil, calls: nil, open_bound: 1]
+    none = [
+      mailbox: nil,
+      timeout: scaled(5_000),
+      runs: nil,
+      run_ends: nil,
+      calls: nil,
+      open_bound: 1
+    ]
+
     none = none ++ [end_bound: 1, link: fn _ -> nil end]
     :passed = HostReports.pass(Map.merge(Map.new(none), %{path: ctx.at.path, acts: ctx.acts}))
   end

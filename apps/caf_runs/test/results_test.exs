@@ -1,6 +1,6 @@
 defmodule CodingAgentFramework.Runs.ResultsTest do
   # F-888, `ScriptCut.tla`'s owed results, on a real `Runs.Follow` and a job's log that the test
-  # plays. `remote_follow_test.exs` has them on a real job.
+  # plays. `remote_follow_cut_test.exs` has them on a real job.
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost

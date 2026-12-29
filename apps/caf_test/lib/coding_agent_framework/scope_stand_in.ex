@@ -62,8 +62,10 @@ defmodule CodingAgentFramework.ScopeStandIn do
 
   defp write!(dir, name, body) do
     path = Path.join(dir, name)
-    File.write!(path, "#!#{program!(:sh)}\n" <> body)
-    File.chmod!(path, 0o755)
+    File.write!(path <> ".new", "#!#{program!(:sh)}\n" <> body)
+    File.chmod!(path <> ".new", 0o755)
+    # A second write in one test must not touch a program that still runs.
+    File.rename!(path <> ".new", path)
     path
   end
 

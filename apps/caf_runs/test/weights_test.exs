@@ -129,14 +129,15 @@ defmodule CodingAgentFramework.Runs.WeightsTest do
     end
 
     # The command answers 0 to TERM, as a VM does, or ignores it. The reader is in no scope.
+    # systemd kills a scope 10 s after its TERM, which a loaded host may need to hand it on.
     test "a run stopped with its scope or its agent's never reads as done", ctx do
       s = serve(ctx)
       up = Path.join(ctx.dir, "up")
 
-      for {id, answer, stops, code} <- [
-            {"toolu_s1", "exit 0", :run, 143},
-            {"toolu_s2", "exit 0", :agent, 143},
-            {"toolu_s3", "", :run, 137}
+      for {id, answer, stops, codes} <- [
+            {"toolu_s1", "exit 0", :run, [143, 137]},
+            {"toolu_s2", "exit 0", :agent, [143, 137]},
+            {"toolu_s3", "", :run, [137]}
           ] do
         command =
           "trap '#{answer}' TERM; echo > '#{up}'; while :; do #{program!(:sleep)} 0.05; done"
@@ -150,7 +151,8 @@ defmodule CodingAgentFramework.Runs.WeightsTest do
 
         stop = ["--user", "stop", "--no-block", "--", unit]
         assert {:ok, %{status: 0}} = SystemdUser.run(ctx.systemd, ctx.systemd.ctl, stop)
-        assert {^id, {:ok, %{status: ^code}}} = {id, Task.await(run, scaled(40_000))}
+        assert {:ok, %{status: code}} = Task.await(run, scaled(40_000))
+        assert code in codes, "#{id} ended #{code}"
 
         File.rm!(up)
         stop = ["--user", "stop", "--", unit(ctx.holder)]
