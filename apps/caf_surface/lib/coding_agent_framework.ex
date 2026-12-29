@@ -171,6 +171,9 @@ defmodule CodingAgentFramework do
   @log_piece 1_048_576
   @log_read 60_000
   @names "Elixir.CodingAgentFramework.Instance."
+  # F-891: said once at a node's start, for the person who reads its log.
+  @not_proven "caf: this host has no scope for each agent (`scope: :none`), so the agent that a heavy " <>
+                "command names is not proven. Agents of more than one project need a host with scopes."
 
   @doc """
   The tree as one child of the app's own supervisor, by the instance's name, so two instances
@@ -261,6 +264,7 @@ defmodule CodingAgentFramework do
          {:ok, lock} <- Home.Lock.take(c) do
       case start_made(c, lock, who) do
         {:ok, sup} ->
+          if c.role == :node and c.scope == :none, do: Logger.warning(@not_proven)
           {:ok, sup}
 
         other ->
@@ -3017,7 +3021,10 @@ defmodule CodingAgentFramework do
   # What the hooks' listener serves: the hooks, and a heavy command's ask for its lease. A node has the
   # lease from its instance.
   defp hooks_plug(%{c: %{role: :node}} = w, pid) do
-    runs = [runs: fn -> pid.(:node_runs) end]
+    {:ok, own} = Own.new(w.holder)
+    # Only a scope proves whose a process is.
+    owner = if w.c.scope != :none, do: &Own.owner(own, &1)
+    runs = [runs: fn -> pid.(:node_runs) end, owner: owner]
     {Endpoint, intake: pid.(:intake), secret: w.secret_check, node_runs: runs}
   end
 

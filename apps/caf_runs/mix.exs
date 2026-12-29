@@ -31,6 +31,7 @@ defmodule CafRuns.MixProject do
       {:caf_test, in_umbrella: true, only: :test},
       {:caf_copies, in_umbrella: true},
       {:caf_hosts, in_umbrella: true, only: :test},
+      {:caf_own, in_umbrella: true, only: :test},
       {:bandit, "~> 1.14", only: :test}
     ]
   end

@@ -14,6 +14,11 @@
 (* An agent's scope here is its own unit or the unit of a run of its       *)
 (* (RunWeight.tla), whose name holds the agent's.                          *)
 (*                                                                         *)
+(* A node (F-891, `Runs.NodePlug`) makes the same two reads and refuses a  *)
+(* run whose typed name is not the owner's, so what it tells the instance  *)
+(* is proven. On a host with no scopes nothing can be read: the name stays *)
+(* typed, the node says so, and the run has no owner.                      *)
+(*                                                                         *)
 (* A process is a number, its start time, used once. The wrapper is        *)
 (* process 1; process 2 may take its pid once it has ended. The scope,     *)
 (* the typed name and the copy's name are any of two agents or none. That  *)
@@ -32,7 +37,9 @@ Breaks == {
     "none",
     "NameIsOwner",    \* a run is its copy's name's, and has no other owner (before F-879)
     "ClaimIsOwner",   \* the owner is the agent the caller typed
-    "NoStartCheck"    \* the pid's scope is read without its start time
+    "NoStartCheck",   \* the pid's scope is read without its start time
+    "NameTaken",      \* a node takes a run in the name of another agent
+    "TypedAsProven"   \* a name that was typed, on a host with no scopes, reads as proven
 }
 
 ASSUME Break \in Breaks
@@ -41,6 +48,8 @@ Agents == {"a", "b"}
 Names == Agents \cup {"none"}
 
 VARIABLES
+    on,       \* where the wrapper asks: "instance", "node", or "bare", a node whose host has no scopes
+    said,     \* a node's word on the typed name: "none", "proven", "typed" or "refused"
     scope,    \* process -> the agent whose scope holds it, or "none"
     claim,    \* the agent the wrapper's caller typed
     copy,     \* the name of the working copy the run is in
@@ -51,9 +60,11 @@ VARIABLES
     held,     \* ghost: the wrapper was there at both reads
     endedBy   \* the agent whose kill_own ended the run, or "none"
 
-vars == <<scope, claim, copy, at, step, seen, owner, held, endedBy>>
+vars == <<on, said, scope, claim, copy, at, step, seen, owner, held, endedBy>>
 
 Init ==
+    /\ on \in {"instance", "node", "bare"}
+    /\ said = "none"
     /\ scope \in [{1, 2} -> Names]
     /\ claim \in Names
     /\ copy \in Names
@@ -68,21 +79,22 @@ Init ==
 Exit ==
     /\ at = 1
     /\ at' = 0
-    /\ UNCHANGED <<scope, claim, copy, step, seen, owner, held, endedBy>>
+    /\ UNCHANGED <<on, said, scope, claim, copy, step, seen, owner, held, endedBy>>
 
 Reuse ==
     /\ at = 0
     /\ at' = 2
-    /\ UNCHANGED <<scope, claim, copy, step, seen, owner, held, endedBy>>
+    /\ UNCHANGED <<on, said, scope, claim, copy, step, seen, owner, held, endedBy>>
 
 Look ==
     /\ step = "unread"
     /\ step' = "looked"
-    /\ seen' = IF at = 0 THEN "none" ELSE scope[at]
+    /\ seen' = IF at = 0 \/ on = "bare" THEN "none" ELSE scope[at]
     /\ held' = (at = 1)
-    /\ UNCHANGED <<scope, claim, copy, at, owner, endedBy>>
+    /\ UNCHANGED <<on, said, scope, claim, copy, at, owner, endedBy>>
 
 Store ==
+    /\ on = "instance"
     /\ step = "looked"
     /\ step' = "stored"
     /\ owner' = CASE Break = "NameIsOwner" -> copy
@@ -90,7 +102,20 @@ Store ==
                   [] Break = "NoStartCheck" -> seen
                   [] OTHER -> IF at = 1 THEN seen ELSE "none"
     /\ held' = (held /\ at = 1)
-    /\ UNCHANGED <<scope, claim, copy, at, seen, endedBy>>
+    /\ UNCHANGED <<on, said, scope, claim, copy, at, seen, endedBy>>
+
+\* A node tells the instance the typed name and whether it is proven. Only a proven one is an owner.
+Tell ==
+    /\ on # "instance"
+    /\ step = "looked"
+    /\ step' = "stored"
+    /\ said' = CASE on = "bare" -> IF Break = "TypedAsProven" THEN "proven" ELSE "typed"
+                 [] Break = "NameTaken" -> "proven"
+                 [] OTHER -> IF claim # "none" /\ seen = claim /\ (at = 1 \/ Break = "NoStartCheck")
+                             THEN "proven" ELSE "refused"
+    /\ owner' = IF said' = "proven" THEN claim ELSE "none"
+    /\ held' = (held /\ at = 1)
+    /\ UNCHANGED <<on, scope, claim, copy, at, seen, endedBy>>
 
 \* Any agent asks `kill_own` with the run's id. A run with no owner is refused to all.
 KillOwn(a) ==
@@ -98,15 +123,16 @@ KillOwn(a) ==
     /\ endedBy = "none"
     /\ owner = a
     /\ endedBy' = a
-    /\ UNCHANGED <<scope, claim, copy, at, step, seen, owner, held>>
+    /\ UNCHANGED <<on, said, scope, claim, copy, at, step, seen, owner, held>>
 
-Next == Exit \/ Reuse \/ Look \/ Store \/ \E a \in Agents : KillOwn(a)
+Next == Exit \/ Reuse \/ Look \/ Store \/ Tell \/ \E a \in Agents : KillOwn(a)
 
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
 
 TypeOK ==
+    /\ on \in {"instance", "node", "bare"} /\ said \in {"none", "proven", "typed", "refused"}
     /\ scope \in [{1, 2} -> Names]
     /\ {claim, copy, seen, owner, endedBy} \subseteq Names
     /\ at \in 0..2
@@ -117,6 +143,12 @@ TypeOK ==
 EndedByOwner == endedBy # "none" => endedBy = scope[1]
 
 \* A run whose wrapper was there when its ask was read has its true owner.
-OwnerKnown == (step = "stored" /\ held) => owner = scope[1]
+OwnerKnown == (step = "stored" /\ held /\ on = "instance") => owner = scope[1]
+
+\* A name that a node calls proven is the name of the agent that started the run.
+ProvenIsTrue == said = "proven" => claim = scope[1]
+
+\* A run under its own agent's name is not refused while its wrapper is there.
+RightNameGoes == (step = "stored" /\ held /\ on = "node" /\ claim # "none" /\ claim = scope[1]) => said = "proven"
 
 =============================================================================

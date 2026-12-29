@@ -9,6 +9,11 @@ defmodule CodingAgentFramework.Runs.NodePlug do
   `refused caller_gone`, also with the link down. When the `NodeAsker` is gone, as in a restart of the node,
   the answer is `retry node_restart …`, and the wrapper asks again under its id.
 
+  **The name is proven** (`model/tla/RunOwner.tla`). The agent on the wrapper's line was typed. `owner:` reads whose the
+  wrapper's process is, before anything is stored, and an ask in the name of another agent is refused `not_your_name`. One in
+  no agent's scope is refused `no_owner`, and one that can't be read `owner_unread`. Each says what to do. On a host with no scopes
+  `owner:` is nil: nobody is refused, and the instance is told that the name is typed.
+
   **The snapshot.** Before the instance is told of a run, this makes the snapshot of the agent's worktree
   (`Runs.RunTree`), so that the run can go to another host. With none, as when git fails or the wrapper is in another
   folder, the run stays on this host, and the wrapper prints `here only (…)`, which says why.
@@ -24,12 +29,12 @@ defmodule CodingAgentFramework.Runs.NodePlug do
   What this host can't do yet is refused with its name, `refused not_on_this_host - <what>`: `--host`,
   `--pool`, a class other than `heavy`, and the ask `cancel` of a run elsewhere.
 
-  Options: `runs:`, a function that answers the `NodeAsker`'s pid or nil; `secret:`, as `Runs.Plug` takes it;
+  Options: `runs:`, a function that answers the `NodeAsker`'s pid or nil; `owner:`, as `Runs.Plug` takes it, or nil; `secret:`, as `Runs.Plug` takes it;
   and `beat:`, `wait:` and `max_wait:`, with its defaults; `tail:`, how often a log's file is read, 1,000 ms;
   and `note_every:`, 5 minutes.
 
       iex> plug = CodingAgentFramework.Runs.NodePlug
-      iex> opts = plug.init(runs: fn -> nil end, secret: "s")
+      iex> opts = plug.init(runs: fn -> nil end, owner: nil, secret: "s")
       iex> conn = Plug.Test.conn(:post, "/runs", "host=box&class=heavy")
       iex> conn = conn |> Plug.Conn.put_req_header("x-caf-secret", "s") |> plug.call(opts)
       iex> conn.resp_body
@@ -52,6 +57,8 @@ defmodule CodingAgentFramework.Runs.NodePlug do
   def init(opts) do
     %{
       runs: Keyword.fetch!(opts, :runs),
+      # Never left out unsaid: a host with scopes would then take any name.
+      owner: Keyword.fetch!(opts, :owner),
       secret: Runs.Plug.checker(Keyword.fetch!(opts, :secret)),
       beat: Keyword.get(opts, :beat, Runs.Plug.beat()),
       wait: Keyword.get(opts, :wait, Runs.wait()),
@@ -127,8 +134,9 @@ defmodule CodingAgentFramework.Runs.NodePlug do
       Map.merge(run, %{command: ask.command, place: ask.place_key, wait: left, fetch: ask.fetch})
 
     with asker when is_pid(asker) <- opts.runs.(),
+         {:ok, owner} <- owner(opts.owner, ask),
          w = Map.put(w, :ref, Process.monitor(asker)),
-         {:ok, conn, said} <- known(conn, w, asker, run, ask.cwd) do
+         {:ok, conn, said} <- known(conn, w, asker, Map.put(run, :owner, owner), ask.cwd) do
       # An ask again was told its place before.
       if said.job == nil and not NodeAsker.answer?(said) and ask.again,
         do: wait(Runs.Plug.chunked(conn), opts, w),
@@ -137,11 +145,36 @@ defmodule CodingAgentFramework.Runs.NodePlug do
       gone when gone in [nil, {:unknown, :no_asker}] ->
         Runs.Plug.answer(conn, Runs.Plug.retry(:node_restart, w))
 
+      {:not_run, why} ->
+        Runs.Plug.answer(conn, "refused #{why}")
+
       {:refused, why} ->
         Runs.Plug.answer(conn, "refused #{Runs.Plug.word(why)} -")
 
       {:unknown, why} ->
         Runs.Plug.answer(conn, "unknown #{Runs.Plug.word(why)}")
+    end
+  end
+
+  # RunOwner.tla's `Tell`.
+  defp owner(nil, _ask), do: {:ok, "typed"}
+
+  defp owner(find, %{agent: agent, holder: process}) do
+    case find.(process) do
+      {:ok, ^agent} ->
+        {:ok, "proven"}
+
+      {:ok, you} ->
+        {:not_run,
+         "not_your_name - the wrapper's line names #{agent}, and you are #{you}; " <>
+           "call the command again without the wrapper in front"}
+
+      {:refused, _no_scope} ->
+        {:not_run,
+         "no_owner - the wrapper runs in no agent's scope; run the command from your own Bash call"}
+
+      {:unknown, _why} ->
+        {:not_run, "owner_unread - whose process the wrapper is could not be read; try again"}
     end
   end
 

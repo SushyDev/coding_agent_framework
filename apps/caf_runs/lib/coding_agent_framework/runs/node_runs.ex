@@ -94,7 +94,7 @@ defmodule CodingAgentFramework.Runs.NodeRuns do
   @doc """
   Answers the fact `run` (rule 1), once, with the `commit` of the run's snapshot. nil: the run stays on this host.
   `wait` is what is left of its wait, in ms. `fetch`, the paths to bring back, goes only with a commit: a run on
-  this host has its files here. `[]` when it was told before, or is over.
+  this host has its files here. `owner` says whether the agent's name is `"proven"` or `"typed"`. `[]` when it was told before, or is over.
   """
   @spec ready(Store.db(), map, String.t() | nil) :: [map]
   def ready(db, run, commit) do
@@ -113,6 +113,7 @@ defmodule CodingAgentFramework.Runs.NodeRuns do
           names
           |> Map.new(&{Atom.to_string(&1), Map.fetch!(run, &1)})
           |> Map.put("commit", commit)
+          |> Map.put("owner", Map.get(run, :owner, "typed"))
 
         back = if commit, do: Map.get(run, :fetch, []), else: []
         body = if back == [], do: body, else: Map.put(body, "fetch", Enum.join(back, "\n"))
