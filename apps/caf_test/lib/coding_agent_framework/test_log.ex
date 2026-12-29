@@ -71,17 +71,13 @@ defmodule CodingAgentFramework.TestLog do
     {formatter, formatter_config} =
       Keyword.get_lazy(opts, :formatter, fn -> Logger.default_formatter(opts) end)
 
-    id = :"caf_test_log_#{System.unique_integer([:positive])}"
-    collector = start_collector(id)
-
-    :ok =
-      :logger.add_handler(id, __MODULE__, %{config: %{collector: collector, level: level || :all}})
+    collector = start_collector(level || :all)
 
     try do
       result = fun.()
       {result, format(events(collector), formatter, formatter_config)}
     after
-      release(id, collector)
+      release(collector)
     end
   end
 
@@ -98,32 +94,89 @@ defmodule CodingAgentFramework.TestLog do
     events |> Enum.map(&formatter.format(&1, config)) |> IO.chardata_to_string()
   end
 
-  # The collector removes the handler itself when its caller dies, so that a killed test leaves
-  # nothing behind.
-  defp start_collector(id) do
+  # The collector adds its handler and removes it, also when its caller dies, at whatever step, so a
+  # killed test leaves nothing behind.
+  defp start_collector(level) do
     caller = self()
 
-    spawn(fn ->
-      caller_ref = Process.monitor(caller)
-      collect(id, caller_ref, [])
-    end)
+    {collector, ref} =
+      spawn_monitor(fn ->
+        caller_ref = Process.monitor(caller)
+        id = :"caf_test_log_#{System.unique_integer([:positive])}"
+        config = %{collector: self(), level: level}
+        :ok = in_turn(fn -> add(id, config, 100) end)
+        send(caller, {:open, self()})
+        collect(caller_ref, [])
+        in_turn(fn -> :logger.remove_handler(id) end)
+      end)
+
+    receive do
+      {:open, ^collector} ->
+        Process.demonitor(ref, [:flush])
+        collector
+
+      {:DOWN, ^ref, _, _, reason} ->
+        exit({:log_collector_down, reason})
+    end
   end
 
-  defp collect(id, caller_ref, events) do
+  defp collect(caller_ref, events) do
     receive do
       {:event, event} ->
-        collect(id, caller_ref, [event | events])
+        collect(caller_ref, [event | events])
 
       {:take, from, ref} ->
         send(from, {ref, Enum.reverse(events)})
-        collect(id, caller_ref, [])
+        collect(caller_ref, [])
 
       :stop ->
-        remove(id)
+        :ok
 
       {:DOWN, ^caller_ref, _, _, _} ->
-        remove(id)
+        :ok
     end
+  end
+
+  # `:logger` computes the list of handlers when a removal is asked for and writes it later, so what
+  # was added or removed in between is undone. Captures therefore take turns. ExUnit's handlers take
+  # none. A removal of theirs that can undo this add was asked for before the add returned, and an
+  # update of the config waits behind it. So after the update the list is as it stays, and a handler
+  # that left it is added again.
+  defp add(id, _config, 0), do: exit({:handler_lost, id})
+
+  defp add(id, config, tries) do
+    :ok = :logger.add_handler(id, __MODULE__, %{config: config})
+    :ok = :logger.update_handler_config(id, :filter_default, :log)
+
+    if id in :logger.get_handler_ids() do
+      :ok
+    else
+      :ok = :logger.remove_handler(id)
+      add(id, config, tries - 1)
+    end
+  end
+
+  # Runs `fun` in a process of its own that holds the turn by its name, so a turn ends with its
+  # process, however that ends. The name is the VM's, as `:logger` is.
+  defp in_turn(fun) do
+    {pid, ref} =
+      spawn_monitor(fn ->
+        take_turn()
+        exit({:turn, fun.()})
+      end)
+
+    receive do
+      {:DOWN, ^ref, _, ^pid, {:turn, result}} -> result
+      {:DOWN, ^ref, _, ^pid, reason} -> exit(reason)
+    end
+  end
+
+  defp take_turn do
+    Process.register(self(), __MODULE__)
+  rescue
+    ArgumentError ->
+      ref = Process.monitor(__MODULE__)
+      receive do: ({:DOWN, ^ref, _, _, _} -> take_turn())
   end
 
   # Asked once `fun` is over, and answered at once, or never if the collector is gone: the
@@ -142,14 +195,10 @@ defmodule CodingAgentFramework.TestLog do
     end
   end
 
-  defp release(id, collector) do
-    remove(id)
+  # Returns once the handler is removed.
+  defp release(collector) do
+    ref = Process.monitor(collector)
     send(collector, :stop)
-    :ok
-  end
-
-  defp remove(id) do
-    _ = :logger.remove_handler(id)
-    :ok
+    receive do: ({:DOWN, ^ref, _, _, _} -> :ok)
   end
 end

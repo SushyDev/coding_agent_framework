@@ -22,8 +22,12 @@ defmodule CodingAgentFramework.TestLogTest do
     end
   end
 
+  # Those with a config: a removal beside another can put a removed id back in the list, which then
+  # names no handler.
   defp captures do
-    for id <- :logger.get_handler_ids(), String.starts_with?("#{id}", "caf_test_log_"), do: id
+    for %{id: id} <- :logger.get_handler_config(),
+        String.starts_with?("#{id}", "caf_test_log_"),
+        do: id
   end
 
   test "a capture stays whole while another capture's line is slow to format" do
@@ -72,6 +76,24 @@ defmodule CodingAgentFramework.TestLogTest do
     theirs = Task.await(other, scaled(5_000))
     assert mine =~ "line of other\n" and mine =~ "line of mine\n"
     assert theirs =~ "line of other\n" and theirs =~ "line of mine\n"
+    assert captures() == []
+  end
+
+  # `:logger` writes the list of handlers back as it was when a removal was asked for, so a handler
+  # added meanwhile leaves the list. Many captures that open and close at once meet that.
+  test "a capture hears its line while many others open and close" do
+    heard = fn n ->
+      for i <- 1..40, line = "line #{n}-#{i}.", reduce: 0 do
+        lost ->
+          # The capture inside gives the others' removals time to be written.
+          late = fn -> {capture_log(fn -> :ok end), Logger.error(line)} end
+          log = capture_log([format: "$message\n"], late)
+          if log =~ line, do: lost, else: lost + 1
+      end
+    end
+
+    lost = 1..16 |> Task.async_stream(heard, max_concurrency: 16, timeout: scaled(60_000))
+    assert lost |> Enum.map(fn {:ok, lost} -> lost end) |> Enum.sum() == 0
     assert captures() == []
   end
 
