@@ -183,6 +183,38 @@ defmodule CodingAgentFramework.PromptsTest do
     end
   end
 
+  # F-1011: a prompt typed while a turn runs posts its `UserPromptSubmit` at once, with that turn's
+  # `prompt_id`. The request held then still waits, and its answer reaches its hook.
+  test "a permission request held while a prompt is queued stays open and is answered", ctx do
+    sid = started(ctx, "d1")
+    input = %{"command" => "git push"}
+    turn = %{"prompt_id" => "p1"}
+    fields = %{"tool_use_id" => "t1", "tool_name" => "Bash", "tool_input" => input}
+    holder = held(ctx, "PermissionRequest", sid, Map.merge(fields, turn))
+    [id] = cued(ctx)
+    assert {:ok, [%{id: ^id, status: "open"} = card]} = Prompts.read(ctx.prompts)
+
+    queued = %{
+      "hook_event_name" => "UserPromptSubmit",
+      "session_id" => sid,
+      "prompt" => "And then?"
+    }
+
+    body = JSON.encode!(Map.merge(queued, turn))
+    assert {:ok, posted} = Intake.post(ctx.intake, "work", body)
+    refute match?({:held, _, _, _}, posted)
+    Prompts.cue(ctx.prompts, %{topic: "intake"})
+
+    assert {:ok, [^card]} = Prompts.read(ctx.prompts)
+    assert Task.yield(holder, 0) == nil
+
+    assert {:ok, :sent} = Prompts.answer(ctx.prompts, id, "allow", "sam")
+    assert {:decision, decision} = Task.await(holder, scaled(5_000))
+
+    assert %{"hookSpecificOutput" => %{"decision" => %{"behavior" => "allow"}}} =
+             JSON.decode!(decision)
+  end
+
   # Prompt.tla's Open, Answer and OneAnswer, and ParentToldOnce: a delegate's held permission
   # request is one prompt, its parent is told once across a restart of the inbox, and the
   # first answer is the only one.

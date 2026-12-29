@@ -33,9 +33,14 @@ defmodule CodingAgentFramework.Intake.Table do
   made before gains them once, at the open that adds the columns.
 
   A `PreToolUse`'s row has `menu_hash`, a hash of what the call's menu draws, written with the row
-  (F-1011, `CodingAgentFramework.Intake.MenuHash`). Only `calls/6` returns it, for the comparison, so
-  that no view or log shows it. A decision that gives the call another input writes the hash of that
+  (F-1011, `CodingAgentFramework.Intake.MenuHash`). Only `calls/6` and `not_ended/5` return it, for
+  a comparison, so that no view or log shows it. A decision that gives the call another input writes the hash of that
   one with it. A row written before F-1011 has none.
+
+  Each row has its post's `prompt_id` (the turn), `agent_id` (the subagent; none for the main agent)
+  and `tool_name`, when the post carries them. They tell which calls have ended (`not_ended/5`). A
+  row written before these columns has none, and no `prompt_id` means that nothing is known of its
+  turn: such a call has not ended.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "intake.db")
       iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
@@ -103,6 +108,11 @@ defmodule CodingAgentFramework.Intake.Table do
   # read it, nobody knows which input the menu draws, so the row loses its hash (F-1011).
   @redrawn ~s[coalesce(instr(decision, '"updatedInput"'), 0) > 0]
 
+  # Whether the decision of row `e` is a deny, a call's or a permission request's.
+  @denies "CASE WHEN json_valid(e.decision) THEN coalesce(" <>
+            "e.decision ->> '$.hookSpecificOutput.permissionDecision', " <>
+            "e.decision ->> '$.hookSpecificOutput.decision.behavior') = 'deny' ELSE 0 END"
+
   @shells "UPDATE intake_events SET shells = 1 WHERE event = 'Stop' AND #{@lists_shell}"
 
   # The marks' indexes and trigger come after the columns are added: a file made before has no
@@ -115,6 +125,9 @@ defmodule CodingAgentFramework.Intake.Table do
   CREATE INDEX IF NOT EXISTS intake_events_calls
     ON intake_events (host, account, session_id, id, event, tool_use_id, duration_ms)
     WHERE duration_ms IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS intake_events_prompts
+    ON intake_events (host, account, session_id, prompt_id, id, held_at, written_at)
+    WHERE prompt_id IS NOT NULL;
   CREATE INDEX IF NOT EXISTS intake_events_stops
     ON intake_events (host, account, event, session_id, written_at, shells);
   CREATE TRIGGER IF NOT EXISTS intake_events_marks AFTER INSERT ON intake_events
@@ -132,7 +145,7 @@ defmodule CodingAgentFramework.Intake.Table do
       intake_events:
         ["actor TEXT", "prompt TEXT", "deadline INTEGER", "held_at INTEGER"] ++
           ["tool_use_id TEXT", {"duration_ms INTEGER", @durations}, {"shells INTEGER", @shells}] ++
-          ["menu_hash TEXT"]
+          ["menu_hash TEXT", "prompt_id TEXT", "agent_id TEXT", "tool_name TEXT"]
     ],
     then: @then
   ]
@@ -315,12 +328,13 @@ defmodule CodingAgentFramework.Intake.Table do
     values =
       [host, account, row.key, row.event, row.session_id, row.data] ++
         [Store.text(row.problem), if(row.hold, do: "held"), at, row[:deadline]] ++
-        [if(row.hold, do: at), row[:actor], row[:menu_hash]]
+        [if(row.hold, do: at), row[:actor], row[:menu_hash]] ++
+        [row[:prompt_id], row[:agent_id], row[:tool_name]]
 
     sql =
       "INSERT INTO intake_events (host, account, key, event, session_id, data, problem, hold, " <>
-        "written_at, deadline, held_at, actor, menu_hash) " <>
-        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) " <>
+        "written_at, deadline, held_at, actor, menu_hash, prompt_id, agent_id, tool_name) " <>
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) " <>
         "ON CONFLICT (host, account, key) DO NOTHING RETURNING id"
 
     case Store.query(db, sql, values) do
@@ -839,8 +853,8 @@ defmodule CodingAgentFramework.Intake.Table do
   The tool calls of `account`'s session `session_id` around a read of its pane (F-1011,
   `Menu.tla`'s Sign), each `{id, menu_hash}`, oldest first. The read began once row `from` was the
   table's last and ended when row `read` was. `posted` are the calls posted past `from`, up to `upto`. `asked` are those posted by `read`
-  that had not run by `from`: a menu the pane showed is of one of them. With nothing posted,
-  `asked` is not read.
+  that had neither run nor ended by `from` (`not_ended/5`): a menu the pane showed is of one of
+  them. With nothing posted, `asked` is not read.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "calls.db")
       iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
@@ -858,24 +872,119 @@ defmodule CodingAgentFramework.Intake.Table do
 
     posted = Store.query(db, of <> "> ?4 AND e.id <= ?5 ORDER BY e.id", session ++ [from, upto])
 
-    # A call's rows share the end of their key, `:<session>:<tool_use_id>` (`Intake.Event`).
-    ran =
-      "SELECT 1 FROM intake_events d WHERE d.host = e.host AND d.account = e.account AND " <>
-        "d.key IN ('PostToolUse' || substr(e.key, 11), " <>
-        "'PostToolUseFailure' || substr(e.key, 11)) AND d.id <= ?5"
-
     asked =
       if posted == [],
         do: [],
         else:
           Store.query(
             db,
-            of <> "<= ?4 AND NOT EXISTS (#{ran}) ORDER BY e.id",
+            turns("?5") <> of <> "<= ?4 AND NOT (#{over("?5")}) ORDER BY e.id",
             session ++ [read, from]
           )
 
     %{posted: Enum.map(posted, &List.to_tuple/1), asked: Enum.map(asked, &List.to_tuple/1)}
   end
+
+  @doc """
+  The calls of `account`'s session `session_id` that had neither run nor ended by row `upto`, of
+  every agent and every tool, by id: the row's `id`, `tool_use_id`, `agent` (`"main"`, a subagent's
+  id, or nil for a row written before its turn was kept), `tool_name` and `menu_hash`, each nil when
+  not known.
+
+  A call that ran posts its `PostToolUse` or `PostToolUseFailure`. One that never ran posts nothing
+  more, so another post says that it has ended (`model/tla/Menu.tla`):
+
+    - the `pre_tool_use:` callback denied it, so its menu is never drawn;
+    - a subagent's call: that subagent's `SubagentStop`;
+    - the main agent's call: a `Stop` that was not blocked, the `SessionEnd`, or a `PreToolUse` or
+      `UserPromptSubmit` of the main agent with another `prompt_id`, when every post stored with
+      that id is later than the call.
+
+  A busy store may have a post written after one that came later (F-805). So a post is later than a
+  call only when both its row and its arrival are. When the two disagree the call has not ended.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "not_ended.db")
+      iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
+      iex> CodingAgentFramework.Intake.Table.not_ended(db, "laptop", "work", "s1", 9)
+      []
+  """
+  @spec not_ended(db, String.t(), String.t(), String.t(), integer) :: [map]
+  def not_ended(db, host, account, session_id, upto) do
+    for [id, tool_use_id, agent, tool, hash] <-
+          Store.query(db, not_ended_statement(), [host, account, session_id, upto]),
+        do: %{id: id, tool_use_id: tool_use_id, agent: agent, tool_name: tool, menu_hash: hash}
+  end
+
+  @doc "The statement `not_ended/5` runs: what a test reads the plan of."
+  @spec not_ended_statement() :: String.t()
+  def not_ended_statement do
+    turns("?4") <>
+      "SELECT e.id, substr(e.key, length('PreToolUse:' || e.session_id || ':') + 1), " <>
+      "CASE WHEN e.agent_id IS NOT NULL THEN e.agent_id WHEN e.prompt_id IS NOT NULL THEN 'main' END, " <>
+      "e.tool_name, e.menu_hash FROM intake_events e WHERE e.host = ?1 AND e.account = ?2 " <>
+      "AND e.session_id = ?3 AND e.event = 'PreToolUse' AND e.id <= ?4 " <>
+      "AND NOT (#{over("?4")}) ORDER BY e.id"
+  end
+
+  # What ends the main agent's calls by row `upto`, read once for the whole statement: a session has
+  # far fewer turns than calls. `turns` are those the main agent posted a call or prompt in, each
+  # with its first post's row and arrival. `ends` are the posts that end a turn, but for a `Stop`
+  # that is held or was blocked. The statement's first three parameters are the session.
+  defp turns(upto) do
+    session = "host = ?1 AND account = ?2 AND session_id = ?3"
+
+    "WITH turns AS MATERIALIZED (SELECT * FROM (" <>
+      "SELECT f.prompt_id AS prompt_id, min(f.id) AS id, min(#{arrived("f")}) AS at " <>
+      "FROM intake_events f WHERE #{session} AND f.prompt_id IS NOT NULL GROUP BY f.prompt_id) t " <>
+      "WHERE EXISTS (SELECT 1 FROM intake_events d WHERE #{session} " <>
+      "AND d.prompt_id = t.prompt_id AND d.event IN ('PreToolUse', 'UserPromptSubmit') " <>
+      "AND d.agent_id IS NULL AND d.id <= #{upto} AND #{known("d")})), " <>
+      "ends AS MATERIALIZED (SELECT d.id AS id, #{arrived("d")} AS at FROM intake_events d " <>
+      "WHERE #{session} AND d.event IN ('Stop', 'SessionEnd') AND d.id <= #{upto} " <>
+      "AND #{known("d")} AND (d.hold IS NULL OR (d.hold IN " <>
+      "('answered', 'expired', 'passed', 'lost', 'unknown') AND " <>
+      "instr(coalesce(d.decision, ''), '\"decision\":\"block\"') = 0))) "
+  end
+
+  # Whether call `e` ran or ended by row `upto`: the one definition of it, for every read, in a
+  # statement that begins with `turns/1`.
+  defp over(upto) do
+    # A call's rows share the end of their key, `:<session>:<tool_use_id>` (`Intake.Event`).
+    ran =
+      "SELECT 1 FROM intake_events d WHERE d.host = e.host AND d.account = e.account AND " <>
+        "d.key IN ('PostToolUse' || substr(e.key, 11), " <>
+        "'PostToolUseFailure' || substr(e.key, 11)) AND d.id <= #{upto}"
+
+    subagent =
+      "SELECT 1 FROM intake_events d WHERE d.host = e.host AND d.account = e.account AND " <>
+        "d.key = 'SubagentStop:' || e.session_id || ':' || e.agent_id AND " <> later("d", upto)
+
+    turn =
+      "SELECT 1 FROM ends t WHERE t.id > e.id AND t.at > #{arrived("e")}"
+
+    next =
+      "SELECT 1 FROM turns t WHERE t.prompt_id <> e.prompt_id AND t.id > e.id " <>
+        "AND t.at > #{arrived("e")}"
+
+    "EXISTS (#{ran}) " <>
+      "OR (e.hold = 'answered' AND #{@denies}) " <>
+      "OR (e.agent_id IS NOT NULL AND EXISTS (#{subagent})) " <>
+      "OR (e.agent_id IS NULL AND e.prompt_id IS NOT NULL AND " <>
+      "(EXISTS (#{turn}) OR EXISTS (#{next})))"
+  end
+
+  # Whether row `t` came after call `e`, by row `upto`: stored after it, and arrived after it. A row
+  # held before `held_at` was kept has lost its arrival, so it is after nothing.
+  defp later(t, upto) do
+    "#{t}.id > e.id AND #{t}.id <= #{upto} AND #{arrived(t)} > #{arrived("e")} AND #{known(t)}"
+  end
+
+  # Whether row `t`'s arrival is known.
+  defp known(t), do: "(#{t}.hold IS NULL OR #{t}.held_at IS NOT NULL)"
+
+  # When row `t`'s post reached `Intake`, also when a busy store had its row written later: a held
+  # row's `written_at` moves as its hold ends, its `held_at` does not.
+  defp arrived(t), do: "coalesce(#{t}.held_at, #{t}.written_at)"
 
   @doc "The rows with these ids; an id with no row is absent."
   @spec rows_by_id(db, [integer]) :: [map]
@@ -905,14 +1014,9 @@ defmodule CodingAgentFramework.Intake.Table do
 
     keys = Map.keys(ids)
 
-    deny =
-      "CASE WHEN json_valid(decision) THEN coalesce(" <>
-        "decision ->> '$.hookSpecificOutput.permissionDecision', " <>
-        "decision ->> '$.hookSpecificOutput.decision.behavior') = 'deny' ELSE 0 END"
-
     sql =
-      "SELECT key FROM intake_events WHERE host = ?1 AND account = ?2 AND " <>
-        "key IN (#{Store.marks(length(keys), 3)}) AND decision IS NOT NULL AND #{deny}"
+      "SELECT key FROM intake_events e WHERE host = ?1 AND account = ?2 AND " <>
+        "key IN (#{Store.marks(length(keys), 3)}) AND decision IS NOT NULL AND #{@denies}"
 
     for [key] <- Store.query(db, sql, [host, account | keys]),
         into: MapSet.new(),

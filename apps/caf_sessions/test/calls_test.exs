@@ -80,6 +80,24 @@ defmodule CodingAgentFramework.Sessions.CallsTest do
     assert {:ok, true} = Calls.another(ctx.path, @session, {denied, denied})
   end
 
+  # F-1011's new-4: without this an equal call refused once counts against each later card.
+  test "an equal call whose turn ended is not the menu's, one of a running turn may be", ctx do
+    turn = fn id, prompt -> post(ctx, id, "ls", %{"prompt_id" => prompt}) end
+    turn.("a", "p1")
+    turn.("b", "p2")
+    own = post(ctx, "c", "pwd", %{"prompt_id" => "p2"})
+
+    # The card is of `pwd`. The first `ls` ended with its turn, the second may stand.
+    post(ctx, "d", "pwd", %{"prompt_id" => "p2", "agent_id" => "a1"})
+    assert {:ok, true} = Calls.another(ctx.path, @session, {own, own})
+
+    stop = row(ctx, "x", "Stop", %{"prompt_id" => "p2"})
+    card = turn.("e", "p3")
+    assert {:ok, false} = Calls.another(ctx.path, @session, {stop, card}, card)
+    turn.("f", "p3")
+    assert {:ok, true} = Calls.another(ctx.path, @session, {stop, card})
+  end
+
   # A command longer than any recording shows drawn is left out of the hash (`Intake.MenuHash`), so two
   # such commands are equal when their descriptions are, and neither equals a short command.
   test "two commands too long for the hash are equal, a short one is not", ctx do
@@ -115,21 +133,24 @@ defmodule CodingAgentFramework.Sessions.CallsTest do
     assert {:unread, {:sqlite, _}} = Calls.another(ctx.path <> ".none", @session, {0, 0})
   end
 
-  defp post(ctx, id, command) do
+  defp post(ctx, id, command, more \\ %{}) do
     input = if command, do: %{"tool_input" => %{"command" => command}}, else: %{}
-    row(ctx, id, "PreToolUse", input)
+    row(ctx, id, "PreToolUse", Map.merge(input, more))
   end
 
   defp ran(ctx, id, event), do: row(ctx, id, event, %{})
 
-  # The row `Intake` stores for a call that is passed: with its hash, and without its input.
+  # The row `Intake` stores for a call that is passed: with its hash, and without its input. Each
+  # post comes a millisecond after the one before.
   defp row(ctx, id, event, input) do
     body = %{"hook_event_name" => event, "session_id" => "s1", "tool_name" => "Bash"}
 
     row =
       body |> Map.put("tool_use_id", id) |> Map.merge(input) |> JSON.encode!() |> Event.parse()
 
-    {:new, id} = Table.insert(ctx.db, "laptop", "work", %{row | data: nil}, 1)
+    {:new, id} =
+      Table.insert(ctx.db, "laptop", "work", %{row | data: nil}, Table.last_id(ctx.db) + 1)
+
     id
   end
 end

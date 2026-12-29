@@ -12,7 +12,7 @@ defmodule CodingAgentFramework.Intake.Event do
       iex> body = ~s({"hook_event_name": "UserPromptSubmit", "session_id": "s", "prompt_id": "p"})
       iex> CodingAgentFramework.Intake.Event.parse(body)
       %{event: "UserPromptSubmit", session_id: "s", key: "UserPromptSubmit:s:p",
-        data: body, problem: nil, hold: false}
+        data: body, problem: nil, hold: false, prompt_id: "p"}
       iex> CodingAgentFramework.Intake.Event.parse("{").problem
       :not_json
 
@@ -21,6 +21,7 @@ defmodule CodingAgentFramework.Intake.Event do
   an allow once's grant answers it.
 
   A `PreToolUse`'s row also has `menu_hash`, by `CodingAgentFramework.Intake.MenuHash` (F-1011).
+  Any row has its post's `prompt_id`, `agent_id` and `tool_name`, when the post carries them.
   """
 
   alias CodingAgentFramework.Intake.MenuHash
@@ -114,6 +115,7 @@ defmodule CodingAgentFramework.Intake.Event do
         name
         |> row(session, "#{name}:#{session}:#{id || hash(body)}", body, nil)
         |> menu_hash(map)
+        |> whose(map)
     end
   end
 
@@ -121,6 +123,15 @@ defmodule CodingAgentFramework.Intake.Event do
     do: Map.put(row, :menu_hash, MenuHash.of(map))
 
   defp menu_hash(row, _map), do: row
+
+  # Which turn and which agent the post is of, and which tool: a tool call's row keeps no body, and
+  # `Intake.Table`'s rule for a call that ended compares them (F-1011).
+  defp whose(row, map) do
+    for {key, field} <- [prompt_id: "prompt_id", agent_id: "agent_id", tool_name: "tool_name"],
+        is_binary(map[field]) and map[field] != "",
+        into: row,
+        do: {key, map[field]}
+  end
 
   defp problem(body, problem, data), do: row(nil, nil, "body:" <> hash(body), data, problem)
 

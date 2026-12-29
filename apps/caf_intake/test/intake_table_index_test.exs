@@ -55,8 +55,8 @@ defmodule CodingAgentFramework.IntakeTableIndexTest do
   """
 
   @indexes ~w(intake_events_calls intake_events_event intake_events_hold
-               intake_events_host_session intake_events_newest intake_events_session
-               intake_events_stops intake_events_written)
+               intake_events_host_session intake_events_newest intake_events_prompts
+               intake_events_session intake_events_stops intake_events_written)
 
   # The index each statement of the narrow read reads its marks by (F-321).
   @by %{
@@ -214,6 +214,46 @@ defmodule CodingAgentFramework.IntakeTableIndexTest do
 
     assert Store.query(db, "SELECT id, menu_hash FROM intake_events ORDER BY id", []) ==
              [[1, nil], [2, "1:aa"], [3, nil]]
+  end
+
+  # F-1011: nothing is known of an old row's turn, so no later post says that its call ended.
+  test "a file made before the turns gains the columns, and its calls have not ended" do
+    path = Path.join(TestHost.test_dir(), "old_turns.db")
+    {:ok, old} = Store.open(path, @old_schema, [])
+    insert_old(old, {"PreToolUse:s1:t1", "PreToolUse", nil})
+    # A Stop held by the build before `held_at`: when it came is lost.
+    insert_old(old, {"Stop:s1:x", "Stop", "{}"})
+    Store.query(old, "UPDATE intake_events SET hold = 'held' WHERE id = 2", [])
+
+    {:ok, db} = Table.open(path)
+    sql = "SELECT prompt_id, agent_id, tool_name, held_at FROM intake_events"
+    assert Store.query(db, sql, []) == [[nil, nil, nil, nil], [nil, nil, nil, nil]]
+
+    row = %{key: "PreToolUse:s1:t2", event: "PreToolUse", session_id: "s1", data: nil}
+    row = Map.merge(row, %{problem: nil, hold: true, prompt_id: "p1", tool_name: "Bash"})
+    assert {:new, 3} = Table.insert(db, "h", "work", row, 2)
+    assert [{2, "work"}, {3, "work"}] = Enum.sort(Table.start(db, "h", 9, 3))
+    stop = %{row | key: "Stop:s1:y", event: "Stop", hold: nil}
+    assert {:new, 4} = Table.insert(db, "h", "work", stop, 10)
+
+    assert [%{id: 1, tool_use_id: "t1", agent: nil}] = Table.not_ended(db, "h", "work", "s1", 4)
+    assert [_, %{id: 3, agent: "main"}] = Table.not_ended(db, "h", "work", "s1", 3)
+  end
+
+  # A step that scans `t` scans the session's turns or their ends. Both are read once, not once a
+  # call: with a walk of the session for each open call, a turn of 5,000 calls took over a second.
+  # So what is searched for each call is a key alone.
+  test "the calls not ended are read with no walk of the table, and the turns once" do
+    {:ok, db} = Table.open(Path.join(TestHost.test_dir(), "ended_plan.db"))
+    sql = "EXPLAIN QUERY PLAN " <> Table.not_ended_statement()
+    plan = Enum.map(Store.query(db, sql, ["h", "work", "s1", 9]), &List.last/1)
+    refute Enum.any?(plan, &(&1 =~ ~r/^SCAN (?!t$)/)), inspect(plan)
+    assert "MATERIALIZE turns" in plan, inspect(plan)
+    assert "MATERIALIZE ends" in plan, inspect(plan)
+    refute Enum.any?(plan, &(&1 =~ "id>? AND id<?")), inspect(plan)
+
+    assert Enum.any?(plan, &(&1 =~ "SEARCH f USING COVERING INDEX intake_events_prompts")),
+           inspect(plan)
   end
 
   test "the open that adds the menu hash rewrites no mark" do
