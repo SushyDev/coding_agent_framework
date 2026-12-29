@@ -19,7 +19,9 @@ defmodule CodingAgentFramework.Services do
   `restarting`, with `end_until`) before it is sent. It sends TERM to the program's group only
   while its pid still has the recorded start time; at `end_until` (the call's timeout, its
   grace) with the socket still live, it sends KILL the same way, as its own step. It is done
-  only once the socket reads dead. A host unread, or a socket still live a short wait after
+  only once the socket reads dead and nothing of the group runs: a child that ignores TERM gets
+  the KILL too, also when the program itself is gone (F-1048, `model/tla/GroupEnd.tla`). A host
+  unread, or a socket still live a short wait after
   KILL, answers `{:unknown, _}` and the row stays as written; a second call, or `cue/2`, sends
   it again.
 
@@ -1351,7 +1353,9 @@ defmodule CodingAgentFramework.Services do
   defp send_end(_ctx, %{pid: nil}, _signal), do: :ok
 
   defp send_end(ctx, row, signal) do
-    case Holder.Process.signal(ctx.procs, record(row), signal, group: true, timeout: @call) do
+    opts = [group: true, name: ctx.name, timeout: @call]
+
+    case Holder.Process.signal(ctx.procs, record(row), signal, opts) do
       {:ok, _sent_or_gone} -> :ok
       {:unknown, why} -> {:unknown, {:end, why}}
     end
@@ -1767,7 +1771,7 @@ defmodule CodingAgentFramework.Services do
     with false <- row.state == "restarting" and call,
          :ok <- end_forward_of(ctx, row),
          :ok <- send_end(ctx, row, signal),
-         :ok <- ended(Holder.Process.dead_by(ctx.procs, ctx.name, mono())),
+         :ok <- ended(Holder.Process.dead_by(ctx.procs, ctx.name, mono(), group: true)),
          do: put_row(s, row.name, @ended, %{state: row.state})
   end
 

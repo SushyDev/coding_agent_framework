@@ -8111,6 +8111,11 @@ service holds its state as its held process (pid and start time) and its restart
 never holds a Claude Code session; agents are started as delegates. Any agent the tree holds may
 start one (`Grants.may_start_service?`).
 
+A service's end is the end of its group (F-1048, `GroupEnd.tla`). What it started and left in its
+group gets TERM too, and KILL after the grace, also when the service's own process is gone by then.
+The group is read as the service's own before each signal, by the boot that its record names. The
+row reads `ended` only once nothing of the group runs. A process that left the group is not seen.
+
 A service's process may end on its own. The settle reads each running row's process, and a row
 whose process and socket read dead is written `gone`, its forward ended (`Team.tla`'s GoneSaid,
 F-752). A gone row keeps its owner, who restarts or stops it, and it ends with its owner as a
@@ -10066,7 +10071,11 @@ once a newer job was sent), `LastIsKept` (no job is stopped for one not sent), `
 `RunningHoldsRoom` hold in each state. `LostIsFollowed` and `OldStops` hold in time. A job may
 also leave no end, or lose its wrapper alone (F-920, F-921): `LostIsDead` (nothing runs of a job
 read lost), `LostWaits`, `LostIsGiven`, `GoneIsTold` and `OrphanEnds` (a job with no wrapper ends
-at its timeout). `TermFirst` (F-1042): such a job is sent TERM before its KILL. Its twenty-four Breaks each remove one rule. `RunOwner.tla` (F-879) models the two reads that prove a run's owner while
+at its timeout). `TermFirst` (F-1042): such a job is sent TERM before its KILL. Its twenty-four Breaks each remove one rule. `GroupEnd.tla` (F-1048) models the end of a held program that is its whole group, as a service is:
+`EndedIsGone` (nothing of the group runs once the end is written), `OwnOnly` (no signal to another's
+group), `GoneIsGone` (`gone` is said only of a group that is gone) and `Ends`. Its Breaks read or
+signal the leader alone, skip the boot, or take a `ps` that failed for a pid that is gone.
+`RunOwner.tla` (F-879) models the two reads that prove a run's owner while
 the wrapper may end and its pid be used again: `EndedByOwner` (only the true owner's `kill_own`
 ends the run) and `OwnerKnown` (a wrapper there at both reads has its owner). Its Breaks take the
 copy's name, the typed name, or the pid with no start time. It has a node's ask too (F-891): `ProvenIsTrue` and

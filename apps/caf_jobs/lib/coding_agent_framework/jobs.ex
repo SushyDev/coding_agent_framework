@@ -269,9 +269,7 @@ defmodule CodingAgentFramework.Jobs do
             ~S"""
             p=$1 k=$2 e=$4 q=$5 f=$7 z=$8 w=${10} d=
             if [ -d "$e.term" ]; then "$z" "$9" </dev/null >/dev/null 2>&1 & d=$!; fi
-            if t=$(LC_ALL=C TZ=UTC "$p" -o lstart= -p "$q" 2>&1); then t=$(echo $t)
-            elif [ -z "$t" ]; then t=gone
-            else printf '%s\n' "$t"; exit 1; fi
+            t=$(caf_start "$p" "$q") || { printf '%s\n' "$t"; exit 1; }
             if [ "$t" = "$6" ]; then
               [ "$w" = canceled ] || { echo live; exit 0; }
               if "$3" "$e.won" 2>/dev/null; then
