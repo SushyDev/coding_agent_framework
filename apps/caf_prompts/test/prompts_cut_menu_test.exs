@@ -154,7 +154,16 @@ defmodule CodingAgentFramework.PromptsCutMenuTest do
   test "a look at a cut menu closes the unreadable prompt", ctx do
     call(ctx, "t1", @one)
     assert {:ok, :opened} = Sessions.unreadable(ctx.sessions, "alpha")
-    card(ctx, &(&1.kind == "dialog"))
+
+    # A look that finds the store busy leaves both for the next one.
+    {:ok, _} =
+      await(fn ->
+        looked(ctx)
+        Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
+        {:ok, prompts} = Prompts.read(ctx.prompts)
+        if Enum.map(prompts, & &1.kind) == ["dialog"], do: {:ok, :closed}, else: prompts
+      end)
+
     assert {:ok, :opened} = Sessions.unreadable(ctx.sessions, "alpha")
   end
 
