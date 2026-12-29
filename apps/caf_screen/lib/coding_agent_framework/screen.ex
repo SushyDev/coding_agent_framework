@@ -173,6 +173,47 @@ defmodule CodingAgentFramework.Screen do
   end
 
   @doc ~S"""
+  The permission menu of `capture` that is taller than its pane (F-1014), which `read/2` can't place:
+  its title and its upper rule are above the screen. `{:ok, menu}` has what stands:
+
+    - `rows`, those of the call's text as drawn, blank ones left out. The text ends at the last rule of
+      `╌`. With no such rule on the screen `rows` is empty: a hook's reason under it is no text of the
+      call;
+    - `question`, the menu's last question, its rows joined by a space;
+    - `options`, `selected` and, when the menu says it, `withheld`, as `read/2` gives them.
+
+  `:none` for any other screen, one that `read/2` places among them. Refused as `read/2` for a release
+  with no reading.
+
+      iex> rows = [" │ ls b", "╌╌╌╌", " Do you want to proceed?", " ❯ 1. Yes", "   2. No"]
+      iex> cut = &CodingAgentFramework.Screen.cut_menu(Enum.join(rows ++ &1, "\n"), "2.1.322")
+      iex> cut.([" Esc to cancel · Tab to amend"])
+      {:ok, %{rows: [" │ ls b"], question: "Do you want to proceed?", options: ["Yes", "No"], selected: "Yes"}}
+      iex> cut.([])
+      :none
+  """
+  @spec cut_menu(String.t(), String.t()) ::
+          {:ok,
+           %{
+             required(:rows) => [String.t()],
+             required(:question) => String.t(),
+             required(:options) => [String.t()],
+             required(:selected) => String.t(),
+             optional(:withheld) => :all | :part
+           }}
+          | :none
+          | {:refused, {:unknown_release, term}}
+  def cut_menu(capture, release) when is_binary(capture) do
+    with {:ok, reading} <- reading(release),
+         {:ok, lines, _typed} <- lines(capture, reading) do
+      cut(lines, reading)
+    else
+      :no_reading -> {:refused, {:unknown_release, release}}
+      :error -> :none
+    end
+  end
+
+  @doc ~S"""
   What `capture` shows of typed command `command`, one the release's reading names (F-233,
   `"/reload-plugins"`), for the caller that typed it. Only an idle screen with an empty box is
   read: the command was sent. `above` is every line above the box, so the caller tells a
@@ -1112,6 +1153,55 @@ defmodule CodingAgentFramework.Screen do
 
     said? and parts == Enum.uniq(parts) and Enum.all?(whole, &(&1 in words)) and
       length(cut) <= 1 and Enum.all?(cut, &cut_of?(&1, words))
+  end
+
+  # A permission menu taller than its pane (F-1014): it fills the screen from the first line, so no
+  # rule stands above it, and no box under it. An agent's own text that reads the same has the box.
+  defp cut(lines, %{menu: menu}) do
+    {above, last} = Enum.split(lines, -1)
+
+    with [footer] <- last,
+         true <- hints?(footer, menu.hints),
+         :error <- split_at_last_rule(above),
+         {:ok, above} <- without_more(drop_trailing_blanks(above), menu[:more]),
+         {rows, under} = under_text(above),
+         {:ok, read} <- under |> menu_options() |> withheld(above, footer, menu),
+         [_ | _] = question <- question([read.title | read.detail]) do
+      {:ok,
+       read
+       |> Map.take([:options, :selected, :withheld])
+       |> Map.merge(%{rows: rows, question: Enum.join(question, " ")})}
+    else
+      _ -> :none
+    end
+  end
+
+  # A release that counts the lines above the screen draws so on each cut menu, over its hints.
+  defp without_more(lines, nil), do: {:ok, lines}
+
+  defp without_more(lines, more) do
+    if List.last(lines, "") =~ more, do: {:ok, Enum.drop(lines, -1)}, else: :error
+  end
+
+  # The rows of the call's text, and the lines under its lower rule.
+  defp under_text(lines) do
+    text? = &rule?(&1, "╌")
+
+    case split_at_last_rule(lines, text?) do
+      {:ok, above, under} ->
+        rows = with {:ok, _, rows} <- split_at_last_rule(above, text?), do: rows
+        rows = if rows == :error, do: above, else: rows
+        {Enum.reject(rows, &(&1 == "")), under}
+
+      :error ->
+        {[], lines}
+    end
+  end
+
+  defp question(lines) do
+    asks = fn line -> String.starts_with?(line, "Do you want to ") end
+    {after_it, rest} = lines |> Enum.reverse() |> Enum.split_while(&(not asks.(&1)))
+    with [asked | _] <- rest, do: [asked | Enum.reverse(after_it)]
   end
 
   # A menu with no footer (F-1007): its last option is the one the release's reading names, and

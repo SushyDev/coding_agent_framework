@@ -10038,7 +10038,8 @@ text has that of the menu it was read from) and `OnRead` (a press goes only on a
 had read). Liveness: `CardShown`, and `TextComes` (once the request is stored and no other call
 may be the menu's, the card has the text). `Menu_Tall`, `Menu_TallEnds`, `Menu_TallPairs` and
 `Menu_TallCorrected` check the invariants with two calls, and `Menu_TallText` the liveness with
-one menu. `slow/Menu_Tall*` check both. `Intake.Table.menu_calls/5` reads the calls and requests,
+one menu. `slow/Menu_Tall*` check both. `Screen.cut_menu/2` reads what stands of a menu taller than
+its pane, `Intake.Table.menu_calls/5` reads the calls and requests,
 `Sessions.Shown` compares a menu with a text, and `Sessions.Fit` is the rule. The card and the press
 follow in F-1014's next units.
 

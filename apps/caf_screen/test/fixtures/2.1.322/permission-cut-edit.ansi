@@ -1,0 +1,24 @@
+[38;5;77m[48;5;22m 67 +[38;5;231mnew line 66
+[38;5;77m 68 +[38;5;231mnew line 67
+[38;5;77m 69 +[38;5;231mnew line 68
+[38;5;77m 70 +[38;5;231mnew line 69
+[38;5;77m 71 +[38;5;231mnew line 70
+[38;5;77m 72 +[38;5;231mnew line 71
+[38;5;77m 73 +[38;5;231mnew line 72
+[38;5;77m 74 +[38;5;231mnew line 73
+[38;5;77m 75 +[38;5;231mnew line 74
+[38;5;77m 76 +[38;5;231mnew line 75
+[38;5;77m 77 +[38;5;231mnew line 76
+[38;5;77m 78 +[38;5;231mnew line 77
+[38;5;77m 79 +[38;5;231mnew line 78
+[38;5;77m 80 +[38;5;231mnew line 79
+[38;5;77m 81 +[38;5;231mnew line 80
+[2m[49m 82 [0m[38;5;231m  No newline at end of file[39m
+[38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+[39m Do you want to make this edit to [1medit.txt[0m?
+ [38;5;153m❯[39m [38;5;246m1. [38;5;153mYes[39m
+   [38;5;246m2. [39mYes, and switch to [1maccept edits (auto-approve file edits and common file [0m
+      [1mcommands)[0m for this session [1m(shift+tab)[0m
+   [38;5;246m3. [39mNo
+
+ [38;5;246mEsc to cancel · Tab to amend[39m

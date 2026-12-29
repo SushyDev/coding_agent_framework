@@ -1,0 +1,24 @@
+ [2m[38;5;231m 65 [0m[38;5;231mtext line 65[39m
+ [2m[38;5;231m 66 [0m[38;5;231mtext line 66[39m
+ [2m[38;5;231m 67 [0m[38;5;231mtext line 67[39m
+ [2m[38;5;231m 68 [0m[38;5;231mtext line 68[39m
+ [2m[38;5;231m 69 [0m[38;5;231mtext line 69[39m
+ [2m[38;5;231m 70 [0m[38;5;231mtext line 70[39m
+ [2m[38;5;231m 71 [0m[38;5;231mtext line 71[39m
+ [2m[38;5;231m 72 [0m[38;5;231mtext line 72[39m
+ [2m[38;5;231m 73 [0m[38;5;231mtext line 73[39m
+ [2m[38;5;231m 74 [0m[38;5;231mtext line 74[39m
+ [2m[38;5;231m 75 [0m[38;5;231mtext line 75[39m
+ [2m[38;5;231m 76 [0m[38;5;231mtext line 76[39m
+ [2m[38;5;231m 77 [0m[38;5;231mtext line 77[39m
+ [2m[38;5;231m 78 [0m[38;5;231mtext line 78[39m
+ [2m[38;5;231m 79 [0m[38;5;231mtext line 79[39m
+ [2m[38;5;231m 80 [0m[38;5;231mtext line 80[39m
+[38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+[39m Do you want to create [1mlong.txt[0m?
+ [38;5;153m❯[39m [38;5;246m1. [38;5;153mYes[39m
+   [38;5;246m2. [39mYes, and switch to [1maccept edits (auto-approve file edits and common file [0m
+      [1mcommands)[0m for this session [1m(shift+tab)[0m
+   [38;5;246m3. [39mNo
+
+ [38;5;246mEsc to cancel · Tab to amend[39m
