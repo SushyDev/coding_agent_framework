@@ -321,6 +321,26 @@ defmodule CodingAgentFramework.MailboxHostsTest do
       assert notices(ctx) == []
     end
 
+    # The reasons as a node writes them: an older one can't write such a line, a newer one no file.
+    for reason <- [:too_long, {:due_file, :enospc}] do
+      @tag reason: reason
+      test "that a host can't take for its text, #{inspect(reason)}, is told at once", ctx do
+        m = send_to(ctx, "a long one")
+        quiet = send_to(ctx, "a ride", wake: false)
+        first = ordered()
+        assert uuids(first) == [m.uuid, quiet.uuid]
+        behind = send_to(ctx, "behind")
+        asked = Map.put(first, :n, 1)
+        %{body: %{"reason" => why}} = Facts.outcome(asked, :refused, ctx.reason)
+        said(ctx, first, "refused", why)
+
+        becomes(ctx, m, "undelivered")
+        assert [text] = notices(ctx)
+        assert text =~ "message #{m.id} to d1"
+        assert uuids(ordered()) == [behind.uuid, quiet.uuid]
+      end
+    end
+
     test "whose hook had no known end is told as perhaps read and acted on", ctx do
       m = send_to(ctx, "one")
       said(ctx, ordered(), "unknown", "tool_call")

@@ -134,6 +134,38 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     end
   end
 
+  # The link takes an order of 1,048,576 bytes, a line to an agent takes 262,144.
+  describe "a text longer than a line takes" do
+    test "of a message goes in as a line that names its file, before the next one", ctx do
+      node = start_node(ctx)
+      [first, long, next] = for _ <- 1..3, do: Stream.uuid()
+      text = "From main (message): " <> String.duplicate("x", 300_000)
+      order(ctx, 1, "start", start(first))
+      order(ctx, 2, "message", %{"uuid" => long, "text" => text})
+      order(ctx, 3, "message", %{"uuid" => next, "text" => "next"})
+      facts = facts_until(ctx, node, &(fact(&1, 2) && told?(&1, "turn", 2)))
+
+      assert %{outcome: {2, "done"}} = fact(facts, 2)
+      assert [file] = File.ls!(Sessions.due_dir(ctx.dir, "d1"))
+      assert File.read!(Path.join(Sessions.due_dir(ctx.dir, "d1"), file)) == text
+      facts_until(ctx, node, &told?(&1, "turn", 3))
+      assert HeadlessStandIn.taken(ctx.dir) == for(u <- [first, long, next], do: "message #{u}")
+      assert fold(ctx, row(ctx).session_id).requests == %{}
+    end
+
+    test "of a start goes in as a line that names its file", ctx do
+      node = start_node(ctx)
+      uuid = Stream.uuid()
+      text = String.duplicate("x", 300_000)
+      order(ctx, 1, "start", put_in(start(uuid)["first"]["text"], text))
+      facts = facts_until(ctx, node, &told?(&1, "turn", 1))
+      assert %{outcome: {1, "done"}} = fact(facts, 1)
+      assert [file] = File.ls!(Sessions.due_dir(ctx.dir, "d1"))
+      assert File.read!(Path.join(Sessions.due_dir(ctx.dir, "d1"), file)) == text
+      assert HeadlessStandIn.taken(ctx.dir) == ["message #{uuid}"]
+    end
+  end
+
   test "a run is told gone before the next one starts", ctx do
     node = start_node(ctx)
     order(ctx, 1, "start", start(Stream.uuid()))
