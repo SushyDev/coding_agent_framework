@@ -128,7 +128,7 @@ defmodule CodingAgentFramework.RunsOpenTest do
   test "with a silent part, only a run the other one holds is open; the rest is not known", ctx do
     assert {:ok, _} = here(ctx, "a", "run-app", @here)
     away(ctx, "run-c", "run-app", @away, nil)
-    read = fn -> Open.callers(ctx.parts, [@here, @away], timeout: 50) end
+    read = fn -> Open.callers(ctx.parts, [@here, @away], timeout: scaled(200)) end
 
     assert silent(ctx.parts.follow, read) == %{@here => :open, @away => :unread}
     assert silent(ctx.parts.scheduler, read) == %{@here => :unread, @away => :open}
@@ -164,7 +164,7 @@ defmodule CodingAgentFramework.RunsOpenTest do
 
   test "a silent part makes an agent's runs unknown, unless another holds an open one", ctx do
     assert {:ok, _} = here(ctx, "a", "fix-1", @here)
-    read = fn name -> fn -> Open.agent(ctx.parts, name, timeout: 200) end end
+    read = fn name -> fn -> Open.agent(ctx.parts, name, timeout: scaled(200)) end end
 
     assert silent(ctx.parts.follow, read.("fix-1")) == {:ok, %{open: ["run:a"], ended: nil}}
     assert {:unknown, _} = silent(ctx.parts.follow, read.("fix-2"))
