@@ -702,9 +702,12 @@ defmodule CodingAgentFramework.InletTest do
     assert {:ok, %{detail: [_, still]}} = Inlet.look(ctx.inlet, "alpha", @release)
     assert still =~ "block this request in …, to avoid"
     menu = {:menu, "Teach auto mode about your environment?", detail, options, nil}
-    assert {:ok, :sent} = Inlet.choose(ctx.inlet, "alpha", menu, not_now, press(ctx.inlet))
+
+    # A loaded host reads the screen mid-draw more often, and each such read starts the settle again.
+    probe = %Probe{inner: ctx.server, test: self()}
+    inlet = start_supervised!({Inlet, tmux: probe, see: scaled(2_000)}, id: :scaled)
+    assert {:ok, :sent} = Inlet.choose(inlet, "alpha", menu, not_now, press(inlet))
     assert ScreenStandIn.menu_answer(ctx.dir) == not_now
-    inlet = ctx.inlet
     assert_received {:write, ^inlet, {:keys, ["Down"]}}
     assert_received {:write, ^inlet, {:keys, ["Enter"]}}
   end

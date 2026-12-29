@@ -259,7 +259,7 @@ defmodule CodingAgentFramework.JobsTest do
 
   test "ChangeSaid: a run alone in its copy answers what it changed, and its row keeps it", c do
     args = ~w(write a.txt changed d/b.txt two c.txt three)
-    opts = [alone: true, fetch: ["d"]]
+    opts = [alone: true, fetch: ["d/b.txt"]]
     lost = {:ok, %{count: 2, paths: ["a.txt", "c.txt"]}}
     assert {:ok, %{exit: 0, fetch: :done, changed: ^lost}} = run(c, "j1", "box", args, opts)
     assert Jobs.changed(row(c, "j1")) == lost

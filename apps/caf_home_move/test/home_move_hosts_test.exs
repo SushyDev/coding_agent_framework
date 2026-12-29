@@ -172,6 +172,8 @@ defmodule CodingAgentFramework.HomeMoveHostsTest do
     # In a list of the columns a later build added.
     added = ~s|@added ["x TEXT", "host TEXT"]\n|
     assert hosted(added <> "Store.open(path, @schema, added: [three: @added])") == ["three"]
+    lists = ~s|@added_to [three: @added, other: ["x TEXT"]]|
+    assert hosted(added <> lists) == ["three"]
     assert hosted(~s|@added [four: ["x TEXT", "host TEXT"]]|) == ["four"]
 
     # A form it does not know is told, not passed over; a doctest's table is no part's.
@@ -215,7 +217,7 @@ defmodule CodingAgentFramework.HomeMoveHostsTest do
     with true <- String.ends_with?(before, "\""),
          [_, name] <-
            Regex.run(~r/(\w+): \[[^\[\]]*\z/, before) ||
-             Regex.run(~r/added: \[(\w+): @added\]/, source) do
+             Regex.run(~r/\[(\w+): @added[,\]]/, source) do
       name
     else
       _ -> nil
