@@ -6608,6 +6608,10 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   quiet hours until when, and `look` says it for as long as it waits. `run_delegate` answers such a start at once,
   since its report may be days away. The tool `end` takes a waiting start back: nothing went to the host, and the name
   and the branch are free. A git there that is older than 2.43 is one of the reasons.
+  A fetched commit has no branch here, but the ref `refs/caf/hosts/<host>/<start>/<branch>`. The report, the notice of
+  an end with no report, and `look` name that ref and the short commit id once the newest work was fetched. Until then
+  they say that the commit is still on the host, and at which step the last try to get it failed. A report is mostly
+  told before its fetch, and is not told again after it: `look` has the commit then.
 - **Which builds a node and an instance may go back to** (F-891). The setup of a worktree on a host leaves the ref
   `refs/caf/starts/<start>/setting` while it runs. A build that does not know it can't tell such a worktree from one
   with an agent's files. So every build that a node, or its instance, may go back to has to know that ref. A host first

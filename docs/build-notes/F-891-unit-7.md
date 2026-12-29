@@ -1195,6 +1195,19 @@ tool of the instance". It runs a real instance and a real node.
 - Not in this commit: a person's functions for hosts' starts and removals (`HostSeats.Acts`, `Removals`, with
   `calls: &HostLinks.removed/2`). The surface has no caller of either.
 
+## 7f, eighteenth commit. A parent is told where the commit is
+
+- new-13, as it was accepted. `HostSeats.Commits.newest/2` reads where the newest commit of a start is: here with its
+  ref, there with the last try that failed, or lost. `HostSeats.fetched?/3` compares what the last fetch was for with
+  what is there now, so an earlier commit is never given as the newest.
+- `Rules.commit/2` has the words, for the report, the notice and `look`. A failed try is named by its step and kind.
+  What the program printed is not in it.
+- `Mailbox.report/6` takes the line as `tail:`. It adds the line after it looked whether the parent has the text already.
+  With the line in the text, a reply that the agent had sent as a message would reach the parent twice.
+- A commit before it: `look` crashed on a start with a plain reason, `new` or `gone`. `HostEnds.told/3` gives a list alone.
+- A commit after it, a test alone: on a node with scopes, a heavy command under another agent's name is refused, and
+  one under its own is `proven`. It runs where the user's systemd starts a scope.
+
 ## What was checked
 
 `bin/check-model LinkReturn`: 5 of 5. `LinkReturn_Twice` has 138,896 states and takes 2 seconds. Of its breaks,
@@ -1304,6 +1317,17 @@ Of the seventeenth, each of these was taken out, and a test failed:
 | the answer has `waits`, in words; `run_delegate` answers a waiting start at once; `look` has the reason | `host_start_test`, on a held host |
 | no read of open work here for an agent there | `host_start_test`, a call that wants the report |
 | a repeated start has its `brief_uuid` | `delegates_test`, a start on another host waits there |
+
+Of the eighteenth, and the commits beside it, each of these was taken out, and a test failed:
+
+| Guard | The test that fails |
+|---|---|
+| only a list is `waits` | `host_reports_test`, a start whose host was not looked at yet |
+| a fetch for older work does not count; a commit that is lost; a start that never ran has none | `host_reports_test`, the report and `look` say where |
+| the step that failed is named | the same |
+| the line in the report; the one in the notice | `host_reports_test`, a report told after the fetch; the notice of an end |
+| the text is compared without the line | `mailbox_copy_test`, a line that the framework adds |
+| a node with scopes reads whose a wrapper is | `host_start_test`, on a node with scopes |
 
 ## Findings
 
@@ -1417,5 +1441,5 @@ design should say which of the others stand in the place of an answer.
 What happened: the end-to-end test looked for the agent's branch in the project's checkout here, and there is none.
 The commit is at `refs/caf/hosts/<host>/<start>/<branch>`. Why: a name under `refs/heads` could meet a branch of
 this host, so 7 gave each fetched commit a ref of its own. No answer, report or `look` names it. What I did: the test
-reads that ref, and nothing else changed. What the design should change: `look` and the notice of the report name the
+reads that ref. It was accepted, and the eighteenth commit builds it. What the design should change: `look` and the notice of the report name the
 ref, or the commit's id, once it was fetched.

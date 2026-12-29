@@ -10,6 +10,7 @@ defmodule CodingAgentFramework.Delegates.HostReports.Rules do
   """
 
   alias CodingAgentFramework.Delegates.Turn
+  alias CodingAgentFramework.HostSeats
   alias CodingAgentFramework.Sessions.Hosts
 
   @typedoc """
@@ -209,6 +210,52 @@ defmodule CodingAgentFramework.Delegates.HostReports.Rules do
     if open == [],
       do: text,
       else: text <> "\n\nStill open when this was told: #{Enum.join(open, ", ")}."
+  end
+
+  @doc """
+  Where an agent's commit on `host` is, for its parent, or nil when it never ran there. `where` is the answer of
+  `CodingAgentFramework.HostSeats.Commits.newest/2`.
+
+      iex> alias CodingAgentFramework.Delegates.HostReports.Rules
+      iex> Rules.commit("box", {:here, %{commit: String.duplicate("a", 40), ref: "refs/caf/hosts/box/7/fix/1"}})
+      "Its commit aaaaaaaaaaaa is on this host, at refs/caf/hosts/box/7/fix/1."
+      iex> Rules.commit("box", {:there, nil})
+      "Its commit is still on host box. `look` names it once it is fetched."
+      iex> Rules.commit("box", {:there, ~s(["fetch","unknown","timeout"])})
+      "Its commit is still on host box: the last try to get it failed (fetch, unknown). `look` names it once it is fetched."
+      iex> Rules.commit("box", {:lost, %{before: nil, ref: "refs/caf/hosts/box/7/fix/1"}})
+      "Host box does not have its commit."
+      iex> Rules.commit("box", {:lost, %{before: String.duplicate("a", 40), ref: "refs/caf/hosts/box/7/fix/1"}})
+      "Host box does not have its commit. An earlier one, aaaaaaaaaaaa, is on this host, at refs/caf/hosts/box/7/fix/1."
+      iex> Rules.commit("box", nil)
+      nil
+  """
+  @spec commit(String.t(), HostSeats.Commits.where() | nil) :: String.t() | nil
+  def commit(_host, nil), do: nil
+
+  def commit(_host, {:here, %{commit: commit, ref: ref}}),
+    do: "Its commit #{at(commit)} is on this host, at #{ref}."
+
+  def commit(host, {:there, stuck}),
+    do: "Its commit is still on host #{host}#{failed(stuck)}. `look` names it once it is fetched."
+
+  def commit(host, {:lost, %{before: nil}}), do: "Host #{host} does not have its commit."
+
+  def commit(host, {:lost, %{before: before, ref: ref}}),
+    do:
+      "Host #{host} does not have its commit. An earlier one, #{at(before)}, is on this host, at #{ref}."
+
+  defp at(commit), do: String.slice(commit, 0, 12)
+
+  # The step and the kind alone: the rest is what a program printed.
+  defp failed(stuck) do
+    case JSON.decode(stuck || "") do
+      {:ok, [step, kind | _]} when kind in ["refused", "unknown"] ->
+        ": the last try to get it failed (#{step}, #{kind})"
+
+      _ ->
+        ""
+    end
   end
 
   @doc """
