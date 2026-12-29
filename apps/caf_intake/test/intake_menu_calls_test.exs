@@ -26,8 +26,17 @@ defmodule CodingAgentFramework.IntakeMenuCallsTest do
 
     made = MenuEnd.of(bash("ls ran"))
     assert %{calls: [first, second], requests: requests, all?: true} = read(db)
-    assert first == %{id: ran, agent: nil, tool: "Bash", end: made, ended: true}
-    assert %{id: ^open, ended: false} = second
+
+    assert first == %{
+             id: ran,
+             tool_use_id: "ran",
+             agent: nil,
+             tool: "Bash",
+             end: made,
+             ended: true
+           }
+
+    assert %{id: ^open, tool_use_id: "open", ended: false} = second
 
     assert requests == [
              %{id: asked, agent: nil, tool: "Bash", input: %{"command" => "ls ran"}},

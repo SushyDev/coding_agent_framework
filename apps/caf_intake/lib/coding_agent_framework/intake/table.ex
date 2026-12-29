@@ -964,7 +964,7 @@ defmodule CodingAgentFramework.Intake.Table do
   ended when row `upto` was: a call counts as ended by `from`, and as posted by `upto`.
 
     - `calls`, those not ended and, since a request names no call, each one posted since the turn of
-      the oldest of these began, by id: the row's `id`, `agent` (nil for the main one), `tool`, `end`
+      the oldest of these began, by id: the row's `id`, `tool_use_id`, `agent` (nil for the main one), `tool`, `end`
       (`Intake.MenuEnd`) and `ended`, by the rule of `not_ended/5`;
     - `requests`, the `PermissionRequest`s posted since that turn began, by id: `id`, `agent`, `tool`
       and `input`. Claude Code's own have no `tool_use_id`, so their rows name no event and no
@@ -984,7 +984,7 @@ defmodule CodingAgentFramework.Intake.Table do
       [] ->
         %{calls: [], requests: [], all?: true}
 
-      [[_id, _agent, _tool, _end, _ended, low] | _] = rows ->
+      [[_id, _use_id, _agent, _tool, _end, _ended, low] | _] = rows ->
         posts = Store.query(db, requests_statement(), session ++ [upto, low, @menu_requests + 1])
         requests = for [id, "" <> data] <- posts, do: request(id, JSON.decode!(data))
 
@@ -998,8 +998,8 @@ defmodule CodingAgentFramework.Intake.Table do
     end
   end
 
-  defp menu_call([id, agent, tool, made, ended, _low]),
-    do: %{id: id, agent: agent, tool: tool, end: made, ended: ended == 1}
+  defp menu_call([id, use_id, agent, tool, made, ended, _low]),
+    do: %{id: id, tool_use_id: use_id, agent: agent, tool: tool, end: made, ended: ended == 1}
 
   defp request(id, %{"tool_name" => "" <> tool, "tool_input" => %{} = input} = post) do
     agent = with "" <- post["agent_id"], do: nil
@@ -1022,7 +1022,8 @@ defmodule CodingAgentFramework.Intake.Table do
     turns("?6") <>
       ", low AS MATERIALIZED (SELECT min(coalesce((#{first}), e.id)) AS id #{calls}" <>
       "AND NOT (#{over("?6")})) " <>
-      "SELECT e.id, e.agent_id, e.tool_name, e.menu_end, " <>
+      "SELECT e.id, substr(e.key, length('PreToolUse:' || e.session_id || ':') + 1), " <>
+      "e.agent_id, e.tool_name, e.menu_end, " <>
       "CASE WHEN #{over("?6")} THEN 1 ELSE 0 END, (SELECT id FROM low) #{calls}" <>
       "AND e.id >= (SELECT id FROM low) ORDER BY e.id DESC LIMIT ?5"
   end

@@ -3459,6 +3459,7 @@ defmodule CodingAgentFramework do
     [
       inlet: pid.(:inlet),
       press: press(c, w),
+      intake: pid.(:intake),
       # A startup dialog the config's `dialogs` does not answer waits on a person (F-140), who
       # answers it through the inbox (`answer/4`).
       dialog: &Config.dialog(c, &1, &2),

@@ -308,7 +308,8 @@ defmodule CodingAgentFramework.Sessions do
   (required with `inlet:`: the `timeout:` each of this process's presses passes the `Inlet`,
   `Inlet.press_timeout/1` of `Inlet.press_bound_at/2` of the `Inlet`'s own `see:` and its tmux
   server's bound, as the tree computes it for every caller of a press, F-828b; with an `Inlet`
-  and no `press:` the start stops `{:bad, :press}`), `dialog:`
+  and no `press:` the start stops `{:bad, :press}`), `intake:` (the host's `Intake`, told which call
+  a press refused, `Intake.refused_by_press/5`; none by default, and then no call is marked), `dialog:`
   (the app's callback for a startup dialog, `fn kind, options -> {:answer, label} | :ask end`,
   by default `Sessions.Dialog.ask/2`: ask a person), `look:` (ms between reads of a pane that
   waits on a person, and of each running interactive row's for a menu, default 5 000),
@@ -1320,6 +1321,7 @@ defmodule CodingAgentFramework.Sessions do
         cat: Programs.fetch(programs, :cat),
         prompt_max: ClaudeCLI.prompt_max(Programs.os(programs)),
         inlet: Keyword.get(opts, :inlet),
+        intake: Keyword.get(opts, :intake),
         dialog: Keyword.get(opts, :dialog, &Dialog.ask/2),
         # The `timeout:` each press passes the `Inlet`, the tree's (F-828b). Nil with no `Inlet`.
         press: press,
@@ -2711,11 +2713,18 @@ defmodule CodingAgentFramework.Sessions do
           else: Menu.mark(field, mark, fields)
 
       write(state, row, menu: menu && Store.text(menu))
+      if mark == "sent", do: mark_refused(state, row, menu)
     end
 
     if press.act, do: settle_menu(state.acts, press.act, answer)
     GenServer.reply(press.from, answer)
     {:noreply, read_menus(state)}
+  end
+
+  # What came of a refused call's mark: one that is lost costs a press at most.
+  def handle_info({ref, {:refused_marked, _answer}}, state) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, state}
   end
 
   # A dialog's press answered, from its task.
@@ -3501,6 +3510,29 @@ defmodule CodingAgentFramework.Sessions do
     do: Acts.settle(acts, act, :failed, reason: why, free: true)
 
   defp settle_menu(acts, act, answer), do: Acts.answered(acts, act, answer)
+
+  # Menu.tla's MarkRefused (F-1011): a press read as sent refused the one call its card could be of.
+  # A task tells `Intake`, so a slow one holds neither this process nor the press's caller.
+  defp mark_refused(%{intake: nil}, _row, _field), do: :ok
+
+  defp mark_refused(state, row, field) do
+    with {place, call} <- Menu.refused(field) do
+      {intake, path, {_, account, id} = session} =
+        {state.intake, state.db_path, calls_of(state, row)}
+
+      Task.async(fn ->
+        answer =
+          try do
+            with {:ok, one} <- Calls.refused(path, session, place, call),
+                 do: Intake.refused_by_press(intake, account, id, one)
+          catch
+            how, _ -> {:unknown, {how, :refused_by_press}}
+          end
+
+        {:refused_marked, answer}
+      end)
+    end
+  end
 
   # F-1031: a press refused as the row of one of the session's calls is owed, or never written.
   defp not_stored({:refused, {:unread_calls, :call_not_stored}}), do: {:refused, :call_not_stored}

@@ -27,7 +27,7 @@ defmodule CodingAgentFramework.Sessions.Menu do
   call alone may be it, `request`, its stored request's row, and `whole`, that request's text. Else
   `why` says why there is no text, and no Yes is taken. Its rows don't say whose menu it is, so its
   calls do: `seen/4` keeps the card by them, and `still/4` checks a press by them. `over` has the
-  calls that a No of the framework's refused. It outlives its card, since no row says so, and loses
+  calls that a No of the framework's refused. It outlives its card, since no row may say so yet, and loses
   a call at the look that finds it ended or no longer stored (`Sessions.Calls.fit/5`).
 
   A menu is one menu by its title, detail, options and count, as read:
@@ -316,6 +316,37 @@ defmodule CodingAgentFramework.Sessions.Menu do
   """
   @spec over(map | nil) :: [integer]
   def over(field), do: (field || %{})["over"] || []
+
+  @doc """
+  What a press that refused this menu's call was of, once it was read as sent: `{place, call}` for
+  `Sessions.Calls.refused/4`, or nil when it refused no call, or nobody knows which. `call` is the
+  row of a cut menu's one call, and nil for a menu that shows all. A menu with no No among its
+  options may be no call's: `esc` leaves the agent's own pickers too.
+
+      iex> alias CodingAgentFramework.Sessions.Menu
+      iex> field = %{"place" => [4, 5], "options" => ["Yes", "No"], "label" => "No"}
+      iex> Menu.refused(field)
+      {{4, 5}, nil}
+      iex> {Menu.refused(%{field | "label" => "Yes"}), Menu.refused(%{field | "options" => ["Stay"]})}
+      {nil, nil}
+      iex> cut = &Map.put(field, "cut", %{"calls" => &1})
+      iex> {Menu.refused(cut.([4])), Menu.refused(cut.([4, 7]))}
+      {{{4, 5}, 4}, nil}
+  """
+  @spec refused(map) :: {{integer, integer}, integer | nil} | nil
+  def refused(%{"label" => label, "options" => options} = field) do
+    place = place(field)
+
+    if place && refusal?(label) && Enum.any?(options, &refusal?/1) do
+      case field["cut"] do
+        nil -> {place, nil}
+        %{"calls" => [call]} when is_integer(call) -> {place, call}
+        _several -> nil
+      end
+    end
+  end
+
+  def refused(_field), do: nil
 
   defp refused(field, []), do: field
   defp refused(field, over), do: Map.put(field, "over", over)
