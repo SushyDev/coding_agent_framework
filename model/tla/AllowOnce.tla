@@ -99,6 +99,24 @@
 (* A cut that nobody saw is marked as written (`heard` is "cut"). The card *)
 (* says `ran` then, though the call did not run: this is the limit.        *)
 (*                                                                         *)
+(* The press itself may be cut (F-1020's new-3). `Refusals` claims an act, *)
+(* sends `Intake` the answer with the act's id (`Send`), and settles the   *)
+(* act (`Answered`). It may restart between any two, or hear nothing in    *)
+(* time (`AnswerUnknown`). The answer may then still be under way, and be  *)
+(* handled at any later time. So `Refusals` asks `Intake` what became of   *)
+(* the act (`Look`). `Intake` answers from the hold:                       *)
+(*   - it was answered by this act: the grant is watched like any other.   *)
+(*     `Refusals` sends no message for it again;                           *)
+(*   - it is still held: `Intake` refuses that act's answer from now on    *)
+(*     (`void`), in the same step. No order of the two messages is needed: *)
+(*     the answer came first and the hold says so, or it comes later and   *)
+(*     is refused. `Refusals` frees the key, and the person may press again *)
+(*     (`PressAgain`), which is an act with a higher id;                   *)
+(*   - it is over with no answer: nothing was given, and there is no end   *)
+(*     to write (`ungiven`).                                               *)
+(* The `:end` may get no answer either (`Unheard`). `Refusals` then keeps  *)
+(* the grant and asks once more, and reads the word that `Intake` kept.    *)
+(* Only a second silence makes it `unknown`.                               *)
 (* Rules: a grant runs at most one call, only one of the allowed input,   *)
 (* only after a call was asked, and nothing past its window; a call made  *)
 (* once the grant was spent runs nothing on it, relayed or not; no input  *)
@@ -109,7 +127,10 @@
 (* says `ran` only of a marked `allow`, `expired_unused` only when no call *)
 (* ran and no `ask` is in doubt, and `unknown` never of an `allow` that    *)
 (* was marked in time, unless `Intake` restarted; `unknown` gives one      *)
-(* notice and no other end gives any; and the card always ends.            *)
+(* notice and no other end gives any; a key is freed, and a card says that *)
+(* nothing was given, only when no grant was or will be; a press after it  *)
+(* counts; the card says the word that `Intake` kept; and the card always  *)
+(* ends.                                                                   *)
 (*                                                                         *)
 (* Models the grant of CodingAgentFramework.Intake (`answer/4`'s           *)
 (* `:retry_once`, `grant/3`, a request's spend), the framework's wrap as   *)
@@ -122,6 +143,9 @@
 (*                                                                         *)
 (* Left abstract: the message's text, how `Mailbox` delivers it           *)
 (* (`Delivery.tla`), and a notice or an end that its store did not take.   *)
+(* No time passes while a press is cut. The second ask for the end comes   *)
+(* at once here. In the code it comes on a cue, or shortly before          *)
+(* `Intake`'s own timer, after which it keeps no word.                     *)
 (* An input stands for the whole key: account, session, subagent,          *)
 (* tool and input. A request that spends no grant is left out: one with   *)
 (* an id is a permission card (`Hold.tla`), and one with none is a        *)
@@ -141,6 +165,8 @@ CONSTANTS
     MaxRepeats,     \* how many calls the agent makes with the allowed input, at most
     MaxPosts,       \* how many times one call's request is posted, at most
     Restarts,       \* which of "intake" and "refusals" may restart, once each
+    Cuts,           \* "press": the model starts at the claim, and the answer may not be heard;
+                    \* "end": the end may not be heard, twice at most
     Break           \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -174,7 +200,14 @@ Breaks == {
     "RestartForgets", \* Refusals watches no grant after its restart, as before F-1020
     "NoticeUnkeyed", \* the notice is stored again after a restart
     "NoticeLast",  \* the notice is stored after the end is written
-    "ExpiredTold"  \* the end `expired_unused` gives a notice too
+    "ExpiredTold", \* the end `expired_unused` gives a notice too
+    "CutForgotten", \* nobody asks what became of a cut press, as before F-1020's new-3
+    "FreesGiven",  \* the key of a cut press is freed though its grant was given
+    "FreesUnderWay", \* the key is freed, and Intake still takes the answer under way
+    "VoidsAll",    \* Intake refuses the next press too
+    "CutIsUnknown", \* a cut press whose grant was given ends `unknown` at once
+    "TellsUngiven", \* a cut press that gave nothing gives a notice
+    "EndGivesUp"   \* an end that was not heard is `unknown` at once
 }
 
 ASSUME Break \in Breaks
@@ -182,6 +215,7 @@ ASSUME Allowed \in Inputs
 ASSUME Window \in Nat \ {0} /\ DeliveryBound \in Nat \ {0}
 ASSUME MaxRepeats \in Nat \ {0} /\ MaxPosts \in Nat \ {0}
 ASSUME Restarts \subseteq {"intake", "refusals"}
+ASSUME Cuts \subseteq {"press", "end"}
 
 None == -1
 MaxTime == DeliveryBound + Window
@@ -189,6 +223,9 @@ MaxTime == DeliveryBound + Window
 \* A call: its input and its number, which stand for its `tool_use_id`.
 Calls == Inputs \X (1..MaxRepeats)
 NoCall == <<"none", 0>>
+
+\* How many times the person may press.
+Presses == 2
 
 \* What the app's rules, and the framework after them, answer a `PreToolUse`.
 Answers == {"plain", "note", "none", "wrap", "correct"}
@@ -199,9 +236,9 @@ Carried(answer) == IF answer \in {"plain", "note", "none"} THEN "own" ELSE answe
 
 VARIABLES
     now,         \* the clock
-    msg,         \* the message: "queued", "delivered", "given_up"
+    msg,         \* the message: "none", "queued", "delivered", "given_up"
     deliveredAt, \* when it was delivered, or None
-    grant,       \* Intake's grant: "free", "asked", "spent", "dropped"
+    grant,       \* Intake's grant: "none" before it is given, "free", "asked", "spent", "dropped"
     bound,       \* the call the grant was asked for, or NoCall
     armed,       \* Refusals armed the grant at delivery
     deadline,    \* the grant's deadline: no call runs at or past it
@@ -223,23 +260,33 @@ VARIABLES
     found,       \* the end Refusals read and has not written, or "none"; "tell" in a break
     kept,        \* the word Intake keeps of the grant it ended, or "none"
     told,        \* how many notices are stored
-    card         \* the closed card's grant: "open", "ran", "expired_unused", "unknown"
+    card,        \* the closed card's grant: "open", "ran", "expired_unused", "unknown"; or
+                 \* "ungiven", with no end written
+    unheard,     \* how many times Refusals heard no answer to the end
+    press,       \* the press: "claimed", "asked", "look" once cut, "watch", or "freed"
+    act,         \* the id of the press's act
+    way,         \* the acts whose answer is under way to Intake
+    void,        \* Intake refuses the answer of each act up to this id
+    hold         \* the denial's hold: "held", "given", or "over" with no grant
 
 callVars == <<bound, made, carries, posts, ask, allow, heard, runs, spends, ranAt, ranBy,
               missed, again, late>>
 
-endVars == <<restarted, found, kept, told, card>>
+pressVars == <<press, act, way, void, hold>>
+
+endVars == <<restarted, found, kept, told, card, unheard, pressVars>>
 
 vars == <<now, msg, deliveredAt, grant, armed, deadline, endVars, callVars>>
 
 \* The press at time 0: the hold answered `retry`, the grant stored, and the
 \* message queued. Until delivery the deadline is the backstop. An identical
-\* call may have been made before the press, its menu still up.
+\* call may have been made before the press, its menu still up. With "press" in
+\* `Cuts` only the act is claimed yet.
 Init ==
     /\ now = 0
-    /\ msg = "queued"
+    /\ msg = IF "press" \in Cuts THEN "none" ELSE "queued"
     /\ deliveredAt = None
-    /\ grant = "free"
+    /\ grant = IF "press" \in Cuts THEN "none" ELSE "free"
     /\ bound = NoCall
     /\ armed = FALSE
     /\ deadline = IF Break = "ArmAtPress" THEN Window ELSE DeliveryBound + Window
@@ -261,6 +308,86 @@ Init ==
     /\ kept = "none"
     /\ told = 0
     /\ card = "open"
+    /\ unheard = 0
+    /\ press = IF "press" \in Cuts THEN "claimed" ELSE "watch"
+    /\ act = 1
+    /\ way = {}
+    /\ void = 0
+    /\ hold = IF "press" \in Cuts THEN "held" ELSE "given"
+
+pressOnly == <<now, deliveredAt, armed, deadline, restarted, kept, unheard, callVars>>
+
+\* Refusals sends Intake the answer, with the act's id.
+Send ==
+    /\ press = "claimed"
+    /\ press' = "asked"
+    /\ way' = way \cup {act}
+    /\ UNCHANGED <<pressOnly, msg, grant, found, told, card, act, void, hold>>
+
+\* Intake handles the answer of act `a`, perhaps long after it was sent.
+IntakeAnswers(a) ==
+    /\ a \in way
+    /\ way' = way \ {a}
+    /\ IF hold = "held" /\ a > void
+         THEN hold' = "given" /\ grant' = "free"
+         ELSE UNCHANGED <<hold, grant>>
+    /\ UNCHANGED <<pressOnly, msg, found, told, card, press, act, void>>
+
+\* The key is free. The card ends with its hold.
+Frees ==
+    /\ press' = "freed"
+    /\ card' = IF hold = "held" THEN "open" ELSE "ungiven"
+
+\* Refusals hears Intake's answer: it sends the message and watches the grant, or
+\* the hold was over.
+Answered ==
+    /\ press = "asked" /\ act \notin way
+    /\ IF hold = "given"
+         THEN press' = "watch" /\ msg' = "queued" /\ UNCHANGED card
+         ELSE Frees /\ UNCHANGED msg
+    /\ UNCHANGED <<pressOnly, grant, found, told, act, way, void, hold>>
+
+\* Refusals hears nothing in time: the answer is under way still, or was handled.
+\* Or Intake's store was busy (`busy`), and the answer did nothing.
+AnswerUnknown(busy) ==
+    /\ press = "asked"
+    /\ press' = "look"
+    /\ busy => act \in way
+    /\ way' = IF busy THEN way \ {act} ELSE way
+    /\ UNCHANGED <<pressOnly, msg, grant, found, told, card, act, void, hold>>
+
+\* Refusals asks Intake what became of the cut act, and Intake answers from the
+\* hold and refuses the act from now on, in one step.
+Look ==
+    /\ press = "look"
+    /\ Break # "CutForgotten"
+    /\ IF hold = "given" /\ Break # "FreesGiven"
+         THEN /\ press' = "watch"
+              /\ IF Break = "CutIsUnknown" THEN found' = "unknown" /\ told' = 1
+                                           ELSE UNCHANGED <<found, told>>
+              /\ UNCHANGED <<card, void>>
+         ELSE /\ Frees
+              /\ void' = CASE Break = "FreesUnderWay" -> void
+                           [] Break = "VoidsAll" -> act + 1
+                           [] OTHER -> act
+              /\ told' = IF Break = "TellsUngiven" THEN 1 ELSE told
+              /\ UNCHANGED found
+    /\ UNCHANGED <<pressOnly, msg, grant, act, way, hold>>
+
+\* The person presses again on the card that is still open.
+PressAgain ==
+    /\ press = "freed" /\ hold = "held"
+    /\ act < Presses
+    /\ act' = act + 1
+    /\ press' = "claimed"
+    /\ UNCHANGED <<pressOnly, msg, grant, found, told, card, way, void, hold>>
+
+\* The hold's deadline passes, or its request ends.
+HoldEnds ==
+    /\ hold = "held"
+    /\ hold' = "over"
+    /\ card' = IF press = "freed" THEN "ungiven" ELSE card
+    /\ UNCHANGED <<pressOnly, msg, grant, found, told, press, act, way, void>>
 
 \* Mailbox settles the message delivered: the agent read it, perhaps
 \* mid-turn and late. Not fair: it may never come.
@@ -286,6 +413,7 @@ Arm ==
     /\ ~armed
     /\ card = "open"
     /\ grant \in {"free", "asked"}
+    /\ press = "watch"
     /\ ~Blind
     /\ armed' = TRUE
     /\ deadline' = IF Break = "ArmAtPress" THEN deadline ELSE now + Window
@@ -319,7 +447,7 @@ Most(x) == IF x = Allowed THEN MaxRepeats ELSE 1
 \* its deadline has not come; else the classifier checks the call. Once Intake has
 \* no grant, a call changes nothing that a rule reads, so none is made.
 Make(x, answer) ==
-    /\ grant # "dropped"
+    /\ grant \notin {"none", "dropped"}
     /\ made[x] < Most(x)
     /\ made' = [made EXCEPT ![x] = @ + 1]
     /\ carries' = [carries EXCEPT ![<<x, made[x] + 1>>] = Carried(answer)]
@@ -479,6 +607,7 @@ Stored == IF Break = "NoticeUnkeyed" THEN told + 1 ELSE 1
 
 Watches ==
     /\ card = "open"
+    /\ press = "watch"
     /\ found = "none"
     /\ Break # "NoClose" \/ grant = "spent"
     /\ ~(Break = "RestartForgets" /\ Blind)
@@ -492,7 +621,26 @@ Close ==
     /\ grant' = "dropped"
     /\ kept' = IF Break = "EndForgets" \/ grant = "dropped" THEN kept ELSE End
     /\ told' = IF End \in Tells THEN Stored ELSE told
-    /\ UNCHANGED <<now, msg, deliveredAt, armed, deadline, restarted, card, callVars>>
+    /\ UNCHANGED <<now, msg, deliveredAt, armed, deadline, restarted, card, unheard, pressVars,
+                   callVars>>
+
+\* Refusals asks for the end and hears nothing. Intake handled it, or handles it
+\* before the next ask, which comes after it. After the second silence Intake's own
+\* timer has ended the grant, and its word is gone.
+Unheard(handled) ==
+    /\ "end" \in Cuts
+    /\ unheard < 2
+    /\ Watches
+    /\ Due \/ grant = "dropped"
+    /\ unheard' = unheard + 1
+    /\ IF unheard = 1
+         THEN grant' = "dropped" /\ kept' = "none"
+         ELSE /\ grant' = IF handled THEN "dropped" ELSE grant
+              /\ kept' = IF handled /\ grant # "dropped" THEN End ELSE kept
+    /\ IF unheard = 1 \/ Break = "EndGivesUp"
+         THEN found' = "unknown" /\ told' = Stored
+         ELSE UNCHANGED <<found, told>>
+    /\ UNCHANGED <<now, msg, deliveredAt, armed, deadline, restarted, card, pressVars, callVars>>
 
 \* Refusals writes the end, which the card shows.
 Write ==
@@ -500,36 +648,50 @@ Write ==
     /\ found # "none"
     /\ card' = found
     /\ found' = IF Break = "NoticeLast" /\ found = "unknown" THEN "tell" ELSE "none"
-    /\ UNCHANGED <<now, msg, deliveredAt, grant, armed, deadline, restarted, kept, told, callVars>>
+    /\ UNCHANGED <<now, msg, deliveredAt, grant, armed, deadline, restarted, kept, told, unheard,
+                   pressVars, callVars>>
 
 \* Only in the break: the notice after the end.
 TellLast ==
     /\ found = "tell"
     /\ told' = Stored
     /\ found' = "none"
-    /\ UNCHANGED <<now, msg, deliveredAt, grant, armed, deadline, restarted, kept, card, callVars>>
+    /\ UNCHANGED <<now, msg, deliveredAt, grant, armed, deadline, restarted, kept, card, unheard,
+                   pressVars, callVars>>
 
-\* Intake restarts and has no grant any more. What its plugs were told goes on.
+\* Intake restarts and has no grant any more. What its plugs were told goes on. An
+\* answer under way to it is lost, and so is a hold that it had not answered.
 IntakeRestarts ==
     /\ "intake" \in Restarts \ restarted
     /\ card = "open"
     /\ grant # "dropped" \/ kept # "none"
     /\ kept' = "none"
     /\ restarted' = restarted \cup {"intake"}
-    /\ grant' = "dropped"
-    /\ UNCHANGED <<now, msg, deliveredAt, armed, deadline, found, told, card, callVars>>
+    /\ grant' = IF hold = "given" THEN "dropped" ELSE grant
+    /\ way' = {}
+    /\ void' = 0
+    /\ hold' = IF hold = "held" THEN "over" ELSE hold
+    /\ card' = IF press = "freed" THEN "ungiven" ELSE card
+    /\ UNCHANGED <<now, msg, deliveredAt, armed, deadline, found, told, unheard, press, act,
+                   callVars>>
 
-\* Refusals restarts: what it read and did not write is lost.
+\* Refusals restarts: what it read and did not write is lost. A press it had not
+\* settled is cut. Its message may be sent already.
 RefusalsRestarts ==
     /\ "refusals" \in Restarts \ restarted
     /\ card = "open" \/ found # "none"
     /\ restarted' = restarted \cup {"refusals"}
     /\ found' = "none"
-    /\ UNCHANGED <<now, msg, deliveredAt, grant, armed, deadline, kept, told, card, callVars>>
+    /\ press' = IF press \in {"claimed", "asked"} THEN "look" ELSE press
+    /\ \/ UNCHANGED msg
+       \/ press = "asked" /\ act \notin way /\ hold = "given" /\ msg' = "queued"
+    /\ UNCHANGED <<now, deliveredAt, grant, armed, deadline, kept, told, card, unheard, act, way,
+                   void, hold, callVars>>
 
 \* Time moves on once Refusals has nothing to do now.
 Tick ==
     /\ now < MaxTime
+    /\ press = "watch"
     /\ ~ENABLED Arm
     /\ ~(Watches /\ Due)
     /\ found = "none"
@@ -539,6 +701,9 @@ Tick ==
 Next ==
     \/ Deliver \/ GiveUp \/ Arm \/ Close \/ Write \/ TellLast \/ Tick
     \/ IntakeRestarts \/ RefusalsRestarts
+    \/ Send \/ Answered \/ Look \/ PressAgain \/ HoldEnds
+    \/ \E a \in 1..Presses : IntakeAnswers(a)
+    \/ \E is \in BOOLEAN : AnswerUnknown(is) \/ Unheard(is)
     \/ \E x \in Inputs, answer \in Answers :
          \* Another input, or a call after the spend, takes no grant whatever the rules say, so
          \* one answer stands for all.
@@ -549,15 +714,17 @@ Next ==
     \/ \E how \in {"read", "cut", "unsure"}, ran \in BOOLEAN : AllowEnds(how, ran)
 
 \* Refusals' steps and the clock are fair; the agent, its menus and Mailbox
-\* are not, and nothing says that an allow ever ends.
+\* are not, and nothing says that an allow ever ends. A press that is asked ends by
+\* its bound, and a hold by its deadline.
 Spec == /\ Init /\ [][Next]_vars
         /\ WF_vars(Arm) /\ WF_vars(Close) /\ WF_vars(Write) /\ WF_vars(TellLast) /\ WF_vars(Tick)
+        /\ WF_vars(Send) /\ WF_vars(AnswerUnknown(FALSE)) /\ WF_vars(Look) /\ WF_vars(HoldEnds)
 
 TypeOK ==
     /\ now \in 0..MaxTime
-    /\ msg \in {"queued", "delivered", "given_up"}
+    /\ msg \in {"none", "queued", "delivered", "given_up"}
     /\ deliveredAt \in {None} \cup (0..MaxTime)
-    /\ grant \in {"free", "asked", "spent", "dropped"}
+    /\ grant \in {"none", "free", "asked", "spent", "dropped"}
     /\ bound \in Calls \cup {NoCall}
     /\ armed \in BOOLEAN
     /\ deadline \in Nat
@@ -578,7 +745,14 @@ TypeOK ==
     /\ found \in {"none", "ran", "expired_unused", "unknown", "tell"}
     /\ kept \in {"none", "ran", "expired_unused", "unknown"}
     /\ told \in Nat
-    /\ card \in {"open", "ran", "expired_unused", "unknown"}
+    /\ card \in {"open", "ran", "expired_unused", "unknown", "ungiven"}
+    /\ unheard \in 0..2
+    /\ press \in {"claimed", "asked", "look", "watch", "freed"}
+    /\ act \in 1..Presses
+    /\ way \subseteq 1..Presses
+    /\ void \in 0..(Presses + 1)
+    /\ hold \in {"held", "given", "over"}
+    /\ (grant = "none") = (hold # "given")
 
 Total == LET S[s \in SUBSET Inputs] ==
                IF s = {} THEN 0
@@ -633,9 +807,21 @@ CardTrue ==
 CardSure == card = "ran" => runs[Allowed] = 1 \/ heard = "cut"
 
 \* An `allow` that was marked says `ran`. Only a restart of Intake, or a mark
-\* that came at or past the deadline, makes it `unknown`.
+\* that came at or past the deadline, or an end asked twice and not heard, makes it
+\* `unknown`.
 KnownRan ==
-    card = "unknown" /\ heard \in {"read", "cut"} => "intake" \in restarted \/ now >= deadline
+    card = "unknown" /\ heard \in {"read", "cut"} =>
+        "intake" \in restarted \/ now >= deadline \/ unheard = 2
+
+\* The card says the word that Intake kept.
+SaysKept == card \in {"ran", "expired_unused", "unknown"} /\ kept # "none" => card = kept
+
+\* A key is freed, and a card says that nothing was given, only when no grant was
+\* given, and none is given later by an answer that was under way.
+FreedIsUngiven == press = "freed" \/ card = "ungiven" => hold # "given"
+
+\* Intake takes the answer of the press that is on.
+PressCounts == press \in {"claimed", "asked"} => act > void
 
 \* The person gets one notice of an unknown end, and none of another.
 OneNotice == told <= 1
