@@ -16,6 +16,18 @@ defmodule CodingAgentFramework.Runs.ElsewherePlaceTest do
 
   defp gone(c, run), do: :ok = RunTree.remove(c.trees, run, timeout: scaled(30_000))
 
+  # The bounds of the suite where six tests waited for a job that was refused (F-1037).
+  @tag pool_timeout: 780_000, lost: 600_000
+  test "a run whose timeout passes the pool's bound is refused, and a wait for its job says so",
+       c do
+    ask(c, "r1", "echo no")
+    asker!(c)
+    error = assert_raise ExUnit.AssertionError, fn -> started(c, "r1") end
+    assert error.message =~ "run r1 was refused before its job began: refused too_long_for_pool -"
+    assert error.message =~ "its row: %{"
+    assert open(c) == []
+  end
+
   # No find ends within 1 ms. Each beat here is newer than the mark the find leaves, so the host is granted again.
   @tag start_timeout: 1
   test "a host whose find is too slow each time is asked for again until the run's wait is over",
@@ -25,13 +37,13 @@ defmodule CodingAgentFramework.Runs.ElsewherePlaceTest do
 
     slow = "note run-r1-1 on a: ssh failed (placement:host_away); wait"
     again = "note run-r1-1 placement host_away; asking the pool again"
-    assert_receive {:order, %{"run" => "r1", "line" => ^slow}}, scaled(60_000)
-    assert_receive {:order, %{"run" => "r1", "line" => ^again}}, scaled(60_000)
+    assert_receive {:order, %{"run" => "r1", "line" => ^slow}}, scaled(45_000)
+    assert_receive {:order, %{"run" => "r1", "line" => ^again}}, scaled(45_000)
 
     assert_receive {:order, %{"run" => "r1", "line" => "note run-r1-2 on a: ssh" <> _}},
-                   scaled(60_000)
+                   scaled(45_000)
 
-    assert_receive {:order, %{"run" => "r1", "line" => "refused " <> why}}, scaled(60_000)
+    assert_receive {:order, %{"run" => "r1", "line" => "refused " <> why}}, scaled(45_000)
 
     # The wait ends between two grants, or in the queue. Then the word of it is a note of its own.
     last = "last a not found within 1 ms"
@@ -51,7 +63,7 @@ defmodule CodingAgentFramework.Runs.ElsewherePlaceTest do
     set(c, :on, ["mac"])
     ask(c, "r1", "echo one")
     asker!(c)
-    assert_receive {:order, %{"run" => "r1", "line" => "granted " <> id}}, scaled(60_000)
+    assert_receive {:order, %{"run" => "r1", "line" => "granted " <> id}}, scaled(45_000)
     id = String.to_integer(id)
     assert [%{id: ^id, host: "mac"}] = Scheduler.leases(c.scheduler)
     assert row(c, "r1").job == nil
@@ -63,13 +75,13 @@ defmodule CodingAgentFramework.Runs.ElsewherePlaceTest do
     gone(c, "r1")
     asker!(c)
     line = "note here only (the copy of the worktree is gone)"
-    assert_receive {:order, %{"line" => ^line}}, scaled(60_000)
-    assert_receive {:order, %{"line" => "queued" <> _}}, scaled(60_000)
+    assert_receive {:order, %{"line" => ^line}}, scaled(45_000)
+    assert_receive {:order, %{"line" => "queued" <> _}}, scaled(45_000)
     stop_supervised!(:asker)
     asker!(c)
-    assert_receive {:order, %{"line" => "queued" <> _}}, scaled(60_000)
+    assert_receive {:order, %{"line" => "queued" <> _}}, scaled(45_000)
     set(c, :on, ["mac", "a"])
-    assert_receive {:order, %{"line" => "granted " <> _}}, scaled(60_000)
+    assert_receive {:order, %{"line" => "granted " <> _}}, scaled(45_000)
     assert [%{host: "mac", released_at: nil}] = open(c)
     refute_received {:order, %{"line" => ^line}}
   end
@@ -94,7 +106,7 @@ defmodule CodingAgentFramework.Runs.ElsewherePlaceTest do
         do:
           assert_receive(
             {:order, %{"run" => ^run, "line" => "refused tree_gone -"}},
-            scaled(60_000)
+            scaled(45_000)
           )
 
     assert open(c) == []
@@ -104,7 +116,7 @@ defmodule CodingAgentFramework.Runs.ElsewherePlaceTest do
        c do
     set(c, :fetch, false)
     ask(c, "r1", "cat a.txt")
-    asker!(c)
+    asker!(%{c | asker: Keyword.put(c.asker, :say, 100)})
 
     assert {:ok, _} =
              await(fn ->
@@ -114,10 +126,13 @@ defmodule CodingAgentFramework.Runs.ElsewherePlaceTest do
                end
              end)
 
+    # The word alone: what git printed has a path.
+    assert_receive {:order, %{"run" => "r1", "line" => "note waits " <> why}}, scaled(45_000)
+    assert why =~ ~r/\A\d+ s: fetch; asked again each 0 s\z/
     refute_received {:order, %{"run" => "r1"}}
     set(c, :fetch, true)
-    job = started("r1")
-    ended("r1")
+    job = started(c, "r1")
+    ended(c, "r1")
     assert log(c, "r1", job) == "changed\n"
   end
 end

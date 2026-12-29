@@ -21,8 +21,8 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
        c do
     ask(c, "r1", "cat a.txt; echo two; exit 3")
     asker!(c)
-    job = started("r1")
-    body = ended("r1")
+    job = started(c, "r1")
+    body = ended(c, "r1")
     assert %{"job" => ^job, "host" => "a", "gap" => nil, "size" => 12} = body
     assert body["line"] =~ "3"
     assert log(c, "r1", job) == "changed\ntwo\n"
@@ -34,13 +34,13 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
        c do
     ask(c, "r1", held(c))
     asker!(c)
-    job = started("r1")
+    job = started(c, "r1")
     logged(c, "r1", job, "changed\n")
 
     stop_supervised!(:asker)
     go(c)
     asker!(c)
-    assert %{"job" => ^job, "size" => 12, "gap" => nil} = ended("r1")
+    assert %{"job" => ^job, "size" => 12, "gap" => nil} = ended(c, "r1")
     assert log(c, "r1", job) == "changed\ntwo\n"
   end
 
@@ -48,7 +48,7 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
   test "a link that is down ends neither the job nor the run, however long", c do
     ask(c, "r1", held(c))
     asker!(c)
-    job = started("r1")
+    job = started(c, "r1")
     logged(c, "r1", job, "changed\n")
     set(c, :link, false)
     go(c)
@@ -56,7 +56,7 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
     refute_receive {:order, %{"line" => "ended" <> _}}, 3 * @subject_late
 
     set(c, :link, true)
-    assert %{"size" => 12, "gap" => nil} = body = ended("r1")
+    assert %{"size" => 12, "gap" => nil} = body = ended(c, "r1")
     assert body["line"] =~ "3"
     assert log(c, "r1", job) == "changed\ntwo\n"
   end
@@ -65,11 +65,11 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
   test "a file that is gone ends the run with a word of the gap", c do
     ask(c, "r1", held(c))
     asker!(c)
-    job = started("r1")
+    job = started(c, "r1")
     logged(c, "r1", job, "changed\n")
     :ok = RunLog.remove(c.logs, "r1")
     go(c)
-    assert %{"gap" => "cut", "size" => 0} = ended("r1")
+    assert %{"gap" => "cut", "size" => 0} = ended(c, "r1")
   end
 
   test "a host that refuses the log ends the run with a word of the gap, and why is logged once",
@@ -82,7 +82,7 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
       capture_log(fn ->
         ask(c, "refuses", "cat a.txt")
         start_supervised!({HostAsker, Keyword.put(c.asker, :away, away)}, id: :asker)
-        assert %{"gap" => "cut", "size" => 0} = ended("refuses")
+        assert %{"gap" => "cut", "size" => 0} = ended(c, "refuses")
       end)
 
     assert [line] = for(l <- String.split(said, "\n"), l =~ "the log of run refuses", do: l)
@@ -94,12 +94,12 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
   test "the job of a wrapper that is gone is ended, also when the instance was down then", c do
     ask(c, "r1", held(c))
     asker!(c)
-    started("r1")
+    started(c, "r1")
     stop_supervised!(:asker)
     fact(c, "run_over", "r1")
     asker!(c)
 
-    assert {:ok, %{state: "ended"}} = Follow.wait(c.follow, "run-r1", scaled(60_000))
+    assert {:ok, %{state: "ended"}} = Follow.wait(c.follow, "run-r1", scaled(45_000))
     refute File.exists?(Path.join(c.dir, "go"))
     refute_received {:order, %{"line" => "ended" <> _}}
     over(c, "r1")
@@ -150,7 +150,7 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
     # The next run starts, so the pool gave what it had to give.
     ask(c, "r2", held(c))
     HostAsker.cue(asker)
-    started("r2")
+    started(c, "r2")
     assert Enum.all?(Jobs.of_run(c.jobs, "run-r1"), &(&1.state in ~w(interrupted refused)))
     # Only an order that names a job has the key.
     refute_received {:order, %{"run" => "r1", "job" => _}}
@@ -159,10 +159,10 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
   test "a host that a person removed has its runs' jobs ended", c do
     ask(c, "r1", held(c))
     asker = asker!(c)
-    started("r1")
+    started(c, "r1")
     Agent.get(c.link, &HostRuns.removed(&1, "mac"))
     HostAsker.cue(asker)
-    assert {:ok, %{state: "ended"}} = Follow.wait(c.follow, "run-r1", scaled(60_000))
+    assert {:ok, %{state: "ended"}} = Follow.wait(c.follow, "run-r1", scaled(45_000))
   end
 
   test "the start removes what an append left, and no other file", c do

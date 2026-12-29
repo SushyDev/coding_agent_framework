@@ -28,7 +28,7 @@ defmodule CodingAgentFramework.ElsewhereSetup do
   @doc """
   An ExUnit setup, with the instance started and its asker not. Tags: `other_hosts`, the
   workstation's yes or no to such a run, with no workstation at all when it is not set; `grace`,
-  `say` and `start_timeout` as the parts take them.
+  `say`, `start_timeout`, `pool_timeout` and `lost`, the pool's bound, as the parts take them.
   """
   def elsewhere(tags) do
     dir = test_dir()
@@ -113,7 +113,7 @@ defmodule CodingAgentFramework.ElsewhereSetup do
            hosts: ["mac", "a"],
            beats: fn -> world |> Agent.get(& &1.on) |> Enum.map(&beat/1) end,
            links: fn -> if up?(world), do: ["mac"], else: [] end,
-           lost: scaled(600_000),
+           lost: Map.get(tags, :lost, scaled(600_000)),
            workstation: workstation
          ]}
       )
@@ -136,7 +136,7 @@ defmodule CodingAgentFramework.ElsewhereSetup do
          scheduler: scheduler,
          notify: &Scheduler.cue(scheduler, &1),
          interval: 200,
-         pool_lost: scaled(600_000)}
+         pool_lost: Map.get(tags, :lost, scaled(600_000))}
       )
 
     follow =
@@ -164,7 +164,7 @@ defmodule CodingAgentFramework.ElsewhereSetup do
         away: 300,
         poll: 50,
         beat: 200,
-        pool_timeout: scaled(60_000),
+        pool_timeout: Map.get(tags, :pool_timeout, scaled(60_000)),
         lease_read: 300,
         say: Map.get(tags, :say, 60_000),
         # A find of the host past it reads as a host that is away.
@@ -331,18 +331,34 @@ defmodule CodingAgentFramework.ElsewhereSetup do
   def go(c), do: File.write!(Path.join(c.dir, "go"), "")
 
   @doc "Waits for the job of `run` to start on `host`, and answers its id."
-  def started(run, host \\ "a") do
-    assert_receive {:order, %{"run" => ^run, "job" => job, "host" => ^host, "line" => nil}}
-                   when job != nil,
-                   scaled(60_000)
+  def started(c, run, host \\ "a") do
+    receive do
+      {:order, %{"run" => ^run, "job" => job, "host" => ^host, "line" => nil}} when job != nil ->
+        job
 
-    job
+      {:order, %{"run" => ^run, "line" => "refused " <> _ = line}} ->
+        stuck(c, run, "was refused before its job began: #{line}")
+    after
+      scaled(45_000) -> stuck(c, run, "has no job on #{host}")
+    end
   end
 
   @doc "Waits for the end of `run`, and answers the order that tells it."
-  def ended(run) do
-    assert_receive {:order, %{"run" => ^run, "line" => "ended " <> _} = body}, scaled(60_000)
-    body
+  def ended(c, run) do
+    receive do
+      {:order, %{"run" => ^run, "line" => "ended " <> _} = body} -> body
+      {:order, %{"run" => ^run, "line" => "refused " <> _ = line}} -> stuck(c, run, line)
+    after
+      scaled(45_000) -> stuck(c, run, "has no end")
+    end
+  end
+
+  # These waits are shorter than ExUnit's bound of a test, which ends it before it can say anything (F-1037).
+  defp stuck(c, run, why) do
+    {:messages, all} = Process.info(self(), :messages)
+    orders = for {:order, body} <- all, do: body
+    last = orders |> Enum.take(-5) |> Enum.map_join("\n", &inspect/1)
+    flunk("run #{run} #{why}\nits row: #{inspect(row(c, run))}\nthe last orders:\n#{last}")
   end
 
   @doc "Waits until the instance is through with `run`, whose wrapper is gone."

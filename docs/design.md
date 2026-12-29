@@ -6625,6 +6625,8 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   `Scheduler` marks such a lease lost, warns, and `Scheduler.view/2` names the host it waits for. The end of
   its agent frees nothing by itself: the node says when the process is gone. A node with a new store gets
   the order of each open run again, with its process. The instance's build comes first, as for any new fact.
+  When no step of `HostAsker` for a run worked for 60 s, its wrapper is told once: `note waits 60 s: fetch; asked again each
+  5 s` (F-1037). A note is no answer and is not kept, so it may be said again after a restart.
 - **The node's half of such a command** (F-891, `HostRun.tla`, `Runs.NodePlug`, `Runs.NodeAsker`,
   `Runs.NodeRuns`). The wrapper is the same script, and a start on a node names it in `CAF_RUN`. It asks
   `POST /runs` on the node's own port, with the node's own secret, which lies in a file and in no command

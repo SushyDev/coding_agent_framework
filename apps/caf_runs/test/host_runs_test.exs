@@ -273,6 +273,40 @@ defmodule CodingAgentFramework.Runs.HostRunsTest do
     assert [_] = Enum.filter(Scheduler.leases(name(self())), &(&1.request_id =~ "r2" and &1.host))
   end
 
+  # F-1037. Nothing else reaches the wrapper of such a run until its wait ends.
+  test "a run whose steps fail says so once, and again when they fail after one that worked",
+       ctx do
+    me = self()
+    scheduler = fn -> tap(ctx.asker[:scheduler].(), fn _ -> send(me, :step) end) end
+    slow = Keyword.merge(ctx.asker, scheduler: scheduler, say: 500, again_after: 1_000)
+    # With no beat the run waits in the queue.
+    Agent.update(ctx.world, &%{&1 | beats: []})
+
+    capture_log(fn ->
+      start_supervised!({HostAsker, slow}, id: :asker)
+      fact(ctx, "run", "r1")
+      assert_receive {:order, "r1", line}, scaled(10_000)
+      assert line =~ ~r/\Anote waits \d+ s: no_scheduler; asked again each 1 s\z/
+
+      steps()
+      for _ <- 1..3, do: assert_receive(:step, scaled(10_000))
+      refute_received {:order, "r1", _}
+
+      scheduler!(ctx)
+      assert_receive {:order, "r1", "queued" <> _}, scaled(10_000)
+      stop_supervised!(:scheduler)
+      assert_receive {:order, "r1", "note waits " <> _}, scaled(10_000)
+    end)
+  end
+
+  defp steps do
+    receive do
+      :step -> steps()
+    after
+      0 -> :ok
+    end
+  end
+
   test "a lease that was granted as the asker ended is handed back", ctx do
     scheduler!(ctx)
     fact(ctx, "run", "r1")

@@ -2585,7 +2585,7 @@ defmodule CodingAgentFramework do
 
   defp runs_pool(%{c: c}) do
     {:ok, p} = Hosts.pool(c.pool)
-    [pool_timeout: min(Runs.remote_timeout(), p.lost - 5_000)]
+    [pool_timeout: min(Runs.remote_timeout(), p.lost - Runs.start_timeout())]
   end
 
   defp read_beats(beats) do

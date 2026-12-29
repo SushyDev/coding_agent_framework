@@ -182,6 +182,8 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
 
     order(ctx, asked, "queued (position 2)")
     said(run, "caf-run: queued (position 2)\n")
+    order(ctx, asked, "note waits 60 s: fetch; asked again each 5 s")
+    said(run, "caf-run: waits 60 s: fetch; asked again each 5 s\n")
     order(ctx, asked, "granted 7")
 
     # The connection ends as the command begins, and that is no end. Two looks see the process.
@@ -194,7 +196,7 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
     fact(ctx, "run_over", "toolu_1")
     looked()
     assert [%{fence: 2, body: %{"run" => "toolu_1"}}] = facts(ctx, "run_over")
-    assert [%{about: 1}, %{about: 2}] = facts(ctx, "done")
+    assert [%{about: 1}, %{about: 2}, %{about: 3}] = facts(ctx, "done")
     assert [_] = facts(ctx, "run")
 
     # Another process under the id of a run that was.

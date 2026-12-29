@@ -30,7 +30,7 @@ defmodule CodingAgentFramework.Runs.ElsewhereWorkstationTest do
 
   # The run has one end, `unknown`, and it is told once, also by the next instance.
   defp unknown_once(c, run) do
-    assert %{"line" => "ended unknown lost" <> _} = ended(run)
+    assert %{"line" => "ended unknown lost" <> _} = ended(c, run)
     c = restart(c)
     refute_receive {:order, %{"run" => ^run}}, 3 * @subject_late
     assert [%{released_at: at}] = on_ws(c)
@@ -42,8 +42,8 @@ defmodule CodingAgentFramework.Runs.ElsewhereWorkstationTest do
     set(c, :on, [])
     ask(c, "r1", ~s(cat a.txt; echo new >b.txt; echo "$PATH"; exit 3))
     asker!(c)
-    job = started("r1", "ws")
-    assert %{"host" => "ws", "gap" => nil, "line" => "ended exit 3" <> _} = ended("r1")
+    job = started(c, "r1", "ws")
+    assert %{"host" => "ws", "gap" => nil, "line" => "ended exit 3" <> _} = ended(c, "r1")
     # Its `PATH` is the one that the workstation's entry gives.
     assert log(c, "r1", job) == "changed\n" <> c.bin <> "\n"
     refute File.exists?(Path.join(c.tree, "b.txt"))
@@ -55,7 +55,7 @@ defmodule CodingAgentFramework.Runs.ElsewhereWorkstationTest do
     set(c, :on, [])
     ask(c, "r1", "echo one")
     asker!(c)
-    assert_receive {:order, %{"run" => "r1", "line" => "note " <> _}}, scaled(60_000)
+    assert_receive {:order, %{"run" => "r1", "line" => "note " <> _}}, scaled(45_000)
 
     assert {:ok, _} =
              await(fn ->
@@ -67,7 +67,7 @@ defmodule CodingAgentFramework.Runs.ElsewhereWorkstationTest do
 
     assert on_ws(c) == []
     set(c, :on, ["a"])
-    started("r1")
+    started(c, "r1")
   end
 
   # A heavy run takes a numbered copy of its own, there as elsewhere, so none waits for the other's.
@@ -76,17 +76,17 @@ defmodule CodingAgentFramework.Runs.ElsewhereWorkstationTest do
     set(c, :on, [])
     ask(c, "r1", held(c))
     asker = asker!(c)
-    job = started("r1", "ws")
+    job = started(c, "r1", "ws")
     ask(c, "r2", "echo three")
     HostAsker.cue(asker)
-    other = started("r2", "ws")
-    ended("r2")
+    other = started(c, "r2", "ws")
+    ended(c, "r2")
 
     copies = for id <- [job, other], {:ok, %{copy: copy}} = Jobs.row(c.jobs, id), do: copy
     assert [one, two] = copies
     assert one != two
     go(c)
-    assert %{"line" => "ended exit 3" <> _} = ended("r1")
+    assert %{"line" => "ended exit 3" <> _} = ended(c, "r1")
     assert [_, _] = on_ws(c)
   end
 
@@ -101,7 +101,7 @@ defmodule CodingAgentFramework.Runs.ElsewhereWorkstationTest do
       set(c, :on, on)
       ask(c, run, "echo one")
       HostAsker.cue(asker)
-      assert_receive {:order, %{"run" => ^run, "line" => "refused sync:" <> _}}, scaled(60_000)
+      assert_receive {:order, %{"run" => ^run, "line" => "refused sync:" <> _}}, scaled(45_000)
       assert [%{}] = for(%{host: ^host} = l <- Scheduler.leases(c.scheduler), do: l)
     end
   end
@@ -111,13 +111,13 @@ defmodule CodingAgentFramework.Runs.ElsewhereWorkstationTest do
     set(c, :on, [])
     ask(c, "r1", held(c))
     asker!(c)
-    job = started("r1", "ws")
+    job = started(c, "r1", "ws")
     logged(c, "r1", job, "changed\n")
     c = restart(c)
     refute_receive {:order, %{"line" => "ended" <> _}}, 3 * @subject_late
     assert [%{released_at: nil}] = on_ws(c)
     go(c)
-    assert %{"job" => ^job, "line" => "ended exit 3" <> _} = ended("r1")
+    assert %{"job" => ^job, "line" => "ended exit 3" <> _} = ended(c, "r1")
     assert log(c, "r1", job) == "changed\ntwo\n"
   end
 
@@ -126,7 +126,7 @@ defmodule CodingAgentFramework.Runs.ElsewhereWorkstationTest do
     set(c, :on, [])
     ask(c, "r1", grouped(c))
     asker!(c)
-    logged(c, "r1", started("r1", "ws"), "changed\n")
+    logged(c, "r1", started(c, "r1", "ws"), "changed\n")
     c = restart(c, fn -> cut_off(c) end)
     unknown_once(c, "r1")
   end
@@ -136,10 +136,10 @@ defmodule CodingAgentFramework.Runs.ElsewhereWorkstationTest do
     set(c, :on, [])
     ask(c, "r1", grouped(c))
     asker!(c)
-    logged(c, "r1", started("r1", "ws"), "changed\n")
+    logged(c, "r1", started(c, "r1", "ws"), "changed\n")
     set(c, :link, false)
     c = restart(c, fn -> cut_off(c) end)
-    assert {:ok, %{state: "lost"}} = Follow.wait(c.follow, "run-r1", scaled(60_000))
+    assert {:ok, %{state: "lost"}} = Follow.wait(c.follow, "run-r1", scaled(45_000))
     refute_receive {:order, %{"line" => "ended" <> _}}, 3 * @subject_late
     set(c, :link, true)
     unknown_once(c, "r1")
