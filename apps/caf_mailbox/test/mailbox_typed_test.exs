@@ -425,13 +425,16 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     assert {:ok, [^text1]} = submitted(ctx, 1)
     # Its line comes before anything else: past the take bound with none, it is typed again.
     user_line(main, text1)
-    {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "operator", "main", lines)
     assert {:ok, %{status: "delivered"}} = until(ctx, one, &(&1.status == "delivered"))
+    # A screen no read recognizes within the paste's bound gets the wake line in its place.
+    look = fn -> Inlet.look(ctx.mopts[:inlet], "main", "2.1.322") end
+    assert {:ok, _} = await(look, &match?(%{state: :idle}, &1), scaled(10_000))
+    {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "operator", "main", lines)
 
     %{uuid: u2} = Table.get(ctx.mtable, two)
     text2 = "From operator (message):\n\n#{lines} [delivery #{u2}]"
     assert {:ok, [^text1, line2]} = submitted(ctx, 2)
-    assert line2 == String.replace(text2, "\n", "\\n")
+    assert line2 == String.replace(text2, "\n", "\\n"), inspect(Table.get(ctx.mtable, two))
     user_line(main, text2)
     assert {:ok, %{status: "delivered"}} = until(ctx, two, &(&1.status == "delivered"))
 
