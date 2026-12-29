@@ -367,6 +367,37 @@ defmodule CodingAgentFramework.MailboxTest do
   end
 
   # EndedFirst, EndedNotDelivered: a session that ended for good, or a start that was refused.
+  describe "a text longer than a line takes, to a headless delegate (F-1026)" do
+    setup ctx do
+      {sid, _} = started(ctx, "d1")
+      {:ok, _} = await(fn -> if fold(ctx, sid).idle, do: {:ok, 1} end)
+      :ok
+    end
+
+    test "one message goes in, and so does the one sent after it", ctx do
+      long = String.duplicate("x", 300_000)
+      assert {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "main", "d1", long)
+      # The first has had its hand-on, so the second does not ride with it.
+      {:ok, _} = until(ctx, one, &(&1.attempt != nil or &1.status != "queued"))
+      assert {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "main", "d1", "second")
+
+      assert [{:ok, %{status: "delivered"}}, {:ok, %{status: "delivered"}}] =
+               for(id <- [two, one], do: until(ctx, id, &(&1.status == "delivered")))
+    end
+
+    # Neither is too long alone: rows due together go in as one text.
+    test "two messages due together go in", ctx do
+      :ok = GenServer.stop(ctx.mailbox)
+      half = String.duplicate("y", 150_000)
+      row = %{from: "main", to: "d1", text: half, kind: "msg"}
+      ids = for _ <- 1..2, do: Table.store(ctx.mtable, Map.put(row, :uuid, Stream.uuid()))
+      Process.put(:mailbox, restart(ctx.mopts))
+
+      assert [{:ok, %{status: "delivered"}}, {:ok, %{status: "delivered"}}] =
+               for(id <- ids, do: until(ctx, id, &(&1.status == "delivered")))
+    end
+  end
+
   test "a delegate that ended takes nothing: its queued rows are settled ended", ctx do
     {sid, brief} = started(ctx, "d1")
     until_taken(ctx, ["message #{brief}"])
