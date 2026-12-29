@@ -1230,6 +1230,27 @@ defmodule CodingAgentFramework.SessionsNodeTest do
       assert "end" in HeadlessStandIn.taken(ctx.dir)
     end
 
+    # As `Delegates` keeps such an agent on the instance's own host. That rule's test has the same steps.
+    test "is stale while a command of the agent runs, and names it", ctx do
+      fifo = Path.join(ctx.dir, "bg.fifo")
+      {_, 0} = System.cmd(program!(:mkfifo), [fifo])
+      named(ctx, "one")
+      node = finished(ctx)
+      uuid = Stream.uuid()
+      order(ctx, 2, "message", %{"uuid" => uuid, "text" => "bg go"})
+      facts_until(ctx, node, &told?(&1, "turn", 2))
+
+      order(ctx, 3, "end", own("one"))
+      facts = facts_until(ctx, node, &fact(&1, 3))
+      assert %{kind: "refused", body: body} = fact(facts, 3)
+      assert body == %{"reason" => "stale", "commands" => [["t-#{uuid}", "wait"]]}
+
+      for line <- ["end\n", "init\n", "end\n"], do: File.write!(fifo, line)
+      facts_until(ctx, node, &told?(&1, "turn", 3))
+      order(ctx, 4, "end", own("one"))
+      assert %{outcome: {4, "done"}} = fact(facts_until(ctx, node, &fact(&1, 4)), 4)
+    end
+
     test "NoName: is stale in a later connection, and while there is none", ctx do
       node = finished(ctx)
       order(ctx, 2, "end", own("one"))

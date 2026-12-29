@@ -33,6 +33,10 @@ defmodule CodingAgentFramework.Delegates.HostReports do
   `link:`, a function of a host that answers its `CodingAgentFramework.Link` or nil, and only while that has a
   connection to a node that knows own ends.
 
+  A command that the agent left running keeps it: the node refuses the end. Once one has done so for `stay_bound:` ms,
+  the parent is told, once for each command (`HostSeats.Busy`). It is looked at with each refusal, so nothing wakes
+  for it.
+
   **An interrupt that nobody waits for any more** gets its outcome here too (`HostSeats.Interrupts.due/3`): its call
   answered `late`, or was cut. `acts:` is the `CodingAgentFramework.Acts` that has the calls' rows.
   """
@@ -44,7 +48,7 @@ defmodule CodingAgentFramework.Delegates.HostReports do
   alias CodingAgentFramework.Delegates.HostIdle
   alias CodingAgentFramework.Delegates.HostReports.Rules
   alias CodingAgentFramework.Delegates.Turn
-  alias CodingAgentFramework.HostSeats.{Commits, Interrupts}
+  alias CodingAgentFramework.HostSeats.{Busy, Commits, Interrupts}
   alias CodingAgentFramework.Mailbox.Transport
   alias CodingAgentFramework.Sessions.Hosts
 
@@ -53,7 +57,7 @@ defmodule CodingAgentFramework.Delegates.HostReports do
     since INTEGER, report INTEGER, stopped INTEGER NOT NULL, told TEXT, at INTEGER NOT NULL);
   """
   @columns ~w(cursor held since report stopped told)a
-  @given ~w(path mailbox acts timeout runs run_ends calls open_bound end_bound link)a
+  @given ~w(path mailbox acts timeout runs run_ends calls open_bound end_bound stay_bound link)a
   # The turns read at once.
   @turns 50
 
@@ -322,8 +326,10 @@ defmodule CodingAgentFramework.Delegates.HostReports do
 
   defp rests(s, id, row) do
     with {:ok, %{work: work}} <- work(s, row),
-         {:due, key} <-
-           HostIdle.look(s.db, id, work != [], s.end_bound, System.os_time(:millisecond)),
+         now = System.os_time(:millisecond),
+         looked = HostIdle.look(s.db, id, work != [], s.end_bound, now),
+         :ok <- stays(s, HostSeats.get(s.db, id)),
+         {:due, key} <- looked,
          link when link != nil <- s.link.(row.host),
          {:ok, %{name: name, knows: knows}} <- Link.connection(link),
          true <- "own_end" in knows,
@@ -335,6 +341,15 @@ defmodule CodingAgentFramework.Delegates.HostReports do
       {how, why} when how in [:refused, :unknown] -> later("the end of start #{id}", why)
       _ -> :ok
     end
+  end
+
+  # `HostIdle.tla`, rule 10. The notice is stored first, and its key makes a second try the same one.
+  defp stays(s, row) do
+    due = Busy.due(row.busy, s.stay_bound)
+
+    if Enum.all?(due, &(tell(s, row, Rules.stays(row, &1, s.stay_bound)) == :ok)),
+      do: Busy.told(s.db, row.id, Enum.map(due, & &1.id)),
+      else: :later
   end
 
   # The calls are in this store, so they are read once more here. The runs and waits are another process's.

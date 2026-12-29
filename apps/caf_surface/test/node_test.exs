@@ -1248,7 +1248,7 @@ defmodule CodingAgentFramework.NodeTest do
   test "an instance tells a parent the report of an agent on a host, and sends that agent its mail",
        ctx do
     more = noded(lending(["work"]))
-    more = [parts: %{delegates: %{end_bound: 1_234_000}}] ++ more
+    more = [parts: %{delegates: %{end_bound: 1_234_000, stay_bound: 2_345_000}}] ++ more
     c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), more)
     {:ok, db} = HostSeats.open(Path.join(c.home, "caf.db"))
     seat(c, "d1")
@@ -1268,7 +1268,7 @@ defmodule CodingAgentFramework.NodeTest do
     fact.("turn", turn)
     %{given: given} = state_of(parts.host_reports)
     # Its bounds are those of an agent here, and it finds the link that its orders go by.
-    assert %{end_bound: 1_234_000, open_bound: open} = given
+    assert %{end_bound: 1_234_000, stay_bound: 2_345_000, open_bound: open} = given
     assert open == Delegates.bounds().open_bound
     # `Link.Hosts` answers before its hosts have started, so the first ask may find no link yet.
     link = fn -> if pid = given.link.("mac"), do: {:ok, pid} end

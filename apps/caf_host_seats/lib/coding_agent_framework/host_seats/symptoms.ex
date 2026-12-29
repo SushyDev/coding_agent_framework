@@ -17,6 +17,9 @@ defmodule CodingAgentFramework.HostSeats.Symptoms do
     commits of a `moved`;
   - `host_tree_gone`: the worktree was gone when the agent was to go on. It was not done, and what it had not
     committed is lost. It passes once a person read it (`Acts.seen/3`), or a later start has its name or its branch.
+  - `host_busy`: the agent is finished, and a command of it has kept it from ending by itself for long. `why` has the
+    names of such commands, with nil for one that its host does not name. Nothing ends it but its parent or a person.
+    It passes once the agent has new work or is over.
 
   Of a removed host a start shows only while it holds its branch: as `host_no_head`, or as `host_work` with
   `["lost", "removed"]`. It asks for `Acts.give_up/4`, the one act that such a host allows.
@@ -32,7 +35,7 @@ defmodule CodingAgentFramework.HostSeats.Symptoms do
   alias CodingAgentFramework.{HostSeats, Store, Watch}
 
   @source "host_seats"
-  @kinds ~w(host_unsure host_no_head host_head_held host_work host_tree_gone)
+  @kinds ~w(host_unsure host_no_head host_head_held host_work host_tree_gone host_busy)
 
   @doc "The kinds it writes, each on the default list of the `Watch`."
   @spec kinds() :: [String.t()]
@@ -87,7 +90,13 @@ defmodule CodingAgentFramework.HostSeats.Symptoms do
       for row <- HostSeats.trees_gone(db),
           do: symptom(db, "host_tree_gone", row, row.at, "tree_gone")
 
-    unsure ++ held ++ work ++ gone
+    busy =
+      for row <- HostSeats.busy(db) do
+        {since, names} = HostSeats.Busy.shown(row.busy)
+        symptom(db, "host_busy", row, since, names)
+      end
+
+    unsure ++ held ++ work ++ gone ++ busy
   end
 
   defp symptom(db, kind, row, since, why) do

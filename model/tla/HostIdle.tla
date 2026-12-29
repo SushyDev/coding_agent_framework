@@ -23,6 +23,12 @@
 (*    run. The one that finds the run over is `done`, and nobody is told   *)
 (*    of a fault.                                                          *)
 (* 9. The sender of a message that the agent did not read is told.         *)
+(* 10. An agent with a command of its own still running is not at rest. The *)
+(*    refusal says so. Once the command has held the end for a bound, the  *)
+(*    parent is told, once for each command. A refusal that names no       *)
+(*    command, and new work, begin that bound again. A node of an older    *)
+(*    build says no cause: there each refusal counts. Only a parent or a   *)
+(*    person ends such an agent.                                           *)
 (*                                                                         *)
 (* The one gap: a message that is stored after the end was written, and    *)
 (* not yet at the node when the node carries it out. The end wins, and     *)
@@ -36,11 +42,12 @@
 (* What it abstracts. Orders and facts cross once and in turn: Link.tla.   *)
 (* What holds a report is HostChain.tla's. A process that dies, a give-up  *)
 (* and a removal are HostSeat.tla's. The bound is a step that may come at  *)
-(* any time once rule 1 holds. A command that an agent left running on its *)
-(* host is no step here: the node reads it as an agent that is not at      *)
-(* rest, and refuses the end.                                              *)
+(* any time once rule 1 holds. The bound  *)
+(* of rule 10 is one too, from the first refusal on. The symptom begins     *)
+(* with the notice. One command stands for all. *)
 (*                                                                         *)
-(* Fairness: every step but a cut, a message, a person's end and new work. *)
+(* Fairness: every step but a cut, a message, a person's end, new work, *)
+(* and the beginning and the end of a command that hangs.                  *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
@@ -50,6 +57,8 @@ CONSTANTS
     MaxWork,     \* times the agent opens work
     MayPerson,   \* TRUE: a person may end the agent
     Knows,       \* TRUE: the node knows own ends
+    MayHang,     \* TRUE: the agent may leave a command running that hangs
+    Says,        \* TRUE: the node says that a command is why it refused
     Break        \* "none", or the rule changed (see Breaks)
 
 Breaks == {
@@ -63,11 +72,14 @@ Breaks == {
     "OldNode",      \* a node that does not know own ends is sent one
     "OwnSwallows",  \* a person's end is not ordered while an own end is on its way
     "LostSilent",   \* the sender of an unread message is not told
-    "SecondFault"   \* an end for a run that is over is answered as a fault
+    "SecondFault",  \* an end for a run that is over is answered as a fault
+    "NoteEarly",    \* the parent is told with no refusal
+    "NoteNever",    \* the parent is not told
+    "HeldStays"     \* new work does not begin the bound of the notice again
 }
 
 ASSUME /\ Break \in Breaks /\ {MaxCuts, MaxWork} \subseteq Nat
-       /\ Msgs \subseteq (Nat \ {0}) /\ {MayPerson, Knows} \subseteq BOOLEAN
+       /\ Msgs \subseteq (Nat \ {0}) /\ {MayPerson, Knows, MayHang, Says} \subseteq BOOLEAN
 
 VARIABLES
     \* the connection
@@ -84,22 +96,27 @@ VARIABLES
     own,      \* an own end is on its way
     person,   \* "no", "asked" (not ordered) or "ordered"
     over,     \* the instance knows that the agent ended
+    held,     \* the own end was refused for this work by what may be a command
+    noted,    \* the parent was told that the agent stays
+    early,    \* it was told with no such refusal
     out,      \* orders on their way: <<kind, number>>
     back,     \* facts on their way
     \* the node
     line,     \* the orders it stored
     turn,     \* the message of the running turn, 0 for the first one's, or "none"
     live,
+    hung,     \* a command that hangs: "no", "yes", or "was" when it ended after all
     \* what only the properties read
     since,    \* the messages stored since the own end was written
     bad,      \* an own end was carried out against the rules
     fault     \* somebody was told of a fault
 
-vars == <<wire, last, iconn, nconn, msg, report, work, works, quiet, own, person, over, out, back,
-          line, turn, live, since, bad, fault>>
+vars == <<wire, last, iconn, nconn, msg, report, work, works, quiet, own, person, over, held, noted, early,
+          out, back, line, turn, live, hung, since, bad, fault>>
 conn == <<wire, last, iconn, nconn>>
-node == <<line, turn, live, bad>>
-inst == <<msg, report, work, works, quiet, own, person, over, since, fault>>
+node == <<line, turn, live, hung, bad>>
+stay == <<held, noted, early>>
+inst == <<msg, report, work, works, quiet, own, person, over, stay, since, fault>>
 
 Init ==
     /\ wire = 1 /\ last = 1 /\ iconn = 1 /\ nconn = 1
@@ -107,6 +124,7 @@ Init ==
     /\ quiet = FALSE /\ own = FALSE /\ person = "no" /\ over = FALSE
     /\ out = <<>> /\ back = <<>> /\ line = <<>> /\ turn = <<0>> /\ live = TRUE
     /\ since = {} /\ bad = FALSE /\ fault = FALSE
+    /\ held = FALSE /\ noted = FALSE /\ early = FALSE /\ hung = "no"
 
 HasMsg(q) == \E i \in 1..Len(q) : q[i][1] = "msg"
 OpenMsg == \E m \in Msgs : msg[m] = "open"
@@ -134,17 +152,18 @@ Store(m) ==
     /\ msg[m] = "no" /\ ~over
     /\ msg' = [msg EXCEPT ![m] = "open"] /\ quiet' = FALSE
     /\ since' = since \cup {m} /\ out' = Append(out, <<"msg", m>>)
+    /\ held' = (held /\ Break = "HeldStays") /\ UNCHANGED <<noted, early>>
     /\ UNCHANGED <<conn, report, work, works, own, person, over, fault, back, node>>
 
 \* The agent opens a run, a wait or a call in a turn. It is a row of the instance.
 Open == /\ live /\ turn # <<>> /\ ~work /\ works < MaxWork
         /\ work' = TRUE /\ works' = works + 1
-        /\ UNCHANGED <<conn, msg, report, quiet, own, person, over, since, fault, out, back, node>>
+        /\ UNCHANGED <<conn, stay, msg, report, quiet, own, person, over, since, fault, out, back, node>>
 Close == /\ work /\ work' = FALSE /\ quiet' = FALSE
-         /\ UNCHANGED <<conn, msg, report, works, own, person, over, since, fault, out, back, node>>
+         /\ UNCHANGED <<conn, stay, msg, report, works, own, person, over, since, fault, out, back, node>>
 
 Tell == /\ report = "held" /\ ~work /\ report' = "told"
-        /\ UNCHANGED <<conn, msg, work, works, quiet, own, person, over, since, fault, out, back, node>>
+        /\ UNCHANGED <<conn, stay, msg, work, works, quiet, own, person, over, since, fault, out, back, node>>
 
 Rests == /\ ~over
          /\ report = "told" \/ (Break = "HeldEnds" /\ report = "held")
@@ -152,20 +171,20 @@ Rests == /\ ~over
          /\ ~work \/ Break \in {"WorkUnseen", "HeldEnds"}
 
 Bound == /\ Rests /\ ~quiet /\ ~own /\ quiet' = TRUE
-         /\ UNCHANGED <<conn, msg, report, work, works, own, person, over, since, fault, out, back, node>>
+         /\ UNCHANGED <<conn, stay, msg, report, work, works, own, person, over, since, fault, out, back, node>>
 
 WriteOwn ==
     /\ Rests /\ quiet /\ iconn # 0 /\ ~own /\ person = "no"
     /\ Knows \/ Break = "OldNode"
     /\ own' = TRUE /\ since' = {} /\ out' = Append(out, <<"own", iconn>>)
-    /\ UNCHANGED <<conn, msg, report, work, works, quiet, person, over, fault, back, node>>
+    /\ UNCHANGED <<conn, stay, msg, report, work, works, quiet, person, over, fault, back, node>>
 
 PersonEnds ==
     /\ MayPerson /\ person = "no" /\ ~over
     /\ IF own /\ Break = "OwnSwallows"
          THEN person' = "asked" /\ out' = out
          ELSE person' = "ordered" /\ out' = Append(out, <<"end", 0>>)
-    /\ UNCHANGED <<conn, msg, report, work, works, quiet, own, over, since, fault, back, node>>
+    /\ UNCHANGED <<conn, stay, msg, report, work, works, quiet, own, over, since, fault, back, node>>
 
 Fact ==
     /\ Joined /\ back # <<>>
@@ -179,17 +198,32 @@ Fact ==
        /\ quiet' = IF f[1] \in {"stale", "turn"} THEN FALSE ELSE quiet
        /\ over' = (over \/ f[1] = "ended")
        /\ fault' = (fault \/ f[1] = "fault")
+       \* A refusal of an end from before newer work counts for nothing.
+       /\ held' = IF f[1] = "stale" /\ since = {} THEN f[2] = 1 \/ ~Says ELSE held
+       /\ UNCHANGED <<noted, early>>
     /\ UNCHANGED <<conn, work, works, person, since, out, node>>
 
 ---------------------------------------------------------------------------
 \* The node.
+\* The bound of rule 10 is over.
+Note == /\ ~noted /\ Rests /\ Break # "NoteNever"
+        /\ held \/ Break = "NoteEarly"
+        /\ noted' = TRUE /\ early' = ~held
+        /\ UNCHANGED <<conn, msg, report, work, works, quiet, own, person, over, held, since, fault, out, back, node>>
+
 Arrive == /\ Joined /\ out # <<>>
           /\ line' = Append(line, Head(out)) /\ out' = Tail(out)
-          /\ UNCHANGED <<conn, inst, back, turn, live, bad>>
+          /\ UNCHANGED <<conn, inst, back, turn, live, hung, bad>>
 
 TurnEnds == /\ live /\ turn # <<>>
             /\ back' = Append(back, <<"turn", turn[1]>>) /\ turn' = <<>>
-            /\ UNCHANGED <<conn, inst, out, line, live, bad>>
+            /\ UNCHANGED <<conn, inst, out, line, live, hung, bad>>
+
+\* A command that hangs may also end after all.
+Hang == /\ MayHang /\ live /\ turn # <<>> /\ hung = "no" /\ hung' = "yes"
+        /\ UNCHANGED <<conn, inst, out, back, line, turn, live, bad>>
+Quits == /\ hung = "yes" /\ hung' = "was"
+         /\ UNCHANGED <<conn, inst, out, back, line, turn, live, bad>>
 
 TakeMsg ==
     /\ line # <<>> /\ Head(line)[1] = "msg" /\ turn = <<>>
@@ -197,46 +231,48 @@ TakeMsg ==
     /\ IF live
          THEN turn' = <<Head(line)[2]>> /\ back' = back
          ELSE turn' = turn /\ back' = Append(back, <<"unread", Head(line)[2]>>)
-    /\ UNCHANGED <<conn, inst, out, live, bad>>
+    /\ UNCHANGED <<conn, inst, out, live, hung, bad>>
 
 TakeOwn ==
     /\ line # <<>> /\ Head(line)[1] = "own"
     /\ line' = Tail(line)
     /\ LET name == Head(line)[2]
-           goes == /\ live /\ turn = <<>>
+           goes == /\ live /\ turn = <<>> /\ hung # "yes"
                    /\ nconn = name \/ Break = "NoName"
                    /\ ~HasMsg(Tail(line)) \/ Break = "BehindUnread"
        IN /\ live' = (live /\ ~goes)
-          /\ back' = Append(back, IF goes THEN <<"ended", 0>> ELSE <<"stale", 0>>)
+          /\ back' = Append(back, IF goes THEN <<"ended", 0>>
+                                  ELSE <<"stale", IF Says /\ hung = "yes" THEN 1 ELSE 0>>)
           /\ bad' = (bad \/ (goes /\ \/ nconn # name
                                      \/ HasMsg(Tail(line))
                                      \/ work
                                      \/ report # "told"
                                      \/ \E m \in Msgs : msg[m] = "open" /\ m \notin since))
-    /\ UNCHANGED <<conn, inst, out, turn>>
+    /\ UNCHANGED <<conn, inst, out, turn, hung>>
 
 TakeEnd ==
     /\ line # <<>> /\ Head(line)[1] = "end" /\ turn = <<>>
     /\ line' = Tail(line) /\ live' = FALSE
     /\ back' = Append(back, <<IF live \/ Break # "SecondFault" THEN "ended" ELSE "fault", 0>>)
-    /\ UNCHANGED <<conn, inst, out, turn, bad>>
+    /\ UNCHANGED <<conn, inst, out, turn, hung, bad>>
 
 ---------------------------------------------------------------------------
 Fair == \/ InstanceSees \/ NodeSees \/ Dial \/ NodeHears \/ Close \/ Tell \/ Bound \/ WriteOwn
-        \/ Fact \/ Arrive \/ TurnEnds \/ TakeMsg \/ TakeOwn \/ TakeEnd
-Next == Fair \/ Cut \/ Open \/ PersonEnds \/ \E m \in Msgs : Store(m)
+        \/ Fact \/ Arrive \/ TurnEnds \/ TakeMsg \/ TakeOwn \/ TakeEnd \/ Note
+Next == Fair \/ Cut \/ Open \/ Hang \/ Quits \/ PersonEnds \/ \E m \in Msgs : Store(m)
 
 Spec == /\ Init /\ [][Next]_vars
         /\ WF_vars(InstanceSees) /\ WF_vars(NodeSees) /\ WF_vars(Dial) /\ WF_vars(NodeHears)
         /\ WF_vars(Close) /\ WF_vars(Tell) /\ WF_vars(Bound) /\ WF_vars(WriteOwn)
         /\ WF_vars(Fact) /\ WF_vars(Arrive) /\ WF_vars(TurnEnds)
-        /\ WF_vars(TakeMsg) /\ WF_vars(TakeOwn) /\ WF_vars(TakeEnd)
+        /\ WF_vars(TakeMsg) /\ WF_vars(TakeOwn) /\ WF_vars(TakeEnd) /\ WF_vars(Note)
 
 ---------------------------------------------------------------------------
 TypeOK == /\ wire \in 0..last /\ iconn \in 0..last /\ nconn \in 0..last /\ last <= MaxCuts + 1
           /\ msg \in [Msgs -> {"no", "open", "read", "told"}]
           /\ report \in {"none", "held", "told"} /\ person \in {"no", "asked", "ordered"}
-          /\ {work, quiet, own, over, live, bad, fault} \subseteq BOOLEAN
+          /\ {work, quiet, own, over, live, bad, fault, held, noted, early} \subseteq BOOLEAN
+          /\ hung \in {"no", "yes", "was"}
 
 \* An own end is carried out only in its connection, with nothing behind it, no work open and the
 \* report told. What it leaves unread was stored after it was written.
@@ -253,6 +289,18 @@ MessageSettles == \A m \in Msgs : (msg[m] = "open") ~> (msg[m] \in {"read", "tol
 
 \* A finished agent is not left behind.
 QuietEnds == <>over
+
+\* One that a command keeps is ended, or its parent was told.
+LeftIsSaid == <>(over \/ noted)
+
+\* Nobody is told without a refusal that may be a command's.
+NoteHasCause == ~early
+
+\* A node that says why: nobody is told of a command where there was none.
+NoteIsTrue == noted /\ Says => hung # "no"
+
+\* What was refused before newer work says nothing of that work.
+HeldIsCurrent == held => ~OpenMsg
 
 PersonIsHeard == (person # "no") ~> over
 =============================================================================

@@ -47,7 +47,7 @@ defmodule CodingAgentFramework.Sessions.Orders do
       {:settle, 1, :refused, :no_session}
   """
 
-  alias CodingAgentFramework.Sessions.Table
+  alias CodingAgentFramework.Sessions.{Table, Turn}
   alias CodingAgentFramework.Stream.{Fold, Interrupt}
 
   @type order :: %{
@@ -600,14 +600,19 @@ defmodule CodingAgentFramework.Sessions.Orders do
       _ when how == :now ->
         {:act, job}
 
-      # `HostIdle.tla`, rule 5: an agent with a command of its own still running did not finish.
+      # `HostIdle.tla`, rules 5 and 10, by the rule of a delegate on the instance's own host.
       _ when is_tuple(how) ->
-        if idle?(view), do: {:act, job}, else: {:refused, :stale}
+        if Turn.stream(view.fold) == :ended, do: {:act, job}, else: {:refused, stale(view.fold)}
 
       _ ->
         if idle?(view), do: {:act, job}, else: :wait
     end
   end
+
+  defp stale(%{tasks: tasks}) when map_size(tasks) > 0,
+    do: {:stale, Map.new(tasks, fn {id, task} -> {id, task[:name]} end)}
+
+  defp stale(_fold), do: :stale
 
   defp idle?(%{fold: fold}), do: fold != nil and fold.idle and not fold.gone
 

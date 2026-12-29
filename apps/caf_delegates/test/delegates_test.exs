@@ -5100,6 +5100,34 @@ defmodule CodingAgentFramework.DelegatesTest do
     ended(ctx, name)
   end
 
+  # F-891: a node reads its agents by the same rule. Its test has the same steps.
+  test "a finished delegate is kept while a command of it runs, and ends by itself after that",
+       ctx do
+    fifo = Path.join(ctx.dir, "bg.fifo")
+    {_, 0} = System.cmd(program!(:mkfifo), [fifo])
+    {id, name} = delivered(ctx)
+    quiet_seen(ctx, id)
+
+    {:ok, {:queued, _}} = Mailbox.message(ctx.mailbox, "main", name, "bg go")
+    stream_row(ctx, id, &(&1.idle and &1.background.tasks != []))
+
+    for _ <- 1..3 do
+      mailbox_cued(ctx)
+      cue(ctx, current(ctx))
+      tick(ctx, 600_000)
+    end
+
+    assert state_of(current(ctx)).quiet[id] == nil
+    assert %{status: "running"} = session_row(ctx, name)
+
+    for line <- ["end\n", "init\n", "end\n"], do: File.write!(fifo, line)
+    stream_row(ctx, id, &(&1.idle and &1.background.changes == 2 and &1.waking == nil))
+    quiet_seen(ctx, id)
+    tick(ctx, 600_000)
+    cue(ctx, current(ctx))
+    ended(ctx, name)
+  end
+
   # F-974, `StreamCut.tla`'s StopForced and StopEnds. The row reads a turn that runs.
   test "a delegate whose log was cut is ended by the operator's forced stop alone", ctx do
     restart(ctx, stall_bound: 60_000)

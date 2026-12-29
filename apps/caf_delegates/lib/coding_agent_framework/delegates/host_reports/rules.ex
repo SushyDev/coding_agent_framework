@@ -259,6 +259,37 @@ defmodule CodingAgentFramework.Delegates.HostReports.Rules do
   end
 
   @doc """
+  The notice that a finished agent does not end by itself, as `command` has held its end for `bound` ms
+  (`HostSeats.Busy`). Its key names the command, so there is one for each.
+
+      iex> alias CodingAgentFramework.Delegates.HostReports.Rules
+      iex> row = %{id: 7, agent: "a", host: "mac"}
+      iex> {:notice, "host-busy:7:t1", text} = Rules.stays(row, %{id: "t1", name: "mix test", since: 5}, 3_600_000)
+      iex> text
+      "Delegate a on host mac is finished and has not ended by itself for at least 60 minutes: its command `mix test` still runs there. `end` ends both."
+      iex> {:notice, "host-busy:7::5", text} = Rules.stays(row, %{id: "", name: nil, since: 5}, 3_600_000)
+      iex> text
+      "Delegate a on host mac is finished and has not ended by itself for at least 60 minutes, for a reason the host does not say. `end` ends it."
+  """
+  @spec stays(map, %{id: String.t(), name: String.t() | nil, since: integer}, pos_integer) ::
+          {:notice, String.t(), String.t()}
+  def stays(row, command, bound) do
+    text =
+      "Delegate #{row.agent} on host #{row.host} is finished and has not ended by itself for at least " <>
+        "#{div(bound, 60_000)} minutes"
+
+    case command do
+      %{id: "", since: since} ->
+        why = ", for a reason the host does not say. `end` ends it."
+        {:notice, "host-busy:#{row.id}::#{since}", text <> why}
+
+      %{id: id, name: name} ->
+        why = ": its command `#{name || id}` still runs there. `end` ends both."
+        {:notice, "host-busy:#{row.id}:#{id}", text <> why}
+    end
+  end
+
+  @doc """
   The notice for a start that is over while the parent has no report (rules 4 to 8), or nil. `row` must be read
   before the turns were: a run's turns are stored before its end. `brief` is the text of the brief, which the
   notice names when no agent got it.

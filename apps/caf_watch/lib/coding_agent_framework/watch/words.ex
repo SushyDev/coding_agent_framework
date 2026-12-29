@@ -104,6 +104,8 @@ defmodule CodingAgentFramework.Watch.Words do
       "d1 is over, and its work on its host was not all fetched or cleared away; the symptom says why."
       iex> Words.symptom("host_tree_gone", "d1")
       "d1's worktree is gone from its host, with what was not committed, before d1 was done."
+      iex> Words.symptom("host_busy", "d1")
+      "d1 is finished, and a command of it on its host keeps it from ending: end it, or let the command run."
       iex> Words.symptom("mcp_dropped", "d1")
       "d1 shows a symptom of kind mcp_dropped."
   """
@@ -170,6 +172,11 @@ defmodule CodingAgentFramework.Watch.Words do
   def symptom("host_tree_gone", target),
     do:
       "#{target}'s worktree is gone from its host, with what was not committed, before #{target} was done."
+
+  def symptom("host_busy", target),
+    do:
+      "#{target} is finished, and a command of it on its host keeps it from ending: " <>
+        "end it, or let the command run."
 
   def symptom(kind, target), do: "#{target} shows a symptom of kind #{kind}."
 

@@ -558,7 +558,9 @@ defmodule CodingAgentFramework.Config do
     to its parent, F-673) and `end_bound`
     (600 000, 10 minutes, by default: how long a finished delegate whose report was taken stays
     quiet before it ends by itself; an app whose main sessions review a report and queue its
-    landing before they message the delegate raises it, F-556); `mover`
+    landing before they message the delegate raises it, F-556), and
+    `stay_bound` (3 600 000, an hour, by default: how long a command of a finished delegate on another host keeps it
+    there before its parent is told, F-891); `mover`
     `timeout`, `stop` and `resume_wait`; `limits` `margin`, `credits`, `bound`, `move_after`, `look_after`, `share` (a number above 0
     and at most 1: the share of an account's weekly allowance at which its agents move, 0.9 by
     default, F-686) and `share_cap` (share moves open at once, 3 by default);
@@ -1564,7 +1566,13 @@ defmodule CodingAgentFramework.Config do
     prompts: [tool_input_bound: :count],
     refusals: [tool_input_bound: :count],
     mains: [clone_timeout: :ms, check_wait: :ms],
-    delegates: [idle_bound: :ms, stall_bound: :ms, end_bound: :ms, check_wait: :ms],
+    delegates: [
+      idle_bound: :ms,
+      stall_bound: :ms,
+      end_bound: :ms,
+      stay_bound: :ms,
+      check_wait: :ms
+    ],
     mover: [timeout: :ms, stop: :ms, resume_wait: :ms],
     limits: [
       margin: :ms,
