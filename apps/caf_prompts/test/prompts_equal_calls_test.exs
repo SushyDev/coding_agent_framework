@@ -159,7 +159,7 @@ defmodule CodingAgentFramework.PromptsEqualCallsTest do
     me = self()
 
     note = fn
-      funs, {:in, {:"$gen_call", _from, {{:look, _, _}, _, _}}}, _ ->
+      funs, {:in, {:"$gen_call", _from, {{:look, _, _, _}, _, _}}}, _ ->
         send(me, :pane_read)
         {now, later} = Enum.split(funs, 1)
         Enum.each(now, & &1.())

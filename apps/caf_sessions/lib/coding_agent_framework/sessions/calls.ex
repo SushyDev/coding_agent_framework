@@ -18,6 +18,7 @@ defmodule CodingAgentFramework.Sessions.Calls do
   """
 
   alias CodingAgentFramework.Intake.{MenuHash, OwedCalls, Table}
+  alias CodingAgentFramework.Sessions.{Fit, Shown}
   alias CodingAgentFramework.Store
 
   @typedoc "The host, the account and the session whose calls they are."
@@ -83,6 +84,36 @@ defmodule CodingAgentFramework.Sessions.Calls do
         asked == [] or Enum.any?(asked, fn {m, call} -> m < n and MenuHash.equal?(call, post) end)
       end)
     end)
+  end
+
+  @doc """
+  Which calls and stored requests of `session` fit a menu that shows only `shown` of its text
+  (`Sessions.Fit`; F-1014, `Menu.tla`'s `Tall`). Ask it only for such a menu: it reads the requests'
+  whole text, which a menu that shows all does not need. As `another/4`, ask `stored/2` before it.
+  `read` is `{from, upto}`, the table's last rows before and after the read of the pane
+  (`Intake.Table.menu_calls/5`); without it, a press's check, both are its last row now. `over` has
+  the ids of what a No of the framework's refused (`Menu.over/1`), which no row says. The answer's
+  `over` has those of them that a later read still needs: not one that a row says has ended by now,
+  nor one that the table no longer has.
+  """
+  @spec fit(String.t(), session, Shown.t(), [integer], {integer, integer} | nil) ::
+          {:ok, %{requests: list, unsure: list, over: [integer]}} | {:unread, term}
+  def fit(path, {host, account, id}, shown, over \\ [], bounds \\ nil) do
+    read(path, Map.put(Fit.of(shown, [], []), :over, []), fn db ->
+      last = Table.last_id(db)
+      read = Table.menu_calls(db, host, account, id, bounds || {last, last})
+      calls = Enum.map(read.calls, &%{&1 | ended: &1.ended or &1.id in over})
+      fit = Fit.of(shown, calls, Enum.reject(read.requests, &(&1.id in over)), read.all?)
+      Map.put(fit, :over, needed(over, read))
+    end)
+  end
+
+  # Of a read with more than it took, nobody knows which are gone.
+  defp needed(over, %{all?: false}), do: over
+
+  defp needed(over, read) do
+    open = for %{ended: false, id: id} <- read.calls, do: id
+    Enum.filter(over, &(&1 in open or Enum.any?(read.requests, fn r -> r.id == &1 end)))
   end
 
   # The press asks from the `Inlet`'s process, which a raise would end.

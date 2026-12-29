@@ -51,6 +51,10 @@ defmodule CodingAgentFramework.ScreenStandIn do
     does nothing when the count ends;
   - written with `permission: :withheld`, it does as with `permission: true`, below, but the menu
     has the sentence Claude Code draws in place of a command it can't show in full (F-1014);
+  - written with `permission: {:command, text}`, it does as with `permission: true`, below, but the
+    menu asks about the command `text`. A pane with too few rows shows the end of a long one, as a
+    menu taller than its pane stands (F-1014). `ask_command!/3` gives the menu another command, which
+    the next draw shows, so one at a resize does;
   - written with `permission: true`, it draws Claude Code's permission menu for a hook's
     `ask` (F-994), the release's `permission-menu-hook-marker` captures at the stand-in's width,
     in the box's place, its marker on "Yes", and with `--name` the box's named rule under it. It
@@ -664,12 +668,29 @@ defmodule CodingAgentFramework.ScreenStandIn do
           )
   end
 
+  @doc """
+  The permission menu of the stand-in written to `dir` for `release` asks about the command `text`
+  from its next draw on: another call's menu, drawn when the one before it was answered elsewhere
+  (F-1014).
+  """
+  @spec ask_command!(Path.t(), String.t(), String.t()) :: :ok
+  def ask_command!(dir, release, text) do
+    permission!(Path.join(dir, "screens-#{release}"), release, {:command, text})
+    :ok
+  end
+
   # The permission menu of a hook's `ask` (F-994), the marker on Yes and on No, its rules at the stand-in's
   # width, so the pane wraps none of them.
   defp permission!(screens, release, how) do
     w = width(screens)
     withheld = " (value cannot be shown in full — approval withheld; one-time options only)"
-    command = if how == :withheld, do: withheld, else: " touch ran"
+
+    command =
+      case how do
+        :withheld -> withheld
+        {:command, text} -> text |> String.split("\n") |> Enum.map_join("\n", &(" │ " <> &1))
+        _ -> " touch ran"
+      end
 
     for n <- 1..2 do
       shown =
@@ -678,7 +699,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
         |> String.trim_trailing("\n")
         |> String.replace(~r/^─+$/mu, String.duplicate("─", w))
         |> String.replace(~r/^╌+$/mu, String.duplicate("╌", w))
-        |> String.replace(~r/^ touch ran$/mu, command)
+        |> String.replace(~r/^ touch ran$/mu, fn _ -> command end)
 
       File.write!(Path.join(screens, "permission-#{n}"), shown)
     end

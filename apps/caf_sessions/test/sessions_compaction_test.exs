@@ -27,7 +27,7 @@ defmodule CodingAgentFramework.SessionsCompactionTest do
     @impl true
     def handle_call({:set, how}, _from, s), do: {:reply, :ok, %{s | how: how}}
 
-    def handle_call({{:look, _name, _release}, _see, _deadline} = call, from, s) do
+    def handle_call({{:look, _name, _release, _cut}, _see, _deadline} = call, from, s) do
       case s.how do
         {:answer, answer} ->
           send(s.test, :looked)

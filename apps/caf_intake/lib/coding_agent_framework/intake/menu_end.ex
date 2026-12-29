@@ -76,9 +76,10 @@ defmodule CodingAgentFramework.Intake.MenuEnd do
   defp sorted(value), do: value
 
   @doc """
-  Whether two ends are surely of two calls that no one menu can be of. `text?` says whether the pane
-  shows the last #{@letters} letters of the text; without it only the tool and the file count, which
-  the menu's question names.
+  Whether the menu of a call with end `a` is surely not one of a call with end `b`. `text?` says
+  whether the pane shows the last #{@letters} letters of `a`'s text; without it only the tool and the
+  file count, which the menu's question names. A `Bash` menu asks "Do you want to proceed?", which
+  names nothing: a file's call may ask it too, so none is ever told apart from it.
 
       iex> alias CodingAgentFramework.Intake.MenuEnd
       iex> of = &MenuEnd.of(%{"tool_name" => &1, "tool_input" => &2})
@@ -86,8 +87,8 @@ defmodule CodingAgentFramework.Intake.MenuEnd do
       iex> {MenuEnd.other?(a, b, true), MenuEnd.other?(a, b, false), MenuEnd.other?(a, a, true)}
       {true, false, false}
       iex> file = of.("Write", %{"file_path" => "/w/a.txt", "content" => "make a"})
-      iex> {MenuEnd.other?(a, file, false), MenuEnd.other?(a, nil, true)}
-      {true, false}
+      iex> {MenuEnd.other?(file, a, false), MenuEnd.other?(a, file, true), MenuEnd.other?(a, nil, true)}
+      {true, false, false}
       iex> edit = of.("Edit", %{"file_path" => "/w/a.txt"})
       iex> MenuEnd.other?(edit, file, true)
       false
@@ -96,7 +97,9 @@ defmodule CodingAgentFramework.Intake.MenuEnd do
   def other?(a, b, text?) when is_binary(a) and is_binary(b) do
     with [version, asks_a, last_a, _] <- String.split(a, ":"),
          [^version, asks_b, last_b, _] <- String.split(b, ":") do
-      differ?(asks_a, asks_b) or (text? and differ?(last_a, last_b))
+      if asks_a == hash("Bash") and asks_b != asks_a,
+        do: false,
+        else: differ?(asks_a, asks_b) or (text? and differ?(last_a, last_b))
     else
       _ -> false
     end
@@ -105,6 +108,17 @@ defmodule CodingAgentFramework.Intake.MenuEnd do
   def other?(_a, _b, _text?), do: false
 
   defp differ?(a, b), do: a != b and a != "-" and b != "-"
+
+  @doc """
+  Whether this build can read the end. One of an older build is missing, or has another version.
+
+      iex> alias CodingAgentFramework.Intake.MenuEnd
+      iex> made = MenuEnd.of(%{"tool_name" => "Bash", "tool_input" => %{"command" => "ls"}})
+      iex> {MenuEnd.known?(made), MenuEnd.known?("0:a:b:c"), MenuEnd.known?(nil)}
+      {true, false, false}
+  """
+  @spec known?(String.t() | nil) :: boolean
+  def known?(made), do: is_binary(made) and hd(String.split(made, ":")) == @version
 
   @doc """
   Whether a call and a request may be of one input, by their ends. A request has the very input of

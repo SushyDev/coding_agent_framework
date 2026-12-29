@@ -97,6 +97,8 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
         behind_text: ["Send or clear your message to answer", "ctrl+s to stash"],
         # The sentences are 2.1.322's, and the hints are this release's own (F-1014's recordings).
         withheld: Map.put(old.menu.withheld, :hints, @withheld_hints),
+        # Over the hints of a menu taller than its pane (F-1014).
+        more: ~r/\A ↑ \d+ more lines?\z/u,
         # One question has one header; a form of several is not read, as on 2.1.322.
         ask: %{
           header: ~r/\A *Ask · [^·☐☒✔←→]+\z/u,

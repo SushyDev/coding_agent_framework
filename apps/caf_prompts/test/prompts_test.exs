@@ -1321,7 +1321,7 @@ defmodule CodingAgentFramework.PromptsTest do
     small = %{
       "tool_use_id" => "t2",
       "tool_name" => "Read",
-      "tool_input" => %{"file_path" => "/a"}
+      "tool_input" => %{"file_path" => "/a\u{202E}b\r"}
     }
 
     # Every other kind has the three fields, nil.
@@ -1333,8 +1333,11 @@ defmodule CodingAgentFramework.PromptsTest do
     holder = held(ctx, "PermissionRequest", sid, small)
     [id] = cued(ctx)
     assert {:ok, [p]} = Prompts.read(ctx.prompts, kind: "permission")
-    assert %{id: ^id, text: "Read /a", tool_name: "Read", tool_input_cut: false} = p
-    assert p.tool_input == ~s({"file_path":"/a"})
+    # A person can't see two of the characters, so the text has their codes (F-1014). The input is
+    # the call's own.
+    assert %{id: ^id, text: "Read /a\\u202Eb\\u000D", tool_name: "Read"} = p
+    assert p.tool_input_cut == false
+    assert JSON.decode!(p.tool_input) == small["tool_input"]
     assert {:ok, :sent} = Prompts.answer(ctx.prompts, id, "allow", "sam")
     assert {:decision, _} = Task.await(holder, scaled(5_000))
   end

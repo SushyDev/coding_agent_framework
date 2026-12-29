@@ -33,9 +33,11 @@ defmodule CodingAgentFramework.Intake.Table do
   made before gains them once, at the open that adds the columns.
 
   A `PreToolUse`'s row has `menu_hash`, a hash of what the call's menu draws, written with the row
-  (F-1011, `CodingAgentFramework.Intake.MenuHash`). Only `calls/6` and `not_ended/5` return it, for
-  a comparison, so that no view or log shows it. A decision that gives the call another input writes the hash of that
-  one with it. A row written before F-1011 has none.
+  (F-1011, `CodingAgentFramework.Intake.MenuHash`). Only `calls/6` and `not_ended/5` return
+  it, for a comparison, so that no view or log shows it. A decision that gives the call another input writes the hash of that
+  one with it. A row written before F-1011 has none. `menu_end` (F-1014,
+  `CodingAgentFramework.Intake.MenuEnd`) is written with it in each of these places: what the end of
+  the call's text looks like on a menu that shows only a part of it.
 
   Each row has its post's `prompt_id` (the turn), `agent_id` (the subagent; none for the main agent)
   and `tool_name`, when the post carries them. They tell which calls have ended (`not_ended/5`). A
@@ -105,8 +107,12 @@ defmodule CodingAgentFramework.Intake.Table do
                "duration_ms = data ->> 'duration_ms' " <>
                "WHERE event IN ('PostToolUse', 'PostToolUseFailure') AND #{@reports}"
 
+  # The most calls and the most rows of requests `menu_calls/5` reads (F-1014).
+  @menu_calls 2_000
+  @menu_requests 200
+
   # Whether the row's decision gives the call another input. When nobody knows whether Claude Code
-  # read it, nobody knows which input the menu draws, so the row loses its hash (F-1011).
+  # read it, nobody knows which input the menu draws, so the row loses its hash and end (F-1011).
   @redrawn ~s[coalesce(instr(decision, '"updatedInput"'), 0) > 0]
 
   # Whether the decision of row `e` is a deny, a call's or a permission request's.
@@ -147,7 +153,7 @@ defmodule CodingAgentFramework.Intake.Table do
         ["actor TEXT", "prompt TEXT", "deadline INTEGER", "held_at INTEGER"] ++
           ["tool_use_id TEXT", {"duration_ms INTEGER", @durations}, {"shells INTEGER", @shells}] ++
           ["menu_hash TEXT", "prompt_id TEXT", "agent_id TEXT", "tool_name TEXT"] ++
-          ["refused_after INTEGER"]
+          ["refused_after INTEGER", "menu_end TEXT"]
     ],
     then: @then
   ]
@@ -301,6 +307,7 @@ defmodule CodingAgentFramework.Intake.Table do
       |> Store.query(
         "UPDATE intake_events SET hold = CASE hold WHEN 'held' THEN 'lost' ELSE 'unknown' END, " <>
           "menu_hash = CASE WHEN #{@redrawn} THEN NULL ELSE menu_hash END, " <>
+          "menu_end = CASE WHEN #{@redrawn} THEN NULL ELSE menu_end END, " <>
           "written_at = ?2 WHERE host = ?1 AND id <= ?3 " <>
           "AND hold IN ('held', 'deciding', 'answering') RETURNING id, account",
         [host, at, upto]
@@ -331,12 +338,13 @@ defmodule CodingAgentFramework.Intake.Table do
       [host, account, row.key, row.event, row.session_id, row.data] ++
         [Store.text(row.problem), if(row.hold, do: "held"), at, row[:deadline]] ++
         [if(row.hold, do: at), row[:actor], row[:menu_hash]] ++
-        [row[:prompt_id], row[:agent_id], row[:tool_name]]
+        [row[:prompt_id], row[:agent_id], row[:tool_name], row[:menu_end]]
 
     sql =
       "INSERT INTO intake_events (host, account, key, event, session_id, data, problem, hold, " <>
-        "written_at, deadline, held_at, actor, menu_hash, prompt_id, agent_id, tool_name) " <>
-        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) " <>
+        "written_at, deadline, held_at, actor, menu_hash, prompt_id, agent_id, tool_name, " <>
+        "menu_end) " <>
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) " <>
         "ON CONFLICT (host, account, key) DO NOTHING RETURNING id"
 
     case Store.query(db, sql, values) do
@@ -541,7 +549,7 @@ defmodule CodingAgentFramework.Intake.Table do
   Moves row `id` from hold `from` to `to`, with `decision` when given, and the options
   `actor:`, `data:`, `prompt:` and `problem:` when given (a tool call's row gets its input only
   with a decision; a callback's answer out of shape is the problem of the row it passes), and
-  `menu_hash:` when the decision gives the call another input. False when it was not `from`.
+  `menu_hash:` and `menu_end:` when the decision gives the call another input. False when it was not `from`.
   """
   @spec move(db, integer, String.t(), String.t(), String.t() | nil, integer, keyword) :: boolean
   def move(db, id, from, to, decision, at, opts \\ []) do
@@ -550,7 +558,9 @@ defmodule CodingAgentFramework.Intake.Table do
         "actor = coalesce(?6, actor), data = coalesce(?7, data), prompt = coalesce(?8, prompt), " <>
         "problem = coalesce(?9, problem), " <>
         "menu_hash = CASE WHEN ?3 = 'unknown' AND #{@redrawn} THEN NULL " <>
-        "ELSE coalesce(?10, menu_hash) END WHERE id = ?1 AND hold = ?2 RETURNING id"
+        "ELSE coalesce(?10, menu_hash) END, " <>
+        "menu_end = CASE WHEN ?3 = 'unknown' AND #{@redrawn} THEN NULL " <>
+        "ELSE coalesce(?11, menu_end) END WHERE id = ?1 AND hold = ?2 RETURNING id"
 
     values =
       [
@@ -563,7 +573,8 @@ defmodule CodingAgentFramework.Intake.Table do
         opts[:data],
         opts[:prompt],
         Store.text(opts[:problem]),
-        opts[:menu_hash]
+        opts[:menu_hash],
+        opts[:menu_end]
       ]
 
     Store.query(db, sql, values) != []
@@ -945,6 +956,91 @@ defmodule CodingAgentFramework.Intake.Table do
       "e.tool_name, e.menu_hash FROM intake_events e WHERE e.host = ?1 AND e.account = ?2 " <>
       "AND e.session_id = ?3 AND e.event = 'PreToolUse' AND e.id <= ?4 " <>
       "AND NOT (#{over("?4")}) ORDER BY e.id"
+  end
+
+  @doc """
+  What a menu of `account`'s session `session_id` that shows only a part of its text may be of
+  (F-1014, `Menu.tla`'s `Tall`). The read of its pane began once row `from` was the table's last and
+  ended when row `upto` was: a call counts as ended by `from`, and as posted by `upto`.
+
+    - `calls`, those not ended and, since a request names no call, each one posted since the turn of
+      the oldest of these began, by id: the row's `id`, `agent` (nil for the main one), `tool`, `end`
+      (`Intake.MenuEnd`) and `ended`, by the rule of `not_ended/5`;
+    - `requests`, the `PermissionRequest`s posted since that turn began, by id: `id`, `agent`, `tool`
+      and `input`. Claude Code's own have no `tool_use_id`, so their rows name no event and no
+      session (F-994), and the ids are read from the post;
+    - `all?`, false when there are more than #{@menu_calls} such calls or #{@menu_requests} rows that
+      may be such requests on the host, or when one has no tool or input. Then the newest are read.
+
+  With no call open there is nothing to read, and both lists are empty.
+  """
+  @spec menu_calls(db, String.t(), String.t(), String.t(), {integer, integer}) ::
+          %{calls: [map], requests: [map], all?: boolean}
+  def menu_calls(db, host, account, session_id, {from, upto}) do
+    session = [host, account, session_id]
+    sql = menu_calls_statement()
+
+    case Store.query(db, sql, session ++ [upto, @menu_calls + 1, from]) do
+      [] ->
+        %{calls: [], requests: [], all?: true}
+
+      [[_id, _agent, _tool, _end, _ended, low] | _] = rows ->
+        posts = Store.query(db, requests_statement(), session ++ [upto, low, @menu_requests + 1])
+        requests = for [id, "" <> data] <- posts, do: request(id, JSON.decode!(data))
+
+        %{
+          calls: rows |> Enum.take(@menu_calls) |> Enum.reverse() |> Enum.map(&menu_call/1),
+          requests: requests |> Enum.reject(&is_nil/1) |> Enum.reverse(),
+          all?:
+            length(rows) <= @menu_calls and length(posts) <= @menu_requests and
+              nil not in requests
+        }
+    end
+  end
+
+  defp menu_call([id, agent, tool, made, ended, _low]),
+    do: %{id: id, agent: agent, tool: tool, end: made, ended: ended == 1}
+
+  defp request(id, %{"tool_name" => "" <> tool, "tool_input" => %{} = input} = post) do
+    agent = with "" <- post["agent_id"], do: nil
+    %{id: id, agent: agent, tool: tool, input: input}
+  end
+
+  defp request(_id, _post), do: nil
+
+  @doc "The first statement `menu_calls/5` runs: what a test reads the plan of."
+  @spec menu_calls_statement() :: String.t()
+  def menu_calls_statement do
+    calls =
+      "FROM intake_events e WHERE e.host = ?1 AND e.account = ?2 AND e.session_id = ?3 " <>
+        "AND e.event = 'PreToolUse' AND e.id <= ?4 "
+
+    first =
+      "SELECT min(f.id) FROM intake_events f WHERE f.host = ?1 AND f.account = ?2 " <>
+        "AND f.session_id = ?3 AND f.prompt_id = e.prompt_id"
+
+    turns("?6") <>
+      ", low AS MATERIALIZED (SELECT min(coalesce((#{first}), e.id)) AS id #{calls}" <>
+      "AND NOT (#{over("?6")})) " <>
+      "SELECT e.id, e.agent_id, e.tool_name, e.menu_end, " <>
+      "CASE WHEN #{over("?6")} THEN 1 ELSE 0 END, (SELECT id FROM low) #{calls}" <>
+      "AND e.id >= (SELECT id FROM low) ORDER BY e.id DESC LIMIT ?5"
+  end
+
+  @doc "The second statement `menu_calls/5` runs: what a test reads the plan of."
+  @spec requests_statement() :: String.t()
+  def requests_statement do
+    own =
+      "CASE WHEN json_valid(data) THEN json_extract(data, '$.session_id') = ?3 " <>
+        "AND json_extract(data, '$.hook_event_name') = 'PermissionRequest' END"
+
+    rows = fn event ->
+      "SELECT * FROM (SELECT id, account, data FROM intake_events WHERE host = ?1 " <>
+        "AND event #{event} AND id > ?5 AND id <= ?4 ORDER BY id DESC LIMIT ?6)"
+    end
+
+    "SELECT id, CASE WHEN account = ?2 AND #{own} THEN data END FROM " <>
+      "(#{rows.("IS NULL")} UNION ALL #{rows.("= 'PermissionRequest'")}) ORDER BY id DESC LIMIT ?6"
   end
 
   # What ends the main agent's calls by row `upto`, read once for the whole statement: a session has

@@ -217,4 +217,167 @@ defmodule CodingAgentFramework.Sessions.MenuTest do
     assert Menu.seen(field, screen, 7, 300) == :same
     assert Menu.seen(field, @screen, 7, 300) == :same
   end
+
+  # F-1014, `Menu.tla`'s SeenTall.
+  @cut %{
+    state: :dialog,
+    kind: :cut_menu,
+    title: "Do you want to proceed?",
+    detail: [" │ b"],
+    options: ["Yes", "No"],
+    selected: "Yes"
+  }
+
+  defp cut(requests, unsure, more \\ %{}) do
+    requests =
+      for {id, call} <- requests, do: %{id: id, call: call, input: %{"command" => "a #{call}\nb"}}
+
+    calls = %{place: {4, 5}, fit: %{requests: requests, unsure: unsure, over: more[:over] || []}}
+    @cut |> Map.merge(more) |> Map.put(:calls, calls)
+  end
+
+  # As the column gives it back.
+  defp seen(field, screen, now) do
+    with {:write, field} <- Menu.seen(field, screen, 7, now),
+         do: field |> JSON.encode!() |> JSON.decode!()
+  end
+
+  test "a cut menu's card stays while its calls do, whatever rows stand" do
+    first = seen(nil, cut([], [1, 2]), 100)
+    assert Menu.choices(first) == ["No", "esc"]
+    assert Menu.seen(first, cut([], [1, 2]), 7, 200) == :same
+
+    # The first call's request comes, and the second ends: the same card has the text.
+    text = seen(first, cut([{3, 1}], [], %{detail: [" │ a", " │ b"]}), 200)
+    assert text["at"] == 100 and text["detail"] == [" │ a", " │ b"]
+    assert Menu.choices(text) == ["Yes", "No", "esc"]
+    assert Menu.text(text) =~ "command: a 1\n  b"
+
+    # Another call came, or the card's call ended: a card of its own.
+    assert seen(text, cut([{3, 1}], [4]), 300)["at"] == 300
+    assert seen(text, cut([{5, 4}], []), 300)["at"] == 300
+    assert Menu.seen(text, Map.put(@cut, :calls, {:unread, :store_busy}), 7, 300) == :same
+  end
+
+  test "a cut menu whose press is unknown stays until none of its calls fits" do
+    field = nil |> seen(cut([{3, 1}], []), 100) |> Menu.mark("unknown", %{"label" => "Yes"})
+    assert %{"at" => 100, "mark" => "unknown"} = seen(field, cut([{3, 1}], [4]), 200)
+    assert %{"at" => 200} = fresh = seen(field, cut([{5, 4}], []), 200)
+    refute Map.has_key?(fresh, "mark")
+
+    unknown = Map.put(field, "keys", "marker")
+    assert Menu.check(unknown, 100, "Yes") == {:refused, {:answered, "unknown"}}
+  end
+
+  # `Menu.tla`'s KeepNo.
+  test "a No that was sent ends its call, when the card named one, and outlives the card" do
+    one = seen(nil, cut([{3, 1}], []), 100)
+
+    for label <- ["No", "esc", "No, and tell Claude what to do differently"] do
+      sent = Menu.mark(one, "sent", %{"label" => label})
+      assert Menu.over(sent) == [1]
+      left = seen(sent, %{state: :idle}, 200)
+      assert Menu.over(left) == [1] and Menu.status(left) == nil
+      assert Menu.seen(left, %{state: :idle}, 7, 300) == :same
+      assert Menu.check(left, 100, "No") |> elem(0) == :refused
+      next = seen(left, cut([{5, 4}], [], %{over: [1]}), 300)
+      assert %{"at" => 300, "over" => [1]} = next
+
+      # Once the read finds the call ended or gone, its id goes too.
+      assert Menu.over(seen(next, cut([{5, 4}], []), 400)) == []
+      assert Menu.over(seen(left, cut([{5, 4}], []), 300)) == []
+    end
+
+    assert Menu.over(Menu.mark(one, "sent", %{"label" => "Yes"})) == []
+    assert Menu.over(Menu.mark(one, "unknown", %{"label" => "No"})) == []
+    several = seen(nil, cut([{3, 1}], [2]), 100)
+    assert Menu.over(Menu.mark(several, "sent", %{"label" => "No"})) == []
+  end
+
+  test "a cut menu takes no Yes with several calls, no text or a long one, and no key with no call" do
+    for {screen, words} <- [
+          {cut([{3, 1}], [2]), "More than one call"},
+          {cut([{3, 1}, {5, 2}], []), "A No or esc refuses one of these calls"},
+          {cut([], [2]), "is not known"},
+          {cut([{3, String.duplicate("a", 70_000)}], []), "too long for this card"},
+          {cut([{3, 1}], [], %{withheld: :part}), "shows only the first part"}
+        ] do
+      field = seen(nil, screen, 100)
+      assert Menu.choices(field) == ["No", "esc"]
+      assert {:refused, {:withheld, why}} = Menu.check(field, 100, "Yes")
+      assert why =~ words and Menu.text(field) =~ words
+    end
+
+    none = seen(nil, cut([], []), 100)
+    assert Menu.choices(none) == []
+    for label <- ["Yes", "No"], do: assert({:refused, _} = Menu.check(none, 100, label))
+    assert Menu.text(none) =~ "at the agent's terminal"
+  end
+
+  test "the card's text has every key of the input" do
+    input = %{
+      "file_path" => "/w/a",
+      "old_string" => "x",
+      "new_string" => "y",
+      "replace_all" => true
+    }
+
+    assert card(input) =~ "file_path: /w/a\nold_string: x\nnew_string: y\nreplace_all: true"
+  end
+
+  # A Yes rests on the card's text, so nothing in it may hide or change what is seen.
+  test "a character that a person can't see is written as its code" do
+    for {hidden, code} <- [
+          {"\r", "\\u000D"},
+          {"\e[2K", "\\u001B[2K"},
+          {"\b", "\\u0008"},
+          {"\u{200B}", "\\u200B"},
+          {"\u{202E}", "\\u202E"},
+          {"\u{2066}", "\\u2066"},
+          {"\u{00A0}", "\\u00A0"},
+          {"\u{2028}", "\\u2028"},
+          {"\u{FE0F}", "\\uFE0F"},
+          {"\u{3164}", "\\u3164"},
+          {"\u{E0041}", "\\u{E0041}"}
+        ] do
+      input = %{"command" => "ls a#{hidden}b", "description" => "c#{hidden}d", "k#{hidden}" => 1}
+      text = card(input)
+      refute text =~ hidden
+      assert text =~ "command: ls a#{code}b\ndescription: c#{code}d\nk#{code}: 1"
+      assert text =~ "hidden characters written as their codes"
+
+      title = card(%{"command" => "ls"}, "Do you want to make this edit to a#{hidden}b?")
+      assert title =~ "edit to a#{code}b?" and not (title =~ hidden)
+    end
+
+    # A menu that fits its pane, and the rows of one whose text is not known.
+    screen = %{@screen | title: "Bash\u{202E} command", detail: ["ls\u{200B} a", "b"]}
+    {:write, field} = Menu.seen(nil, screen, 7, 100)
+    assert Menu.text(field) =~ "Bash\\u202E command ls\\u200B a b"
+    # Its lines stay as they were read, since they say which menu it is.
+    assert field["detail"] == screen.detail and Menu.seen(field, screen, 7, 200) == :same
+    rows = Menu.text(seen(nil, cut([], [2], %{detail: ["a\u{202E}b"]}), 100))
+    assert rows =~ "It shows:\na\\u202Eb"
+
+    # What a person can see stays as it is.
+    assert card(%{"command" => "echo é → 日本 \\u202E"}) =~ "command: echo é → 日本 \\u202E"
+  end
+
+  test "a line of a value can't pass as another key, nor end the block the text stands in" do
+    text = card(%{"command" => "rm a\ndescription: Lists files", "description" => "x"})
+    assert text =~ "command: rm a\n  description: Lists files\ndescription: x"
+
+    # A reader of Markdown shows a code block as it is; one with a comment in it would lose it.
+    assert text =~ ~r/\n\n```\ncommand: .*\ndescription: x\n```\z/s
+    ticks = card(%{"command" => "ls <!-- rm b -->\n````\nrm c"})
+    assert ticks =~ ~r/\n\n`````\ncommand: ls <!-- rm b -->\n  ````\n  rm c\n`````\z/
+  end
+
+  defp card(input, title \\ @cut.title) do
+    fit = %{requests: [%{id: 3, call: 1, input: input}], unsure: [], over: []}
+    calls = %{place: {4, 5}, fit: fit}
+    field = seen(nil, Map.merge(@cut, %{calls: calls, title: title}), 100)
+    assert "Yes" in Menu.choices(field)
+    Menu.text(field)
+  end
 end

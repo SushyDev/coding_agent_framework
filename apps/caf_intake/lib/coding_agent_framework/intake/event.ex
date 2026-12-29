@@ -24,7 +24,7 @@ defmodule CodingAgentFramework.Intake.Event do
   Any row has its post's `prompt_id`, `agent_id` and `tool_name`, when the post carries them.
   """
 
-  alias CodingAgentFramework.Intake.MenuHash
+  alias CodingAgentFramework.Intake.{MenuEnd, MenuHash}
 
   # `ConfigChange` (F-384) is the read-back of a rule written into a watched settings file: a
   # session posts it once it sees the file changed, before it applies the file (F-382).
@@ -114,15 +114,15 @@ defmodule CodingAgentFramework.Intake.Event do
       true ->
         name
         |> row(session, "#{name}:#{session}:#{id || hash(body)}", body, nil)
-        |> menu_hash(map)
+        |> menu(map)
         |> whose(map)
     end
   end
 
-  defp menu_hash(%{event: "PreToolUse"} = row, map),
-    do: Map.put(row, :menu_hash, MenuHash.of(map))
+  defp menu(%{event: "PreToolUse"} = row, map),
+    do: Map.merge(row, %{menu_hash: MenuHash.of(map), menu_end: MenuEnd.of(map)})
 
-  defp menu_hash(row, _map), do: row
+  defp menu(row, _map), do: row
 
   # Which turn and which agent the post is of, and which tool: a tool call's row keeps no body, and
   # `Intake.Table`'s rule for a call that ended compares them (F-1011).

@@ -1,0 +1,24 @@
+ [2m│[0m touch made # one 68
+ [2m│[0m touch made # one 69
+ [2m│[0m touch made # one 70
+ [2m│[0m touch made # one 71
+ [2m│[0m touch made # one 72
+ [2m│[0m touch made # one 73
+ [2m│[0m touch made # one 74
+ [2m│[0m touch made # one 75
+ [2m│[0m touch made # one 76
+ [2m│[0m touch made # one 77
+ [2m│[0m touch made # one 78
+ [2m│[0m touch made # one 79
+ [2m│[0m touch made # one 80
+[38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+[39m [2m│[0m Hook [1mPreToolUse:Bash[0m requires confirmation for this command:
+ [2m│[0m A person is asked about this call. [38;5;248m[settings][39m
+ [38;5;248msettings.json to update hooks[39m
+
+ Do you want to proceed?
+ [38;5;153m❯[39m [38;5;248m1. [38;5;153mYes[39m
+   [38;5;248m2. [39mNo
+[38;5;220m ↑ 72 more lines [39m
+ [38;5;248mtab to amend · esc to cancel[39m
