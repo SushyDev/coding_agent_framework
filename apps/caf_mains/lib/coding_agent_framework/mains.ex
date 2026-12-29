@@ -1120,13 +1120,14 @@ defmodule CodingAgentFramework.Mains do
     head =
       "The #{how} of main session #{row.name}, which waited for a usage limit's reset at #{at}"
 
-    text =
+    # A start that did not happen wakes who asked for it (F-1033).
+    {text, wake} =
       if row.status == "running",
-        do: head <> ", has started on #{row.account}.",
-        else: head <> ", did not start: #{row.reason}."
+        do: {head <> ", has started on #{row.account}.", :news},
+        else: {head <> ", did not start: #{row.reason}.", true}
 
     key = "start:main:#{s.host}:#{row.id}:#{row.created_at}"
-    Mailbox.notify(s.mailbox, row.tell, text, key: key, kind: :notice)
+    Mailbox.notify(s.mailbox, row.tell, text, key: key, kind: :notice, wake: wake)
   end
 
   # Schedule.tla: the row is the lease's holder, written before the lease is asked for.

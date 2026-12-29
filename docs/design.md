@@ -1365,7 +1365,7 @@ agent's process was an earlier process's, so its command has `left_at` from the 
 **A command that runs on is named again and again** (`Pass`): 1 h after its start (`bound:`), then
 1 h, 2 h, 4 h and so on after the notice before, so never twice within an hour. Its agent is told
 with `wake: false`. From the second notice on, a delegate's
-parent is told too, and woken, with the command's text cut to one short line. A main session has no
+parent is told too, as news (F-1033), with the command's text cut to one short line. A main session has no
 parent, and `Mailbox` takes no message to the operator. So the row says it: `named` (how often)
 and `named_at`, with the cue `backgrounds`. What came due while the framework was down is named
 once. A command whose process was looked for and not found is not named, as it may have ended. Each
@@ -7509,7 +7509,8 @@ row, so a restart loses neither. NewsSeen checks that news goes in with no other
 it holds its addressee's end, and no waiting call waits behind it, as with a waking row. News that
 carries or supersedes a waking row is made a waking row in that write.
 
-Two rows are news, by `Owed.tla`'s rules ("Agents working together" tells of the debt):
+Two rows of a delegate's work are news, by `Owed.tla`'s rules ("Agents working together" tells of the
+debt):
 
 - A reply whose turn ended with background work open, while the word that tells the end of that work
   is owed (ReplyNewsHasEnd, `Break_Owed_ReplyWaits`). With no word owed, or with an error, it wakes.
@@ -7518,6 +7519,16 @@ Two rows are news, by `Owed.tla`'s rules ("Agents working together" tells of the
 
 A notice that a process is gone, that work is open past its bound, or that no answer will come always
 wakes (FailureWakes, `Break_Owed_FailureWaits`). So does the end of the work with no reply in it.
+
+The sender of a notice says that it is news, by `Mailbox.notify/4` with `wake: :news`. These are:
+
+- A queued or waiting start has started. One that did not start wakes.
+- A message is held, or on its way to a host that has not answered. The end of that message, when it
+  is not delivered, wakes.
+- A run was started again. Its end wakes.
+- A delegate's command has run for long, told to the parent.
+
+The notice that the operator allowed a refused call wakes, since it asks the agent to retry the call.
 
 The end of the work never repeats a text that the parent has (`Owed.tla`'s NamedIsHeld). When the
 report, a reply or a message of the delegate's since the request holds the same text and is

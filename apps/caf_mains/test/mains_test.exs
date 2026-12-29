@@ -664,7 +664,7 @@ defmodule CodingAgentFramework.MainsTest do
 
     {:ok, mtable} = Mailbox.Table.open(ctx.mailbox_db)
     notices = for n <- 1..20, %{kind: "notice"} = m <- [Mailbox.Table.get(mtable, n)], do: m
-    assert [%{to_agent: "app-main", from_agent: "framework", text: text}] = notices
+    assert [%{to_agent: "app-main", from_agent: "framework", text: text, wake: 2}] = notices
     assert text =~ "start of main session app-epic, which waited for a usage limit's reset"
     assert text =~ "has started on work"
   end

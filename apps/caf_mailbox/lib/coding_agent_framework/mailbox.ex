@@ -612,13 +612,14 @@ defmodule CodingAgentFramework.Mailbox do
   person (F-179, `Prompts`): the addressee reads it as `From <from> (prompt): <text>`, and no
   turn answers it either; or `:notify`, the framework's word to a main session to push an ask
   to the operator's phone (F-483, `ask/4`), which no turn answers. Option `:wake`: false stores
-  it quiet, as `message/5`'s does (F-488): it rides the addressee's next waking row. Option
+  it quiet, as `message/5`'s does (F-488): it rides the addressee's next waking row. `:news` does
+  the same up to `news_bound:`, and then wakes (F-1033): for a word that asks nothing. Option
   `:quiet`: true marks it as its sender's progress, as `message/5`'s does (F-449); it changes
   only its widget. Option `:mode` (F-859): `:next_turn` (the default), or `:now`, as `message/5`'s:
   the row goes into a running turn at its next tool call. Only a `:msg` may be `:now`. Answers
   `{:ok, {:queued, id}}`, `{:ok, :stored_before}`, or `{:refused, reason}` with no row
-  (`{:bad, :kind}` for another kind, `{:bad, :wake}` or `{:bad, :quiet}` for one that is no
-  boolean, `{:bad, :mode}` for another mode or a `:now` of another kind).
+  (`{:bad, :kind}` for another kind, `{:bad, :wake}` or `{:bad, :quiet}` for one that is not
+  such a value, `{:bad, :mode}` for another mode or a `:now` of another kind).
 
       Mailbox.notify(mailbox, "app-main", "Job mcp-a-7 ended: exit 0.", key: "job:mcp-a-7")
       #=> {:ok, {:queued, 9}}
@@ -1570,7 +1571,7 @@ defmodule CodingAgentFramework.Mailbox do
     with true <- kind in [:msg, :notice, :prompt, :notify] or {:refused, {:bad, :kind}},
          true <-
            mode == :next_turn or (mode == :now and kind == :msg) or {:refused, {:bad, :mode}},
-         true <- is_boolean(wake) or {:refused, {:bad, :wake}},
+         true <- wake in [true, false, :news] or {:refused, {:bad, :wake}},
          true <- is_boolean(quiet) or {:refused, {:bad, :quiet}},
          true <-
            (Enum.all?([to, text], &(is_binary(&1) and &1 != "")) and
@@ -3195,11 +3196,12 @@ defmodule CodingAgentFramework.Mailbox do
   defp unknown_why(m, nil), do: "host #{m.host} could not tell"
   defp unknown_why(m, why), do: "host #{m.host} could not tell (#{why})"
 
-  defp host_told(s, m, word, text) do
+  defp host_told(s, m, word, text, wake \\ true) do
     with false <- m.kind in ["reply", "notice", "answer"],
          to when is_binary(to) <- sender(s, m) do
       row = %{from: @framework, to: to, text: text, uuid: Stream.uuid(), kind: "notice"}
-      stored_quietly(s, put(s, Map.put(row, :reply_to, "key:host-#{word}:" <> m.uuid)))
+      row = Map.merge(row, %{wake: wake, reply_to: "key:host-#{word}:" <> m.uuid})
+      stored_quietly(s, put(s, row))
     end
   end
 
@@ -3730,7 +3732,8 @@ defmodule CodingAgentFramework.Mailbox do
       "away",
       "message #{m.id} to #{m.to_agent} is on its way to host #{m.host}, which has not answered " <>
         "for #{div(now - m.updated_at, 1000)} s. It may still be read, or be read already. If you " <>
-        "send it again, it can arrive twice."
+        "send it again, it can arrive twice.",
+      :news
     )
   end
 
@@ -3752,7 +3755,9 @@ defmodule CodingAgentFramework.Mailbox do
       age = div(now - m.created_at, 1000)
       text = "held: message #{m.id} to #{m.to_agent} has waited #{age} s: #{why}"
       row = %{from: @framework, to: to, text: text, uuid: Stream.uuid(), kind: "notice"}
-      stored_quietly(s, put(s, Map.put(row, :reply_to, "key:held:" <> m.uuid)))
+      # The message still waits, and its end undelivered is told by a row that wakes.
+      row = Map.merge(row, %{wake: :news, reply_to: "key:held:" <> m.uuid})
+      stored_quietly(s, put(s, row))
     end
   end
 

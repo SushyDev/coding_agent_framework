@@ -2507,8 +2507,10 @@ defmodule CodingAgentFramework do
   defp tell_run(mailbox, %{run: run, agent: agent, what: what, line: line})
        when is_binary(agent) do
     text = "caf-run #{run}: #{what}, #{line}"
+    # After a rerun the waiter still waits for the end, so it is news (F-1033).
+    opts = [key: "run:#{run}:#{what}", kind: :notice, wake: what != :rerun || :news]
 
-    case Mailbox.notify(mailbox.(), agent, text, key: "run:#{run}:#{what}", kind: :notice) do
+    case Mailbox.notify(mailbox.(), agent, text, opts) do
       {:ok, _} -> :ok
       {:refused, _} -> :ok
       other -> other

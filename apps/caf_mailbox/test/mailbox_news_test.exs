@@ -142,6 +142,16 @@ defmodule CodingAgentFramework.MailboxNewsTest do
     end
   end
 
+  test "a notice is news when its sender says so", ctx do
+    notify = &Mailbox.notify(ctx.mailbox, "main", "It has started.", wake: &1)
+    assert {:ok, {:queued, id}} = notify.(:news)
+    assert %{status: "queued", wake: 2} = row(ctx, id)
+    assert {:refused, {:bad, :wake}} = notify.(:later)
+    # An agent's own message has no such value.
+    assert {:refused, {:bad, :wake}} =
+             Mailbox.message(ctx.mailbox, "d1", "main", "Hi.", wake: :news)
+  end
+
   describe "the bound" do
     # NewsSeen (`Break_Delivery_NewsWaits`), through a restart.
     test "makes news a waking row, by its own timer, after a restart too", ctx do

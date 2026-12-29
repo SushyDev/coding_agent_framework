@@ -2999,10 +2999,9 @@ defmodule CodingAgentFramework.Delegates do
 
   defp tell_start(s, row) do
     key = "start:#{s.host}:#{row.id}:#{row.created_at}"
-
-    notify = fn ->
-      Mailbox.notify(s.mailbox, row.tell, start_text(row), key: key, kind: :notice)
-    end
+    # A start that did not happen wakes: no report comes of it.
+    opts = [key: key, kind: :notice, wake: row.status == "refused" || :news]
+    notify = fn -> Mailbox.notify(s.mailbox, row.tell, start_text(row), opts) end
 
     named(:mailbox_start_told, notify)
   end

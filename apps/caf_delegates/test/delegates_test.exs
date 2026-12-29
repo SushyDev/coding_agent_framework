@@ -2579,7 +2579,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
       {:ok, notice} = await(fn -> ok(start_notice(ctx)) end)
       assert notice.from_agent == "framework" and notice.to_agent == "main"
-      assert notice.kind == "notice"
+      assert notice.kind == "notice" and notice.wake == 1
       assert notice.text =~ "app-unit-one, queued for a seat, did not start"
       assert notice.text =~ "refused its lease (deadline); ask again after"
       # StartCleared follows StartTold: the mark is cleared only after Mailbox took the notice,
@@ -2893,7 +2893,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       assert [%{req: %{id: "later"}}] = state_of(scheduler).entries
 
       {:ok, notice} = await(fn -> ok(Enum.find(rows(ctx), &started_notice?(&1, row.name))) end)
-      assert notice.to_agent == "main"
+      assert notice.to_agent == "main" and notice.wake == 2
     end
 
     # F-810: the take-up's write meets a busy store. A trigger on the test's own connection
@@ -3637,7 +3637,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:refused, :settled} = Delegates.answer_wait(current(ctx), id, "wait", "sam")
     assert {:refused, :no_start} = Delegates.answer_wait(current(ctx), id + 1, "wait", "sam")
     {:ok, notice} = await(fn -> ok(waited_notice(ctx)) end)
-    assert notice.text =~ "did not start: left"
+    assert notice.text =~ "did not start: left" and notice.wake == 1
     assert %{status: "refused", reason: "left", tell: nil} = get(ctx, id)
     assert session_row(ctx, "app-unit-one") == nil
   end
