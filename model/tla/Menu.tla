@@ -195,7 +195,10 @@ Breaks == {
     "EndHidden",    \* the end of a call is trusted though the pane does not show it
     "SizeTells",    \* after Enter, a pane that shows another part reads as answered
     "EndHiddenText", \* a call's end is held against that of a request whose end the pane hides
-    "OldEnd"        \* a call whose input was corrected keeps the end of its old text
+    "OldEnd",       \* a call whose input was corrected keeps the end of its old text
+    "DropOne",      \* a stored request is dropped once one of the calls it may be of has ended
+    "DropUnmatched", \* a stored request that has no posted call's input is dropped
+    "KeepUnsure"    \* a stored request whose call is not sure is never dropped
 }
 
 ASSUME Break \in Breaks /\ MaxAsks \in Nat /\ Races \in BOOLEAN
@@ -222,17 +225,20 @@ None == [m |-> "none", c |-> NoCount, mark |-> "none", label |-> "none", at |-> 
          un |-> {}, card |-> {}]
 NoMenu == [m |-> "none", c |-> NoCount, sel |-> "none", n |-> 0, i |-> 0]
 
-\* F-1014's texts, for the configurations of Tall, and the part each shows on a pane that is
-\* `big_` or not. "a" and "b" show the same part and the same end. "h" shows that part too on a
-\* small pane alone, and its own end is never on the pane. "q" shows another part and end. "r" shows
-\* what "a" does, and is the corrected input of a call that was posted with another: the end of the
-\* new text is not kept, so the call has none until its request is stored.
-Part(m, big_) == IF m \in {"a", "b", "r"} \/ (m = "h" /\ ~big_) THEN "p" ELSE m
-End(m) == IF m \in {"a", "b", "r"} THEN "e" ELSE m
+\* F-1014's texts, for the configurations of Tall, and the part each shows on a pane that is `big_`
+\* or not. "a" and "b" show the same part and the same end. "h" shows that part too on a small pane
+\* alone, and its own end is never on the pane. "q" shows another part and end. "r" shows what "a"
+\* does, and is the corrected input of a call that was posted with another: the end of the new text
+\* is not kept, so the call has none until its request is stored. "u" is as "r", but the hook that
+\* corrected it is not known: the end of its old text is kept, and only its request, which has no
+\* posted call's input, tells. Until that is stored nothing does, so here its menu is drawn after
+\* it.
+Part(m, big_) == IF m \in {"a", "b", "r", "u"} \/ (m = "h" /\ ~big_) THEN "p" ELSE m
+End(m) == IF m \in {"a", "b", "r", "u"} THEN "e" ELSE m
 EndSeen(m) == m # "h"
 \* The end kept with a call's post, which is all that is known of its text before its request.
 EndKept(m) == m # "r" \/ Break = "OldEnd"
-PostEnd(m) == IF m = "r" THEN "old" ELSE End(m)
+PostEnd(m) == IF m \in {"r", "u"} THEN "old" ELSE End(m)
 
 VARIABLES
     screen,    \* the pane: the menu drawn, [m, c (its count, <<1, 2>> for "1 of 2"), sel (the
@@ -278,12 +284,12 @@ VARIABLES
     big,       \* F-1014: the pane's size: whether it is the larger of two
     askers,    \* the calls <<m, number>> that ask a person, each with a menu
     stored,    \* those whose `PermissionRequest` is stored
-    tied,      \* unless Paired, those of them whose request can be of no other call
+    could,     \* the pairs <<c, d>>: the stored request of c may be of d, by its input
     nos,       \* ghost, under KeepNo (else `ran` has them): the calls whose No the
                \* framework read as sent, on a card with one call
     untrue     \* ghost: draws read into a card whose one text is another call's
 
-tvars == <<big, askers, stored, tied, nos, untrue>>
+tvars == <<big, askers, stored, could, nos, untrue>>
 
 mvars == <<posts, wait, other, ran, look, again, strays, lies, tvars>>
 
@@ -327,7 +333,17 @@ Runs ==
     IN ran' \in IF Races THEN {ran, one} ELSE {one}
 \* F-1014: every call that may be posted, and the calls whose stored request is surely theirs.
 Calls == Menus \X (1..MaxPosts)
-Known == IF Paired THEN stored ELSE tied
+May(c) == {d \in Calls : <<c, d>> \in could}
+Known == {c \in stored : May(c) = {c}}
+\* Whether the stored request of `c` is dropped, when the calls `r` had ended: once every call it
+\* may be of has. One that has no posted call's input is never dropped, since its call is not known.
+Dropped(c, r) ==
+    LET over == {d \in May(c) : d[2] \in r[d[1]]}
+    IN /\ Break # "KeepEnded" /\ (Break = "KeepUnsure" => c \in Known)
+       /\ \/ over = May(c) /\ (over # {} \/ Break = "DropUnmatched")
+          \/ Break = "DropOne" /\ over # {}
+\* Whether a stored request says that a hook unseen corrects inputs: then no end is trusted.
+Unseen(r) == \E c \in stored : May(c) = {} /\ ~Dropped(c, r)
 \* A card of a part names no menu that a read could tell; the calls that fit do.
 SomeMenu == CHOOSE m \in Menus : TRUE
 \* Whether the end of a call `m` with no stored request tells it apart from the calls `tx`,
@@ -338,18 +354,18 @@ Ruled(m, tx) ==
     /\ \E d \in tx : End(d[1]) # PostEnd(m) /\ (EndSeen(d[1]) \/ Break = "EndHiddenText")
 \* The calls that may be the one of a menu that shows `part`, when the calls `r` (m -> their
 \* numbers) had ended: `tx` with a stored request, `un` with none that is surely its own. A request
-\* whose call is not sure stays, though that call may have ended.
+\* whose call is not sure stays until it is dropped.
 Fit(part, r) ==
     LET all == {c \in Calls :
                     c[2] <= posts[c[1]] /\ (c[2] \notin r[c[1]] \/ Break = "KeepEnded")}
-        tx == {c \in (all \cap stored) \cup (stored \ Known) : Part(c[1], big) = part}
+        tx == {c \in stored : ~Dropped(c, r) /\ Part(c[1], big) = part}
         one == IF Break = "FirstOfSeveral" /\ tx # {}
                THEN {CHOOSE c \in tx : \A d \in tx : c[2] <= d[2]}
                ELSE tx
     IN [tx |-> one,
         un |-> IF \/ Break \in {"HashTells", "FirstOfSeveral"}
                   \/ Break = "PairLive" /\ Cardinality(all) = 1 /\ tx # {} THEN {}
-               ELSE {c \in all \ Known : ~Ruled(c[1], tx)}]
+               ELSE {c \in all \ Known : Unseen(r) \/ ~Ruled(c[1], tx)}]
 All(f) == f.tx \cup f.un
 \* Whether a card, or what fits now, names one call and no other may be it.
 One(f) == Cardinality(f.tx) = 1 /\ f.un = {}
@@ -430,16 +446,21 @@ PostTall(m, asks_) ==
                    ELSE UNCHANGED <<wait, askers>>
     /\ UNCHANGED <<screen, draws, row, up, restarts, call, task, results, claims, sent, late,
                    confirmed, wrongs, other, ran, look, again, strays, lies, pvars, big,
-                   stored, tied, nos, untrue>>
+                   stored, could, nos, untrue>>
+
+\* A configuration puts On here: calls of one text have one input, and calls of others do not.
+ByText == FALSE
+On == TRUE
 
 \* The request of a call that asks is stored, at any moment after its post, or never.
 Store(c) ==
     /\ c \in askers \ stored
     /\ stored' = stored \cup {c}
-    \* A request has no id of its call. It tells the call when no other was posted by then, one that
-    \* has ended among them.
-    /\ tied' = IF ~Paired /\ Cardinality({d \in Calls : d[2] <= posts[d[1]]}) = 1
-               THEN {c} ELSE tied
+    \* A request has no id of its call. Its input tells the call under Paired. Else it may be of any
+    \* posted by then, one that has ended among them, or under ByText of any of those with its text.
+    /\ could' = could \cup {<<c, d>> : d \in
+           IF c[1] = "u" THEN {} ELSE IF Paired THEN {c}
+           ELSE {d \in Calls : d[2] <= posts[d[1]] /\ d[1] # "u" /\ (ByText => d[1] = c[1])}}
     /\ UNCHANGED <<screen, draws, row, up, restarts, call, task, results, claims, sent, late,
                    confirmed, wrongs, posts, wait, other, ran, look, again, strays, lies, pvars,
                    big, askers, nos, untrue>>
@@ -450,7 +471,7 @@ Resize ==
     /\ Tall /\ big' = ~big
     /\ UNCHANGED <<screen, draws, row, up, restarts, call, task, results, claims, sent, late,
                    confirmed, wrongs, posts, wait, other, ran, look, again, strays, lies, pvars,
-                   askers, stored, tied, nos, untrue>>
+                   askers, stored, could, nos, untrue>>
 
 \* A call is known to have ended: it ran, or its agent stopped. Not while its menu waits or stands.
 Over(c) ==
@@ -473,6 +494,7 @@ Draw ==
     /\ screen.m = "none" /\ wait # <<>>
     /\ draws' = draws + 1
     /\ \E k \in (IF Tall THEN 1..Len(wait) ELSE {1}) :
+         /\ wait[k].m = "u" => <<"u", wait[k].i>> \in stored
          /\ screen' = [m |-> wait[k].m, c |-> wait[k].c, sel |-> First, n |-> draws + 1,
                        i |-> wait[k].i]
          /\ wait' = SubSeq(wait, 1, k - 1) \o SubSeq(wait, k + 1, Len(wait))
@@ -554,7 +576,7 @@ SeenTall(l) ==
        /\ call' = IF kept \/ Break = "OldCard" THEN call ELSE {[c EXCEPT !.at = 0] : c \in call}
        /\ untrue' = IF s.m # "none" /\ One(f) /\ f.tx # {<<s.m, s.i>>}
                     THEN untrue \cup {s.n} ELSE untrue
-       /\ UNCHANGED <<big, askers, stored, tied, nos>>
+       /\ UNCHANGED <<big, askers, stored, could, nos>>
 
 SeenAny(l) == IF Tall THEN SeenTall(l) ELSE Seen(l) /\ UNCHANGED <<call, tvars>>
 
@@ -711,7 +733,7 @@ Left(t) ==
        \/ results' = Result(t, "unknown", "end") /\ UNCHANGED <<lies, nos, ran>>
     /\ UNCHANGED <<screen, draws, row, up, restarts, call, claims, sent, late, confirmed, wrongs,
                    posts, wait, other, look, again, strays, pvars, big, askers, stored,
-                   tied, untrue>>
+                   could, untrue>>
 
 \* Sessions takes the task's answer and settles its claim: sent or unknown stays marked and
 \* claimed, with the keys that went; a refusal, which pressed nothing, takes the mark back and
@@ -860,7 +882,7 @@ Init ==
     /\ asks = 0 /\ ans = {} /\ aq = <<>> /\ aopen = {} /\ gones = {} /\ lateClaims = {}
     /\ posts = [m \in Menus |-> 0] /\ wait = <<>> /\ look = {} /\ strays = {} /\ lies = {}
     /\ other = FALSE /\ ran = [m \in Menus |-> {}] /\ again = [n \in Draws |-> 0]
-    /\ big = FALSE /\ askers = {} /\ stored = {} /\ tied = {} /\ nos = {} /\ untrue = {}
+    /\ big = FALSE /\ askers = {} /\ stored = {} /\ could = {} /\ nos = {} /\ untrue = {}
 
 Next ==
     \/ \E m \in Menus, k \in Batches : Post(m, k)
@@ -903,7 +925,8 @@ TypeOK ==
                       /\ row.place \in 0..MaxDraws /\ row.asked \subseteq Draws
                       /\ row.met \in BOOLEAN)
     /\ ran \in [Menus -> SUBSET (IF Tall THEN 1..MaxPosts ELSE Draws)]
-    /\ stored \subseteq askers /\ askers \subseteq Calls /\ tied \subseteq stored
+    /\ stored \subseteq askers /\ askers \subseteq Calls
+    /\ could \subseteq stored \X Calls
     /\ Batches \subseteq Draws /\ Cardinality(look) <= 1
     /\ posts \in [Menus -> 0..(IF Tall THEN MaxPosts ELSE MaxDraws)]
     /\ draws + Len(wait) <= MaxDraws
@@ -968,20 +991,31 @@ FreshCard == \A n \in Draws : (screen.n = n) ~> (screen.n # n \/ (row.at = n /\ 
 \* F-1014: a card that gives one text gives that of the menu its read found.
 TextTrue == untrue = {}
 
+\* F-1014: a card never leaves the menu's own text out: once stored, its request is one that fits.
+OwnFits == Tall /\ screen.m # "none" /\ Cur \in stored => Cur \in Fit(Part(screen.m, big), ran).tx
+
 \* F-1014: a menu that shows a part comes to a card, though no request of it is ever stored.
 CardShown == (screen.m # "none") ~> (screen.m = "none" \/ row.m # "none")
 
 \* F-1014: the text comes: once the menu's request is stored, and every other call has ended, has a
 \* text that shows another part, or an end that rules it out, its card gives the one text.
 \* A press under way or unknown keeps its card.
+\* It says so of the calls and requests alone, never by the rule (`Dropped`) it checks: a break of
+\* the rule would else hide what it breaks. `Spent`: every call a request may be of has ended.
+Spent(d) == May(d) # {} /\ \A e \in May(d) : e[2] \in ran[e[1]]
 Alone(c) ==
     \A d \in Calls :
         \/ d = c \/ d[2] > posts[d[1]]
-        \/ (d[2] \in ran[d[1]] \/ d \in nos) /\ d \notin stored \ Known
+        \/ (d[2] \in ran[d[1]] \/ d \in nos) /\ (d \in stored \ Known => Spent(d))
         \/ d \in Known /\ Part(d[1], big) # Part(c[1], big)
-        \/ /\ d \notin stored /\ EndSeen(c[1]) /\ EndSeen(d[1])
+        \/ /\ d \notin stored /\ ~\E u \in stored : May(u) = {}
+           /\ EndSeen(c[1]) /\ EndSeen(d[1])
            /\ EndKept(d[1]) /\ PostEnd(d[1]) # End(c[1])
 Clear(c) == Cur = c /\ c \in Known /\ Alone(c)
+\* What fits then is that one request, whatever the card has yet.
+ClearFits ==
+    Tall => \A c \in Calls :
+        Clear(c) => LET f == Fit(Part(c[1], big), ran) IN f.tx = {c} /\ f.un = {}
 TextComes ==
     \A c \in Calls :
         Clear(c) ~> \/ ~Clear(c)
