@@ -637,6 +637,21 @@ defmodule CodingAgentFramework.PromptsTest do
     assert p.opened_at == 1_000
   end
 
+  test "a startup dialog's text shows hidden characters as codes", ctx do
+    claude = ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), dialogs: [:menu])
+    launch = SessionsSetup.launch(ctx, :at_start) |> Keyword.put(:claude, claude)
+
+    assert {:unknown, {:dialog, :start_menu}} =
+             Sessions.start(ctx.sessions, "alpha", ctx.account, launch)
+
+    # The row as a read of such a screen writes it.
+    row = Sessions.Table.get(ctx.table, "test", "alpha")
+    dialog = Map.put(JSON.decode!(row.dialog), "title", "Trust \u{202E}this")
+    :ok = Sessions.Table.update(ctx.table, row.id, dialog: JSON.encode!(dialog))
+    assert {:ok, [%{text: text}]} = Prompts.read(ctx.prompts, kind: "dialog")
+    assert text =~ "start_menu dialog: Trust \\u202Ethis"
+  end
+
   test "a request of another host has every key of its input, or takes no allow", ctx do
     db = Path.join(ctx.dir, "caf.db")
     {:ok, _} = Sessions.Hosts.open(db)

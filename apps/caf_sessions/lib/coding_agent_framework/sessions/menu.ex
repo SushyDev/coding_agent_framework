@@ -197,29 +197,68 @@ defmodule CodingAgentFramework.Sessions.Menu do
       iex> {:part, text} = Menu.input(%{"command" => String.duplicate("a", 70_000)})
       iex> text
       "Its input is too long for this card, which leaves out \\"command\\" (70009 bytes), so nobody can allow it here."
+      iex> Menu.input(nil)
+      {:part, "Its input is not known, so nobody can allow it here."}
   """
-  @spec input(map | {:cut, String.t()}) :: {:whole | :part, String.t()}
-  def input(input) when input == %{}, do: {:whole, "It has no input."}
-
-  def input({:cut, text}) do
-    {:part,
-     "Its input was cut on its host, so nobody can allow it here. #{@start}" <>
-       block(seeable(text))}
+  @spec input(term) :: {:whole | :part, String.t()}
+  def input(input) do
+    case shown(input) do
+      {:whole, text} -> {:whole, text}
+      {:part, why, ""} -> {:part, why}
+      {:part, why, rest} -> {:part, why <> " " <> rest}
+    end
   end
 
-  def input(%{} = input) do
+  # All of it, or why it is not and what is left of it to show.
+  defp shown(nil), do: {:part, "Its input is not known, so nobody can allow it here.", ""}
+  defp shown(input) when input == %{}, do: {:whole, "It has no input."}
+
+  defp shown({:cut, text}) do
+    {:part, "Its input was cut on its host, so nobody can allow it here.",
+     @start <> block(start(seeable(text)))}
+  end
+
+  defp shown(%{} = input) do
     {shown, left, _room} = Enum.reduce(parts(input), {[], [], @longest + 1}, &fit/2)
     shown = shown |> Enum.reverse() |> Enum.join("\n")
 
-    case {shown, Enum.reverse(left)} do
-      {shown, []} ->
-        {:whole, @whole <> block(shown)}
+    if left == [] do
+      {:whole, @whole <> block(shown)}
+    else
+      why =
+        "Its input is too long for this card, which leaves out #{names(Enum.reverse(left))}, so nobody can allow it here."
 
-      {shown, left} ->
-        why =
-          "Its input is too long for this card, which leaves out #{names(left)}, so nobody can allow it here."
+      {:part, why, if(shown == "", do: "", else: @rest <> block(shown))}
+    end
+  end
 
-        {:part, if(shown == "", do: why, else: why <> " " <> @rest <> block(shown))}
+  defp shown(other), do: shown(%{"input" => other})
+
+  @doc """
+  The held calls of `calls`, `{id, input}` each, that take a deny alone, as the state of a fix names them:
+  `%{withheld: %{id => why}}`, or `%{}` for none (F-1050). `why` says that a card has not all of the input.
+
+      iex> alias CodingAgentFramework.Sessions.Menu
+      iex> Menu.deny_only([{"41", %{"command" => "ls"}}])
+      %{}
+      iex> Menu.deny_only([{"41", nil}, {"42", %{}}])
+      %{withheld: %{"41" => "Its input is not known, so nobody can allow it here."}}
+  """
+  @spec deny_only([{String.t(), term}]) :: %{optional(:withheld) => %{String.t() => String.t()}}
+  def deny_only(calls) do
+    held =
+      for {id, input} <- calls, {:part, why, _rest} <- [shown(input)], into: %{}, do: {id, why}
+
+    if held == %{}, do: %{}, else: %{withheld: held}
+  end
+
+  # The most of a cut input that a card shows, ended on a character's boundary.
+  defp start(text) when byte_size(text) <= @longest, do: text
+
+  defp start(text) do
+    case :unicode.characters_to_binary(binary_part(text, 0, @longest)) do
+      {:incomplete, start, _rest} -> start
+      start -> start
     end
   end
 

@@ -450,6 +450,7 @@ defmodule CodingAgentFramework.MainsTest do
       Task.async(fn ->
         # The holder, as `Intake.Plug` is: it writes the decision, then says so.
         body = %{"hook_event_name" => "PermissionRequest", "tool_use_id" => "t1"}
+        body = Map.merge(body, %{"tool_name" => "Bash", "tool_input" => %{"command" => "ls"}})
         {:ok, {:held, held, ref, _wait}} = post.(body)
         send(me, :held)
 
@@ -1073,11 +1074,13 @@ defmodule CodingAgentFramework.MainsTest do
 
     me = self()
 
-    hold = fn tool ->
+    hold = fn tool, input ->
       body = %{
         "hook_event_name" => "PermissionRequest",
         "session_id" => sid,
-        "tool_use_id" => tool
+        "tool_use_id" => tool,
+        "tool_name" => "Bash",
+        "tool_input" => input
       }
 
       Task.async(fn ->
@@ -1095,7 +1098,7 @@ defmodule CodingAgentFramework.MainsTest do
       end)
     end
 
-    first = hold.("t1")
+    first = hold.("t1", %{"command" => "ls"})
     assert_receive {:held, "t1"}, scaled(5_000)
     assert {:ok, %{held: [id]} = state} = Mains.fix_state(mains, "app-main")
     assert {:refused, {:bad, :label}} = Mains.answer(mains, "app-main", id, "yes", state: state)
@@ -1112,9 +1115,16 @@ defmodule CodingAgentFramework.MainsTest do
     assert {:refused, {:moved, %{held: []}}} =
              Mains.answer(mains, "app-main", id, "allow", state: state)
 
-    second = hold.("t2")
+    # F-1050: its card can't show all of it, so it takes a deny alone, on the state of the allow.
+    second = hold.("t2", %{"command" => String.duplicate("a", 70_000)})
     assert_receive {:held, "t2"}, scaled(5_000)
     assert {:ok, %{held: [two]} = state} = Mains.fix_state(mains, "app-main")
+    withheld = Mains.fix_check({:answer, two, "allow"}, state)
+    assert {:refused, {:withheld, why}} = withheld
+    assert why =~ "too long"
+    assert Mains.fix_check({:answer, two, "deny"}, state) == :ok
+    assert Mains.answer(mains, "app-main", two, "allow", state: state) == withheld
+    assert Mains.answer(mains, "app-main", two, "allow") == withheld
     assert {:ok, :sent} = Mains.answer(mains, "app-main", two, "deny", state: state)
 
     assert %{"hookSpecificOutput" => %{"decision" => %{"behavior" => "deny", "message" => _}}} =

@@ -39,10 +39,12 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, _} = await(fn -> if ScreenStandIn.prompts(ctx.dir) != [], do: {:ok, 1} end)
     {:ok, %{held: []}} = Delegates.fix_state(ctx.delegates, "main", name)
 
-    body = %{"hook_event_name" => "PermissionRequest", "session_id" => sid, "tool_use_id" => "t1"}
+    body = %{"hook_event_name" => "PermissionRequest", "session_id" => sid, "tool_name" => "Bash"}
     me = self()
 
-    hold =
+    hold = fn call, input ->
+      body = Map.merge(body, %{"tool_use_id" => call, "tool_input" => input})
+
       Task.async(fn ->
         # The holder, as `Intake.Plug` is: it writes the decision, then says so.
         {:ok, {:held, held, ref, _wait}} = Intake.post(ctx.intake, "work", JSON.encode!(body))
@@ -56,7 +58,23 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
           10_000 -> :none
         end
       end)
+    end
 
+    # F-1050: a call that no card shows whole takes a deny alone, on the state of the allow.
+    long = hold.("t0", %{"command" => String.duplicate("a", 70_000)})
+    assert_receive :held, scaled(5_000)
+    assert {:ok, %{held: [id]} = state} = Delegates.fix_state(ctx.delegates, "main", name)
+    allow = {:answer, id, "allow"}
+    assert {:refused, {:withheld, why}} = withheld = Delegates.fix_check(allow, state)
+    assert why =~ "too long"
+    assert Delegates.fix(ctx.delegates, "main", name, allow, state) == withheld
+    deny = {:answer, id, "deny"}
+    assert Delegates.fix_check(deny, state) == :ok
+    assert {:ok, :sent} = Delegates.fix(ctx.delegates, "main", name, deny, state)
+    assert {:decision, decision} = Task.await(long, scaled(5_000))
+    assert decision =~ "Denied by its parent."
+
+    hold = hold.("t1", %{"command" => "ls"})
     assert_receive :held, scaled(5_000)
     assert {:ok, %{held: [id]} = state} = Delegates.fix_state(ctx.delegates, "main", name)
 

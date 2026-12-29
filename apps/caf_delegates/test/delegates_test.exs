@@ -5210,6 +5210,31 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert alive?(pid)
   end
 
+  # F-1050: the request's input in its log is longer than a card shows.
+  test "a headless delegate's call that no card shows whole takes a deny alone", ctx do
+    hold(ctx)
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
+    short = "req-" <> u
+    %{session: sid} = stream_row(ctx, id, &is_map_key(&1.requests, short))
+
+    asked = %{"command" => String.duplicate("a", 70_000)}
+    request = %{"subtype" => "can_use_tool", "tool_name" => "Bash", "input" => asked}
+    line = %{"type" => "control_request", "request_id" => "long", "request" => request}
+    log = Path.join(Stream.dir(ctx.dir, sid), "events.jsonl")
+    File.write!(log, JSON.encode!(line) <> "\n", [:append])
+    stream_row(ctx, id, &is_map_key(&1.requests, "long"))
+
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+    allow = {:answer, "long", "allow"}
+    assert {:refused, {:withheld, why}} = withheld = Delegates.fix_check(allow, state)
+    assert why =~ "too long"
+    assert Delegates.fix(current(ctx), "main", name, allow, state) == withheld
+    assert Delegates.fix_check({:answer, "long", "deny"}, state) == :ok
+    assert Delegates.fix_check({:answer, short, "allow"}, state) == :ok
+    deny = {:answer, "long", "deny"}
+    assert {:ok, _} = Delegates.fix(current(ctx), "main", name, deny, state)
+  end
+
   test "a quiet delegate's own end and its parent's wait while its log is cut", ctx do
     {id, name} = delivered(ctx)
     quiet_seen(ctx, id)

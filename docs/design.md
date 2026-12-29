@@ -2102,7 +2102,11 @@ others' facts are written then, `late`. So every prompt closed by an answer gets
 F-1049: a person's allow of a held call rests on its card's text, so the text has every key of the input,
 as a cut menu's card has it (F-1014), up to 65,536 bytes. A longer one names the keys that it leaves out, and
 an input that its host cut says so. Such a card takes a deny alone: its `refuses` has `allow` and
-`allow_once`, and an answer is refused `{:withheld, why}`. A denial's reason is whole up to 4,000
+`allow_once`, and an answer is refused `{:withheld, why}`. F-1050: `Delegates` and `Mains`, which take an answer
+by the request's id, have the same rule. The state of a fix names such a request in `withheld`, and
+`fix_check/2` refuses its allow before a claim is taken, so the parent or the operator can still deny on
+that state. A node sends up to 131,074 bytes of an input (`Prompts.Node`), which is each input that a card
+shows whole. A denial's reason is whole up to 4,000
 characters, and a longer one says how many are left out. F-345: the prompt also carries `tool_name`, the held request's own, and `tool_input`, the
 input as JSON cut at the config's `parts.prompts.tool_input_bound` bytes (16 KiB by default, on
 a character's boundary), with `tool_input_cut` saying whether it was cut, so an app never

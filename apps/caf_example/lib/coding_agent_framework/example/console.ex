@@ -19,7 +19,6 @@ defmodule CodingAgentFramework.Example.Console do
       look(caf, "demo-main")                         # its last transcript lines
       answer_request(caf, "demo-unit-readme", "req-1", "allow")   # a delegate's permission
       requests(caf, "demo-main")                     # a main session's held requests
-      answer_request(caf, "demo-main", "41", "allow")             # and the answer to one
       end_agent(caf, "demo-unit-readme")             # once its report is delivered
       prompts(caf)                                   # everything that waits on a person
       prompts(caf, subtree: "demo-main", kind: "permission")
@@ -47,7 +46,6 @@ defmodule CodingAgentFramework.Example.Console do
   alias CodingAgentFramework.{StuckBackgrounds, Usage}
   alias CodingAgentFramework.Config
   alias CodingAgentFramework.Example.{ConfigFile, Run}
-  alias CodingAgentFramework.Intake.Table, as: IntakeTable
   alias CodingAgentFramework.Sessions.Agents
 
   @doc """
@@ -153,29 +151,13 @@ defmodule CodingAgentFramework.Example.Console do
     do: show(Operator.answer(mcp(caf), agent, request, label))
 
   @doc """
-  The permission requests main session `agent` holds: each request's id, its tool and input,
-  and how to answer it.
+  The permission requests that wait on `agent`, as `prompts/2` prints them: the whole text, which an
+  allow rests on (F-1050), and how to answer each.
   """
   @spec requests(pid, String.t()) :: :ok
   def requests(caf, agent) do
-    case Mains.fix_state(part(caf, :mains), agent) do
-      {:ok, %{held: []}} ->
-        say("#{agent} holds no permission request")
-
-      {:ok, %{held: held}} ->
-        rows = IntakeTable.rows_by_id(info(caf).intake, Enum.map(held, &String.to_integer/1))
-
-        for r <- rows do
-          {tool, input} = asked(r.data)
-          say("request #{r.id}: #{tool} #{input}")
-          say(~s|  answer_request(caf, "#{agent}", "#{r.id}", "allow")  # or "deny"|)
-        end
-
-        :ok
-
-      other ->
-        show(other)
-    end
+    filter = [agent: agent, kind: "permission"]
+    listed(caf, filter, "#{agent} holds no permission request")
   end
 
   @doc """
@@ -328,10 +310,12 @@ defmodule CodingAgentFramework.Example.Console do
       prompts(caf, subtree: "demo-main", hidden: false)
   """
   @spec prompts(pid, keyword) :: :ok
-  def prompts(caf, filter \\ []) do
+  def prompts(caf, filter \\ []), do: listed(caf, filter, "no prompt waits")
+
+  defp listed(caf, filter, none) do
     case CodingAgentFramework.prompts(info(caf).config.instance, filter) do
       {:ok, prompts} ->
-        if prompts == [], do: say("no prompt waits")
+        if prompts == [], do: say(none)
 
         for p <- prompts do
           aside = if p.hidden, do: ", hidden by #{p.hidden.by}", else: ""
@@ -680,17 +664,6 @@ defmodule CodingAgentFramework.Example.Console do
       refused?(l) -> "#{head}: refused #{l.reason}, retry at #{l[:retry_at]}"
       open?(l) -> "#{head}: held by #{holder}"
       true -> "#{head}: released by #{l[:released_by]}"
-    end
-  end
-
-  # The tool and input of a held request, from the hook's body as Intake keeps it.
-  defp asked(data) do
-    case is_binary(data) && JSON.decode(data) do
-      {:ok, %{"tool_name" => tool} = body} ->
-        {tool, inspect(body["tool_input"], limit: 10, printable_limit: 300)}
-
-      _ ->
-        {"(no tool named)", ""}
     end
   end
 

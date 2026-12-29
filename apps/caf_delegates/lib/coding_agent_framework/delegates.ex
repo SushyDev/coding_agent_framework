@@ -225,7 +225,7 @@ defmodule CodingAgentFramework.Delegates do
   alias CodingAgentFramework.ClaudeCLI
   alias CodingAgentFramework.ClaudeCLI.Options
   alias CodingAgentFramework.Delegates.{OnHost, SettleTime, Table, Turn, Work}
-  alias CodingAgentFramework.Sessions.{Agents, StartCheck}
+  alias CodingAgentFramework.Sessions.{Agents, Menu, StartCheck}
 
   # Sessions' own timeout for a start or a resume; `Sessions.start_wait/2` adds the rest.
   @call 30_000
@@ -617,7 +617,8 @@ defmodule CodingAgentFramework.Delegates do
     (Escape, once its screen shows a turn running, until it shows the turn ended);
   - `{:answer, request_id, label}`: `Stream.answer/5`, through the request the delegate holds;
     for an interactive delegate, `Intake.answer/4` on its held `PermissionRequest` row, whose
-    id is the request's (`allow`, or a deny with a reason); for a request
+    id is the request's (`allow`, or a deny with a reason). An `allow` is refused `{:withheld, why}`
+    when no card has all of the call's input (F-1050): only a deny is taken; for a request
     `unreadable:<agent>:<at>`, the way out `redraw` or `interrupt` of its unreadable screen's
     prompt, `Sessions.answer_unreadable/5` (F-503c). The `interrupt` is a person's: MCP refuses
     it to a parent before it comes here (F-996);
@@ -800,6 +801,12 @@ defmodule CodingAgentFramework.Delegates do
 
   def fix_check(:end, state), do: fix_stop(state)
   def fix_check(:interrupt, %{gone: true}), do: {:refused, :gone}
+
+  # F-1050: no card has all of the call's input, so nobody can know what an allow would let run. It is
+  # checked before the claim, which leaves the state for the parent's deny.
+  def fix_check({:answer, request, "allow"}, %{withheld: held}) when is_map_key(held, request),
+    do: {:refused, {:withheld, held[request]}}
+
   def fix_check(_fix, _state), do: :ok
 
   defp fix_stop(%{report: report}) when report in ["taken", "unreported"], do: :ok
@@ -6127,6 +6134,15 @@ defmodule CodingAgentFramework.Delegates do
   defp pending_parent(s, row),
     do: Enum.find_value(Map.values(s.pending), &(&1.id == row.id && &1.parent))
 
+  # The input of each request the delegate holds, of `Stream`'s fold or of its row in `Intake`.
+  defp inputs(_s, _agent, _fold, []), do: []
+
+  defp inputs(s, agent, fold, held) do
+    if Agents.headless?(agent),
+      do: Enum.map(held, &{&1, fold.requests[&1][:input]}),
+      else: store_read(fn -> IntakeTable.inputs(s.intake.db, held) end)
+  end
+
   # The state names the newest interrupt that acted and settled (F-294), as a main session's
   # does (F-270): Escape that reached a screen that went on running writes no hook event, and
   # the next interrupt would be refused as claimed until one came. Every fix and the own end
@@ -6143,6 +6159,7 @@ defmodule CodingAgentFramework.Delegates do
       |> Map.put(:moving, Agents.moving?(agent) and agent.move)
       |> Map.put(:limited, Agents.limit(agent) != nil)
       |> Map.merge(Map.take(fold, [:row_unreadable]))
+      |> Map.merge(Menu.deny_only(inputs(s, agent, fold, held)))
 
     # F-542: named only when it holds, so every other state reads as before.
     state = if orphan_fold?(row, fold), do: Map.put(state, :orphan, true), else: state
