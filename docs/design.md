@@ -2644,6 +2644,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `undeclared_cues` | `:route` or `:raise` a cue on a topic no part declares | `:route` |
 | `role` | `:node` starts the app as another host's node, with `Config.node_parts/0` alone and a home of its own (F-891); a key only an instance reads is refused `{:bad, key}` there | `:instance` |
 | `commit` | the app's build, which the two ends of a link compare; a node needs it, and an instance with a host that has a node (F-891) | none |
+| `runs_with` | what an instance and a node must have the same for a start or a resume there, a text that the app makes and gives to both (F-1056); empty, `{:bad, :runs_with}` | the commits are compared |
 | `lent` | a node's accounts whose login there is a copy its instance sends (F-891); on an instance, or with a name not in `accounts`, `{:bad, :lent}` | none |
 | `agents` | `false` starts only the parts a lease needs (`Config.agentless/0`), none that runs or reads an agent (F-195), and no tool home, so its config needs only `home`, `instance`, `programs` and `env`'s `path` (F-201), and refuses `usable`, `tool_hooks`, `extensions` and `dialogs`, which no part of it reads, `{:bad, key}` (F-209); a home keeps its kind for its life, the first start records it and `start_link/1` of the other kind is refused `{:home_kind, recorded}` (F-214) | `true` |
 | `restart_wait` | ms a start waits for an instance of its name still exiting, before it is refused `{:instance_running, name}` (F-195) | 5 s |
@@ -6699,8 +6700,20 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   takes agents once this holds. From the first start on a host, a new column of `host_seats` needs a step of its own
   (`Store.open/3`'s `added:`), since the table has rows by then.
   Deploy in this order. First the instance, with no `cap` in the host's entry: no start can go there. Then the node, of
-  the same build, since a start waits while the two run different ones. Then the `cap` and the `lend`. To stop
-  new starts, a person holds the host. That ends no agent.
+  the same build. Then the `cap` and the `lend`. To stop new starts, a person holds the host. That ends no agent.
+  A later deploy of the instance needs one of the node only when `runs_with` changed, or when the app gives none.
+- **Which node takes a start** (F-1056, `HostSeat.tla`, `HostSeats.order/3`, `Sessions.Orders`). A start or a resume waits
+  while its host's node differs from the instance. An app says with `runs_with` what has to be the same. It makes the
+  text itself, from the framework's version and a digest of all that its node's release reads: code, tools and settings.
+  What it leaves out may differ unseen. The framework compares the text and does not look inside.
+  A node tells its text in its hello. The instance compares it with its own, which is its commit when its app gives
+  none. A node that tells none, as each of an older release, is compared by the commits.
+  The order names what was compared, in its field `commit`. The node takes an order that names its own text or its
+  own commit, and refuses any other with `commit`. The start then waits again and keeps its seat. So an order that was
+  stored before a switch, in either direction, is never lost. It has no field of its own for the text: a node refuses a
+  field that it does not know, and that refusal ends the start.
+  The first deploy with a `runs_with` still needs both sides, the instance first. All else goes by the commit: how a
+  release is built, named, switched to, marked good and gone back to.
 - **A person removes a host** (F-891, `HostSeat.tla`, rule 9, `HostSeats.Removals`). They are shown
   what it closes, and it is refused when that has changed. It changes the instance's records alone:
   nothing on the host is called or deleted, and the host may go on with each order it has stored. Its

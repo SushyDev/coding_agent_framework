@@ -41,7 +41,8 @@ defmodule CodingAgentFramework.Link.Node do
 
   @doc """
   Starts the node's side. `knows:` (default `[]`) are the names of what this node can do besides the version, for
-  its hello.
+  its hello. `runs_with:` (default nil) is what an instance must have the same to start an agent here. With nil the
+  hello has none, as that of an older release, and the instance compares the commits.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: Side.start_link(__MODULE__, opts)
@@ -105,7 +106,8 @@ defmodule CodingAgentFramework.Link.Node do
       Store.insert(db, "node_self", first, "ON CONFLICT DO NOTHING")
       columns = [:node, :era, :stored, :written, :dropped]
       [self] = Store.select(db, "node_self", columns, "one = 1", [])
-      {:ok, Map.merge(self, %{db: db, commit: Keyword.fetch!(opts, :commit)})}
+      own = %{db: db, commit: Keyword.fetch!(opts, :commit), runs_with: opts[:runs_with]}
+      {:ok, Map.merge(self, own)}
     end
   end
 
@@ -117,6 +119,7 @@ defmodule CodingAgentFramework.Link.Node do
     s
     |> Map.take([:commit, :node, :era, :stored, :written, :dropped])
     |> Map.put(:v, Wire.version())
+    |> Map.merge(if s.runs_with, do: %{runs_with: s.runs_with}, else: %{})
   end
 
   # The instance judged the two stores and says how. What it applied may be dropped here.

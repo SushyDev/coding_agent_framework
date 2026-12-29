@@ -16,7 +16,7 @@ defmodule CodingAgentFramework.HostSeats.Moves do
   gone, nothing is left to go on in, and the start is over (`HostSeats.tree_gone/2`).
 
   Before anything goes to the host, the pass asks whether the start could be ordered now. So one that
-  waits for a seat, for the node's commit or for the end of quiet hours has nothing there.
+  waits for a seat, for the node's build or for the end of quiet hours has nothing there.
 
   After the starts that wait, the pass does the steps of git that others are due (`HostSeats.due/2`): the fetch
   after a turn, after an end and after a person's word, then the release and the removal. They go on in quiet
@@ -38,6 +38,7 @@ defmodule CodingAgentFramework.HostSeats.Moves do
   Options:
 
     * `path:`, the instance's store file, and `commit:`, the app's build;
+    * `runs_with:`, the app's own, compared with the one that a node told (`HostSeats.order/3`);
     * `every:`, in ms;
     * `watch:`, the instance's `Watch`;
     * `host:`, `fun.(name)`, what is known of a host now. It runs in the pass, twice for each start: first,
@@ -69,12 +70,13 @@ defmodule CodingAgentFramework.HostSeats.Moves do
   @words 500
 
   @typedoc """
-  A host as it is now: its `cap`, the commit its `node` runs or nil when it is not heard, its `link`, and each
-  project's place there, by the project's name.
+  A host as it is now: its `cap`, the commit its `node` runs or nil when it is not heard, the `runs_with` that
+  the node told, if any, its `link`, and each project's place there, by the project's name.
   """
   @type host :: %{
           cap: pos_integer,
           node: String.t() | nil,
+          runs_with: String.t() | nil,
           link: GenServer.server(),
           projects: %{String.t() => HostGit.at()}
         }
@@ -121,7 +123,7 @@ defmodule CodingAgentFramework.HostSeats.Moves do
   @impl true
   def init(opts) do
     every = Keyword.fetch!(opts, :every)
-    keys = [:path, :commit, :closed, :host, :first, :notify, :timeout, :watch]
+    keys = [:path, :commit, :runs_with, :closed, :host, :first, :notify, :timeout, :watch]
     given = for key <- keys, into: %{}, do: {key, Keyword.fetch!(opts, key)}
     {:ok, tasks} = Task.Supervisor.start_link()
     # `list` is the task that reads which hosts have a start that waits or is due a step.
@@ -406,7 +408,10 @@ defmodule CodingAgentFramework.HostSeats.Moves do
     end
   end
 
-  defp at(s, host), do: %{cap: host.cap, node: host.node, commit: s.commit}
+  defp at(s, host) do
+    at = %{cap: host.cap, node: host.node, commit: s.commit}
+    if host.runs_with, do: Map.put(at, :runs_with, {host.runs_with, s.runs_with}), else: at
+  end
 
   defp place(%{projects: projects}, %{project: name}) do
     with :error <- Map.fetch(projects, name), do: {:refused, {:waits, {:no_project, name}}}

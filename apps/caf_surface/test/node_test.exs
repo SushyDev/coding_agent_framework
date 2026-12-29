@@ -635,13 +635,13 @@ defmodule CodingAgentFramework.NodeTest do
   end
 
   test "a node opens its socket last, for its own user, and takes it away", ctx do
-    c = node_config(ctx.dir, "mac")
+    c = node_config(ctx.dir, "mac", nil, runs_with: "3-aa")
     path = Link.Listener.path(c.home)
     assert List.last(order(start(c))) == :listener
 
     {:ok, socket} = :gen_tcp.connect({:local, path}, 0, [:binary, active: false, packet: :line])
     {:ok, line} = :gen_tcp.recv(socket, 0, scaled(5_000))
-    assert {:ok, {:hello, %{"commit" => "c1"}}} = Link.Wire.decode(line)
+    assert {:ok, {:hello, %{"commit" => "c1", "runs_with" => "3-aa"}}} = Link.Wire.decode(line)
     assert {:ok, %{mode: mode}} = File.stat(Path.dirname(path))
     assert Bitwise.band(mode, 0o777) == 0o700
 
@@ -2710,6 +2710,13 @@ defmodule CodingAgentFramework.NodeTest do
       end
 
       assert Config.new(%{ctx.fields | commit: ""}) == {:refused, {:bad, :commit}}
+
+      for bad <- ["", " ", :v3],
+          do:
+            assert(
+              Config.new(Map.put(ctx.fields, :runs_with, bad)) == {:refused, {:bad, :runs_with}}
+            )
+
       assert Config.new(%{ctx.fields | role: :host}) == {:refused, {:bad, :role}}
       assert Config.new(%{ctx.fields | ports: %{mcp: 1}}) == {:refused, {:bad, :ports}}
     end

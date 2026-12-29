@@ -87,7 +87,7 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     calls = [apply: none, lost: none, passed: none, notify: fn _ -> :ok end]
     opts = [host: name, path: c.path, commit: "c1"] ++ calls
     link = start_supervised!(%{id: name, start: {Link, :start_link, [opts]}})
-    %{cap: 9, node: "c1", closed: nil, link: link, projects: %{"app" => at}}
+    %{cap: 9, node: "c1", runs_with: nil, closed: nil, link: link, projects: %{"app" => at}}
   end
 
   defp git(dir, args) do
@@ -119,6 +119,7 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     opts = [
       path: c.path,
       commit: "c1",
+      runs_with: "3-aa",
       every: 3_600_000,
       watch: c.watch,
       timeout: scaled(20_000),
@@ -163,7 +164,8 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     for {changes, reason} <- [
           {%{node: nil}, ~s(["commit",null])},
           {%{node: "c0"}, ~s(["commit","c0"])},
-          {%{node: "c1", closed: {:quiet, 9_000}}, ~s(["quiet",9000])},
+          {%{node: "c1", runs_with: "3-bb"}, ~s(["runs_with","3-bb","3-aa"])},
+          {%{runs_with: nil, closed: {:quiet, 9_000}}, ~s(["quiet",9000])},
           {%{closed: {:held, "power off"}}, ~s(["held","power off"])},
           {%{closed: {:unknown, :no_answer}}, ~s(["open","unknown","no_answer"])},
           {%{closed: nil, projects: %{}}, ~s(["no_project","app"])}
@@ -176,6 +178,15 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
 
     refute File.exists?(Path.join(c.dir, "mac/caf"))
     assert orders(c, "mac") == []
+  end
+
+  test "a start and a resume go to a node of another commit that runs with the same", c do
+    now(c, "mac", %{node: "c0", runs_with: "3-aa"})
+    {id, moves} = gone(c)
+    Moves.look(moves, "mac")
+    changed("mac", "a")
+    assert %{state: "ordered", resumed: true} = HostSeats.get(c.db, id)
+    assert [%{"commit" => "3-aa"}, %{"commit" => "3-aa"}] = bodies(c)
   end
 
   test "a start goes on once its host is released, at the cue of that", c do

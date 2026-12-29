@@ -72,6 +72,23 @@
 (* side is CodingAgentFramework.Sessions.Node, and the healer is           *)
 (* CodingAgentFramework.Recoveries.Ends.                                   *)
 (*                                                                         *)
+(* What "commit" stands for (F-1056). It is the word that the two sides    *)
+(* compare for a start or a resume, and for nothing else. An app may give  *)
+(* both sides such a word, `runs_with`, which stays the same over deploys  *)
+(* that change nothing the node runs. Such a deploy is no Deploy here: no  *)
+(* variable changes. The node tells its word in its hello. One that tells  *)
+(* none, of an older release for example, is compared by the commit of its *)
+(* build.                                                                  *)
+(* No check changes, since the rules only ask whether two words are the    *)
+(* same. The order names the word that the instance compared. A node takes *)
+(* an order that names its own word or the commit of its build. So an      *)
+(* order from an instance that compared commits is taken by that same      *)
+(* build alone. A node that is switched before it reads the order, to a    *)
+(* newer or an older release, has the same word or another one: that is    *)
+(* rule 4, and "other" is its answer in every release. The order has no    *)
+(* new field, since an older node would refuse that for good, and the      *)
+(* start would be over (rule 6).                                           *)
+(*                                                                         *)
 (* What it abstracts. One host. How orders and facts cross, and what a     *)
 (* cut, a crash, a power loss or a lost store does to them, is Link.tla's: *)
 (* here each comes once, in turn for one agent, and may come late, which   *)
@@ -154,7 +171,7 @@ ASSUME /\ Cap \in Nat \ {0} /\ MaxDeploys \in Nat /\ MaxLosses \in Nat /\ MaxRem
 
 VARIABLES
     \* The instance's rows.
-    app,     \* the commit the instance runs
+    app,     \* the commit the instance runs: the word that it compares, as the header says
     want,    \* a -> "none", "waiting" (with its reason), "ordered" or "over"
     seat,    \* the agents that hold a seat
     ord,     \* a -> its orders, each [k: "start", "end" or "clear" (the end of an agent noted),

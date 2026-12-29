@@ -190,6 +190,7 @@ defmodule CodingAgentFramework.Link.Side do
   # `held` is the row it is stuck at, as long as the carrier that brought it is there.
   defp down(s) do
     s = Map.merge(s, %{state: :down, carrier: nil, mon: nil, sent: 0, commit: nil})
+    s = Map.put(s, :runs_with, nil)
     Map.merge(s, %{hello: nil, held: nil, theirs: [], name: nil, known: []})
   end
 
@@ -279,7 +280,9 @@ defmodule CodingAgentFramework.Link.Side do
     waiting = %{rows: rows, since: if(rows > 0, do: s.role.since(s.side, cursors.said))}
 
     status =
-      Map.merge(Map.take(s, [:state, :commit, :hello]), %{node: s.side.node, waiting: waiting})
+      s
+      |> Map.take([:state, :commit, :runs_with, :hello])
+      |> Map.merge(%{node: s.side.node, waiting: waiting})
 
     status = if s.side[:removed], do: %{status | state: :removed}, else: status
 
@@ -399,7 +402,7 @@ defmodule CodingAgentFramework.Link.Side do
         s = %{s | theirs: if(is_list(hello["reads"]), do: hello["reads"], else: [])}
         # One of a release before the names has neither.
         s = %{s | known: if(is_list(hello["knows"]), do: hello["knows"], else: [])}
-        s = %{s | name: name(s, hello)}
+        s = %{s | name: name(s, hello), runs_with: runs_with(hello)}
         unless s.role.first?(), do: say(s, hello(s, state))
         tell(s, {:link_now, self(), now(s)})
         s.notify.({:state, state})
@@ -461,6 +464,10 @@ defmodule CodingAgentFramework.Link.Side do
 
   defp connection(%{state: state} = s) when carries(state), do: %{name: s.name, knows: s.known}
   defp connection(_), do: nil
+
+  # Only a node tells one, and only when its app gave it one.
+  defp runs_with(%{"runs_with" => value}) when is_binary(value) and value != "", do: value
+  defp runs_with(_hello), do: nil
 
   defp name(%{role: role}, hello) do
     cond do

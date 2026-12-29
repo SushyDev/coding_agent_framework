@@ -138,6 +138,7 @@ defmodule CodingAgentFramework.HostStartsTest do
 
     assert {{:ahead, _}, nil} = say.(1)
     assert say.(0) == {:up, "c1"}
+    assert {:ok, %{runs_with: nil}} = HostStarts.now(c, parts, "mac")
 
     capless = put_in(c.hosts["mac"].node, %{home: "/srv/node"})
     assert {:ok, %{cap: 0}} = HostStarts.now(capless, parts, "mac")

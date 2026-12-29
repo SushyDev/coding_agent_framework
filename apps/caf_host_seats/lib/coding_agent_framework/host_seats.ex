@@ -479,15 +479,22 @@ defmodule CodingAgentFramework.HostSeats do
   nothing to the host for a start that could not go on.
   """
   @spec ready(db, pos_integer, map) :: :ok | {:refused, term}
-  def ready(db, id, %{cap: cap, node: node, commit: commit}) do
-    case get(db, id) do
+  def ready(db, id, %{cap: cap} = at) do
+    with %{state: "waiting"} = row <- get(db, id),
+         {:ok, _word} <- word(at) do
+      if row.seat, do: :ok, else: seat_free(db, row.host, cap)
+    else
       nil -> {:refused, {:no_start, id}}
-      %{state: state} when state != "waiting" -> {:refused, {:state, state}}
-      _row when node != commit -> {:refused, {:waits, {:commit, node}}}
-      %{seat: true} -> :ok
-      row -> seat_free(db, row.host, cap)
+      %{state: state} -> {:refused, {:state, state}}
+      {:refused, _} = no -> no
     end
   end
+
+  # What the order names, which the node compares again: it may have been switched meanwhile.
+  defp word(%{runs_with: {same, same}}), do: {:ok, same}
+  defp word(%{runs_with: {node, own}}), do: {:refused, {:waits, {:runs_with, node, own}}}
+  defp word(%{node: same, commit: same}), do: {:ok, same}
+  defp word(%{node: node}), do: {:refused, {:waits, {:commit, node}}}
 
   defp seat_free(db, host, cap) do
     seated = for other <- select(db, "host = ?1 AND seat = 1", [host]), do: other.agent
@@ -496,7 +503,10 @@ defmodule CodingAgentFramework.HostSeats do
 
   @doc """
   A waiting start gets its seat, and its order goes out (`Grant`). `at` has the host's `cap:`, the
-  commit its `node:` runs, nil when it is not heard, and the app's own `commit:`. One that has its
+  commit its `node:` runs, nil when it is not heard, and the app's own `commit:`. When the
+  node's hello told a `runs_with`, `at` has that and the app's own too, as `runs_with: {node, own}`. Those two are
+  compared then, and else the commits. The order names what was compared, in its field `commit`: a node of any
+  release answers another one there with a refusal after which the start waits again. One that has its
   seat already needs no free one. The caller chooses which start is next, and hands on the cue
   `host_agents:<host>` once this was stored.
 
@@ -505,20 +515,23 @@ defmodule CodingAgentFramework.HostSeats do
   again. Either needs the mark of the worktree's new use first (`Starts.again/2`).
 
   Throws `{:refused, {:waits, reason}}`, the reason for `waits/3`: `{:commit, node}` while the node
-  runs another commit, or `{:cap, cap, agents}`. Else `{:refused, {:state, state}}`, `:no_first`,
-  or `:not_marked` for a resume whose host has not answered.
+  runs another commit, `{:runs_with, node, own}` while those two differ, or
+  `{:cap, cap, agents}`. Else `{:refused, {:state, state}}`, `:no_first`, or `:not_marked` for a resume whose
+  host has not answered.
   """
   @spec order(db, pos_integer, %{
           required(:cap) => pos_integer,
           required(:node) => String.t() | nil,
           required(:commit) => String.t(),
+          optional(:runs_with) => {String.t(), String.t()},
           optional(:first) => map
         }) :: [map]
-  def order(db, id, %{commit: commit} = at) do
+  def order(db, id, at) do
     row = there!(db, id)
     with {:refused, _} = no <- ready(db, id, at), do: throw(no)
+    {:ok, word} = word(at)
     [[body]] = Store.query(db, "SELECT body FROM host_seats WHERE id = ?1", [id])
-    own = Map.merge(%{"commit" => commit, "start_id" => id}, resume(db, row, at[:first]))
+    own = Map.merge(%{"commit" => word, "start_id" => id}, resume(db, row, at[:first]))
     if row.resumed, do: with({:refused, _} = no <- Starts.goes_on(db, id), do: throw(no))
     set(db, id, state: "ordered", seat: 1, prepared: 1, reason: nil, since: nil)
     [send(db, row, "start", Map.merge(JSON.decode!(body), own))]
@@ -689,8 +702,9 @@ defmodule CodingAgentFramework.HostSeats do
     end reads behind a start that was refused as `given_up`;
   - the run is gone: over when an end was ordered, or after the resume. Else the start waits for its one
     resume and keeps its seat;
-  - the node refused the start as it runs another commit: it waits again and keeps its seat, so no other
-    passes it. Refused for another reason, it is over. With an end behind it, that end decides;
+  - the node refused the start as it runs another commit, or has another `runs_with`: it waits again and
+    keeps its seat, so no other passes it. Refused for another reason, it is over. With an end behind it, that
+    end decides;
   - an outcome that is `unknown` frees nothing: the process may run. That of an end is the row's `doubt`,
     and so is `left`.
 
