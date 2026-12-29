@@ -150,7 +150,9 @@ defmodule CodingAgentFramework.MailboxReloadTest do
 
     status(ctx, main, "busy")
     :ok = :sys.suspend(inlet)
-    reload = Task.async(fn -> Mailbox.reload_plugins(m, "main", hold: scaled(10_000)) end)
+    # The write itself has what `timeout:` leaves of the `hold:`, and it waits here for this test.
+    bounds = [hold: scaled(10_000), timeout: scaled(30_000)]
+    reload = Task.async(fn -> Mailbox.reload_plugins(m, "main", bounds) end)
     assert {:ok, _} = await(fn -> asked(inlet) end)
     status(ctx, main, "idle")
     :ok = :sys.suspend(m)
@@ -163,7 +165,7 @@ defmodule CodingAgentFramework.MailboxReloadTest do
     status(ctx, main, "idle")
     :ok = :sys.resume(inlet)
 
-    assert {:refused, {:turn, :waiter}} = Task.await(reload, scaled(30_000))
+    assert {:refused, {:turn, :waiter}} = Task.await(reload, scaled(40_000))
     assert ScreenStandIn.submitted(ctx.dir) == []
     {:ok, {:queued, one}} = Mailbox.message(m, "d1", "main", "after")
     assert {:ok, %{via: "waiter"}} = until(m, ctx, one, &(&1.via != nil))
