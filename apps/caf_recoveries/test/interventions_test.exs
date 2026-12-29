@@ -63,11 +63,12 @@ defmodule CodingAgentFramework.InterventionsTest do
       clock: now
     ]
 
-    # Its read at start is queued before this call, so it has read nothing yet when the call
-    # answers, and only a test's own check reads the rows the test writes after (F-203: the
-    # start's read once ran after a test's rows and before its check).
+    # Its start ends with a check of its own, which may stand behind this call (F-739). It has run once
+    # its state is read after the call, so only a test's own check reads the rows the test writes
+    # after (F-203: the start's read once ran after a test's rows and before its check).
     reader = start_supervised!({Interventions, opts})
     {:ok, %{recorded: []}} = Interventions.check(reader)
+    _ = state_of(reader)
     # A first start stores its place at once, so no prune passes a row it has not read.
     0 = IntakeTable.place(intake, "test", "interventions")
 
@@ -111,6 +112,7 @@ defmodule CodingAgentFramework.InterventionsTest do
     stop_supervised!(Interventions)
     reader = start_supervised!({Interventions, Keyword.put(ctx.opts, :place_every, 50)})
     {:ok, %{recorded: []}} = Interventions.check(reader)
+    _ = state_of(reader)
 
     day = 24 * 60 * 60 * 1000
     wall = System.os_time(:millisecond)
@@ -321,6 +323,7 @@ defmodule CodingAgentFramework.InterventionsTest do
     stop_supervised!(Interventions)
     reader = start_supervised!({Interventions, Keyword.put(ctx.opts, :again_after, 50)})
     {:ok, %{recorded: []}} = Interventions.check(reader)
+    _ = state_of(reader)
     typed = prompt(ctx, "s1", "p1", "also look at the tests")
 
     {:ok, held} =

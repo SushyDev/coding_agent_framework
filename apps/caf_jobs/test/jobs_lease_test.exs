@@ -144,7 +144,9 @@ defmodule CodingAgentFramework.JobsLeaseTest do
   )
 
   defp orphan_ends(c) do
-    job = Task.async(fn -> run(c, "jt", "test", ["deaf"], heavy()) end)
+    # The test gives the row its passed deadline, so its own is one that no load reaches before.
+    opts = [timeout: min(scaled(60_000), 500_000)] ++ heavy()
+    job = Task.async(fn -> run(c, "jt", "test", ["deaf"], opts) end)
     pid = orphaned(c, "jt")
     # The call ends, as with a restart, so the row is owed and the settle reads it.
     Task.shutdown(job, :brutal_kill)
