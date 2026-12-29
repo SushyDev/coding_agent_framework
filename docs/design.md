@@ -4761,7 +4761,11 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   `took` the time of each step before it, in order. The log line of the kept turn says the
   same, such as `sync:timeout in reset; head 41 ms, list 9 ms`. A step on the host that has no
   time left is not sent (F-1012, `Copy.tla`'s SendAtBound): the refusal names it with `ms: 0`,
-  and the turn goes back at once, since every earlier host side has answered. What `caf-run` prints stays
+  and the turn goes back at once, since every earlier host side has answered. A timeout in `send`
+  has one key more, `ends: %{here: text, host: text}` (F-1038, `Copies.Ends`): 4 s before the bound
+  each end is looked at once, and its text has the load and what each of its processes waits in.
+  The send's script writes a token and its pids into the copy's lock file, under the lock, so the
+  look finds them. The look has its own bound inside the sync's and never changes the outcome. What `caf-run` prints stays
   `sync:timeout`, and the job's row keeps the whole reason.
   A copy is removed with its worktree, by the sweep that removed the tree (F-323, "The
   worktree"), and so are the copies of the git worktrees nested in it, `<name>+…` (F-460). A

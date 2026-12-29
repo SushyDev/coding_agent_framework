@@ -22,12 +22,15 @@ defmodule CodingAgentFramework.Copies.Steps do
   Runs the step `name`: `fun` gets the options of a `Shell.run/4`, `:timeout` being what is left of
   the bound. Its `:ok` or `{:ok, value}` answers `{:ok, value, steps}`, the step's time noted. Any
   other answer is the sync's end and comes back as it is, but for a timeout, which names the step.
+  A timeout may come with more than its `ms`, as the send's does (`Copies.Ends`), and keeps it.
 
       iex> alias CodingAgentFramework.Copies.Steps
       iex> steps = Steps.start(1_000, [])
       iex> {:ok, "a", %{took: [head: _]}} = Steps.run(steps, :head, fn _opts -> {:ok, "a"} end)
       iex> Steps.run(steps, :push, fn _opts -> {:cut, {:timeout, 900}} end)
       {:cut, {:timeout, %{ms: 900, step: :push, took: []}}}
+      iex> Steps.run(steps, :send, fn _opts -> {:cut, {:timeout, %{ms: 9, ends: %{}}}} end)
+      {:cut, {:timeout, %{ms: 9, step: :send, took: [], ends: %{}}}}
   """
   @spec run(t, atom, (keyword -> term)) :: {:ok, term, t} | term
   def run(%{took: took} = steps, name, fun) do
@@ -62,6 +65,7 @@ defmodule CodingAgentFramework.Copies.Steps do
   # The timeout may be the innermost of nested pairs, as a local read's is:
   # `{:refused, {:index, {:unknown, {:timeout, ms}}}}`.
   defp named({:timeout, ms}, at) when is_integer(ms), do: {:timeout, Map.put(at, :ms, ms)}
+  defp named({:timeout, %{ms: _} = had}, at), do: {:timeout, Map.merge(at, had)}
   defp named({kind, why}, at), do: {kind, named(why, at)}
   defp named(why, _at), do: why
 
@@ -72,8 +76,14 @@ defmodule CodingAgentFramework.Copies.Steps do
       "timeout in reset; head 41 ms, list 9 ms"
       iex> CodingAgentFramework.Copies.Steps.words(%{ms: 900, step: :trees, took: []})
       "timeout in trees"
+      iex> ends = %{here: "load 9.10: ended", host: "no_answer"}
+      iex> CodingAgentFramework.Copies.Steps.words(%{ms: 9, step: :send, took: [list: 9], ends: ends})
+      "timeout in send; list 9 ms; here load 9.10: ended; host no_answer"
   """
   @spec words(map) :: String.t()
+  def words(%{ends: %{here: here, host: host}} = named),
+    do: words(Map.delete(named, :ends)) <> "; here #{here}; host #{host}"
+
   def words(%{step: step, took: []}), do: "timeout in #{step}"
 
   def words(%{step: step, took: took}),
