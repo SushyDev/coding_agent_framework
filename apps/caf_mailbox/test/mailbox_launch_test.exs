@@ -335,6 +335,11 @@ defmodule CodingAgentFramework.MailboxLaunchTest do
       File.write!(path1, List.duplicate([JSON.encode!(pad), "\n"], 50), [:append])
       assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "main", press: @press)
 
+      # The mark is how far the reader has read, so it reads the long file first.
+      reader = ctx.mopts[:transcripts]
+      read = Transcripts.read(reader, [{"work", sid1, path1}], timeout: scaled(30_000))
+      assert {:ok, %{failed: []}} = read
+
       {:ok, {:queued, two}} = Mailbox.message(m, "d1", "main", "The second.")
       deadline = System.os_time(:millisecond) + 30_000
       assert {:ok, %{id: ^two, text: text}} = Mailbox.launch(m, "main", deadline)
