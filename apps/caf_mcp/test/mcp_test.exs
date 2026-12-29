@@ -54,13 +54,27 @@ defmodule CodingAgentFramework.MCPTest do
 
       # A start of `unit/limited` waits for a usage limit's reset, whatever `wait` (F-196).
       cond do
-        branch == "unit/bound" -> {:unknown, {:timeout, 300_000}}
-        branch == "unit/queued" and opts[:wait] == false -> {:ok, Map.put(answer, :queued, 2)}
-        branch == "unit/limited" -> {:ok, Map.put(answer, :waiting, 1_800_000_000)}
+        branch == "unit/bound" ->
+          {:unknown, {:timeout, 300_000}}
+
+        branch == "unit/queued" and opts[:wait] == false ->
+          {:ok, Map.put(answer, :queued, 2)}
+
+        branch == "unit/held" ->
+          {:ok, Map.merge(answer, %{queued: 1, barred: {:held, "disk full"}})}
+
+        branch == "unit/limited" ->
+          {:ok, Map.put(answer, :waiting, 1_800_000_000)}
+
         # F-943: no report comes of `unit/open`, whose work stays open.
-        branch == "unit/open" -> {:ok, %{answer | brief_uuid: "open"}}
-        branch == "unit/carried" -> {:ok, %{answer | brief_uuid: "carried"}}
-        true -> {:ok, answer}
+        branch == "unit/open" ->
+          {:ok, %{answer | brief_uuid: "open"}}
+
+        branch == "unit/carried" ->
+          {:ok, %{answer | brief_uuid: "carried"}}
+
+        true ->
+          {:ok, answer}
       end
     end
 
@@ -875,6 +889,12 @@ defmodule CodingAgentFramework.MCPTest do
 
     assert {:ok, %{delegate: "app-unit-queued", queued: 2}} =
              Operator.start_delegate(operator, "app-main", "app", "unit/queued", "opus", "Go.",
+               wait: false
+             )
+
+    # F-1052: a start that waits under a hold of this host says so.
+    assert {:ok, %{queued: 1, barred: "This host is held and starts no new delegate: disk full."}} =
+             Operator.start_delegate(operator, "app-main", "app", "unit/held", "opus", "Go.",
                wait: false
              )
 

@@ -395,6 +395,9 @@ defmodule CodingAgentFramework.Watch.Words do
   defp lease([["pressure", level | _reading], _at]) when is_binary(level),
     do: "the host was still under #{level} pressure when its wait ran out"
 
+  defp lease([["held", why], _at]) when is_binary(why),
+    do: "the host was still held (#{why}) when its wait ran out"
+
   defp lease("scheduler_ended"), do: "the Scheduler ended while it waited"
   defp lease(["unknown", _why]), do: "the Scheduler's answer is unknown"
   defp lease(_why), do: "the Scheduler refused its lease"

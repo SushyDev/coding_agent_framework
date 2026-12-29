@@ -35,7 +35,8 @@ defmodule CodingAgentFramework.Runs.Plug do
       pressure <time> severe: memory full 2.00% over 1.00%`;
       a `caller_gone` at the wait of a run with a place key (`--place`, F-451), or a
       `deadline` at its class's (F-452), goes on with the place kept for it, `refused
-      caller_gone <time> place <key> until <time>`; `place_unknown` when the place a run asked
+      caller_gone <time> place <key> until <time>`; a `held` one ends with why, `refused held <time>
+      by the operator: <why>` (F-1052); `place_unknown` when the place a run asked
       again with is not the one its id took (F-452);
       `used` when the id's lease is another process's or was released, `bad_<field>` for a
       request out of shape, a refusal of `units` by its first word, each with `-` for a time;
@@ -832,13 +833,17 @@ defmodule CodingAgentFramework.Runs.Plug do
   def folded(why), do: why |> String.replace(~r/\s+/, " ") |> String.slice(0, @said)
 
   # F-451, F-452: a wait that ended under a place key keeps its place until `until`. A pool
-  # run's job answers the same refusal, so `Runs.Remote` gives the same line (F-653).
+  # run's job answers the same refusal, so `Runs.Remote` gives the same line (F-653). The place
+  # stands right after the time, where the wrapper reads it, and the reason's own text after it.
   @doc false
-  def kept(reason, at, %{place: key, until: until}),
-    do: refused(reason, at) <> " place #{key} until #{time(until)}"
+  def kept(reason, at, %{place: key, until: until}) do
+    [refused, word, at | text] = reason |> refused(at) |> String.split(" ", parts: 4)
+    Enum.join([refused, word, at, "place #{key} until #{time(until)}" | text], " ")
+  end
 
   @doc false
   def why_queued({:pressure, level, reading}), do: "; pressure #{pressure(level, reading)}"
+  def why_queued({:held, why}), do: "; held" <> held_by({:held, why})
   def why_queued(_not_barred), do: ""
 
   # `severe: memory full 2.00% over 1.00%`, or for a level source `high: level 2 at 2`.

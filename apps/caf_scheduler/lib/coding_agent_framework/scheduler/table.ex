@@ -33,7 +33,8 @@ defmodule CodingAgentFramework.Scheduler.Table do
   count of the landing grants in a row skips it.
 
   `host_holds` (F-465, `Pool.tla`'s `held`; F-624): one row per host an operator holds, with its
-  `why`, `since` (ms), `end_work` (1 when the hold asked its work to end) and `held_by`, who asked
+  `why`, `since` (ms), `end_work` (1 when the hold asked its work to end), `own` (1 when the host's
+  own new leases wait too, F-1052; NULL in an older row, read as false) and `held_by`, who asked
   for it, or nil when the caller gave no name or the row is older (F-1022). A row, so a
   restart keeps the hold; the grant reads it in its own transaction (`held_hosts/1`).
 
@@ -65,7 +66,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
   @columns ~w(id request_id outcome class module account units holder asked_at decided_at
               waited reason retry_at released_at released_by host needs lost_at run copy key
               estimate short overrun unknown_since kept taken_by end_asked place in_reserve)a
-  @holds ~w(host why since end_work held_by)a
+  @holds ~w(host why since end_work own held_by)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS leases (
@@ -110,7 +111,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
   ]
 
   # F-1022: who asked for a hold.
-  @added_to [leases: @added, host_holds: ["held_by TEXT"]]
+  @added_to [leases: @added, host_holds: ["held_by TEXT", "own INTEGER"]]
 
   # A request asked again is looked up by the place it took (F-452), and a new request under a
   # place key by the place its unit kept (F-607). A key's times are read at each serve (F-904).
@@ -547,32 +548,44 @@ defmodule CodingAgentFramework.Scheduler.Table do
   and, when `end_work`, marks each unreleased lease on it `end_asked = "held"`. Answers
   `{:held, ids}`, the ids marked, or `:already_held` when a row is there, which it leaves as it
   is. The same transaction takes the host's lift away (F-1003). `by` is who asked, or nil.
+  `own` is whether the host's own leases wait too (F-1052), nil when the hold does not say. One that
+  says another than the row there takes the row's place, `{:changed, row}` with the row before.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "holds.db")
       iex> alias CodingAgentFramework.Scheduler.Table
       iex> {:ok, db} = Table.open(path)
-      iex> Table.hold(db, "a", "too hot", 5, false, "op")
+      iex> Table.hold(db, "a", "too hot", 5, {false, nil}, "op")
       {:held, []}
-      iex> Table.hold(db, "a", "again", 6, true, nil)
+      iex> Table.hold(db, "a", "again", 6, {true, nil}, nil)
       :already_held
       iex> Table.held_hosts(db)
-      [%{host: "a", why: "too hot", since: 5, end_work: false, held_by: "op"}]
+      [%{host: "a", why: "too hot", since: 5, end_work: false, own: false, held_by: "op"}]
       iex> Table.release_hold(db, "a", nil, 7)
       {:released, %{why: "too hot", since: 5, held_by: "op"}}
       iex> Table.release_hold(db, "a", nil, 8)
       :not_held
   """
-  @spec hold(db, String.t(), String.t(), integer, boolean, String.t() | nil) ::
-          {:held, [integer]} | :already_held
-  def hold(db, host, why, now, end_work, by) do
+  @spec hold(db, String.t(), String.t(), integer, {boolean, boolean | nil}, String.t() | nil) ::
+          {:held, [integer]} | {:changed, map} | :already_held
+  def hold(db, host, why, now, {end_work, own}, by) do
     Store.transaction(db, fn ->
       sql =
-        "INSERT INTO host_holds (host, why, since, end_work, held_by) VALUES (?1, ?2, ?3, ?4, ?5) " <>
-          "ON CONFLICT (host) DO NOTHING RETURNING host"
+        "INSERT INTO host_holds (host, why, since, end_work, held_by, own) " <>
+          "VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (host) DO NOTHING RETURNING host"
 
-      case Store.query(db, sql, [host, why, now, if(end_work, do: 1, else: 0), by]) do
+      case Store.query(db, sql, [host, why, now, bit(end_work), by, bit(own)]) do
         [] ->
-          :already_held
+          row = Enum.find(held_hosts(db), &(&1.host == host))
+
+          if own in [nil, row.own] do
+            :already_held
+          else
+            sql =
+              "UPDATE host_holds SET why = ?2, since = ?3, held_by = ?4, own = ?5 WHERE host = ?1"
+
+            Store.query(db, sql, [host, why, now, by, bit(own)])
+            {:changed, row}
+          end
 
         [[^host]] ->
           unlift(db, host, now)
@@ -580,6 +593,9 @@ defmodule CodingAgentFramework.Scheduler.Table do
       end
     end)
   end
+
+  defp bit(true), do: 1
+  defp bit(_not_true), do: 0
 
   defp end_asked(db, host) do
     sql =
@@ -657,20 +673,21 @@ defmodule CodingAgentFramework.Scheduler.Table do
   def lifts(db, now),
     do: Store.select(db, "quiet_lifts", ~w(host until at)a, "until > ?1 ORDER BY host", [now])
 
-  @doc "Every hold row, by host: `%{host, why, since, end_work, held_by}`."
+  @doc "Every hold row, by host: `%{host, why, since, end_work, own, held_by}`."
   @spec held_hosts(db) :: [
           %{
             host: String.t(),
             why: String.t(),
             since: integer,
             end_work: boolean,
+            own: boolean,
             held_by: String.t() | nil
           }
         ]
   def held_hosts(db) do
     db
     |> Store.select("host_holds", @holds, "1 = 1 ORDER BY host", [])
-    |> Enum.map(&%{&1 | end_work: &1.end_work == 1})
+    |> Enum.map(&%{&1 | end_work: &1.end_work == 1, own: &1.own == 1})
   end
 
   @doc """

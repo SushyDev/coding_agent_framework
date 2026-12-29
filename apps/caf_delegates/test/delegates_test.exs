@@ -2572,6 +2572,24 @@ defmodule CodingAgentFramework.DelegatesTest do
       assert session_row(ctx, "app-unit-one") == nil
     end
 
+    # F-1052: this host held with its own leases starts no delegate, and the answer says why.
+    test "under a hold of this host's own leases: queued and refused with its reason", ctx do
+      %{scheduler: s} = with_scheduler(ctx, max_wait: @subject_queue_wait)
+      assert {:ok, :held} = Scheduler.hold_host(s, "test", "disk full", own: true)
+      assert {:refused, {:lease, {{:held, "disk full"}, at}}} = start(ctx, "app", "unit/one")
+      assert is_integer(at)
+
+      assert {:ok, %{queued: _, barred: {:held, "disk full"}}} = start_with(ctx, wait: false)
+      {:ok, notice} = await(fn -> ok(start_notice(ctx)) end)
+
+      assert notice.text =~
+               "this host is held (disk full) and starts no delegate; ask again after"
+
+      assert {:ok, :released} = Scheduler.release_host(s, "test")
+      assert {:ok, started} = start_with(ctx, wait: false)
+      refute Map.has_key?(started, :queued)
+    end
+
     # Delegate.tla's Queued, StartTold and StartCleared (F-170): the caller is answered at once,
     # and the outcome is the parent's notice, once.
     test "queued with wait: false: its place at once, then its refusal told once", ctx do

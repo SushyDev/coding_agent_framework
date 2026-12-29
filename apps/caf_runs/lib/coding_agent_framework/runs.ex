@@ -665,7 +665,7 @@ defmodule CodingAgentFramework.Runs do
         shift 3
         # F-451: `place <key> until <time>`: the run's place is kept for an ask under its key.
         kept=
-        [ "${1-}" != place ] || { kept="$2 $4"; set --; }
+        [ "${1-}" != place ] || { kept="$2 $4"; shift 4; }
         [ "$#" -eq 0 ] || why="$why $*"
         # Only the `Scheduler`'s refusal gives a time, and `used` is the id's lease taken: those
         # name the lease. A forward, a busy copy or a bad host is not one (F-336).

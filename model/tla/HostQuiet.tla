@@ -14,6 +14,13 @@
 (*   - Resume: takes a running lift away, so the window holds again.       *)
 (* A hold and a lift are rows, so a restart keeps both.                    *)
 (*                                                                         *)
+(* A hold of this host may name its own leases too (`own: true`, F-1052):  *)
+(* then each new lease of the host itself of a held class (a delegate, a   *)
+(* heavy run) waits as well, until the release or a hold that changes the  *)
+(* option. A landing and a main session still pass, and work that runs     *)
+(* goes on. A held run keeps nothing from the classes that pass: the turn  *)
+(* it is owed does not hold a landing back.                                *)
+(*                                                                         *)
 (* The window is read at the pass from the Scheduler's clock, and nothing  *)
 (* cues its end: the Scheduler serves its queue only at its events (a      *)
 (* request asked, a lease released, a release, its `interval:` tick). So a *)
@@ -37,8 +44,11 @@
 (* moves on at any step (`at`: 0 before both, 1 in the first, 2 between, 3 *)
 (* in the second, 4 after). Run 1 takes any host or names one of the two;  *)
 (* naming a host that is no pool member is naming one whose windows never  *)
-(* come. This host's own local leases, which no hold keeps out, are not    *)
-(* here. A hold that ends the work is Pool.tla's. Beats, needs, fences and *)
+(* come. Or (`names` is "own") both runs are this host's own local leases, *)
+(* which no window and no hold without the option keeps out: run 1 a heavy *)
+(* run that is owed its turn, before which no landing is granted, and run 2 *)
+(* a landing. The bound of a wait and the answer that names the hold are   *)
+(* the Scheduler's tests'. A hold that ends the work is Pool.tla's. Beats, needs, fences and *)
 (* lost hosts are Pool.tla's: every member here is live and fits. Run 2    *)
 (* may already run on a when the model starts, so a window that starts     *)
 (* there meets running work. A queued run's deadline is any step, with no  *)
@@ -74,7 +84,11 @@ Breaks == {
     "HoldEndsWithWindow", \* a window's end takes the hold away
     "HoldKeepsLift",      \* a hold leaves the lift's row
     "RestartForgets",     \* a lift is no row: a restart loses it
-    "TwoWrites"           \* a release takes the hold away and lifts the window in two writes
+    "TwoWrites",          \* a release takes the hold away and lifts the window in two writes
+    "OwnIgnored",         \* the grant of an own lease does not read the hold's option
+    "OwnForgets",         \* the option is not in the hold's row: a restart loses it
+    "OwnNoCue",           \* a hold that takes the option away does not cue the queue
+    "HeldTurn"            \* a held run's owed turn still keeps the landing out
 }
 
 ASSUME Break \in Breaks
@@ -92,9 +106,9 @@ States == {"idle", "queued", "granted", "ended", "refused", "stopped"}
 VARIABLES
     rq,    \* r -> one of States
     on,    \* r -> the host its lease is on, or "none"
-    names, \* the host run 1 names, or "any"
+    names, \* the host run 1 names, or "any"; "own": the runs are this host's own leases
     at,    \* h -> the time, by its windows
-    held,  \* h -> the operator holds it (a row)
+    held,  \* h -> the operator's hold (a row): "no", "members" or, with `own: true`, "own"
     lift,  \* h -> the lift's row: the first time it no longer counts (`until`), 0 for no row
     cue,   \* an event since the last pass: the Scheduler serves its queue next
     pass,  \* <<>>, or <<what the open pass read: the time and the rows>>
@@ -113,34 +127,50 @@ Lifted(row, t) == IF Break = "LiftStays" THEN row # 0 ELSE t < row
 Quiet(h, p) == In(p.at[h]) /\ (Break = "LiftIgnored" \/ ~Lifted(p.lift[h], p.at[h]))
 
 \* The hosts run r may take.
-Named(r) == IF r = 1 /\ names # "any" THEN {names} ELSE Hosts
+Named(r) == CASE names = "own" -> {"ws"}
+              [] r = 1 /\ names \in Hosts -> {names}
+              [] OTHER -> Hosts
+
+\* Whether the hold's option keeps this host's own lease r waiting, by the hold h.
+OwnHeld(r, h) == r = 1 /\ h = "own"
+
+\* This host's own lease r may be granted by what the pass p read. While run 1 waits for its turn
+\* no landing is granted, unless run 1 is held.
+OwnOpen(r, p) ==
+    /\ Free("ws")
+    /\ ~OwnHeld(r, p.held["ws"]) \/ Break = "OwnIgnored"
+    /\ r = 2 /\ rq[1] = "queued" => OwnHeld(1, p.held["ws"]) /\ Break # "HeldTurn"
 
 \* The grant's filter by what the pass p read: not held by hand, not in a window that holds; and
 \* with room.
 Open(r, h, p) ==
     /\ h \in Named(r)
-    /\ ~p.held[h] \/ (Break = "NameIgnoresHold" /\ r = 1 /\ names # "any")
-    /\ ~Quiet(h, p) \/ Break = "QuietIgnored"
-    /\ Free(h)
+    /\ IF names = "own" THEN OwnOpen(r, p) ELSE
+         /\ p.held[h] = "no" \/ (Break = "NameIgnoresHold" /\ r = 1 /\ names # "any")
+         /\ ~Quiet(h, p) \/ Break = "QuietIgnored"
+         /\ Free(h)
 
 Init ==
-    /\ names \in Hosts \cup {"any"}
-    /\ held \in [Hosts -> BOOLEAN]
+    /\ names \in Hosts \cup {"any", "own"}
+    /\ held \in [Hosts -> {"no", "members"}]
     /\ at \in [Hosts -> Times]
+    /\ names = "own" => held["a"] = "no" /\ at["a"] = 4
     /\ lift = [h \in Hosts |-> 0]
     /\ said = [h \in Hosts |-> [hold |-> held[h], lift |-> 0]]
     /\ \/ rq = [r \in Runs |-> "idle"] /\ on = [r \in Runs |-> "none"]
        \/ rq = [r \in Runs |-> IF r = 2 THEN "granted" ELSE "idle"]
           /\ on = [r \in Runs |-> IF r = 2 THEN "a" ELSE "none"]
+          /\ names # "own"
     /\ cue = FALSE
     /\ pass = <<>>
 
-\* Run 1 is asked for: queued, and the queue is served at once (a cue). Run 2 is only the work
-\* that may already run on a, so no other request takes the room run 1 waits for.
-Ask ==
+\* A run is asked for: queued, and the queue is served at once (a cue). As a pool run, run 2 is
+\* only the work that may already run on a, so no other request takes the room run 1 waits for.
+Ask(r) ==
     /\ Idle
-    /\ rq[1] = "idle"
-    /\ rq' = [rq EXCEPT ![1] = "queued"]
+    /\ r = 1 \/ names = "own"
+    /\ rq[r] = "idle"
+    /\ rq' = [rq EXCEPT ![r] = "queued"]
     /\ cue' = TRUE
     /\ UNCHANGED <<on, names, at, rows, pass>>
 
@@ -180,28 +210,30 @@ Deadline(r) ==
     /\ rq' = [rq EXCEPT ![r] = "refused"]
     /\ UNCHANGED <<on, names, at, rows, cue, pass>>
 
-\* The operator holds h: the hold's row is written and the lift's row goes, in one write.
-Hold(h) ==
+\* The operator holds h: the hold's row is written and the lift's row goes, in one write. A hold
+\* of this host may have the option; one that changes it takes the row's place, and cues the queue.
+Hold(h, how) ==
     /\ Idle \/ Break = "HoldMidPass"
-    /\ ~held[h]
-    /\ held' = [held EXCEPT ![h] = TRUE]
+    /\ IF names = "own" THEN h = "ws" /\ held[h] # how ELSE how = "members" /\ held[h] = "no"
+    /\ held' = [held EXCEPT ![h] = how]
     /\ lift' = IF Break = "HoldKeepsLift" THEN lift ELSE [lift EXCEPT ![h] = 0]
-    /\ said' = [said EXCEPT ![h] = [hold |-> TRUE, lift |-> 0]]
-    /\ UNCHANGED <<rq, on, names, at, cue, pass>>
+    /\ said' = [said EXCEPT ![h] = [hold |-> how, lift |-> 0]]
+    /\ cue' = (cue \/ (held[h] # "no" /\ Break # "OwnNoCue"))
+    /\ UNCHANGED <<rq, on, names, at, pass>>
 
 \* The operator releases h: the hold's row goes, and in a window a lift until its end is written,
 \* in one write. The queue is served.
 Release(h) ==
     /\ Idle
-    /\ held[h] \/ In(at[h])
-    /\ held' = [held EXCEPT ![h] = FALSE]
+    /\ held[h] # "no" \/ In(at[h])
+    /\ held' = [held EXCEPT ![h] = "no"]
     /\ lift' = [lift EXCEPT ![h] =
                  IF ~In(at[h]) THEN 0
-                 ELSE IF Break = "TwoWrites" /\ held[h] THEN lift[h]
+                 ELSE IF Break = "TwoWrites" /\ held[h] # "no" THEN lift[h]
                  ELSE IF Break = "LiftCoversNext" THEN 4
                  ELSE at[h] + 1]
     /\ said' = [said EXCEPT ![h] =
-                 [hold |-> FALSE, lift |-> IF In(at[h]) THEN at[h] ELSE 0]]
+                 [hold |-> "no", lift |-> IF In(at[h]) THEN at[h] ELSE 0]]
     /\ cue' = (cue \/ Break # "LiftNoCue")
     /\ UNCHANGED <<rq, on, names, at, pass>>
 
@@ -220,7 +252,9 @@ Restart ==
     /\ lift' = IF Break = "RestartForgets" THEN [h \in Hosts |-> 0] ELSE lift
     /\ cue' = FALSE
     /\ pass' = <<>>
-    /\ UNCHANGED <<on, names, at, held, said>>
+    /\ held' = [h \in Hosts |->
+                 IF Break = "OwnForgets" /\ held[h] = "own" THEN "members" ELSE held[h]]
+    /\ UNCHANGED <<on, names, at, said>>
 
 \* Time moves on for h: a window starts, or ends. Nothing is cued: no event tells the Scheduler.
 \* The work on the host goes on; under EndAtStart a window's start ends it.
@@ -232,7 +266,7 @@ Move(h) ==
               /\ on' = [r \in Runs |-> IF rq[r] = "granted" /\ on[r] = h THEN "none" ELSE on[r]]
          ELSE UNCHANGED <<rq, on>>
     /\ held' = IF Break = "HoldEndsWithWindow" /\ In(at[h])
-                 THEN [held EXCEPT ![h] = FALSE]
+                 THEN [held EXCEPT ![h] = "no"]
                  ELSE held
     /\ UNCHANGED <<names, lift, cue, pass, said>>
 
@@ -244,9 +278,10 @@ Tick ==
     /\ UNCHANGED <<rq, on, names, at, rows, pass>>
 
 Next ==
-    \/ Ask \/ Read \/ Grant \/ Tick \/ Restart
-    \/ \E r \in Runs : End(r) \/ Deadline(r)
-    \/ \E h \in Hosts : Hold(h) \/ Release(h) \/ Resume(h) \/ Move(h)
+    \/ Read \/ Grant \/ Tick \/ Restart
+    \/ \E r \in Runs : Ask(r) \/ End(r) \/ Deadline(r)
+    \/ \E h \in Hosts, how \in {"members", "own"} : Hold(h, how)
+    \/ \E h \in Hosts : Release(h) \/ Resume(h) \/ Move(h)
 
 \* The Scheduler serves a cue. The tick may never come: `WakeAfterLift` holds without it.
 Spec == Init /\ [][Next]_vars /\ WF_vars(Read) /\ WF_vars(Grant)
@@ -259,13 +294,13 @@ SpecTick == Spec /\ WF_vars(Tick)
 TypeOK ==
     /\ rq \in [Runs -> States]
     /\ on \in [Runs -> Hosts \cup {"none"}]
-    /\ names \in Hosts \cup {"any"}
+    /\ names \in Hosts \cup {"any", "own"}
     /\ at \in [Hosts -> Times]
-    /\ held \in [Hosts -> BOOLEAN]
+    /\ held \in [Hosts -> {"no", "members", "own"}]
     /\ lift \in [Hosts -> {0, 2, 4}]
     /\ cue \in BOOLEAN
     /\ Idle \/ pass[1].at \in [Hosts -> Times]
-    /\ said \in [Hosts -> [hold : BOOLEAN, lift : {0, 1, 3}]]
+    /\ said \in [Hosts -> [hold : {"no", "members", "own"}, lift : {0, 1, 3}]]
 
 \* A member holds at most one run.
 RoomHolds == \A h \in Hosts : \A r1, r2 \in Runs :
@@ -278,26 +313,31 @@ LiftEnds == \A h \in Hosts : Lifted(lift[h], at[h]) => said[h].lift = at[h]
 \* The window the operator lifted stays lifted until its end, through a restart too.
 LiftKept == \A h \in Hosts : In(at[h]) /\ said[h].lift = at[h] => Lifted(lift[h], at[h])
 
-\* A hold stays until it is released, through a window's end and a restart.
-HoldOutlasts == \A h \in Hosts : said[h].hold => held[h]
+\* A hold stays as it was asked until it is released, through a window's end and a restart.
+HoldOutlasts == \A h \in Hosts : said[h].hold # "no" => held[h] = said[h].hold
 
 \* A held host has no lift.
-HoldTakesLift == \A h \in Hosts : held[h] => lift[h] = 0
+HoldTakesLift == \A h \in Hosts : held[h] # "no" => lift[h] = 0
 
 \* No new grant goes to a host the operator holds, nor to one that was in its window when the pass
 \* read the clock, unless the operator lifted that window.
 NoGrantClosed ==
-    [][\A r \in Runs : rq[r] # "granted" /\ rq'[r] = "granted" =>
+    [][\A r \in Runs : names # "own" /\ rq[r] # "granted" /\ rq'[r] = "granted" =>
          LET h == on'[r] IN
-           /\ ~said[h].hold
+           /\ said[h].hold = "no"
            /\ In(pass[1].at[h]) => said[h].lift = pass[1].at[h]]_vars
 
-\* A window's start ends no work: a run granted before it runs on.
+\* No new own lease of a held class is granted while the operator's hold has the option.
+NoOwnGrantHeld ==
+    [][\A r \in Runs : names = "own" /\ rq[r] # "granted" /\ rq'[r] = "granted" =>
+         ~OwnHeld(r, said["ws"].hold)]_vars
+
+\* Neither a window's start nor a hold ends work: a run granted before it runs on.
 WindowKeepsWork ==
     [][\A r \in Runs : rq[r] = "granted" /\ rq'[r] # "granted" => rq'[r] = "ended"]_vars
 
 \* Run r waits though host h, which it may take, has room and is not held.
-Waits(r, h) == rq[r] = "queued" /\ h \in Named(r) /\ ~said[h].hold /\ Free(h)
+Waits(r, h) == rq[r] = "queued" /\ h \in Named(r) /\ said[h].hold = "no" /\ Free(h)
 
 \* A request does not wait for ever on a host whose window is lifted: the release cues the pass
 \* that grants it. No tick is needed.
@@ -305,7 +345,16 @@ WakeAfterLift ==
     \A r \in Runs, h \in Hosts :
         []<>~(Waits(r, h) /\ In(at[h]) /\ said[h].lift = at[h])
 
-\* Nor on a host outside its windows: the tick brings the pass after a window's end.
+\* An own lease that no hold keeps out does not wait for ever for a free host, with no tick: the
+\* landing passes under the option with a held run waiting, and the held run is granted after the
+\* release or a hold that takes the option away. The landing waits only for run 1's turn.
+OwnServed ==
+    \A r \in Runs :
+        []<>~(/\ names = "own" /\ rq[r] = "queued" /\ Free("ws")
+              /\ ~OwnHeld(r, said["ws"].hold))
+
+\* Nor does a request wait for ever on a host outside its windows: the tick brings the pass after
+\* a window's end.
 WakeAfterWindow ==
     \A r \in Runs, h \in Hosts : []<>~(Waits(r, h) /\ ~In(at[h]))
 

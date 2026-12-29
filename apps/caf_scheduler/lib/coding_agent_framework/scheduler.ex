@@ -24,8 +24,9 @@ defmodule CodingAgentFramework.Scheduler do
     * `{:queued, %{id: id, position: n, barred: barred, taken: taken}}`: exactly one more
       answer follows, as a message to the requester's process, `{:lease, id, {:ok, lease}}` or
       `{:lease, id, {:refused, {reason, retry_at}}}`, and no position updates. `barred` is nil,
-      or `{:pressure, level, reading}` when pressure bars the class now, so a caller can show
-      why it waits. `taken` is nil, or `%{at: ms, kept: n}` when the request took a kept place
+      or `{:pressure, level, reading}` when pressure bars the class now, or `{:held, why}` while
+      a hold keeps this host's own lease of its class waiting (`hold_host/4`'s `own:`), so a
+      caller can show why it waits. `taken` is nil, or `%{at: ms, kept: n}` when the request took a kept place
       (F-452): the time it is ordered by and its count, which it sends when it asks again;
     * `{:refused, {reason, retry_at}}`, final for the request, holding nothing, never a failed
       run: `:allowance` (the account's five-hour or weekly window has no room; `retry_at` is its
@@ -226,7 +227,8 @@ defmodule CodingAgentFramework.Scheduler do
   request that names `local:`, the holder its wrapper holds a local run's lease by, may be
   granted it: the lease is written with that holder, so the run is held as a local run is,
   and the wrapper runs it in its own worktree. An operator's hold on this host (`hold_host/4`,
-  F-624) keeps every pool grant off it, as a hold keeps one off a remote member.
+  F-624) keeps every pool grant off it, as a hold keeps one off a remote member. With `own: true`
+  it keeps this host's own new delegates and heavy runs waiting too (F-1052).
 
   While its pressure is `high` or `severe` it comes last for a request that the level does not
   bar, a landing's too (F-1035, `Pool.tla`'s shape "pressed"): it is granted only when no other
@@ -655,7 +657,7 @@ defmodule CodingAgentFramework.Scheduler do
   `Runs.Plug`'s host order reads the holds with `held_hosts/2` and passes a held host over.
   A request that names another host which is held is refused `{:held, why}` when it has a deadline,
   at its ask or at the next pass, since a hold has no end; a lander's waits (F-1003). This host's
-  own leases are still granted. `why` is a non-empty string the hosts' read shows. The hold
+  own leases are still granted, unless `own: true` (below). `why` is a non-empty string the hosts' read shows. The hold
   is a row, so a restart keeps it, and it outlasts a quiet window. It takes a running lift of the
   host's window away (`release_host/3`). Work already granted there goes on, unless `end: true`,
   which only a remote pool host takes: then each unreleased lease on the host is marked to end (its
@@ -663,12 +665,22 @@ defmodule CodingAgentFramework.Scheduler do
   answers its caller `{:unknown, {:held, fence}}`. The lease is released once that end is read,
   as any.
 
+  `own: true` (F-1052, `HostQuiet.tla`'s `NoOwnGrantHeld`), for this host alone, keeps its own new
+  leases of the classes `:delegate` and `:heavy` waiting too, as an app wants when its disk is nearly
+  full. `:landing` and `:main` are still granted: a landing's row writes little and frees worktrees,
+  and a main session must be able to resume. A lease already held goes on, and an id that has its
+  lease is answered it. A request held so is `barred: {:held, why}` in its queued answer. When its
+  wait ends, its own or its class's, it is refused `{{:held, why}, retry_at}`, and keeps its place
+  under a place key. It holds nothing back: a held heavy run's turn does not stop a landing.
+
   Answers `{:ok, :held}`, `{:ok, :already_held}` (the first hold's row is kept, and nothing is
-  marked), `{:refused, {:unknown_host, host}}` for a host it does not lease for, `{:refused,
+  marked), `{:ok, :changed}` when `own:` is given and is not what the hold has: this hold takes the
+  first one's place, for the requests that wait too. Without `own:` a second hold changes nothing.
+  Refusals: `{:refused, {:unknown_host, host}}` for a host it does not lease for, `{:refused,
   {:no_end, host}}` for `end: true` on a host that is not a remote pool host, since nothing
-  there reads the mark, or `{:refused, {:bad, :why}}`, or `{:refused, {:bad, :end}}`. Options:
-  `end:` (a boolean, false by default), `by:`, the name of who asks, and `timeout:` (ms, default
-  5 000).
+  there reads the mark, `{:refused, {:no_own, host}}` for `own: true` on any host but this one, and
+  `{:refused, {:bad, option}}` for a bad `why`, `:end` or `:own`. Options: `end:` and `own:`
+  (booleans, false by default), `by:`, the name of who asks, and `timeout:` (ms, default 5 000).
 
   The `Scheduler` logs one line for each hold, `release_host/3` and `resume_quiet/3` it decides
   (F-1022): the host, the hold's reason, and who asked, or that no name was given. A release says
@@ -679,14 +691,17 @@ defmodule CodingAgentFramework.Scheduler do
       #=> {:ok, :held}
   """
   @spec hold_host(GenServer.server(), String.t(), String.t(), keyword) ::
-          {:ok, :held | :already_held} | {:refused, term} | {:unknown, term}
+          {:ok, :held | :already_held | :changed} | {:refused, term} | {:unknown, term}
   def hold_host(scheduler, host, why, opts \\ []) do
     end_work = Keyword.get(opts, :end, false)
+    # nil: not given, so a second hold leaves the first one's option as it is.
+    own = opts[:own]
 
     cond do
       not (is_binary(why) and why != "") -> {:refused, {:bad, :why}}
       not is_boolean(end_work) -> {:refused, {:bad, :end}}
-      true -> asked_by(opts, &call(scheduler, {:hold, host, why, end_work, &1}, opts))
+      not (own == nil or is_boolean(own)) -> {:refused, {:bad, :own}}
+      true -> asked_by(opts, &call(scheduler, {:hold, host, why, {end_work, own}, &1}, opts))
     end
   end
 
@@ -764,8 +779,9 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   @doc """
-  The hosts held now (F-465), for the hosts' view: `{:ok, [%{host, why, since, end_work,
-  held_by, state, open}]}`, `since` in wall-clock ms on the `clock:`, and `held_by` who asked for the
+  The hosts held now (F-465), for the hosts' view: `{:ok, [%{host, why, since, end_work, own,
+  held_by, state, open}]}`, `own` true when this host's own leases wait too (`hold_host/4`,
+  F-1052), false in every other row, `since` in wall-clock ms on the `clock:`, and `held_by` who asked for the
   hold, or nil when that is not known (F-1022). For a remote pool host, `open` counts its
   leases not yet released and `state` is `:draining` while there are some, `:drained` once
   there are none (F-716, `Pool.tla`'s `Drained`): nothing runs there for this `Scheduler`, and
@@ -774,7 +790,7 @@ defmodule CodingAgentFramework.Scheduler do
   or at the hold when it had none. Any other host's `state` and `open` are nil: its leases are not
   counted here. A member in a quiet window now and held by no row follows the rows, with `why:
   :quiet`, `until` (when the window ends, or nil when it never does), `since: nil`, `end_work:
-  false`, `state: nil` and `open: nil` (F-621). One whose window is lifted has `why: :lifted`, the
+  false`, `own: false`, `state: nil` and `open: nil` (F-621). One whose window is lifted has `why: :lifted`, the
   lift's `until` and `since` (F-1003): **new work goes there**, so a reader that asks which hosts
   are held leaves it out. Option `timeout:` (ms, default 5 000).
 
@@ -783,9 +799,9 @@ defmodule CodingAgentFramework.Scheduler do
 
       Scheduler.held_hosts(s)
       #=> {:ok, [%{host: "pi", why: "power off", since: 1_796_000_000_000, end_work: false,
-      #=>          held_by: "op", state: :draining, open: 2},
-      #=>        %{host: "ws", why: :quiet, since: nil, end_work: false, state: nil, open: nil,
-      #=>          until: 1_796_020_200_000}]}
+      #=>          own: false, held_by: "op", state: :draining, open: 2},
+      #=>        %{host: "ws", why: :quiet, since: nil, end_work: false, own: false, state: nil,
+      #=>          open: nil, until: 1_796_020_200_000}]}
   """
   @spec held_hosts(GenServer.server(), keyword) ::
           {:ok, [map]} | {:refused, term} | {:unknown, term}
@@ -870,7 +886,8 @@ defmodule CodingAgentFramework.Scheduler do
     * `waiting`, the queued requests by class, then first ask: `id`, `class`, `owner`, `place`
       (its key), `age`, `to` (the hosts it may go to: its own, or each pool member) and `why`,
       `Queue.why_not/6` with the grant's own gates: `{:turn, id}`, `{:full, keys}`, this host's
-      `{:pressure, level, reading}` or `{:memory, reading}`, a named host's `{:held, why}`, or
+      `{:pressure, level, reading}` or `{:memory, reading}`, a named host's `{:held, why}`, this host's
+      own under a hold with `own: true`, or
       `{:members, [{host, why}]}`,
       each member's `Pool.Place.why_not/2` (`{:held, why}`, `{:quiet, until}`, `:no_beat`,
       `:no_reply`, `:refused`, `:no_link`,
@@ -1192,7 +1209,7 @@ defmodule CodingAgentFramework.Scheduler do
   # Pool.tla's Hold: the row, and with `end` each lease's mark, in one transaction that the
   # grant's own transaction is ordered with.
   # F-624: any host it leases for; only a remote pool host's leases are read for the end mark.
-  defp handle_request({:hold, host, why, end_work, by}, _from, s) do
+  defp handle_request({:hold, host, why, {end_work, own}, by}, _from, s) do
     act = "hold of host #{host} (#{inspect(why)})"
 
     cond do
@@ -1204,15 +1221,26 @@ defmodule CodingAgentFramework.Scheduler do
         log_unchanged(act, by, "the work of this host cannot be asked to end")
         {:reply, {:refused, {:no_end, host}}, s}
 
+      own == true and host != s.host ->
+        log_unchanged(act, by, "only this Scheduler's own host has own leases")
+        {:reply, {:refused, {:no_own, host}}, s}
+
       true ->
-        case Table.hold(s.db, host, why, now(s), end_work, by) do
+        case Table.hold(s.db, host, why, now(s), {end_work, own}, by) do
           {:held, ids} ->
-            log_act(act, by, if(end_work, do: "held, and its work is asked to end", else: "held"))
+            what = if end_work, do: "held, and its work is asked to end", else: "held"
+            log_act(act, by, what <> own_said(own))
             Enum.each(ids, &announce(s, &1))
             drained(s, host)
             paused(s, host)
             # F-904: a request that waited for this host waits for it no more.
             {:reply, {:ok, :held}, served(s)}
+
+          # F-1052: the requests that wait are weighed by the new option at once.
+          {:changed, before} ->
+            log_act(act, by, "held#{own_said(own)}; before, #{held_since(before)}")
+            paused(s, host)
+            {:reply, {:ok, :changed}, served(s)}
 
           :already_held ->
             row = Enum.find(Table.held_hosts(s.db), &(&1.host == host))
@@ -1321,7 +1349,7 @@ defmodule CodingAgentFramework.Scheduler do
 
     quiet =
       for {host, until} <- windows_now(s, t), host not in held do
-        row = %{host: host, end_work: false, state: nil, open: nil}
+        row = %{host: host, end_work: false, own: false, state: nil, open: nil}
 
         case lifts do
           %{^host => l} -> Map.merge(row, %{why: :lifted, since: l.at, until: l.until})
@@ -1377,8 +1405,7 @@ defmodule CodingAgentFramework.Scheduler do
   defp handle_request({:view, {f, limit}}, _from, s) do
     beats = beats(s) |> listed()
     hold_rows = Map.new(Table.held_hosts(s.db), &{&1.host, &1})
-    holds = Map.new(hold_rows, fn {host, row} -> {host, row.why} end)
-    r = reading(s, %{beats: beats, holds: holds, lifts: lifts(s)})
+    r = reading(s, %{beats: beats, hold_rows: Map.values(hold_rows), lifts: lifts(s)})
     w = shown(s, r)
     %{held: held, t: t} = p = weigh(w)
     rows = r.leases
@@ -1556,6 +1583,7 @@ defmodule CodingAgentFramework.Scheduler do
       # F-874: its wait passed before this read, though its caller waits on.
       match?({left, _why} when left <= 0, wait(s, req)) ->
         {_left, why} = wait(s, req)
+        why = own_held(s, req) || why
         at = now(s)
         refused(s, req, why, at)
         {:reply, {:refused, {why, at}}, s}
@@ -1829,11 +1857,11 @@ defmodule CodingAgentFramework.Scheduler do
       else: {class_wait - req.unread, :deadline}
   end
 
-  # A queued answer says why it waits when pressure bars its class, and a pool request why each
+  # A queued answer says why it waits when a hold or pressure bars its class, and a pool request why each
   # member does not take it (F-635), so a caller can show it.
   defp queued(s, e) do
     w = shown(s, reading(s))
-    barred = veto(w, e, landing?(w, w.read.leases))
+    barred = own_held(w, e.req) || veto(w, e, landing?(w, w.read.leases))
     taken = if Map.get(e.req, :kept, 0) > 0, do: %{at: e.asked_at, kept: e.req.kept}
     members = if e.req.host == :pool, do: pool_whys(w, e)
     %{id: e.req.id, position: position(s, e), barred: barred, taken: taken, members: members}
@@ -1976,14 +2004,22 @@ defmodule CodingAgentFramework.Scheduler do
   # A queued request at its deadline: the caller's is `caller_gone`; the class's names the
   # pressure that bars it then, so the caller can say why it waited, or else `deadline`.
   # A request under a place key whose wait ends, its caller's or its class's, keeps its place
-  # (F-451, F-452) while its count is under `place_keeps`.
-  defp expire(s, %{why: :caller_gone} = e) do
+  # (F-451, F-452) while its count is under `place_keeps`. One a hold keeps waiting names the hold,
+  # whichever wait ended (F-1052).
+  defp expire(s, e) do
+    case own_held(s, e.req) do
+      nil -> expired(s, e)
+      held -> if keeps?(s, e), do: keep_place(s, e, held), else: refuse_queued(s, e, held, now(s))
+    end
+  end
+
+  defp expired(s, %{why: :caller_gone} = e) do
     if keeps?(s, e),
       do: keep_place(s, e, :caller_gone),
       else: refuse_queued(s, e, :caller_gone, now(s))
   end
 
-  defp expire(s, e) do
+  defp expired(s, e) do
     cond do
       veto = veto(s, e, landing?(s, Table.unreleased(s.db))) ->
         refuse_queued(s, e, veto, now(s) + window(s))
@@ -2054,8 +2090,7 @@ defmodule CodingAgentFramework.Scheduler do
     leases = known[:leases] || Table.unreleased(s.db)
     beats = if pool?, do: known[:beats] || beats(s), else: []
     links = if Enum.any?(reqs, &match?(%{local: %{}}, &1)), do: links(s), else: []
-    away? = Enum.any?(reqs, &(&1.host != s.host))
-    holds = known[:holds] || if(away?, do: holds(s), else: %{})
+    rows = known[:hold_rows] || if(reqs != [], do: Table.held_hosts(s.db), else: [])
     lifts = known[:lifts] || if(pool?, do: lifts(s), else: %{})
     histories = if pool?, do: histories(s, reqs, leases), else: %{}
     accounts = for %{account: account} when account != nil <- reqs, uniq: true, do: account
@@ -2076,7 +2111,8 @@ defmodule CodingAgentFramework.Scheduler do
       leases: leases,
       beats: listed(beats),
       links: listed(links),
-      holds: holds,
+      holds: holds(rows),
+      own_hold: own_hold(rows, s.host),
       lifts: lifts,
       histories: Map.new(histories, fn {key, rows} -> {key, listed(rows)} end),
       rooms: rooms,
@@ -2095,6 +2131,8 @@ defmodule CodingAgentFramework.Scheduler do
   # time. It has no store and no function that reads, so a pass cannot decide by what its mark
   # does not hold (`PassSkip.tla`'s OwnUnnamed). One fact stays outside: whether a caller or a
   # lander's holder lives (`gone?/1`), whose end has its own message, `:DOWN`.
+  # An entry a hold keeps out (`own_held/2`) is not in it, so it reserves no units and its turn
+  # keeps no landing out (`HostQuiet.tla`'s HeldTurn).
   defp seat(s, r) do
     pool = s.pool && Map.drop(s.pool, [:beats, :links, :history])
 
@@ -2102,6 +2140,7 @@ defmodule CodingAgentFramework.Scheduler do
     |> Map.take(@declared)
     |> Map.merge(own_facts(s))
     |> Map.merge(%{pool: pool, clock: fn -> r.t end, read: r})
+    |> then(fn w -> %{w | entries: Enum.reject(w.entries, &own_held(w, &1.req))} end)
     |> with_turn(r.leases, r.holds)
   end
 
@@ -2172,11 +2211,28 @@ defmodule CodingAgentFramework.Scheduler do
 
   # F-1003, `HostQuiet.tla`'s `Open`: a request that names another host is not granted there while
   # the operator holds it. Only a pool member has a quiet window, and no request names one so. This
-  # host's own leases are never held.
+  # host's own leases are `own_held/2`'s.
   defp named_held(%{host: host}, %{host: host}, _holds), do: nil
 
   defp named_held(_s, %{host: host}, %{} = holds),
     do: with(%{^host => why} <- holds, do: {:held, why}, else: (_ -> nil))
+
+  # F-1052, `HostQuiet.tla`'s `OwnHeld`: a hold with `own: true` keeps a new lease of this host of
+  # these classes waiting, `{:held, why}`; nil when none does. A pass has the hold in its reading;
+  # outside one its row is read.
+  @own_held [:delegate, :heavy]
+
+  defp own_held(%{host: host} = s, %{host: host, class: class}) when class in @own_held do
+    why =
+      case s do
+        %{read: %{own_hold: why}} -> why
+        _no_reading -> own_hold(Table.held_hosts(s.db), host)
+      end
+
+    why && {:held, why}
+  end
+
+  defp own_held(_s, _req), do: nil
 
   # Each member's reason for entry `e`, a free one's `{:slower, faster, until}` while `e` waits for
   # a faster host, and that wait or nil (F-904, `Pool.tla`'s HeldBack).
@@ -2280,7 +2336,7 @@ defmodule CodingAgentFramework.Scheduler do
   # decision at its edge.
   defp settle(s, w, p) do
     if s.edge_timer, do: Process.cancel_timer(s.edge_timer)
-    said = Map.new(w.entries, &{&1.req.id, held_by(w, &1, p)})
+    said = Map.new(s.entries, &{&1.req.id, held_by(w, &1, p)})
 
     held =
       for %{req: %{host: :pool}} = e <- p.waiting,
@@ -2687,13 +2743,20 @@ defmodule CodingAgentFramework.Scheduler do
   defp held_since(%{why: why, since: since, held_by: by}),
     do: "held since #{utc(since)} by #{name(by)} (#{inspect(why)})"
 
+  defp own_said(true), do: ", with this host's own delegates and heavy runs"
+  defp own_said(_not_own), do: ""
+
   defp name(nil), do: "a caller with no name"
   defp name(by), do: inspect(by)
 
   defp utc(ms), do: ms |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601()
 
-  # Each held pool host's name to the why its hold row gives.
-  defp holds(s), do: Map.new(Table.held_hosts(s.db), &{&1.host, &1.why})
+  # Each held host's name to the why its hold row gives.
+  defp holds(%{db: db}), do: holds(Table.held_hosts(db))
+  defp holds(rows), do: Map.new(rows, &{&1.host, &1.why})
+
+  # The why of a hold on `host` with `own: true`, or nil.
+  defp own_hold(rows, host), do: Enum.find_value(rows, &(&1.host == host and &1.own and &1.why))
 
   # Each host whose quiet window is lifted now, to when the lift ends (F-1003).
   defp lifts(s), do: Map.new(Table.lifts(s.db, now(s)), &{&1.host, &1.until})
@@ -3469,7 +3532,10 @@ defmodule CodingAgentFramework.Scheduler do
   # F-729: what holds entry `e`, as the pass the grant makes reads it. A lander row the grant
   # skips (`waits?/2`) is held by its gone holder, or by a stop's drain.
   defp held_by(s, e, p) do
+    held = own_held(s, e.req)
+
     cond do
+      held -> held
       waits?(s, e) -> Queue.why_not(e, p.waiting, p.held, s.capacity, p.why, p.turn)
       s.draining -> :stopping
       true -> :no_holder
@@ -3604,6 +3670,7 @@ defmodule CodingAgentFramework.Scheduler do
       held: out.held[host],
       held_by: out.holds[host][:held_by],
       held_since: out.holds[host][:since],
+      own: out.holds[host][:own] == true,
       quiet: out.quiet[host],
       lifted: out.lifted[host]
     }

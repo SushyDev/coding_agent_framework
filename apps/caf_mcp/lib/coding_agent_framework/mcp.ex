@@ -32,7 +32,8 @@ defmodule CodingAgentFramework.MCP do
     refusal before the row is the answer itself.
     `wait: true`, and the operator's start, answer the outcome as before. With
     `wait: false`, the default for an agent (it keeps working), a start whose lease is queued
-    answers `%{delegate: name, queued: position}` at once, and its outcome comes later as a
+    answers `%{delegate: name, queued: position}` at once (and `barred:`, the reason, while a hold
+    of this host keeps its delegates waiting, F-1052), and its outcome comes later as a
     notice from `framework`, once (F-170); the operator's start waits for the lease unless it
     says `wait: false`. A start that finds every usable account at a usage limit answers
     `%{delegate: name, waiting: until}` at once, whatever `wait`, and its outcome comes as that
@@ -4067,7 +4068,7 @@ defmodule CodingAgentFramework.MCP do
 
   # A start's answer, as the tool gives it: the delegate's name and how it was answered.
   defp started({:ok, %{name: name} = started}) do
-    how = Map.take(started, [:already, :again, :queued, :waiting, :host, :waits])
+    how = Map.take(started, [:already, :again, :queued, :barred, :waiting, :host, :waits])
     {:ok, how |> worded() |> Map.put(:delegate, name)}
   end
 
@@ -4075,6 +4076,11 @@ defmodule CodingAgentFramework.MCP do
 
   # F-891: why a start on another host waits.
   defp worded(%{waits: why} = said), do: %{said | waits: HostWaits.text(why)}
+
+  # F-1052: why a start on this host waits for its lease though a seat may be free.
+  defp worded(%{barred: {:held, why}} = said),
+    do: %{said | barred: "This host is held and starts no new delegate: #{why}."}
+
   defp worded(said), do: said
 
   # Who reads the target's state and acts: `Delegates` for a delegate, as its parent; `Mains`
