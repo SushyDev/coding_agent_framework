@@ -34,7 +34,7 @@ defmodule CodingAgentFramework.Settings do
   require Logger
 
   alias CodingAgentFramework.Accounts
-  alias CodingAgentFramework.Accounts.{Declared, LiveKeys}
+  alias CodingAgentFramework.Accounts.{Declared, KeepChats, LiveKeys}
   alias CodingAgentFramework.Intake
   alias CodingAgentFramework.Sessions.Agents
   alias CodingAgentFramework.Settings.{Judge, Table}
@@ -113,7 +113,9 @@ defmodule CodingAgentFramework.Settings do
   def handle_call({:declare, declared, by}, _from, s) do
     with :ok <- Declared.may_act(declared),
          {:ok, whole} <- s.check.(declared),
-         {:ok, rev} <- Declared.act(s.at, whole, by, now()) do
+         # The check adds the defaults; this key stays as the config declared it.
+         own = Map.delete(whole, KeepChats.key()),
+         {:ok, rev} <- Declared.act(s.at, own, by, now()) do
       {:reply, {:ok, rev}, pass(%{s | due: due(s.names)})}
     else
       failed -> {:reply, failed, s}

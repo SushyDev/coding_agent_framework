@@ -208,7 +208,9 @@ defmodule CodingAgentFramework.Config do
     not a whole number of at least 100 000 tokens, which Claude Code would drop without a word,
     `{:bad, :claude_settings, {:autoCompactWindow, value}}`, a `cleanupPeriodDays` that is not a
     whole number of at least 1, `{:bad, :claude_settings, {:cleanupPeriodDays, value}}`, and a
-    key of `permissions` that is not a string, `{:bad, :claude_settings, {:bad_key, {"permissions", key}}}`;
+    key of `permissions` that is not a string, `{:bad, :claude_settings, {:bad_key, {"permissions", key}}}`.
+    `cleanupPeriodDays` may be set here alone: a kind, an act and an agent's own options may not
+    name it (F-1055);
 
         iex> {:ok, c} = CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a",
         ...>   programs: %{}, accounts: [], ports: %{intake: 1, mcp: 2}, claude: "/bin/claude",
@@ -2297,8 +2299,11 @@ defmodule CodingAgentFramework.Config do
 
   # Why `claude_settings` is out of shape, or nil. The keys the framework writes are refused as
   # an agent's own options refuse them, by the one list in `ClaudeCLI.Options`.
-  defp bad_claude_settings(settings) when is_map(settings),
-    do: bad_settings(settings, with_defaults(settings), with_defaults(settings))
+  defp bad_claude_settings(settings) when is_map(settings) do
+    whole = with_defaults(settings)
+    # The config's shared settings alone may say how long chats are kept (F-1055).
+    bad_settings(settings, Map.delete(whole, KeepChats.key()), whole)
+  end
 
   defp bad_claude_settings(_settings), do: :not_a_map
 

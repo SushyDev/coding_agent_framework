@@ -2,7 +2,8 @@ defmodule CodingAgentFramework.ClaudeCLI.Options do
   @moduledoc """
   An agent's own launch options, checked. Pure. Keys are atoms or their strings, each optional:
   `settings` (Claude Code settings, which `CodingAgentFramework.Accounts.overlay/4` merges over
-  the account's; never the keys the framework writes, and in `skillOverrides`, a map of skill
+  the account's; never the keys the framework writes, nor `cleanupPeriodDays`, which is the
+  config's alone (F-1055), and in `skillOverrides`, a map of skill
   name to text, never an entry it writes, `Accounts.skill_overrides/0`; the agent's other
   entries merge one by one over the account's, F-285), `env` (names to strings; never a name
   the framework sets, `CLAUDECODE` or `TMUX…`), `add_dirs` (absolute paths),
@@ -19,6 +20,7 @@ defmodule CodingAgentFramework.ClaudeCLI.Options do
   """
 
   alias CodingAgentFramework.Accounts
+  alias CodingAgentFramework.Accounts.KeepChats
 
   @type t :: %{optional(atom) => term}
 
@@ -29,7 +31,10 @@ defmodule CodingAgentFramework.ClaudeCLI.Options do
     allowed_tools: "--allowedTools",
     disallowed_tools: "--disallowedTools"
   ]
-  @own_settings ~w(hooks statusLine remoteControlAtStartup autoContinueAtUsageLimit disableAllHooks env)
+  # A shorter time in one session deletes the chats of its whole account.
+  @days KeepChats.key()
+  @own_settings ~w(hooks statusLine remoteControlAtStartup autoContinueAtUsageLimit disableAllHooks env) ++
+                  [@days]
   # `CLAUDE_CODE_SIMPLE` turns bare mode on, which runs none of the framework's hooks.
   @own_env ~w(CLAUDE_CONFIG_DIR HOME PATH TERM LANG MCP_TOOL_TIMEOUT
               CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT DISABLE_AUTOUPDATER CLAUDECODE CLAUDE_CODE_SIMPLE)
@@ -66,15 +71,41 @@ defmodule CodingAgentFramework.ClaudeCLI.Options do
   @spec encode(t) :: String.t() | nil
   def encode(options), do: if(options == %{}, do: nil, else: JSON.encode!(options))
 
+  @doc """
+  An agent row's stored options, checked as `check/1` checks them, with one difference: a stored
+  `cleanupPeriodDays` is dropped, not refused. A row written before F-1055 may name it, and its
+  agent has to come up; the account's own value then holds. `names_days?/1` says it was there.
+
+      iex> alias CodingAgentFramework.ClaudeCLI.Options
+      iex> Options.decode(~s({"settings":{"cleanupPeriodDays":1,"theme":"dark"}}))
+      {:ok, %{settings: %{"theme" => "dark"}}}
+  """
   @spec decode(String.t() | nil) :: {:ok, t} | {:refused, term}
   def decode(nil), do: {:ok, %{}}
 
   def decode(text) do
     case JSON.decode(text) do
-      {:ok, map} -> check(map)
+      {:ok, map} -> check(without_days(map))
       _ -> {:refused, {:bad_option, :options, :not_json}}
     end
   end
+
+  @doc """
+  Whether stored options name the `cleanupPeriodDays` that `decode/1` drops.
+
+      iex> CodingAgentFramework.ClaudeCLI.Options.names_days?(nil)
+      false
+  """
+  @spec names_days?(String.t() | nil) :: boolean
+  def names_days?(nil), do: false
+
+  def names_days?(text),
+    do: match?({:ok, %{"settings" => %{@days => _}}}, JSON.decode(text))
+
+  defp without_days(%{"settings" => %{} = settings} = map),
+    do: %{map | "settings" => Map.delete(settings, @days)}
+
+  defp without_days(map), do: map
 
   @doc """
   The flags, which go after `--settings` and before `--mcp-config`: a list flag takes values up

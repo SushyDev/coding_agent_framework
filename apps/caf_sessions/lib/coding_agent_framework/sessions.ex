@@ -4994,7 +4994,7 @@ defmodule CodingAgentFramework.Sessions do
   defp own(state, role, account, name, resume, launch, hooks \\ nil) do
     row = Table.get(state.db, state.host.name, name)
     kept = resume && not Keyword.has_key?(launch, :options) && row
-    given = if kept, do: Options.decode(kept.options), else: Options.check(launch[:options])
+    given = if kept, do: stored_options(kept), else: Options.check(launch[:options])
     delegate? = kind(row, role, launch, resume) == :delegate
 
     with {:ok, options} <- given,
@@ -5043,11 +5043,22 @@ defmodule CodingAgentFramework.Sessions do
     {:ok, %{rebuilt: Enum.reverse(rebuilt), skipped: Enum.reverse(skipped)}}
   end
 
+  defp stored_options(row) do
+    if Options.names_days?(row.options) do
+      Logger.warning(
+        "caf sessions: #{row.name}'s stored options name cleanupPeriodDays, which only " <>
+          "the config may set; it is left out"
+      )
+    end
+
+    Options.decode(row.options)
+  end
+
   defp rebuild(accounts, programs, waiter, row) do
     delegate? = (kind_of(row) || default_kind(role_atom(row.role))) == :delegate
 
     with {:ok, account} <- Accounts.ready(accounts, row.account),
-         {:ok, options} <- Options.decode(row.options),
+         {:ok, options} <- stored_options(row),
          {:ok, hooks} <- rebuild_hooks(programs, waiter, row, account) do
       {base, defaults} = if delegate?, do: {:delegate, @delegate_settings}, else: {:parent, %{}}
       settings = with_hooks(options[:settings], hooks) || %{}

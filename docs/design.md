@@ -11508,8 +11508,21 @@ without it.
     (nil) leaves the file as it is. So no row says whose the value is, and the key is no live
     key: nobody recorded that a running session takes it up. An import keeps the larger value
     of the two files.
-  - A config, a kind's settings and an act with another value than a whole number of at least 1
-    are refused by name (`{:cleanupPeriodDays, value}`). An act raises the files as a start does.
+  - Only the instance's config says how long chats are kept (F-1055). Its `claude_settings`
+    take any whole number of at least 1, and another value is refused by name
+    (`{:cleanupPeriodDays, value}`). A shorter time there is the app's own choice.
+  - No other place may name the key, whatever the value, since one session with a shorter time
+    deletes the chats of its whole account. `claude_settings_by_kind` refuses it as a reserved
+    key, and so do an agent's launch options, for a main session and a delegate
+    (`ClaudeCLI.Options`). An act that names it is refused like one that names `permissions`,
+    and the new declaration keeps the config's value.
+  - An agent row written before F-1055 may hold the key in its options. `Options.decode/1`,
+    which a resume and a tree start's rebuild read the row with, drops that one key and does
+    not refuse it: the agent has to come up, and the account's value then holds. `Sessions`
+    logs a warning with the agent's name. The row is not rewritten for it. Every other
+    reserved key in a stored row is refused.
+  - A project's own settings file (`.claude/settings.json` or `settings.local.json`) is outside
+    the framework and is not covered: a session there may still sweep with a shorter time.
   - When a tree start cannot write the file (a link, busy, no JSON object), the log names the
     account and says that its old chats may be deleted.
   - Each pass of `Settings` over an account (below) checks the value again, so a file replaced
@@ -11532,7 +11545,8 @@ without it.
     another one is a new declaration. An act declares in a running tree. A tree start whose
     config differs from an act replaces it. If no tree start ever found that act in the config,
     its row says `not_stored` and the log names it. An act that names `permissions`, `hooks`,
-    `env` or `autoMode` is refused: the config alone declares those, and they are not stored.
+    `env`, `autoMode` or `cleanupPeriodDays` is refused: the config alone declares those. The
+    first four are not stored; the last one's value from the config stays in the declaration.
   - A tree start and an act write an account's files by one step (`Accounts.prepare/3`,
     `Accounts.apply_declared/3`).
   - `Settings` (`caf_settings`, one per host) is the one writer of these files in a running tree.

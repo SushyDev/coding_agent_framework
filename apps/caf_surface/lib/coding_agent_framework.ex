@@ -1598,7 +1598,8 @@ defmodule CodingAgentFramework do
 
   Answers `{:ok, rev}` once the declaration is stored. Each session's answer comes after, in
   `Settings.Table.answers/1`, with a cue on `settings` (`subscribe/2`). `permissions`, `hooks`,
-  `env` and `autoMode` are the config's alone: `{:refused, {:config_only, keys}}`. Otherwise the
+  `env`, `autoMode` and `cleanupPeriodDays` (F-1055) are the config's alone:
+  `{:refused, {:config_only, keys}}`. Otherwise the
   config's refusal, `Settings.declare/3`'s, or `{:refused, :no_instance}`.
 
       {:ok, 7} =

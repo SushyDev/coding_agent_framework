@@ -623,15 +623,12 @@ defmodule CodingAgentFramework.ConfigTest do
                {:refused, {:bad, :claude_settings, {:autoCompactWindow, bad}}}
     end
 
-    # F-1053: how long chats are kept, in the config, for a kind and in an act.
+    # F-1053: how long chats are kept, in the config.
     for bad <- [0, -1, "3650", 30.0, false] do
       why = {:cleanupPeriodDays, bad}
       own = %{"cleanupPeriodDays" => bad}
       assert new(claude_settings: own) == {:refused, {:bad, :claude_settings, why}}
       assert Config.shared_settings(own) == {:refused, {:bad, :claude_settings, why}}
-
-      assert new(claude_settings_by_kind: %{main: own}) ==
-               {:refused, {:bad, :claude_settings_by_kind, {:main, why}}}
     end
 
     assert {:ok, %{"cleanupPeriodDays" => 3650}} = Config.shared_settings(%{"theme" => "dark"})
@@ -692,6 +689,16 @@ defmodule CodingAgentFramework.ConfigTest do
     # A nil turns a shared key off for that kind, so it is not checked as a value.
     off = %{delegate: %{"autoCompactWindow" => nil}}
     assert {:ok, %Config{claude_settings_by_kind: ^off}} = new(claude_settings_by_kind: off)
+
+    # F-1055: only the shared settings may say how long chats are kept, any number of days.
+    assert {:ok, %Config{claude_settings: %{"cleanupPeriodDays" => 1}}} =
+             new(claude_settings: %{"cleanupPeriodDays" => 1})
+
+    for kind <- [:main, :delegate], days <- [1, 9999, 0, nil] do
+      assert new(claude_settings_by_kind: %{kind => %{"cleanupPeriodDays" => days}}) ==
+               {:refused,
+                {:bad, :claude_settings_by_kind, {kind, {:reserved, "cleanupPeriodDays"}}}}
+    end
 
     assert new(claude_settings_by_kind: %{main: %{"autoCompactWindow" => 99_999}}) ==
              {:refused, {:bad, :claude_settings_by_kind, {:main, {:autoCompactWindow, 99_999}}}}
