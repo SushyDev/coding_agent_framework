@@ -288,6 +288,15 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
     assert [_, %{title: "And the signup page."}] = features(records)
   end
 
+  # F-1011: a prompt typed while a turn runs posts at once, with that turn's `prompt_id`.
+  test "a prompt queued into a running turn does not end it: the sweep files nothing", ctx do
+    for text <- ["Fix the login page.", "And the signup page."],
+        do: event(ctx, "s1", "UserPromptSubmit", %{"prompt" => text, "prompt_id" => "p1"})
+
+    stop_supervised!(:first)
+    assert features(start(ctx, :second)) == []
+  end
+
   # F-469: another connection holds the file's write lock past `Store.busy_bound/0`. The
   # daily sweep is skipped and counted, Records lives on, and its next tick files the request.
   describe "a busy store (F-469)" do
