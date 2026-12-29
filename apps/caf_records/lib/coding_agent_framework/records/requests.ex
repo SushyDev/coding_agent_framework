@@ -106,9 +106,12 @@ defmodule CodingAgentFramework.Records.Requests do
 
   @doc """
   Whether the turn of request `r` has ended (`Records.tla`'s `rq = "ended"`): its session has,
-  after it, a `Stop` that passed, a later prompt, or its end. A `Stop` held, being decided, or
-  answered with a block is not an end: the turn goes on. A turn cut while the framework was down
-  posts no `Stop`, so the next prompt or end of its session is what shows it ended.
+  after it, a `Stop` that passed, a prompt of another turn, or its end. A `Stop` held, being
+  decided, or answered with a block is not an end: the turn goes on. Nor is a prompt typed while
+  the turn runs, which posts at once with that turn's `prompt_id`. The request's turn is that of
+  its session's newest prompt by then. When either `prompt_id` is not known, the prompt ends
+  nothing, and the session's next `Stop` or its end does. A turn cut while the framework was down
+  posts no `Stop`, so the next turn's prompt or the end of its session is what shows it ended.
   """
   @spec ended?(map, map) :: boolean
   def ended?(src, %{session_id: sid, at: at} = r) when is_binary(sid) and is_integer(at) do
@@ -154,7 +157,9 @@ defmodule CodingAgentFramework.Records.Requests do
 
   defp statement(:ended, where) do
     "SELECT 1 FROM intake_events WHERE #{where} AND written_at > ?3 " <>
-      "AND (event IN ('UserPromptSubmit', 'SessionEnd') OR (event = 'Stop' AND " <>
+      "AND (event = 'SessionEnd' OR (event = 'UserPromptSubmit' AND prompt_id <> " <>
+      "(SELECT prompt_id FROM intake_events WHERE #{where} AND event = 'UserPromptSubmit' " <>
+      "AND written_at <= ?3 ORDER BY written_at DESC, id DESC LIMIT 1)) OR (event = 'Stop' AND " <>
       "(hold IS NULL OR (hold IN ('answered', 'expired', 'passed', 'lost', 'unknown') AND " <>
       "instr(coalesce(decision, ''), '\"decision\":\"block\"') = 0)))) LIMIT 1"
   end

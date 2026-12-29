@@ -64,6 +64,7 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
   defp event(ctx, sid, name, data) do
     row = %{key: "#{name}:#{sid}:#{tick(ctx)}", event: name, session_id: sid}
     row = Map.merge(row, %{data: JSON.encode!(data), problem: nil, hold: nil})
+    row = Map.put(row, :prompt_id, data["prompt_id"])
     {:new, id} = IntakeTable.insert(ctx.intake, "test", "work", row, Agent.get(ctx.clock, & &1))
     id
   end
@@ -295,6 +296,56 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
 
     stop_supervised!(:first)
     assert features(start(ctx, :second)) == []
+  end
+
+  test "a message queued into a running turn is not ended by a prompt of that turn", ctx do
+    event(ctx, "s1", "UserPromptSubmit", %{
+      "prompt" => InjectedTurns.read("task_notification"),
+      "prompt_id" => "p1"
+    })
+
+    row(ctx, "operator", "app-main", "Ship the release notes.")
+
+    event(ctx, "s1", "UserPromptSubmit", %{
+      "prompt" => InjectedTurns.read("task_notification"),
+      "prompt_id" => "p1"
+    })
+
+    stop_supervised!(:first)
+    assert features(start(ctx, :second)) == []
+    stop_supervised!(:second)
+
+    event(ctx, "s1", "UserPromptSubmit", %{
+      "prompt" => InjectedTurns.read("task_notification"),
+      "prompt_id" => "p2"
+    })
+
+    assert [%{title: "Ship the release notes."}] = features(start(ctx, :third))
+  end
+
+  test "a prompt of the next turn ends a cut turn: the sweep files its request alone", ctx do
+    for {text, turn} <- [{"Fix the login page.", "p1"}, {"And the signup page.", "p2"}],
+        do: event(ctx, "s1", "UserPromptSubmit", %{"prompt" => text, "prompt_id" => turn})
+
+    stop_supervised!(:first)
+    assert [%{title: "Fix the login page."}] = features(start(ctx, :second))
+  end
+
+  test "a later prompt ends nothing while the turn of either is not known", ctx do
+    prompt(ctx, "s1", "Fix the login page.")
+
+    event(ctx, "s1", "UserPromptSubmit", %{
+      "prompt" => "And the signup page.",
+      "prompt_id" => "p2"
+    })
+
+    prompt(ctx, "s1", "Then the footer.")
+    stop_supervised!(:first)
+    assert features(start(ctx, :second)) == []
+    stop_supervised!(:second)
+
+    event(ctx, "s1", "Stop", %{})
+    assert [_, _, _] = features(start(ctx, :third))
   end
 
   # F-469: another connection holds the file's write lock past `Store.busy_bound/0`. The

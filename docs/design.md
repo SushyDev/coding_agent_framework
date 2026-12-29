@@ -9331,10 +9331,11 @@ open (its `Intake` row deciding or answered with it), each request still open is
 and session; mover `records`, reason `unrecorded_request`), row first, and the turn passes.
 Nothing is written for the block, so one that never went out leaves the next `Stop` to remind
 again. The sweep at each start and once a day files each open request whose turn ended with no
-hold: a later `Stop` that passed, a later prompt, or the session's end in `Intake`; a `Stop`
-held or blocked is no end. A turn cut by a restart posts no `Stop`, so the sweep files it once
-its session shows its end or its next prompt; before that, the next turn's `Stop` holds and
-files it. The reader keeps its place in `Intake`'s prompts with `Intake.place/5` as reader
+hold: a later `Stop` that passed, a prompt with another `prompt_id`, or the session's end in
+`Intake`. A `Stop` held or blocked is no end, nor is a prompt typed while the turn runs: it posts
+at once, with that turn's `prompt_id`. A prompt ends nothing when either `prompt_id` is not known
+(F-1011). A turn cut by a restart posts no `Stop`, so the sweep files it once its session shows its
+end or its next turn's prompt; before that, the next turn's `Stop` holds and files it. The reader keeps its place in `Intake`'s prompts with `Intake.place/5` as reader
 `records`, given again each day.
 
 **Built** (F-431): the moves by events. `Records.Events` reads `Delegates`' rows of the host
