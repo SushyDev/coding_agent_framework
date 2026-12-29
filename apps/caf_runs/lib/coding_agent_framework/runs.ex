@@ -153,9 +153,10 @@ defmodule CodingAgentFramework.Runs do
 
   **Results back** (F-304). `caf-run --fetch <path>`, repeated, names paths relative to the
   worktree that come back from the copy once the job's end is read (`Jobs.run/6`'s `fetch:`);
-  an absolute path or one with `.` or `..` is refused `bad_fetch` before anything runs. The
-  wrapper then prints `caf-run: fetch done`, `none`, or `not_fetched <why>`. A run on the
-  workstation ignores them.
+  an absolute path, one with `.` or `..`, or one that a linked folder leads out of the worktree
+  is refused `bad_fetch` before anything runs. Only files and links come back: a path that is a
+  folder ends `not_fetched unknown`. The wrapper then prints `caf-run: fetch done`, `none`, or
+  `not_fetched <why>`. A run on the workstation ignores them.
 
   **Data** (F-888). `caf-run --data <text>` keeps one line of the caller's own, 2 000 bytes of UTF-8 at
   most, on the run's row. The framework does not read it. When a move cuts the script that waited for

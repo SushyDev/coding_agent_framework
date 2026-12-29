@@ -1052,6 +1052,70 @@ defmodule CodingAgentFramework.CopiesTest do
     assert Copies.turns(c.copies) == []
   end
 
+  # What a run of `fetch` leaves in the copy, and what `fetch/5` answers then.
+  defp fetched(c, paths, left) do
+    copy = c.remote
+    assert {:ok, :taken} = Copies.take(c.copies, copy, "f")
+    assert {:ok, %{record: record}} = sync(c, copy, "f", fetch: paths)
+    {:ok, {path, _}} = Copies.tree(copy)
+    left.(path)
+    opts = [timeout: scaled(10_000), lock_wait: scaled(5_000)]
+    answer = Copies.fetch(c.copies, copy, c.wt, record, opts)
+    assert {:ok, :given} = Copies.give_back(c.copies, copy, "f")
+    refute Enum.any?(File.ls!(c.wt), &String.starts_with?(&1, ".caf-fetch-"))
+    answer
+  end
+
+  defp left(path, files) do
+    for {name, text} <- files do
+      File.mkdir_p!(Path.dirname(Path.join(path, name)))
+      File.write!(Path.join(path, name), text)
+    end
+  end
+
+  for name <- ["out", "out/"] do
+    test "a fetch refuses a path that is a folder in the copy, and nothing comes in: #{name}",
+         c do
+      answer =
+        fetched(
+          c,
+          ["a.txt", unquote(name)],
+          &left(&1, %{"a.txt" => "run\n", "out/x.txt" => "x\n", "out/in/y.txt" => "y\n"})
+        )
+
+      assert {answer, File.ls(Path.join(c.wt, "out"))} ==
+               {{:unknown, {:fetch, {:folder, unquote(name)}}}, {:error, :enoent}}
+
+      assert File.read!(Path.join(c.wt, "a.txt")) == "one\n"
+    end
+  end
+
+  test "a fetch brings a link back as a link", c do
+    assert :done = fetched(c, ["l"], &File.ln_s!("a.txt", Path.join(&1, "l")))
+    assert File.read_link(Path.join(c.wt, "l")) == {:ok, "a.txt"}
+  end
+
+  test "a fetch writes nothing through a linked folder that leads out of the worktree", c do
+    outside = Path.join(c.dir, "outside")
+    File.mkdir_p!(outside)
+
+    # The agent makes the link while the run goes on.
+    answer =
+      fetched(c, ["a.txt", "way/in/x.txt"], fn path ->
+        left(path, %{"a.txt" => "run\n", "way/in/x.txt" => "x\n"})
+        File.ln_s!(outside, Path.join(c.wt, "way"))
+      end)
+
+    assert {answer, File.ls!(outside)} == {{:unknown, {:fetch, {:outside, "way/in/x.txt"}}}, []}
+  end
+
+  test "a fetch goes through a linked folder that stays in the worktree", c do
+    File.ln_s!("lib", Path.join(c.wt, "way"))
+    assert :done = fetched(c, ["way/x.txt"], &left(&1, %{"lib/x.txt" => "x\n"}))
+    assert File.read!(Path.join(c.wt, "lib/x.txt")) == "x\n"
+    assert File.read_link(Path.join(c.wt, "way")) == {:ok, "lib"}
+  end
+
   # A fetch's temporary folder (`fetch/5`), as one being renamed into place, with files git lists.
   defp fetch_folder(c) do
     File.mkdir_p!(Path.join(c.wt, ".caf-fetch-7/lib"))

@@ -678,7 +678,9 @@ framework's hooks deciding:
     as `sh -c` at the wrapper's directory relative to the worktree, with the host's
     environment. Nothing is fetched back but the paths the wrapper names, `caf-run --fetch
     out/events.json …` (repeated, F-304), relative to the worktree, an absolute one or one with
-    `..` refused `bad_fetch` before anything runs; `Jobs.run/6` brings them back once the end
+    `..`, or one that a linked folder leads out of it, refused `bad_fetch` before anything runs.
+    Only files and links come back; a path that is a folder ends `not_fetched unknown`, and
+    nothing comes in (F-891). `Jobs.run/6` brings them back once the end
     is read (`fetch:`), and the wrapper prints `caf-run: fetch done`, `none` or `not_fetched
     <why>` (a conflict, a cut, an end unknown). A run on the workstation fetches nothing: its
     files are already there. The job's lease is that host's slot, its row the holder;
