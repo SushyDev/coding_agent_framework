@@ -355,7 +355,12 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
   # F-1025: 2.1.354's menu takes no key while the box under it holds a person's text.
   describe "a menu while the box holds a person's text" do
     setup ctx do
+      # The recorded session had no name; each the framework starts has one, in the box's rule.
+      name =
+        fixture("permission-read-outside.txt") |> String.split("\n", trim: true) |> List.last()
+
       drawn = fixture("permission-menu-text-after-enter.txt", "2.1.354")
+      drawn = String.trim_trailing(drawn) <> "\n" <> name <> "\n"
       text = fixture("permission-menu-text-before-enter.txt", "2.1.354")
       off = String.replace(drawn, " ❯ 1. ", "   1. ")
       marked = for n <- 1..4, do: String.replace(off, "   #{n}. ", " ❯ #{n}. ")
@@ -417,7 +422,7 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
     end
 
     test "2.1.322 shows nothing of the text, and its menu takes the Enter", ctx do
-      drawn = fixture("permission-menu-plain-marker-1.txt")
+      drawn = made(1)
       after_enter = fixture("permission-menu-text-after-enter.txt")
       Agent.update(ctx.state, &%{&1 | screens: {drawn}, idle: after_enter})
       assert {:ok, :sent} = Inlet.choose(ctx.inlet, "alpha", menu(drawn), "Yes", press(ctx.inlet))
