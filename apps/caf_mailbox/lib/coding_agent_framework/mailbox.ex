@@ -228,7 +228,7 @@ defmodule CodingAgentFramework.Mailbox do
   alias CodingAgentFramework.{Acts, Grants, Inlet, Intake, Registry, Sessions, Store}
   alias CodingAgentFramework.Stream
   alias CodingAgentFramework.{ClaudeCLI, Programs, Transcripts, Widget}
-  alias CodingAgentFramework.Sessions.{Agents, Hosts, Turn}
+  alias CodingAgentFramework.Sessions.{Agents, Due, Hosts, Turn}
   alias CodingAgentFramework.Mailbox.{Ask, Table, Transport}
   alias CodingAgentFramework.Stream.Fold
 
@@ -242,6 +242,8 @@ defmodule CodingAgentFramework.Mailbox do
   # The same for a `now` mark (F-937), in bytes: what a tool call's hook takes. With more in its text
   # no hook could take the order, and the message would wait for the turn's end.
   @host_now_room 10_000
+  # What makes a row of an order due again for any run, also the one it was marked for.
+  @off_carrier [status: "queued", via: nil, at: nil, sent_at: nil, run: nil]
   # The turns of other hosts that one pass takes (F-931), each a report of 128 KiB at most. A host that
   # was away for a night has many, and a call waits for no more than these.
   @turns 20
@@ -3087,6 +3089,25 @@ defmodule CodingAgentFramework.Mailbox do
     s
   end
 
+  # Refused for the text itself (`HostMail.tla`, rules 13 and 14). A row that rides goes with its
+  # carrier, in that one's commit.
+  defp host_settled(s, %{at: nil} = m, {:text, {:refused, reason} = why}) do
+    text =
+      "not delivered: message #{m.id} to #{m.to_agent} is longer than a line to it takes, and host " <>
+        "#{m.host} could not give it as a file (#{reason}). Send a shorter one."
+
+    fits? = with({:ok, own} <- framed(s, m), do: not too_long?(m, own)) == true
+    length_refused(s, m, why, text, fits?)
+    s
+  end
+
+  defp host_settled(s, m, {:text, why}) do
+    if not match?(%{status: "sending", via: "host"}, Table.get(s.db, m.at)),
+      do: write(s, m, @off_carrier ++ [attempt: why])
+
+    s
+  end
+
   defp host_settled(s, m, {:unknown, why}) do
     host_told(
       s,
@@ -3938,7 +3959,7 @@ defmodule CodingAgentFramework.Mailbox do
         now? = m.mode == "now"
         room = if now?, do: @host_now_room, else: @host_room
         fits? = &(&1.mode == m.mode or (quiet?(&1) and not now?))
-        {_text, rides} = with_rides(s, m, text, room, fits?)
+        {_text, rides} = if alone?(m), do: {text, []}, else: with_rides(s, m, text, room, fits?)
         # A quiet row has no deliver bound, so it may outlive the row whose refusal it shared.
         rides = Enum.reject(rides, &refused_there?(&1, agent))
         mark = [status: "sending", via: "host", session_id: nil, attempt: nil]
@@ -3985,16 +4006,39 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   # Only the table says that the order was written. One refusal is for good, and says that it was
-  # not: a line longer than the link takes. The rows in its text go without it.
+  # not: a line longer than the link takes.
   defp ordered(_s, _m, {:ok, _}), do: :ok
 
   defp ordered(s, m, {:refused, {:too_large, size, most}} = refused) do
     text = "not delivered: message #{m.id} to #{m.to_agent} takes #{size} bytes on the link to "
-    host_told(s, m, "out", text <> "host #{m.host}, which takes #{most}. Send a shorter one.")
-    write(s, m, status: "undelivered", attempt: refused)
-    back = [status: "queued", via: nil, at: nil, sent_at: nil, run: nil, attempt: :carrier]
-    for %{status: "sending"} = r <- Table.host_riders(s.db, m.id), do: write(s, r, back)
+    text = text <> "host #{m.host}, which takes #{most}. Send a shorter one."
+    length_refused(s, m, refused, text, true)
   end
+
+  # No row ends for the length of others. One with rides that `fits?` alone goes again, once, with
+  # none (`alone?/1`), also to the same run. Any other is undelivered, and its sender is told. The
+  # rides are due again, for the same run too: nothing refused them for themselves.
+  defp length_refused(s, m, why, text, fits?) do
+    rides = for %{status: "sending"} = r <- Table.host_riders(s.db, m.id), do: r.id
+    again? = rides != [] and fits?
+    if not again?, do: host_told(s, m, "out", text)
+
+    fields =
+      if again?,
+        do: @off_carrier ++ [again: 1, attempt: {:alone, why}],
+        else: [status: "undelivered", attempt: why]
+
+    freed =
+      write(s, m, fields, fn db, id ->
+        for r <- rides, do: Table.update(db, r, @off_carrier ++ [attempt: :carrier])
+        if again?, do: rides, else: rides ++ Table.free(db, id)
+      end)
+
+    for id <- [m.id | freed], do: announce(s, id)
+  end
+
+  # `decoded/1` has the tuple as a list.
+  defp alone?(m), do: match?(["alone", _why], decoded(m.attempt))
 
   # The link writes nothing for a removed host any more. An earlier call for this hand may have been
   # written, and then the removal's word settles the row. With no word it never went, nor what rides it.
@@ -4644,19 +4688,7 @@ defmodule CodingAgentFramework.Mailbox do
   # The row's whole text in the agent's due directory, written whole and renamed into place.
   defp due_file(%{home: nil}, _name, _m, _text), do: {:refused, {:too_long, :no_home}}
 
-  defp due_file(s, name, m, text), do: write_due(due_path(s, name, m), text)
-
-  defp due_path(s, name, m), do: Path.join(Sessions.due_dir(s.home, name), "#{m.id}.md")
-
-  defp write_due(path, text) do
-    with :ok <- File.mkdir_p(Path.dirname(path)),
-         :ok <- File.write(path <> ".tmp", text),
-         :ok <- File.rename(path <> ".tmp", path) do
-      {:ok, path}
-    else
-      {:error, why} -> {:unknown, {:due_file, why}}
-    end
-  end
+  defp due_file(s, name, m, text), do: Due.write(s.home, name, "#{m.id}", text)
 
   defp type_line(s, m, _srow, {:refused, why}) do
     write(s, m, attempt: why)

@@ -123,6 +123,10 @@ defmodule CodingAgentFramework.MailboxHostsTest do
   defp said(ctx, order, word, reason \\ nil),
     do: fact(ctx, word, %{"reason" => reason}, order: Map.put(order.stored, :n, 1))
 
+  # A refusal's reason as the node's fact has it.
+  defp refusal(order, reason),
+    do: Facts.outcome(Map.put(order, :n, 1), :refused, reason).body["reason"]
+
   # A run of the agent under `fence`, as its start and its node's fact leave it.
   defp runs(ctx, run, fence \\ 1) do
     start = %{agent: "d1", kind: "start", fence: fence, body: %{}}
@@ -242,6 +246,70 @@ defmodule CodingAgentFramework.MailboxHostsTest do
   end
 
   # `HostLanes.tla`.
+  describe "a message" do
+    # A row with no other in its order. The reasons are as a node writes them: an older one can't
+    # write such a line, a newer one could not write the file.
+    for reason <- [:too_long, {:due_file, :enospc}] do
+      @tag reason: reason
+      test "too long for a line, on a host that can't give it: #{inspect(reason)}", ctx do
+        quiet = send_to(ctx, "a ride", wake: false)
+        # Its JSON is longer than a line takes, and leaves room for the ride.
+        m = send_to(ctx, String.duplicate(~s("), 200_000), mode: :next_turn)
+        first = ordered()
+        assert uuids(first) == [m.uuid, quiet.uuid]
+        behind = send_to(ctx, "behind", mode: :next_turn)
+        said(ctx, first, "refused", refusal(first, ctx.reason))
+
+        becomes(ctx, m, "undelivered")
+        assert [text] = notices(ctx)
+        assert text =~ "not delivered: message #{m.id} to d1 is longer than a line to it takes"
+        assert text =~ "Send a shorter one."
+        # The same run gets the others.
+        assert uuids(ordered()) == [behind.uuid, quiet.uuid]
+      end
+    end
+
+    test "too long only with the others in its order goes again alone, once", ctx do
+      quiet = send_to(ctx, "a ride", wake: false)
+      m = send_to(ctx, "short", mode: :next_turn)
+      first = ordered()
+      assert uuids(first) == [m.uuid, quiet.uuid]
+      behind = send_to(ctx, "behind", mode: :next_turn)
+      said(ctx, first, "refused", refusal(first, :too_long))
+
+      assert %{hand: 2} = second = ordered()
+      assert uuids(second) == [m.uuid]
+      said(ctx, second, "done")
+      becomes(ctx, m, "delivered")
+      assert uuids(ordered()) == [behind.uuid, quiet.uuid]
+      assert notices(ctx) == []
+    end
+
+    test "too long for the link, 1,048,576 bytes of JSON, is told before an order is stored",
+         ctx do
+      m = send_to(ctx, String.duplicate(~s("), 600_000), mode: :next_turn)
+      becomes(ctx, m, "undelivered")
+      assert [text] = notices(ctx)
+      assert text =~ "bytes on the link to host box, which takes 1048576. Send a shorter one."
+      assert Hosts.words(ctx.hosts, m.uuid) == []
+      behind = send_to(ctx, "behind", mode: :next_turn)
+      assert uuids(ordered()) == [behind.uuid]
+    end
+
+    test "too long for the link only with the others in its order goes again alone", ctx do
+      quiet = send_to(ctx, String.duplicate("r", 60_000), wake: false)
+      # Six bytes of JSON each: 1,020,000, which the link takes, but not with the ride.
+      m = send_to(ctx, String.duplicate(<<1>>, 170_000), mode: :next_turn)
+      assert_receive {:asked, asked, {:refused, {:too_large, _, _}}}, scaled(10_000)
+      assert uuids(asked) == [m.uuid, quiet.uuid]
+      assert %{hand: 2} = second = ordered()
+      assert uuids(second) == [m.uuid]
+      said(ctx, second, "done")
+      becomes(ctx, m, "delivered")
+      assert notices(ctx) == []
+    end
+  end
+
   describe "a now message" do
     test "waits for no next_turn one, and goes after the now one before it", ctx do
       turn = send_to(ctx, "at the end", mode: :next_turn)
@@ -319,26 +387,6 @@ defmodule CodingAgentFramework.MailboxHostsTest do
       passed(ctx)
       refute_received {:asked, _, {:ok, _}}
       assert notices(ctx) == []
-    end
-
-    # The reasons as a node writes them: an older one can't write such a line, a newer one no file.
-    for reason <- [:too_long, {:due_file, :enospc}] do
-      @tag reason: reason
-      test "that a host can't take for its text, #{inspect(reason)}, is told at once", ctx do
-        m = send_to(ctx, "a long one")
-        quiet = send_to(ctx, "a ride", wake: false)
-        first = ordered()
-        assert uuids(first) == [m.uuid, quiet.uuid]
-        behind = send_to(ctx, "behind")
-        asked = Map.put(first, :n, 1)
-        %{body: %{"reason" => why}} = Facts.outcome(asked, :refused, ctx.reason)
-        said(ctx, first, "refused", why)
-
-        becomes(ctx, m, "undelivered")
-        assert [text] = notices(ctx)
-        assert text =~ "message #{m.id} to d1"
-        assert uuids(ordered()) == [behind.uuid, quiet.uuid]
-      end
     end
 
     test "whose hook had no known end is told as perhaps read and acted on", ctx do

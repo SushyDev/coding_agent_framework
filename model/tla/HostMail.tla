@@ -39,6 +39,15 @@
 (* 12. The cursor passes a word once its row was looked at, whatever the   *)
 (*    row became, or while a call for the row is under way: that row is    *)
 (*    `sending`, so it is looked at again. Only a busy store stops it.     *)
+(* 13. A node writes a text that no line takes to a file, and its line     *)
+(*    names that file (F-1036): it goes in like any other. A node that     *)
+(*    can't refuses the order for its text, the word `text`. The row is    *)
+(*    then undelivered and its sender is told: no later order of the same  *)
+(*    text gets in sooner.                                                 *)
+(* 14. No message ends for the length of the others in its order. One that *)
+(*    is short enough alone is due again, once, and that order has no      *)
+(*    other text. So rule 9 holds for an order with one message only. The  *)
+(*    others are due again too, each for itself.                           *)
 (*                                                                         *)
 (* The code marks less than the model: a refused row goes only to another  *)
 (* run than the one that refused it. While that run lives, rule 8's bound  *)
@@ -82,6 +91,8 @@ CONSTANTS
     MaxLosses,   \* times a node loses its store
     MaxPasses,   \* facts that a person passes over
     Away,        \* TRUE: a host may never answer
+    Text,        \* "own": nothing refuses the message for its text, but for rule 9's bound; "rides": too
+                 \* long only with the others in its order; "long": too long alone, and in no file
     Break        \* "none", or the rule changed (see Breaks)
 
 Breaks == {
@@ -97,20 +108,23 @@ Breaks == {
     "NoNumber",     \* a word that replaces another one gets no new number
     "StartsAtNewest", \* a start looks at no row, only at the words that come
     "NumberLast",   \* a start looks at the rows first, and then takes the highest number
-    "BusyPasses"    \* the cursor passes a word although the store was busy
+    "BusyPasses",   \* the cursor passes a word although the store was busy
+    "TextWaits",    \* a row that a node refused for its text is due again
+    "RidesEnd"      \* a row ends for the length of the others in its order
 }
 
-ASSUME Break \in Breaks /\ Away \in BOOLEAN
+ASSUME Break \in Breaks /\ Away \in BOOLEAN /\ Text \in {"own", "rides", "long"}
 
 Hosts == {1, 2}
 Fences == 1..MaxFences
 HostOf(f) == IF f % 2 = 1 THEN 1 ELSE 2
 Hands == 0..MaxHands
-Words == {"none", "open", "done", "refused", "unknown", "late"}
+Words == {"none", "open", "done", "refused", "text", "unknown", "late"}
 
 VARIABLES
     \* Mailbox's row
     row, hand, mark,   \* mark: the fence of the last mark, 0 before the first
+    alone,             \* the hands whose order has the text of this message only
     told,              \* the notices that are stored: what the sender knows
     owes,              \* memory: notices to store after the row (for RowFirst)
     \* Mailbox's memory of the words
@@ -132,7 +146,7 @@ VARIABLES
     turns,             \* how often the agent took the message
     crashes, losses, passes
 
-mail == <<row, hand, mark, told, owes>>
+mail == <<row, hand, mark, alone, told, owes>>
 words == <<news, took, start>>
 link == <<fence, has, calls>>
 nodes == <<ord, at, facts, limbo, turns>>
@@ -140,7 +154,7 @@ counts == <<crashes, losses, passes>>
 vars == <<mail, words, link, nodes, counts>>
 
 Init ==
-    /\ row = "queued" /\ hand = 0 /\ mark = 0 /\ told = {} /\ owes = {}
+    /\ row = "queued" /\ hand = 0 /\ mark = 0 /\ alone = {} /\ told = {} /\ owes = {}
     /\ news = {} /\ took = FALSE /\ start = "over"
     /\ fence = 1 /\ has = [h \in Hosts |-> [hand |-> 0, word |-> "none"]] /\ calls = {}
     /\ ord = [k \in 1..MaxHands |-> "none"] /\ at = [k \in 1..MaxHands |-> 0]
@@ -156,7 +170,7 @@ WentIn == \E h \in Hosts : has[h].word \in {"done", "late"}
 Marks ==
     /\ row = "queued" /\ hand < MaxHands /\ ~WentIn
     /\ row' = "sending" /\ hand' = hand + 1 /\ mark' = fence
-    /\ UNCHANGED <<told, owes, words, link, nodes, counts>>
+    /\ UNCHANGED <<alone, told, owes, words, link, nodes, counts>>
 
 Here == has[HostOf(mark)]
 Written == Here.hand = hand
@@ -173,11 +187,18 @@ GivenUp == mark # fence
 Word == IF WentIn /\ Break # "NoHand" THEN "late"
         ELSE IF Written \/ (Break = "NoHand" /\ Here.word # "none") THEN Here.word ELSE "none"
 
+\* The message is short enough without the others in its order. It goes alone from its next hand on.
+Shorter == Text = "rides" /\ hand \notin alone
+AloneNext == alone' = alone \union {hand + 1}
+
 \* What the row becomes, or the same when nothing is decided.
 Next_ ==
     CASE row = "sending" ->
            CASE Word \in {"done", "late"} -> "delivered"
              [] Word = "refused" -> "queued"
+             [] Word = "text" ->
+                  IF Break = "TextWaits" \/ (Shorter /\ Break # "RidesEnd") THEN "queued"
+                  ELSE "undelivered"
              [] Word = "unknown" -> IF Break = "UnknownBack" THEN "queued" ELSE "unknown"
              [] Word = "none" /\ GivenUp -> IF Break = "GivenWaits" THEN row ELSE "queued"
              [] Word = "open" /\ GivenUp ->
@@ -186,7 +207,7 @@ Next_ ==
              [] OTHER -> row
       [] row = "unknown" /\ Break # "LateDropped" ->
            CASE Word \in {"done", "late"} -> "delivered"
-             [] Word = "refused" -> "undelivered"
+             [] Word \in {"refused", "text"} -> "undelivered"
              [] OTHER -> row
       [] row \in {"queued", "undelivered"} -> IF WentIn THEN "delivered" ELSE row
       [] OTHER -> row
@@ -205,17 +226,19 @@ Looks == row \in {"queued", "sending"} \/ took \/ start = "rows"
 Tells ==
     /\ Looks /\ Next_ # row /\ Break # "RowFirst" /\ ~(Notice \subseteq told)
     /\ told' = told \union Notice
-    /\ UNCHANGED <<row, hand, mark, owes, words, link, nodes, counts>>
+    /\ UNCHANGED <<row, hand, mark, alone, owes, words, link, nodes, counts>>
 
 Follows ==
     /\ Looks /\ Next_ # row /\ (Break = "RowFirst" \/ Notice \subseteq told)
     /\ row' = Next_
     /\ owes' = IF Break = "RowFirst" THEN owes \union Notice ELSE owes
+    /\ IF row = "sending" /\ Word = "text" /\ Next_ = "queued" /\ Shorter
+         THEN AloneNext ELSE alone' = alone
     /\ UNCHANGED <<hand, mark, told, words, link, nodes, counts>>
 
 TellsAfter ==
     /\ owes # {} /\ told' = told \union owes /\ owes' = {}
-    /\ UNCHANGED <<row, hand, mark, words, link, nodes, counts>>
+    /\ UNCHANGED <<row, hand, mark, alone, words, link, nodes, counts>>
 
 \* The next word past the cursor.
 Takes(h) ==
@@ -242,17 +265,21 @@ NumberAfter ==
     /\ UNCHANGED <<took, mail, link, nodes, counts>>
 
 \* The link has no room for the order of this hand, and wrote nothing.
+\* With others in its order the message is due again, and goes alone.
 TooLong(c) ==
     /\ c \in calls /\ calls' = calls \ {c}
     /\ row = "sending" /\ ~Written /\ c = <<hand, mark>>
-    /\ row' = "undelivered" /\ told' = told \union {"out"}
+    /\ Text = "rides" => Shorter
+    /\ IF Shorter /\ Break # "RidesEnd"
+         THEN row' = "queued" /\ AloneNext /\ told' = told
+         ELSE row' = "undelivered" /\ told' = told \union {"out"} /\ alone' = alone
     /\ UNCHANGED <<hand, mark, owes, words, fence, has, nodes, counts>>
 
 \* The bound. No process of the agent runs, which is not in this model: it may come at any time.
 Expires ==
     /\ row = "queued" /\ ~WentIn
     /\ row' = "undelivered" /\ told' = told \union {"out"}
-    /\ UNCHANGED <<hand, mark, owes, words, link, nodes, counts>>
+    /\ UNCHANGED <<hand, mark, alone, owes, words, link, nodes, counts>>
 
 \* A start takes the highest number at once. A word that comes before it does is one that the look at
 \* every row finds.
@@ -260,7 +287,7 @@ Crashes ==
     /\ crashes < MaxCrashes /\ crashes' = crashes + 1
     /\ calls' = {} /\ owes' = {} /\ news' = {} /\ took' = FALSE
     /\ start' = IF Break = "StartsAtNewest" THEN "over" ELSE "rows"
-    /\ UNCHANGED <<row, hand, mark, told, fence, has, nodes, losses, passes>>
+    /\ UNCHANGED <<row, hand, mark, alone, told, fence, has, nodes, losses, passes>>
 
 -----------------------------------------------------------------------------
 (* The link, and a person *)
@@ -283,7 +310,7 @@ Writes(c) ==
        /\ UNCHANGED <<mail, took, start, fence, facts, limbo, turns, counts>>
 
 \* The word after the word `k`: `late` stays, as in PassedOver.tla.
-After(h, k) == IF has[h].word = "late" /\ k \in {"refused", "unknown"} THEN "late" ELSE k
+After(h, k) == IF has[h].word = "late" /\ k \in {"refused", "text", "unknown"} THEN "late" ELSE k
 
 \* The word on `h` is `w` from now on, under a new number when it is another one.
 Says(h, w) ==
@@ -310,7 +337,11 @@ GivesUp ==
 -----------------------------------------------------------------------------
 (* The hosts *)
 
+\* No line takes the text of this order, and the node can't write its file.
+Refuses(k) == Text = "long" \/ (Text = "rides" /\ k \notin alone)
+
 GoesIn(k) ==
+    /\ ~Refuses(k)
     /\ ord[k] = "open" /\ ord' = [ord EXCEPT ![k] = "in"] /\ turns' = turns + 1
     /\ UNCHANGED <<mail, words, link, at, facts, limbo, counts>>
 
@@ -318,6 +349,7 @@ GoesIn(k) ==
 Settles(k, w) ==
     /\ \/ ord[k] = "in" /\ w \in {"done", "unknown"}
        \/ ord[k] = "open" /\ w \in {"refused", "unknown"}
+       \/ ord[k] = "open" /\ w = "text" /\ Refuses(k)
     /\ limbo' = IF ord[k] = "open" /\ w = "unknown" THEN limbo \union {k} ELSE limbo
     /\ facts' = [facts EXCEPT ![at[k]] = Append(@, <<w, k>>)]
     /\ ord' = [ord EXCEPT ![k] = "over"]
@@ -325,6 +357,7 @@ Settles(k, w) ==
 
 \* A node with a new store does not know the message, so it tells nothing.
 TurnsUp(k) ==
+    /\ ~Refuses(k)
     /\ k \in limbo /\ limbo' = limbo \ {k} /\ turns' = turns + 1
     /\ facts' = IF ord[k] = "lost" THEN facts
                   ELSE [facts EXCEPT ![at[k]] = Append(@, <<"late", k>>)]
@@ -343,7 +376,7 @@ LosesStore(h) ==
 
 -----------------------------------------------------------------------------
 
-Node(k) == GoesIn(k) \/ \E w \in {"done", "refused", "unknown"} : Settles(k, w)
+Node(k) == GoesIn(k) \/ \E w \in {"done", "refused", "text", "unknown"} : Settles(k, w)
 
 Next ==
     \/ Marks \/ Asks \/ Tells \/ Follows \/ TellsAfter \/ Expires \/ Crashes \/ GivesUp
@@ -367,6 +400,7 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 
 TypeOK ==
     /\ row \in {"queued", "sending", "unknown", "delivered", "undelivered"}
+    /\ alone \subseteq 1..(MaxHands + 1)
     /\ hand \in Hands /\ mark \in 0..MaxFences /\ fence \in Fences
     /\ told \subseteq {"unknown", "in", "out"} /\ owes \subseteq {"unknown", "in", "out"}
     /\ news \subseteq Hosts /\ took \in BOOLEAN /\ start \in {"rows", "number", "over"}
@@ -401,6 +435,12 @@ UnknownIsTold == row = "unknown" ~> "unknown" \in told
 \* ... and is told what became of it, when that is known after all.
 ChangeIsTold ==
     (row \in {"unknown", "undelivered"} /\ WentIn) ~> (row = "delivered" /\ "in" \in told)
+
+\* A refusal for the text itself is told to the sender. Another order of it would be refused too.
+TextIsTold == (Text = "long" /\ row = "sending" /\ Word = "text") ~> told # {}
+
+\* The length of the others ends no message. From `sending`, only a length makes a row undelivered.
+OthersEndNone == [][Text = "rides" /\ row = "sending" => row' # "undelivered"]_vars
 
 \* No message stays `sending`, unless its host never answers and nobody gives the agent up.
 RowSettles == row = "sending" ~> (row # "sending" \/ (Away /\ ~GivenUp))

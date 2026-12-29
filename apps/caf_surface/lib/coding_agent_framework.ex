@@ -2759,6 +2759,7 @@ defmodule CodingAgentFramework do
            Sessions.Node,
            # An end that is told unknown changes no row, so nothing else cues what ends its run.
            db: db,
+           home: c.home,
            host: c.workstation,
            programs: w.programs,
            store: store,

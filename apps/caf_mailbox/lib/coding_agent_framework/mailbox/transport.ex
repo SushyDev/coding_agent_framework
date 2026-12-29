@@ -45,10 +45,7 @@ defmodule CodingAgentFramework.Mailbox.Transport do
       "a message for you is in `/h/my home/due/main/7.md`; read it."
   """
   @spec pointer_line(Path.t(), boolean) :: String.t()
-  def pointer_line(path, framed \\ true) do
-    line = "message for you is in `#{path}`; read it."
-    if framed, do: "a " <> line, else: "A " <> line
-  end
+  def pointer_line(path, framed \\ true), do: CodingAgentFramework.Sessions.Due.line(path, framed)
 end
 
 defmodule CodingAgentFramework.Mailbox.Transport.Waiter do
