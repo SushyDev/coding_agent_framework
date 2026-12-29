@@ -79,7 +79,8 @@ defmodule CodingAgentFramework.Shell do
   the folder the program starts in, on this machine only (F-492: a records repo's act runs in
   its checkout): refused `{:cd, :not_local}` for a host reached over ssh, and `{:cd, :not_dir}`
   unless it is an absolute path to a folder; `:max_output`, the most bytes of output kept, its
-  tail, so a program that prints without end holds no more than that.
+  tail, so a program that prints without end holds no more than that; `:started`, a function that
+  gets the program's group id once it runs, for a caller that looks at the group (F-1038).
 
       iex> host = CodingAgentFramework.Host.ssh("box", "/run/bin/ssh", "box", "/run/bin/kill")
       iex> CodingAgentFramework.Shell.run(host, "/run/bin/true", [], timeout: 1_000, cd: "/srv")
@@ -112,7 +113,8 @@ defmodule CodingAgentFramework.Shell do
 
       true ->
         with {:ok, {exe, argv}} <- command(host, path, args) do
-          spawn_and_wait(host, exe, argv, timeout, {opts[:reaper], input, cd, opts[:max_output]})
+          told = {opts[:reaper], opts[:started]}
+          spawn_and_wait(host, exe, argv, timeout, {told, input, cd, opts[:max_output]})
         end
     end
   end
@@ -382,7 +384,7 @@ defmodule CodingAgentFramework.Shell do
   @spec shell_quote(String.t()) :: String.t()
   def shell_quote(word), do: "'" <> String.replace(word, "'", "'\\''") <> "'"
 
-  defp spawn_and_wait(host, exe, argv, timeout, {reaper, input, cd, most}) do
+  defp spawn_and_wait(host, exe, argv, timeout, {{reaper, started}, input, cd, most}) do
     port =
       Port.open(
         {:spawn_executable, exe},
@@ -399,6 +401,7 @@ defmodule CodingAgentFramework.Shell do
       end
 
     if reaper && pgid, do: Reaper.hold(reaper, pgid)
+    if started && pgid, do: started.(pgid)
     said = if input, do: said(port, []), else: []
     {watch, _sent?} = if input, do: send_input(port, input), else: {nil, false}
     deadline = System.monotonic_time(:millisecond) + timeout
@@ -467,7 +470,7 @@ defmodule CodingAgentFramework.Shell do
   defp kill_run(host, name, pgid) do
     args = ["-s", name, "--", "-#{pgid}"]
 
-    case spawn_and_wait(host, host.kill, args, @close, {nil, "", nil, nil}) do
+    case spawn_and_wait(host, host.kill, args, @close, {{nil, nil}, "", nil, nil}) do
       {:ok, %{status: 1}} -> :no_group
       _ -> :sent
     end

@@ -136,7 +136,7 @@ defmodule CodingAgentFramework.Copies do
 
   alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Host, PhysicalPath, Programs, Shell}
-  alias CodingAgentFramework.Copies.{GitConfig, Keep, Pick, Setup, Steps, Table}
+  alias CodingAgentFramework.Copies.{Ends, GitConfig, Keep, Pick, Setup, Steps, Table}
 
   require Logger
 
@@ -156,16 +156,21 @@ defmodule CodingAgentFramework.Copies do
   # wrote (F-923): so each file it writes is newer than all that ran in the copy before, for a
   # tool that compares whole seconds. By then that second is mostly over; the wait is its rest.
   # Under the lock, since the wait must not outlast the bound for taking it. $1..$9: as above,
-  # then sh, the script below, git; then sleep, then rsync's server arguments.
-  @send_side "m=$1 f=$2 r=$3 d=$4 l=$5 w=$6 s=$7 x=$8 g=$9; shift 9; p=$1; shift; " <>
+  # then sh, the script below, git; then sleep, the send's token, then rsync's server arguments.
+  @send_side "m=$1 f=$2 r=$3 d=$4 l=$5 w=$6 s=$7 x=$8 g=$9; shift 9; p=$1 t=$2; shift 2; " <>
                "\"$m\" -p \"$d\" || exit 1; \"$f\" -E 75 -w \"$w\" \"$l\" \"$s\" -c \"$x\" " <>
-               "caf-copies \"$g\" \"$d\" \"$p\" \"$r\" \"$@\"; s=$?; " <>
+               "caf-copies \"$g\" \"$d\" \"$p\" \"$r\" \"$t\" \"$l\" $$ \"$@\"; s=$?; " <>
                "[ \"$s\" = 75 ] && echo caf-copies: lock not taken >&2; exit \"$s\""
   # The host's second, in j, read by git: `date` is not one of the programs a host must have.
   @second "n() { j=$(GIT_COMMITTER_NAME=c GIT_COMMITTER_EMAIL=c GIT_COMMITTER_DATE= " <>
             "\"$g\" var GIT_COMMITTER_IDENT) && j=${j#*> } && j=${j% *}; }; "
   @keep_second "n && echo \"$j\" > \"$d/.git/caf-second\" || exit 1; "
-  @send "g=$1 d=$2 p=$3 r=$4; shift 4; " <>
+  # The lock's file gets a text, only here and only under the lock: the send's token and the pids
+  # of this script and of the one that waits on it. By them a look finds the send's processes when
+  # it is about to pass its bound (F-1038, `Copies.Ends`). flock itself never reads the file, and
+  # a text that can't be written stops no send.
+  @send "g=$1 d=$2 p=$3 r=$4 t=$5 l=$6 o=$7; shift 7; " <>
+          "{ echo \"$t $$ $o\" > \"$l\"; } 2>/dev/null; " <>
           @second <>
           "read -r k < \"$d/.git/caf-second\" || exit 1; " <>
           "while n || exit 1; [ \"$j\" = \"$k\" ]; do \"$p\" 0.05 || exit 1; done; exec \"$r\" \"$@\""
@@ -552,7 +557,9 @@ defmodule CodingAgentFramework.Copies do
   step, took: took}}` (F-1009): the step that ran then, the `ms` it had, and how long each step
   before it took, in order. A step on the host that has no time left is not sent: its `ms` is 0,
   and the turn goes back at once (F-1012). The steps are `config`, `head`, `index`, `list`, `begin`, `push`,
-  `reset`, `git_config`, `clean`, `compare`, `send`, `expect`, `check` and `differ`. A host
+  `reset`, `git_config`, `clean`, `compare`, `send`, `expect`, `check` and `differ`. A timeout in
+  `send` also has `ends`, what both its ends were doing shortly before (F-1038, `Copies.Ends`);
+  `:look` is how long before the bound that is read (ms, 4 000 by default). A host
   whose programs lack `git` is refused `{:no_program, [:git]}` before anything is sent. A
   worktree whose index git cannot write as a tree, as during a merge with conflicts, is refused
   `{:index, status, output}` before anything is sent.
@@ -588,7 +595,7 @@ defmodule CodingAgentFramework.Copies do
 
       at =
         %{path: path, lock: lock, wait: wait, reach: reach, git: git_env(copy)}
-        |> Map.put(:read, read)
+        |> Map.merge(%{read: read, look: Keyword.take(opts, [:look])})
 
       clean? = Keyword.get(opts, :clean_on_link, false)
       reset = &reset(copy.programs, head, index, at, &1)
@@ -903,7 +910,20 @@ defmodule CodingAgentFramework.Copies do
   defp send_paths(_local, _programs, _worktree, {_dir, []}, _at, steps), do: {:ok, nil, steps}
 
   defp send_paths(local, programs, worktree, list, at, steps),
-    do: Steps.host(steps, :send, &rsync(local, programs, worktree, list, at, &1, :send))
+    do: Steps.host(steps, :send, &send_told(local, programs, worktree, list, at, &1))
+
+  # The send, with a look at both its ends shortly before its bound (F-1038).
+  defp send_told(local, programs, worktree, list, at, opts) do
+    token = Ends.token()
+
+    looks = %{
+      here: &Ends.look(local, &1, &2),
+      host: fn _group, opts -> Ends.look(programs, {at.lock, token}, opts) end
+    }
+
+    send = &rsync(local, programs, worktree, list, Map.put(at, :token, token), &1, :send)
+    Ends.told(at.look ++ opts, looks, send)
+  end
 
   # `mode` is `:send`, or `:compare`, which writes nothing and answers a line per difference.
   defp rsync(local, programs, worktree, {dir, paths}, at, opts, mode) do
@@ -1688,7 +1708,7 @@ defmodule CodingAgentFramework.Copies do
   defp send_side(programs, at) do
     %{sh: sh, mkdir: mkdir, flock: flock, rsync: rsync, git: git, sleep: sleep} = programs.paths
     secs = :erlang.float_to_binary(at.wait / 1000, decimals: 3)
-    side = [mkdir, flock, rsync, at.path, at.lock, secs, sh, @send, git, sleep]
+    side = [mkdir, flock, rsync, at.path, at.lock, secs, sh, @send, git, sleep, at.token]
     words = [sh, "-c", @send_side, "caf-copies" | side]
     Shell.remote_line(programs.host, awake(programs) ++ words)
   end
