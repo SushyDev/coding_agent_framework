@@ -10,8 +10,6 @@ defmodule CodingAgentFramework.HolderScopeTest do
 
   alias CodingAgentFramework.{Holder, Host}
 
-  @subject_stop_timeout 500
-
   setup do
     {:ok, dir: test_dir()}
   end
