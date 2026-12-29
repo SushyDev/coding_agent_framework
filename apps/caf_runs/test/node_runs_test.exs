@@ -549,6 +549,31 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
   end
 
   # Rule 8.
+  test "the paths to fetch go with the commit, and an older instance fetches nothing", ctx do
+    ctx = worktree(ctx)
+    run = wrapped(ctx, "toolu_1", "make", "--fetch a.txt --fetch out/x")
+    asked = fact(ctx, "run", "toolu_1")
+    assert %{"fetch" => "a.txt\nout/x", "commit" => commit} = asked.body
+    assert is_binary(commit)
+    started(ctx, asked)
+    ends(ctx, asked, 0)
+    assert {3, _} = ended(run)
+    said(run, "caf-run: fetch not_fetched unknown\n")
+  end
+
+  test "a path that leads out of the worktree is refused, and the instance hears nothing", ctx do
+    ctx = worktree(ctx)
+    File.ln_s!(ctx.dir, Path.join(ctx.tree, "way"))
+
+    for {id, path} <- [{"a", "way/x"}, {"b", "../x"}] do
+      run = wrapped(ctx, id, "echo ran", "--fetch #{path}")
+      assert ended(run) == {75, ""}
+      said(run, "bad_fetch")
+    end
+
+    assert facts(ctx, "run") == []
+  end
+
   test "a run with no snapshot has its own host alone, and says why", ctx do
     plain = Path.join(ctx.dir, "plain")
     File.mkdir!(plain)

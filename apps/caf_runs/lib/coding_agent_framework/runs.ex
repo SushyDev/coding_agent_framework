@@ -388,11 +388,17 @@ defmodule CodingAgentFramework.Runs do
     # project from its folder. F-894: it grants a light run by its name and its command.
     # F-891: a node's instance reads from the command what the run needs.
     set -- --data-urlencode "cmd=$cmd" --data-urlencode "cwd=$PWD"
+    [ -z "$tell" ] || set -- "$@" --data-urlencode "fetch=$fetch"
   else
     set --
   fi
   # F-304: whether the paths `--fetch` named came back, once the end is read.
-  fetched() { [ -z "$fetch" ] || printf 'caf-run: fetch %s\n' "$1" >&2; }
+  # F-891: `none` with paths named is an instance too old to know a node's paths.
+  fetched() {
+    [ -n "$fetch" ] || return 0
+    case $1 in none|'none '*) set -- 'not_fetched unknown' ;; esac
+    printf 'caf-run: fetch %s\n' "$1" >&2
+  }
   # F-562: a cut stream keeps a followed run's job, so a person's Ctrl-C (INT) or an end asked
   # (TERM) of a run on another host asks its cancel by run id. The shell runs the trap once
   # the ask it waits on ends, which the same signal ends.
@@ -1774,7 +1780,7 @@ defmodule CodingAgentFramework.Runs do
       not (is_binary(fields["cwd"]) and Path.type(fields["cwd"]) == :absolute) ->
         {:refused, {:bad, :cwd}}
 
-      fetch(fields["fetch"]) == :bad ->
+      fetch_paths(fields["fetch"]) == :bad ->
         {:refused, {:bad, :fetch}}
 
       data(fields["data"]) == :bad ->
@@ -1784,7 +1790,7 @@ defmodule CodingAgentFramework.Runs do
         host = if fields["host"] != "", do: fields["host"]
         remote = %{host: host, pool: fields["pool"] == "1", command: fields["cmd"]}
         remote = Map.put(remote, :cwd, fields["cwd"])
-        remote = Map.put(remote, :fetch, fetch(fields["fetch"]))
+        remote = Map.put(remote, :fetch, fetch_paths(fields["fetch"]))
         remote = Map.put(remote, :data, data(fields["data"]))
         # F-611: checked by `Jobs.run/6`, which knows the run's own copy, before any row.
         beside = String.split(fields["beside"] || "", "\n", trim: true)
@@ -1820,7 +1826,8 @@ defmodule CodingAgentFramework.Runs do
 
   # The paths `--fetch` names, one a line, relative to the worktree (F-304): none absolute, none
   # that leaves it, so a bad one refuses the run before anything runs.
-  defp fetch(field) do
+  @doc false
+  def fetch_paths(field) do
     paths = String.split(field || "", "\n", trim: true)
 
     # `Jobs.run/6`'s own rule: no `.` or `..` part.

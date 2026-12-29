@@ -93,12 +93,16 @@ defmodule CodingAgentFramework.Runs.RunFolder do
          :ok <- LockedFolder.made(folder),
          {:ok, "whole"} <-
            LockedFolder.step(at.programs, folder, @fill, words, folder, opts, from.env) do
-      {:ok, Path.join(folder, "tree")}
+      {:ok, worktree(at, run.agent, run.folder)}
     else
       {:ok, "gone"} -> {:refused, :gone}
       other -> other
     end
   end
+
+  @doc "The worktree of the run's folder, as `fill/4` answers it."
+  @spec worktree(at, String.t(), pos_integer) :: String.t()
+  def worktree(at, agent, folder), do: Path.join([at.dir, agent, "#{folder}", "tree"])
 
   defp good(run) do
     cond do

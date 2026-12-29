@@ -1110,7 +1110,8 @@ defmodule CodingAgentFramework.Copies do
 
   Only files and links come back (F-891). When one of the paths is a folder in the copy, nothing
   comes in. A path that a linked folder leads out of the worktree (`outside/2`) is not written;
-  that is asked again right before its rename, and the paths before it have come in. Options: `:timeout` (ms) of the rsync, `:lock_wait` (ms), `:reaper`.
+  that is asked again right before its rename, and the paths before it have come in. Options:
+  `:timeout` (ms) of the rsync, `:lock_wait` (ms), `:reaper`.
 
   Answers `:done`, `{:conflict, paths}`, or `{:unknown, {:fetch, why}}`: `{:folder, path}`,
   `{:outside, path}`, `{:rename, to, reason}`, or the answer of an rsync that was cut, and then

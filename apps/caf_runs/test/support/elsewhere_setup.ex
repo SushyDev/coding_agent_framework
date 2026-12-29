@@ -63,7 +63,8 @@ defmodule CodingAgentFramework.ElsewhereSetup do
     {:ok, work} = Jobs.Work.open(Path.join(dir, "jobs"))
 
     world =
-      start_supervised!({Agent, fn -> %{on: ["mac", "a"], link: true, fetch: true} end},
+      start_supervised!(
+        {Agent, fn -> %{on: ["mac", "a"], link: true, fetch: true, back: true} end},
         id: :world
       )
 
@@ -185,7 +186,9 @@ defmodule CodingAgentFramework.ElsewhereSetup do
 
         {:ok, %{url: RunTree.repo(trees, row.run), upload_pack: git, env: []}}
       end,
-      trees: fn "mac" -> {:ok, trees} end,
+      trees: fn "mac" ->
+        if Agent.get(world, & &1.back), do: {:ok, trees}, else: {:unknown, :no_link}
+      end,
       log: fn "mac" -> if up?(world), do: {:ok, log}, else: {:unknown, :no_link} end,
       out: out,
       linked?: fn "mac" -> up?(world) end,
@@ -291,7 +294,8 @@ defmodule CodingAgentFramework.ElsewhereSetup do
   """
   def ask(c, run, command, more \\ %{}) do
     File.write!(Path.join(c.tree, "a.txt"), "changed\n")
-    {:ok, commit} = RunTree.snap(c.trees, run, c.tree, timeout: scaled(30_000))
+    fetch = String.split(more["fetch"] || "", "\n", trim: true)
+    {:ok, commit} = RunTree.snap(c.trees, run, c.tree, timeout: scaled(30_000), fetch: fetch)
 
     body = %{
       "pid" => "42",

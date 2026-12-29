@@ -13,6 +13,8 @@ defmodule CodingAgentFramework.Runs.Elsewhere do
   4. **The end** goes to the node once the whole log is there. When the rest can't come for `late:` ms after the
      end, it says that some is missing. While the link is down that time does not run: the end could not come either.
      The first refusal of the agent's host to take the log is logged here, as the end does not say why.
+  5. **The files** that `--fetch` names come before the end does (`RunBack`), so `fetch done` says that they are in
+     the agent's worktree. When they can't come for `late:` ms, the end says `fetch not_fetched unknown`.
 
   A cut link, an append with no answer and a restart of the instance are one case: the length is read again. The job
   runs on meanwhile. **Once the instance stored that the wrapper is gone**, its job is ended, by the cancel that
@@ -29,7 +31,7 @@ defmodule CodingAgentFramework.Runs.Elsewhere do
   require Logger
 
   alias CodingAgentFramework.Jobs
-  alias CodingAgentFramework.Runs.{Follow, HostRuns, Remote, RunFolder, RunLog, RunTree}
+  alias CodingAgentFramework.Runs.{Follow, HostRuns, Remote, RunBack, RunFolder, RunLog, RunTree}
 
   @each 1_000
   @late 600_000
@@ -38,6 +40,8 @@ defmodule CodingAgentFramework.Runs.Elsewhere do
   # As `RunLog.append/6` says, for a link from 25 KiB a second on.
   @append [timeout: 60_000, lock_wait: 10_000]
   @length [timeout: 15_000, lock_wait: 10_000]
+  # An rsync that this cuts goes on at the next look.
+  @back [timeout: 60_000, lock_wait: 10_000]
   @piece 1_048_576
   @final ~w(ended lost refused unknown)
 
@@ -136,6 +140,7 @@ defmodule CodingAgentFramework.Runs.Elsewhere do
       timeout: nil,
       forwards: app.forwards,
       history: app.key,
+      fetch: HostRuns.back(row),
       pool: Map.take(app, [:needs, :key, :db]),
       local: %{host: row.host, holder: {"host_run", HostRuns.key(row)}}
     }
@@ -186,7 +191,8 @@ defmodule CodingAgentFramework.Runs.Elsewhere do
     # `length`: of the file, or nil when it must be read. `copied`: what the last look at the log found.
     # `since`: when the first of the looks that failed in a row was, once the run has its end.
     # `refused?`: whether a refusal is logged. Each look may meet it again.
-    more = %{job: at.row.job, length: nil, copied: nil, since: nil, refused?: false}
+    # `behind`: when the first of the tries to bring the files back was that failed in a row.
+    more = %{job: at.row.job, length: nil, copied: nil, since: nil, refused?: false, behind: nil}
     at |> Map.put_new(:stream, nil) |> Map.merge(more) |> look()
   end
 
@@ -201,7 +207,7 @@ defmodule CodingAgentFramework.Runs.Elsewhere do
       cond do
         gone?() -> gone(at)
         seen.state in @final and at.job == nil -> {:line, seen.line}
-        seen.state in @final and done?(at) -> ended(at, seen.line)
+        seen.state in @final and done?(at) -> files(at, seen.line, each)
         # A row that ended is answered at once, so the pace is kept here.
         seen.state in @final and at.copied != :more -> pause(at, each)
         true -> look(at)
@@ -340,6 +346,45 @@ defmodule CodingAgentFramework.Runs.Elsewhere do
   defp done?(%{copied: copied}) when copied in [:whole, :gone], do: true
   defp done?(%{since: nil}), do: false
   defp done?(at), do: now() - at.since >= Map.get(at.away, :late, @late)
+
+  # `Jobs` brought the files to the run's folder here, as its line says. The agent has them only after this.
+  defp files(at, line, each) do
+    if HostRuns.back(at.row) != [] and String.contains?(line, " fetch done"),
+      do: brought(at, line, each, bring(at)),
+      else: ended(at, line)
+  end
+
+  defp bring(%{row: row} = at) do
+    # `row` may be from before the run had its folder.
+    with %{folder: number} when number != nil <- HostRuns.get(at.db, row.host, row.run),
+         from = RunFolder.worktree(at.folders, row.agent, number),
+         {:ok, trees} <- at.away.trees.(row.host) do
+      there = Map.merge(trees, %{here: at.folders.programs, out: at.away.out})
+      RunBack.bring(there, row.run, {from, HostRuns.back(row)}, @back)
+    else
+      row when row == nil or is_map_key(row, :folder) -> {:refused, :no_folder}
+      not_there -> not_there
+    end
+  end
+
+  defp brought(at, line, _each, :done), do: ended(at, line)
+  defp brought(at, line, _each, :conflict), do: ended(at, not_fetched(line, "conflict"))
+
+  defp brought(at, line, _each, {:refused, why}) do
+    Logger.warning("Runs: the files of run #{at.row.run} stay here: #{inspect(why)}")
+    ended(at, not_fetched(line, "unknown"))
+  end
+
+  defp brought(at, line, each, {:unknown, why}) do
+    behind = if at.away.linked?.(at.row.host), do: at.behind || now()
+
+    if behind != nil and now() - behind >= Map.get(at.away, :late, @late),
+      do: brought(at, line, each, {:refused, why}),
+      else: pause(%{at | behind: behind}, each)
+  end
+
+  defp not_fetched(line, why),
+    do: String.replace(line, " fetch done", " fetch not_fetched #{why}", global: false)
 
   defp ended(at, line) do
     gap = %{whole: nil, gone: "cut", cut: "cut", unread: "unread"}[at.copied]

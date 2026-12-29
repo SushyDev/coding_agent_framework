@@ -388,6 +388,15 @@ defmodule CodingAgentFramework.Runs.HostRunsTest do
     granted("r1")
     assert written(ctx.link, &HostRuns.take_folder(&1, asked)) == []
     assert %{folder: 1} = row.()
+
+    # The columns that later builds added take what a run brings now.
+    assert HostRuns.back(row.()) == []
+    fact(ctx, "run", "r2", %{"commit" => String.duplicate("a", 40), "fetch" => "a.txt\nout/x"})
+
+    assert HostRuns.back(Agent.get(ctx.link, &HostRuns.get(&1, "mac", "r2"))) == [
+             "a.txt",
+             "out/x"
+           ]
   end
 
   test "the folders of an agent that is over go at the start and at each look, but one that a run holds",
