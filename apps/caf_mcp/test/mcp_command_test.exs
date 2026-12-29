@@ -140,7 +140,9 @@ defmodule CodingAgentFramework.MCPCommandTest do
   # F-988: `MCP.tidy/2` takes the header file, which `curl` would look for until the script's timeout.
   test "ends at its next ask when its token goes while it waits, and says that the end is unknown",
        c do
-    ask = Task.async(fn -> run(c, ["--timeout", "99999", "message", "{}"]) end)
+    # With an id of its own the script skips the ask for one: that has 5 s, too few on a loaded host.
+    words = ["--id", NodeCaller.new_id(), "--timeout", "99999", "message", "{}"]
+    ask = Task.async(fn -> run(c, words) end)
     assert_receive {:fact, %{kind: "call"}}, scaled(20_000)
     File.rm!(c.header)
 
