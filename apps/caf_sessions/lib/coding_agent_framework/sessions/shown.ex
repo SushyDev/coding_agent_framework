@@ -34,6 +34,13 @@ defmodule CodingAgentFramework.Sessions.Shown do
       :other
       iex> fits.(menu, "mcp__a__b", %{"command" => "echo 1"})
       :unknown
+
+  No recorded menu of a file asks to proceed, but nothing says that none ever does:
+
+      iex> fits = &CodingAgentFramework.Sessions.Shown.compare/3
+      iex> menu = %{rows: [" │ echo 3"], question: "Do you want to proceed?"}
+      iex> fits.(menu, "Write", %{"file_path" => "/w/a.txt", "content" => "x"})
+      :unknown
       iex> fits.(%{menu | rows: []}, "Bash", %{"command" => "echo 4"})
       :unknown
 
@@ -72,9 +79,6 @@ defmodule CodingAgentFramework.Sessions.Shown do
     case {asks(shown.question), tool, input} do
       {:proceed, "Bash", %{"command" => text}} when is_binary(text) ->
         command(shown.rows, text)
-
-      {:proceed, tool, _} when tool in ["Write", "Edit"] ->
-        :other
 
       {{_, _file}, "Bash", _} ->
         :other
