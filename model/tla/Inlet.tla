@@ -55,6 +55,12 @@
 (* opens a new spell (Restart): at most one key more per restart, never a  *)
 (* loop.                                                                   *)
 (*                                                                         *)
+(* A permission menu taller than its pane (F-1014) is read by what stands  *)
+(* of it (`Screen.cut_menu/2`), so it is recognized as any menu is: the    *)
+(* write waits, no redraw key goes, no unreadable prompt opens, and an     *)
+(* open one closes at the next look. Its own card asks for the answer      *)
+(* (Menu.tla's Tall).                                                      *)
+(*                                                                         *)
 (* The unreadable prompt (F-503c). A spell whose one redraw left the      *)
 (* screen unrecognized opens one `unreadable` prompt for its agent: the    *)
 (* agent row's field, which Mailbox asks Sessions to write at the unknown  *)
@@ -100,7 +106,8 @@ Breaks == {
     "BlindDelivered", \* a read still unrecognized after the redraw is taken as the box drawn (F-548)
     "TwoPrompts",     \* the prompt's field is written over one already set (F-503c)
     "ShowEnded",      \* the inbox lists the prompt of an agent row that ended (F-503c)
-    "WayBlind"        \* a way out sends its key without reading the screen first (F-503c)
+    "WayBlind",       \* a way out sends its key without reading the screen first (F-503c)
+    "CutUnread"       \* a menu taller than its pane reads unrecognized (F-1014)
 }
 
 ASSUME Break \in Breaks
@@ -120,8 +127,9 @@ States == {"idle", "queued", "running", "done", "busy"}
 \*   garbled  text drawn over text and no box (unrecognized; a redraw may mend it)
 \*   dialog   a dialog that sends no hook event, of a kind Screen does not know
 \*            (unrecognized; a redraw leaves it)
-Panes == {"empty", "text", "garbled", "dialog"}
-Unrecognized == {"garbled", "dialog"}
+\*   cut      a permission menu taller than the pane (recognized, F-1014; a redraw leaves it)
+Panes == {"empty", "text", "garbled", "dialog", "cut"}
+Unrecognized == {"garbled", "dialog"} \cup (IF Break = "CutUnread" THEN {"cut"} ELSE {})
 
 \* A started call's run: its first read, its second read after the key, ended.
 Phases == {"read", "redrawn", "end"}
@@ -159,6 +167,11 @@ Shown == IF ended /\ Break # "ShowEnded" THEN 0 ELSE prompt
 Open ==
     prompt' = IF ended THEN prompt
               ELSE IF prompt = 0 \/ Break = "TwoPrompts" THEN prompt + 1 ELSE prompt
+
+\* What a key sent over the pane, or a prompt opened for it, does wrong.
+KeyOver == IF pane = "text" THEN {"key over text"}
+           ELSE IF pane = "cut" THEN {"key over menu"} ELSE {}
+PromptOver == IF pane = "cut" THEN {"prompt over menu"} ELSE {}
 
 Running == {c \in Callers : pc[c] = "running"}
 
@@ -234,8 +247,8 @@ Finish(c) ==
 Recognized == spell' = FALSE /\ keys' = 0 /\ told' = 0
 
 \* What a recognized read of an idle session decides, and the run ends: an
-\* empty box takes the paste and Enter, and a turn starts; a box with text
-\* refuses, nothing typed.
+\* empty box takes the paste and Enter, and a turn starts; a box with text or
+\* a menu refuses, nothing typed.
 GoesOn(c) ==
     /\ ph' = [ph EXCEPT ![c] = "end"]
     /\ IF pane = "empty"
@@ -250,9 +263,9 @@ Ends(c, o) ==
     /\ out' = [out EXCEPT ![c] = o]
 
 \* The key's effect: a garbled pane is drawn again, as what is under it, or
-\* stays garbled; a box keeps its text (F-544's capture); a dialog is left
-\* as it is.
-Redrawn(p) == IF p = "garbled" THEN {"empty", "text", "garbled"} ELSE {p}
+\* stays garbled; a box keeps its text (F-544's capture); a dialog or a menu
+\* is left as it is.
+Redrawn(p) == IF p = "garbled" THEN {"empty", "text", "garbled", "cut"} ELSE {p}
 
 \* The redraw goes on an unrecognized read only; under RedrawOnText at any
 \* read but an empty box.
@@ -272,10 +285,11 @@ FirstRead(c) ==
        ELSE IF ~HasKey
          \* The release's Reading has no redraw key: nothing sent, unknown at once.
          THEN /\ Ends(c, "unknown") /\ spell' = TRUE /\ told' = told + 1 /\ Open
-              /\ UNCHANGED <<pane, idle, keys, wrong, ended, picks>>
+              /\ wrong' = wrong \cup PromptOver
+              /\ UNCHANGED <<pane, idle, keys, ended, picks>>
        ELSE /\ \E p \in Redrawn(pane) : pane' = p
             /\ spell' = TRUE /\ keys' = keys + 1
-            /\ wrong' = wrong \cup (IF pane = "text" THEN {"key over text"} ELSE {})
+            /\ wrong' = wrong \cup KeyOver
             /\ ph' = [ph EXCEPT ![c] = "redrawn"]
             /\ UNCHANGED <<idle, out, told, promptVars>>
     /\ UNCHANGED <<queueVars, restarts>>
@@ -293,16 +307,17 @@ SecondRead(c) ==
               /\ wrong' = wrong \cup {"pasted unread"}
               /\ UNCHANGED <<pane, spell, keys, told, promptVars>>
        ELSE /\ Ends(c, "unknown") /\ told' = told + 1 /\ Open
-            /\ UNCHANGED <<pane, idle, spell, keys, wrong, ended, picks>>
+            /\ wrong' = wrong \cup PromptOver
+            /\ UNCHANGED <<pane, idle, spell, keys, ended, picks>>
     /\ UNCHANGED <<queueVars, restarts>>
 
 \* The pane changes by itself, at any time: its drawing goes wrong, a dialog
-\* with no hook event shows over an empty box and leaves, a person types
+\* with no hook event or a menu shows over an empty box and leaves, a person types
 \* into the box or clears it, Claude Code draws the pane again on its own.
 PaneMoves ==
     /\ \E p \in Panes \ {pane} :
-          /\ p = "dialog" => pane = "empty"
-          /\ pane = "dialog" => p = "empty"
+          /\ p \in {"dialog", "cut"} => pane = "empty"
+          /\ pane \in {"dialog", "cut"} => p = "empty"
           /\ pane' = p
     /\ UNCHANGED <<queueVars, idle, spell, restarts, ph, out, keys, told, wrong, promptVars>>
 
@@ -338,9 +353,10 @@ End ==
     /\ UNCHANGED <<queueVars, pane, idle, spell, restarts, ph, out, keys, told, wrong, prompt, picks>>
 
 \* What a way's key does: the redraw key as a typed write's; Escape leaves
-\* a dialog with no hook event, or leaves it shown, and draws nothing else.
+\* a dialog with no hook event or a menu, or leaves it shown, and draws
+\* nothing else.
 Keyed(w, p) == IF w = "redraw" THEN Redrawn(p)
-               ELSE IF p = "dialog" THEN {"empty", "dialog"} ELSE {p}
+               ELSE IF p \in {"dialog", "cut"} THEN {"empty", p} ELSE {p}
 
 \* A way out, `redraw` picked by the parent or a person, or `interrupt` by a
 \* person alone (F-996: MCP refuses it to a parent before this step): one
@@ -361,7 +377,7 @@ Way(w) ==
               /\ UNCHANGED <<pane, wrong>>
        ELSE \E p \in Keyed(w, pane) :
             /\ pane' = p
-            /\ wrong' = wrong \cup (IF pane = "text" THEN {"key over text"} ELSE {})
+            /\ wrong' = wrong \cup KeyOver
             /\ IF p \notin Unrecognized
                  THEN prompt' = 0 /\ Recognized
                ELSE IF w = "redraw"
@@ -433,6 +449,11 @@ OneNoticePerSpell == told <= 1 /\ (HasKey => told <= keys)
 \* No key goes while the box holds text: a box with text reads recognized
 \* (F-544), so the redraw never meets it. RedrawOnText breaks it.
 NoKeyOverText == "key over text" \notin wrong
+
+\* No key of a write or of a way out goes to a menu, and no unreadable prompt
+\* opens for one: its card is the one prompt (F-1014). CutUnread breaks both.
+NoKeyOverMenu == "key over menu" \notin wrong
+NoPromptOverMenu == "prompt over menu" \notin wrong
 
 \* The paste goes only after a recognized read of an empty box, never on a
 \* read still unrecognized after the key. BlindDelivered breaks it.
