@@ -878,7 +878,7 @@ defmodule CodingAgentFramework.Intake.Table do
         else:
           Store.query(
             db,
-            of <> "<= ?4 AND NOT (#{over("?5")}) ORDER BY e.id",
+            turns("?5") <> of <> "<= ?4 AND NOT (#{over("?5")}) ORDER BY e.id",
             session ++ [read, from]
           )
 
@@ -918,14 +918,36 @@ defmodule CodingAgentFramework.Intake.Table do
   @doc "The statement `not_ended/5` runs: what a test reads the plan of."
   @spec not_ended_statement() :: String.t()
   def not_ended_statement do
-    "SELECT e.id, substr(e.key, length('PreToolUse:' || e.session_id || ':') + 1), " <>
+    turns("?4") <>
+      "SELECT e.id, substr(e.key, length('PreToolUse:' || e.session_id || ':') + 1), " <>
       "CASE WHEN e.agent_id IS NOT NULL THEN e.agent_id WHEN e.prompt_id IS NOT NULL THEN 'main' END, " <>
       "e.tool_name, e.menu_hash FROM intake_events e WHERE e.host = ?1 AND e.account = ?2 " <>
       "AND e.session_id = ?3 AND e.event = 'PreToolUse' AND e.id <= ?4 " <>
       "AND NOT (#{over("?4")}) ORDER BY e.id"
   end
 
-  # Whether call `e` ran or ended by row `upto`: the one definition of it, for every read.
+  # What ends the main agent's calls by row `upto`, read once for the whole statement: a session has
+  # far fewer turns than calls. `turns` are those the main agent posted a call or prompt in, each
+  # with its first post's row and arrival. `ends` are the posts that end a turn, but for a `Stop`
+  # that is held or was blocked. The statement's first three parameters are the session.
+  defp turns(upto) do
+    session = "host = ?1 AND account = ?2 AND session_id = ?3"
+
+    "WITH turns AS MATERIALIZED (SELECT * FROM (" <>
+      "SELECT f.prompt_id AS prompt_id, min(f.id) AS id, min(#{arrived("f")}) AS at " <>
+      "FROM intake_events f WHERE #{session} AND f.prompt_id IS NOT NULL GROUP BY f.prompt_id) t " <>
+      "WHERE EXISTS (SELECT 1 FROM intake_events d WHERE #{session} " <>
+      "AND d.prompt_id = t.prompt_id AND d.event IN ('PreToolUse', 'UserPromptSubmit') " <>
+      "AND d.agent_id IS NULL AND d.id <= #{upto} AND #{known("d")})), " <>
+      "ends AS MATERIALIZED (SELECT d.id AS id, #{arrived("d")} AS at FROM intake_events d " <>
+      "WHERE #{session} AND d.event IN ('Stop', 'SessionEnd') AND d.id <= #{upto} " <>
+      "AND #{known("d")} AND (d.hold IS NULL OR (d.hold IN " <>
+      "('answered', 'expired', 'passed', 'lost', 'unknown') AND " <>
+      "instr(coalesce(d.decision, ''), '\"decision\":\"block\"') = 0))) "
+  end
+
+  # Whether call `e` ran or ended by row `upto`: the one definition of it, for every read, in a
+  # statement that begins with `turns/1`.
   defp over(upto) do
     # A call's rows share the end of their key, `:<session>:<tool_use_id>` (`Intake.Event`).
     ran =
@@ -938,17 +960,11 @@ defmodule CodingAgentFramework.Intake.Table do
         "d.key = 'SubagentStop:' || e.session_id || ':' || e.agent_id AND " <> later("d", upto)
 
     turn =
-      "SELECT 1 FROM intake_events d WHERE #{same("d")} AND d.event IN ('Stop', 'SessionEnd') " <>
-        "AND #{later("d", upto)} AND (d.hold IS NULL OR (d.hold IN " <>
-        "('answered', 'expired', 'passed', 'lost', 'unknown') AND " <>
-        "instr(coalesce(d.decision, ''), '\"decision\":\"block\"') = 0))"
+      "SELECT 1 FROM ends t WHERE t.id > e.id AND t.at > #{arrived("e")}"
 
     next =
-      "SELECT 1 FROM intake_events d WHERE #{same("d")} AND " <>
-        "d.event IN ('PreToolUse', 'UserPromptSubmit') AND d.agent_id IS NULL AND " <>
-        "d.prompt_id <> e.prompt_id AND #{later("d", upto)} AND NOT EXISTS (" <>
-        "SELECT 1 FROM intake_events f WHERE #{same("f")} AND f.prompt_id = d.prompt_id " <>
-        "AND (f.id <= e.id OR #{arrived("f")} <= #{arrived("e")}))"
+      "SELECT 1 FROM turns t WHERE t.prompt_id <> e.prompt_id AND t.id > e.id " <>
+        "AND t.at > #{arrived("e")}"
 
     "EXISTS (#{ran}) " <>
       "OR (e.hold = 'answered' AND #{@denies}) " <>
@@ -957,15 +973,14 @@ defmodule CodingAgentFramework.Intake.Table do
       "(EXISTS (#{turn}) OR EXISTS (#{next})))"
   end
 
-  defp same(t),
-    do: "#{t}.host = e.host AND #{t}.account = e.account AND #{t}.session_id = e.session_id"
-
   # Whether row `t` came after call `e`, by row `upto`: stored after it, and arrived after it. A row
   # held before `held_at` was kept has lost its arrival, so it is after nothing.
   defp later(t, upto) do
-    "#{t}.id > e.id AND #{t}.id <= #{upto} AND #{arrived(t)} > #{arrived("e")} " <>
-      "AND (#{t}.hold IS NULL OR #{t}.held_at IS NOT NULL)"
+    "#{t}.id > e.id AND #{t}.id <= #{upto} AND #{arrived(t)} > #{arrived("e")} AND #{known(t)}"
   end
+
+  # Whether row `t`'s arrival is known.
+  defp known(t), do: "(#{t}.hold IS NULL OR #{t}.held_at IS NOT NULL)"
 
   # When row `t`'s post reached `Intake`, also when a busy store had its row written later: a held
   # row's `written_at` moves as its hold ends, its `held_at` does not.

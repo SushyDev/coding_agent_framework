@@ -240,11 +240,17 @@ defmodule CodingAgentFramework.IntakeTableIndexTest do
     assert [_, %{id: 3, agent: "main"}] = Table.not_ended(db, "h", "work", "s1", 3)
   end
 
-  test "the calls not ended are read with no walk of the table" do
+  # A step that scans `t` scans the session's turns or their ends. Both are read once, not once a
+  # call: with a walk of the session for each open call, a turn of 5,000 calls took over a second.
+  # So what is searched for each call is a key alone.
+  test "the calls not ended are read with no walk of the table, and the turns once" do
     {:ok, db} = Table.open(Path.join(TestHost.test_dir(), "ended_plan.db"))
     sql = "EXPLAIN QUERY PLAN " <> Table.not_ended_statement()
     plan = Enum.map(Store.query(db, sql, ["h", "work", "s1", 9]), &List.last/1)
-    refute Enum.any?(plan, &(&1 =~ ~r/^SCAN/)), inspect(plan)
+    refute Enum.any?(plan, &(&1 =~ ~r/^SCAN (?!t$)/)), inspect(plan)
+    assert "MATERIALIZE turns" in plan, inspect(plan)
+    assert "MATERIALIZE ends" in plan, inspect(plan)
+    refute Enum.any?(plan, &(&1 =~ "id>? AND id<?")), inspect(plan)
 
     assert Enum.any?(plan, &(&1 =~ "SEARCH f USING COVERING INDEX intake_events_prompts")),
            inspect(plan)
