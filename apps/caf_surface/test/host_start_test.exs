@@ -7,16 +7,17 @@ defmodule CodingAgentFramework.HostStartTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Config, Delegates, HeadlessStandIn, Host, HostSeats, Link}
-  alias CodingAgentFramework.{Logins, Mailbox, Mains, MCP, Scheduler, Tmux}
+  alias CodingAgentFramework.{Config, Delegates, HeadlessStandIn, Holder, Host, HostSeats, Link}
+  alias CodingAgentFramework.{Logins, Mailbox, Mains, MCP, Scheduler, Store, SystemdUser, Tmux}
 
-  setup do
+  setup ctx do
     dir = test_dir()
     on_exit(fn -> HeadlessStandIn.kill_all(Path.join(dir, "agent")) end)
     origin = Path.join(dir, "app.git")
     git(dir, ["init", "-q", "-b", "main", origin])
     git(origin, author() ++ ["commit", "-q", "--allow-empty", "-m", "first"])
-    Map.merge(%{dir: dir, origin: origin}, world(dir, origin))
+    more = if ctx[:systemd_user], do: scopes(dir), else: []
+    Map.merge(%{dir: dir, origin: origin}, world(dir, origin, more))
   end
 
   defp author, do: ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
@@ -41,6 +42,7 @@ defmodule CodingAgentFramework.HostStartTest do
     script(Path.join(dir, "claude-mac"), """
     if [ "$1" = auth ]; then printf '%s\\n' '{"loggedIn": true, "authMethod": "claude.ai"}'; exit; fi
     #{commit} || exit 9
+    if [ -e "#{dir}/before" ]; then . "#{dir}/before"; fi
     exec #{claude} "$@"
     """)
   end
@@ -51,7 +53,7 @@ defmodule CodingAgentFramework.HostStartTest do
     ports = %{intake: free_port(), mcp: free_port()}
     same = [home: Path.join(dir, name), instance: id, programs: programs().paths, env: env]
     same = same ++ [accounts: ["work"], user: user(), ports: ports, commit: "c1"]
-    {:ok, c} = Config.new(same ++ [undeclared_cues: :raise] ++ own)
+    {:ok, c} = Config.new(Keyword.merge(same ++ [undeclared_cues: :raise], own))
     File.mkdir_p!(c.home)
     {:ok, server} = CodingAgentFramework.server(c)
     on_exit(fn -> Tmux.kill_server(server) end)
@@ -89,10 +91,33 @@ defmodule CodingAgentFramework.HostStartTest do
     Host.ssh("mac", path, "caf@mac", program!(:kill))
   end
 
-  defp world(dir, origin) do
+  # The host's own user systemd, so that each agent has a scope.
+  defp scopes(dir) do
+    {:ok, systemd} = SystemdUser.find()
+    env = "#{program!(:env)} XDG_RUNTIME_DIR=#{systemd.runtime}"
+    bus = fn name, path -> script(Path.join(dir, name), "exec #{env} #{path} \"$@\"\n") end
+
+    paths = %{
+      systemd_run: bus.("user-run", systemd.run),
+      systemctl: bus.("user-ctl", systemd.ctl)
+    }
+
+    programs = Map.merge(programs().paths, Map.put(paths, :busctl, systemd.bus))
+    own = Host.local("mac", program!(:kill), scope: :systemd_user)
+    {:ok, holder} = Holder.new(programs(own, paths), Path.join([dir, "node", "d"]))
+
+    on_exit(fn ->
+      units = [Holder.run_scopes(holder), Holder.unit(holder, "app-unit-one") <> ".scope"]
+      SystemdUser.run(systemd, systemd.ctl, ["--user", "stop", "--" | units])
+    end)
+
+    [scope: :systemd_user, programs: programs]
+  end
+
+  defp world(dir, origin, more) do
     there = %{setup: [], setup_timeout: scaled(20_000), env: %{}}
     of_node = [role: :node, workstation: "mac", claude: agent(dir), projects: %{"app" => there}]
-    node = config(dir, "node", of_node)
+    node = config(dir, "node", of_node ++ more)
     start(node)
 
     here = Map.merge(there, %{origin: origin, trunk: "main", branches: ~r{^unit/}, cap: 2})
@@ -217,5 +242,20 @@ defmodule CodingAgentFramework.HostStartTest do
     {:ok, %{id: second}} = row_when(c, &(&1.state == "ordered"))
     assert second > first
     reported(c)
+  end
+
+  # The first line names another agent. A node with scopes reads whose process the wrapper is.
+  @tag :systemd_user
+  test "on a node with scopes a heavy command is its agent's, and no other name is taken", c do
+    run = fn id, name -> "'#{c.node.home}/bin/caf-run' heavy #{id} #{name} -- true" end
+    log = Path.join(c.dir, "run.log")
+    both = "#{run.("tu-1", "app-unit-two")}; #{run.("tu-2", "app-unit-one")}"
+    File.write!(Path.join(c.dir, "before"), "{ #{both}; } >'#{log}' 2>&1 </dev/null &\n")
+    assert {:ok, %{delegate: "app-unit-one"}} = begun(c)
+
+    runs = fn -> {:ok, Store.query(c.db, "SELECT host, run, agent, owner FROM host_runs", [])} end
+    {:ok, rows} = await(runs, &(&1 != []), scaled(30_000))
+    assert [["mac", _run, "app-unit-one", "proven"]] = rows
+    assert File.read!(log) =~ "not_your_name"
   end
 end
