@@ -188,6 +188,10 @@ defmodule CodingAgentFramework.Runs.Remote do
   `follow`: nothing would ever end that run but the follow's deadline. An ask again that finds a
   job of the run still `asked` is told `retry job_asked …`, until that job starts or ends.
 
+  **A run that accepts a share says what it got** (F-1030). At its grant the stream has one `note`
+  line, `<job> has the whole host <host>` or `<job> has a share of <host>: 4 cores, 2048 MiB per
+  core`. A run with no share has none.
+
   **A wait says so** (F-874). Each `say:` ms (60 000) that the job has not started, the stream
   has one `note` line: the time waited from the run's first ask, and why: the queue has not read
   the request, the place it was read at, its grant's copy not ready, the copy's turn, or `Jobs`
@@ -582,6 +586,15 @@ defmodule CodingAgentFramework.Runs.Remote do
 
   defp job_told(st, :sending), do: %{st | sending: true}
   defp job_told(st, {:queued, queued}), do: %{st | queued: queued}
+
+  # F-1030: a run that accepts a share hears what it got. A wrapper that is gone is found by the
+  # next beat.
+  defp job_told(st, {:granted, lease}) do
+    case Scheduler.Pool.got(lease) do
+      nil -> st
+      got -> st |> send_text("note #{st.id} #{got}\n") |> elem(1)
+    end
+  end
 
   # F-874: a run whose job has not started says how long it waited and why, each `say:` ms.
   defp say(%{started: true} = st, _opts), do: {:ok, st}

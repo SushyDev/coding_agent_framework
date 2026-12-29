@@ -169,6 +169,26 @@ defmodule CodingAgentFramework.Runs.HostRunsTest do
     String.to_integer(id)
   end
 
+  test "a run that accepts a share hears what it got before it starts", ctx do
+    needs = %{whole: true, cores: 8, mem_per_core: @gb, share: %{cores: 2, mem_per_core: 2 ** 30}}
+    entry = fn _row -> {:ok, %{needs: needs, key: "k", units: %{}}} end
+    ctx = put_in(ctx.asker[:entry], entry)
+    start(ctx)
+    fact(ctx, "run", "r1")
+    assert_receive {:order, "r1", line}, scaled(5_000)
+    assert line == "note this run has the whole host mac"
+    granted("r1")
+    fact(ctx, "run_over", "r1")
+    check()
+
+    # With "mac" the only host that is up, the next run gets its share.
+    Agent.update(ctx.world, &%{&1 | beats: Enum.filter(&1.beats, fn b -> b.host == "mac" end)})
+    fact(ctx, "run", "r2")
+    assert_receive {:order, "r2", "note" <> _ = line}, scaled(5_000)
+    assert line == "note this run has a share of mac: 2 cores, 1024 MiB per core"
+    granted("r2")
+  end
+
   test "a run is granted its own host, and its lease goes with its process alone", ctx do
     start(ctx)
     assert {:ok, [], [%{topic: "host_runs:mac"}]} = fact(ctx, "run", "r1")

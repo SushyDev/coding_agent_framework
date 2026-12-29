@@ -76,6 +76,18 @@ defmodule CodingAgentFramework.Runs.RemotePoolWaitTest do
 
     File.write!(Path.join(c.dir, "go"), "")
     assert {:ok, %{status: 0}} = Task.await(run, scaled(60_000))
+    got = "caf-run: run-toolu_t4-1 has a share of a: 8 cores, 0 MiB per core\n"
+    assert [_, after_it] = String.split(File.read!(said), got)
+    assert after_it =~ "ran\n"
+  end
+
+  test "a run that accepts a share hears that it has the whole host, and a strict one nothing",
+       c do
+    for h <- ["a", "b"], do: beat(c, h, free_cores: 8)
+    assert {:ok, %{status: 0, output: out}} = wrapped(c, "toolu_t6", ": either; echo ran")
+    assert out =~ ~r/^caf-run: run-toolu_t6-1 has the whole host [ab]\n/m
+    assert {:ok, %{status: 0, output: out}} = wrapped(c, "toolu_t7", ": all; echo ran")
+    refute out =~ "whole host"
   end
 
   # F-1030: a whole run has host a, so host b is the only one that takes runs and stays open. The

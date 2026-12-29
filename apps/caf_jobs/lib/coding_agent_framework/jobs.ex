@@ -416,8 +416,8 @@ defmodule CodingAgentFramework.Jobs do
   `caller`, such as a wrapper's pid and start time. `:owner` (F-879): the agent proven to own the
   run, a string kept on its row as `owner`, which `Own.prove/3` reads. `:tell` (F-874): a function of one term,
   called in the caller's process: `{:queued, queued}` with the `Scheduler`'s answer once the
-  lease request was read and waits, and `:sending` right before the first act that may start the
-  job. An unknown answer with no `:sending` told before it sent nothing and never will. `:local` (F-619): for a pool lease, the holder `{kind, key}` its
+  lease request was read and waits, `{:granted, lease}` once the job has its lease, and `:sending`
+  right before the first act that may start the job. An unknown answer with no `:sending` told before it sent nothing and never will. `:local` (F-619): for a pool lease, the holder `{kind, key}` its
   caller holds a run on the workstation by. The pool may then grant the workstation, under
   that holder: nothing is placed or sent, the row ends `refused` with reason `local` (it took
   the run's fence), and the call answers `{:ok, %{local: lease}}`, for its caller to run. A caller
@@ -1317,14 +1317,14 @@ defmodule CodingAgentFramework.Jobs do
 
   defp lease(jobs, id, scheduler, ask, opts, alone) do
     place = if ask.where == :pool, do: %{alone: alone}
-
+    tell = Keyword.get(opts, :tell, fn _what -> :ok end)
     until = mono() + ask.wait
 
     case Scheduler.request(scheduler, ask, timeout: ask.wait) do
       {:queued, %{id: request} = queued} ->
-        Keyword.get(opts, :tell, fn _what -> :ok end).({:queued, queued})
+        tell.({:queued, queued})
         answer = await_lease(scheduler, request, until)
-        granted_to(scheduler, answer, leased(answer, jobs, id, place))
+        granted_to(scheduler, answer, leased(answer, jobs, id, place), tell)
 
       # The whole wait passed with the request unread: the wait's end, as the `Scheduler` words
       # its own. A grant written as it passed is held by this row, now refused, so it is released.
@@ -1332,13 +1332,17 @@ defmodule CodingAgentFramework.Jobs do
         leased({:refused, {:caller_gone, now()}}, jobs, id, place)
 
       answer ->
-        granted_to(scheduler, answer, leased(answer, jobs, id, place))
+        granted_to(scheduler, answer, leased(answer, jobs, id, place), tell)
     end
   end
 
   # A copy found busy as the grant is written is a refusal of the granted host too.
-  defp granted_to(scheduler, {:ok, lease}, answer), do: told(scheduler, lease, answer)
-  defp granted_to(_scheduler, _not_granted, answer), do: answer
+  defp granted_to(scheduler, {:ok, lease}, answer, tell) do
+    with {:ok, lease} <- answer, do: tell.({:granted, lease})
+    told(scheduler, lease, answer)
+  end
+
+  defp granted_to(_scheduler, _not_granted, answer, _tell), do: answer
 
   # F-619, `Pool.tla`'s `GrantWs`, and F-891, its `OwnIsHome`: a grant on the caller's host is held by its own
   # holder (`:local`), not this row, and its caller runs it there itself. Nothing is placed or

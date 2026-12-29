@@ -3645,7 +3645,9 @@ any reply does (new-4).
     too while another run has the turn. The share is the last choice: a free host that it may
     close is granted whole. All of this is worked out again at each pass and grant, and nothing is
     stored. The lease's `needs` say what was granted, so its room is counted right, and that never
-    changes: a run that has its whole host keeps it when the other hosts go.
+    changes: a run that has its whole host keeps it when the other hosts go. `caf-run` prints it
+    at the grant, `<job> has the whole host host_a` or `<job> has a share of host_a: 4 cores, 2048
+    MiB per core`; for a host agent's own ask on its host, `this run has …`. Apps may read these.
     A host it may not close reads `:needed` (a waiting run fits no other) or `:last` (too few
     others take runs) while it waits for another. A full host where it waits for its share reads
     `{:full, :share}`. **The price**: one missed beat of the only other host is enough for the

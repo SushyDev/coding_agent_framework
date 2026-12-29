@@ -206,7 +206,10 @@ defmodule CodingAgentFramework.Runs.HostRuns do
   @spec back(row) :: [String.t()]
   def back(%{back: back}), do: Runs.fetch_paths(back)
 
-  @doc "The order that says where the run of `row` stands in the queue. It is no answer, so it is not kept."
+  @doc """
+  The order that says where the run of `row` stands in the queue, or what it got (F-1030). It is no
+  answer, so it is not kept.
+  """
   @spec queued(row, String.t()) :: [map]
   def queued(row, line), do: [order(row, line)]
 
