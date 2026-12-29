@@ -350,6 +350,25 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
     assert Holder.Process.dead?(r)
   end
 
+  # F-1039: a pipe holds 64 KiB, so the list's writer still writes when its reader has the answer.
+  test "a group that lives reads so from a list of processes longer than a pipe holds",
+       %{p: p, dir: dir} = ctx do
+    {_leader, child} = left_child!(ctx, "alpha")
+    ps = Path.join(dir, "long-ps")
+
+    File.write!(ps, """
+    #!#{program!(:sh)}
+    "#{p.ps}" "$@" || exit
+    case "$*" in *pgid=,stat=*) i=0; while [ $i -lt 20000 ]; do echo "999999999 S"; i=$((i+1)); done ;; esac
+    """)
+
+    File.chmod!(ps, 0o755)
+    assert %{group: :live} = reading(%{p | ps: ps}, "alpha", group: true)
+    kill(child, "-KILL")
+    gone = fn -> {:ok, reading(%{p | ps: ps}, "alpha", group: true).group} end
+    assert {:ok, :gone} = await(gone, &(&1 == :gone))
+  end
+
   test "what a program left in its group is found by the program's pid and start",
        %{p: p} = ctx do
     {leader, child} = left_child!(ctx, "alpha")

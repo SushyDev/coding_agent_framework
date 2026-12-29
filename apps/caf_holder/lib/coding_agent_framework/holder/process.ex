@@ -88,6 +88,7 @@ defmodule CodingAgentFramework.Holder.Process do
   # leader is the record's own in the same boot. `kill -0` asks the kernel for the whole group at
   # once, and `ps`, which reads one process after another, only which members are zombies. A
   # group that `kill` finds and `ps` does not is a failed read, not an empty group.
+  # The list is read to its end: a reader that stops has the shell report a broken pipe in the answer (F-1039).
   @group_sh @boot_sh <>
               ~S"""
               caf_group() {
@@ -102,7 +103,7 @@ defmodule CodingAgentFramework.Holder.Process do
                 caf_m=$(LC_ALL=C "$1" -A -o pgid=,stat= 2>/dev/null) || { echo failed; return; }
                 caf_s=$(printf '%s\n' "$caf_m" | while read -r caf_g caf_z; do
                   [ "$caf_g" = "$3" ] || continue
-                  case $caf_z in (Z*) echo zombie ;; (*) echo live; break ;; esac
+                  case $caf_z in (Z*) echo zombie ;; (*) echo live ;; esac
                 done)
                 case $caf_s$caf_k in
                   *live*) echo live ;;
@@ -207,7 +208,7 @@ defmodule CodingAgentFramework.Holder.Process do
   case $6 in -*) ;; *) printf '%s\n' "$out"; exit 1 ;; esac
   m=$(LC_ALL=C "$1" -A -o pgid=,stat= 2>&1) || { printf '%s\n' "$out"; exit 1; }
   live=$(printf '%s\n' "$m" | while read -r g s; do
-    if [ "$g" = "$3" ]; then case $s in Z*) ;; *) echo live; break ;; esac; fi
+    if [ "$g" = "$3" ]; then case $s in Z*) ;; *) echo live ;; esac; fi
   done)
   [ -z "$live" ] && { echo gone; exit 0; }
   printf '%s\n' "$out"; exit 1
