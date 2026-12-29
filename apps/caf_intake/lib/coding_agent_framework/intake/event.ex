@@ -114,6 +114,7 @@ defmodule CodingAgentFramework.Intake.Event do
         name
         |> row(session, "#{name}:#{session}:#{id || hash(body)}", body, nil)
         |> menu_hash(map)
+        |> whose(map)
     end
   end
 
@@ -121,6 +122,15 @@ defmodule CodingAgentFramework.Intake.Event do
     do: Map.put(row, :menu_hash, MenuHash.of(map))
 
   defp menu_hash(row, _map), do: row
+
+  # Which turn and which agent the post is of, and which tool: a tool call's row keeps no body, and
+  # `Intake.Table`'s rule for a call that ended compares them (F-1011).
+  defp whose(row, map) do
+    for {key, field} <- [prompt_id: "prompt_id", agent_id: "agent_id", tool_name: "tool_name"],
+        is_binary(map[field]) and map[field] != "",
+        into: row,
+        do: {key, map[field]}
+  end
 
   defp problem(body, problem, data), do: row(nil, nil, "body:" <> hash(body), data, problem)
 

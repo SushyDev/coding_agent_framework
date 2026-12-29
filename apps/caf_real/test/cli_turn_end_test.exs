@@ -309,8 +309,11 @@ defmodule CodingAgentFramework.Cli.TurnEndTest do
     text = "#{name}: #{step}\n  posted: #{Enum.join(events(ctx, name), ", ")}"
     IO.puts(text <> if(name == "stream", do: "", else: "\n" <> drawn(ctx, name)))
 
+    # Named by the step too: two steps may come with no post between them.
+    what = step |> String.replace(~r/[^A-Za-z]+/, "-") |> String.slice(0, 40)
+
     if name != "stream",
-      do: record_screen!(ctx, name, "#{name}-#{length(events(ctx, name))}", step)
+      do: record_screen!(ctx, name, "#{name}-#{length(events(ctx, name))}-#{what}", step)
 
     text
   end

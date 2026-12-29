@@ -401,6 +401,86 @@ defmodule CodingAgentFramework.IntakeBusyTest do
     assert {:ok, [%{event: "Notification"}]} = await(one, scaled(10_000))
   end
 
+  # F-1011: a post may be stored after one that came later, so `Table.not_ended/5` takes a post for a
+  # call's end only when both its row and its arrival are later than the call's.
+  describe "a post stored after a later turn's call does not end that call:" do
+    test "a Stop still owed as the busy window ends", %{db: db, start: start} do
+      intake = start.(pre_tool_use: fn _event -> :pass end, repay: 100)
+      held = hold(db)
+      assert %{status: 200} = post(intake, body("Stop", %{"prompt_id" => "p1"}))
+      assert %{status: 200} = post_as_the_window_ends(intake, held, tool("t2", "p2"))
+      assert ["PreToolUse", "Stop"] = events_by_id(db)
+      assert ["t2"] = not_ended(db)
+    end
+
+    test "the older turn's first post, a call, as the busy window ends", %{db: db, start: start} do
+      deadline = scaled(60_000)
+      intake = start.(pre_tool_use: fn _event -> :pass end, tool_deadline: deadline, repay: 100)
+      held = hold(db)
+      old = Task.async(fn -> post(intake, tool("t1", "p1")) end)
+      assert {:ok, [{:owed_post, _ref}]} = owed(intake)
+      assert %{status: 200} = post_as_the_window_ends(intake, held, tool("t2", "p2"))
+      assert %{status: 200} = Task.await(old, scaled(10_000))
+      assert ["PreToolUse:s1:t2", "PreToolUse:s1:t1"] = by_id(db, :key)
+      assert ["t2", "t1"] = not_ended(db)
+    end
+
+    test "the older turn's first post, a call whose deadline came", %{db: db, start: start} do
+      # The test sends the deadline and the repay itself.
+      opts = [tool_deadline: scaled(60_000), repay: scaled(60_000)]
+      intake = start.([pre_tool_use: fn _event -> :pass end] ++ opts)
+      held = hold(db)
+      old = Task.async(fn -> post(intake, tool("t1", "p1")) end)
+      assert {:ok, [{:owed_post, ref}]} = owed(intake)
+      new = Task.async(fn -> post(intake, tool("t2", "p2")) end)
+      two = fn -> if length(owed_now(intake)) == 2, do: {:ok, 2} end
+      assert {:ok, 2} = await(two, scaled(10_000))
+
+      send(intake, {:post_bound, ref})
+      assert %{status: 200, resp_body: ""} = Task.await(old, scaled(10_000))
+      :ok = Store.let_go(held)
+      send(intake, :repay)
+      assert %{status: 200} = Task.await(new, scaled(10_000))
+      assert ["PreToolUse:s1:t2", "PreToolUse:s1:t1"] = by_id(db, :key)
+      assert ["t2", "t1"] = not_ended(db)
+    end
+  end
+
+  defp tool(id, prompt),
+    do: tool(id) |> JSON.decode!() |> Map.put("prompt_id", prompt) |> JSON.encode!()
+
+  # Posts `body` so that it waits in Intake's queue, before the owed writes, as the store is free and
+  # the busy window has ended: the repay's timer fires after the window.
+  defp post_as_the_window_ends(intake, held, body) do
+    :ok = :sys.suspend(intake, scaled(10_000))
+    :ok = Store.let_go(held)
+    task = Task.async(fn -> post(intake, body) end)
+
+    queued = fn ->
+      {:messages, all} = Process.info(intake, :messages)
+      if :repay in all and Enum.any?(all, &match?({:"$gen_call", _, _}, &1)), do: {:ok, all}
+    end
+
+    assert {:ok, _all} = await(queued, scaled(10_000))
+    :ok = :sys.resume(intake, scaled(10_000))
+    Task.await(task, scaled(10_000))
+  end
+
+  defp events_by_id(db), do: by_id(db, :event)
+
+  # A column of the two rows by id, once both are stored.
+  defp by_id(db, column) do
+    two = fn -> if length(rows = rows(db)) == 2, do: {:ok, rows} end
+    {:ok, rows} = await(two, scaled(10_000))
+    rows |> Enum.sort_by(& &1.id) |> Enum.map(&Map.fetch!(&1, column))
+  end
+
+  defp not_ended(db) do
+    {:ok, table} = Intake.Table.open(db)
+    calls = Intake.Table.not_ended(table, "h", "work", "s1", Intake.Table.last_id(table))
+    Enum.map(calls, & &1.tool_use_id)
+  end
+
   # One try is a race with Intake's own writes, which take the lock for a moment too.
   defp hold(db) do
     {:ok, held} = await(fn -> Store.hold(db) end, scaled(10_000))
