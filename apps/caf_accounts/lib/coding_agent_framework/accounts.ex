@@ -13,8 +13,8 @@ defmodule CodingAgentFramework.Accounts do
   keeps in `projects/`, `sessions/`, `todos/`, `logs/` and the like. The framework touches none
   of them but two keys of `.claude.json`, each under Claude Code's own lock: `trust/3` marks a
   worktree the framework made as trusted, and `side_panel_off/1` closes the diff side panel
-  (`diffSidebarOpen`); and in `settings.json` the managed rules and the live keys, which
-  `prepare/3` writes. Otherwise it writes only its own files under
+  (`diffSidebarOpen`); and in `settings.json` the managed rules, the live keys and
+  `cleanupPeriodDays` (`KeepChats`), which `prepare/3` writes. Otherwise it writes only its own files under
   `<config>/framework/`, which Claude Code reads because each launch names them
   (`CodingAgentFramework.ClaudeCLI`) and never writes:
 
@@ -56,7 +56,7 @@ defmodule CodingAgentFramework.Accounts do
       {:refused, {:unknown_account, "other"}}
   """
 
-  alias CodingAgentFramework.Accounts.{Account, Declared, LiveKeys, UserFile}
+  alias CodingAgentFramework.Accounts.{Account, Declared, KeepChats, LiveKeys, UserFile}
   alias CodingAgentFramework.{Intake, Programs}
   require Logger
 
@@ -148,8 +148,10 @@ defmodule CodingAgentFramework.Accounts do
   (`agents/<agent>.settings.json`, `overlay/5`) then gets the framework's entries of this build
   (`allowed_tools/0`, `skill_overrides/0`), its other entries kept, written the same way; one
   that already has them is not written, and one that cannot be read or written is skipped and
-  logged (F-447). The account's own `settings.json` gets the rules of `managed_rules/1` it lacks;
-  a link there, or a file that is no JSON object, is left as it is and logged.
+  logged (F-447). The account's own `settings.json` gets the rules of `managed_rules/1` it lacks,
+  and at least the `cleanupPeriodDays` of `:settings` (`KeepChats`, F-1053), which stays in the
+  launch files too. A link there, or a file that is no JSON object, is left as it is, and the log
+  names the account and says that its old chats may be deleted.
 
   With `:live` (`%{db: path, host: host, rev: rev}`: the file and the host of `LiveKeys`' rows,
   and the `rev` of the declaration (`Accounts.Declared`) that `:settings` are; and `taken_back:`,
@@ -178,7 +180,7 @@ defmodule CodingAgentFramework.Accounts do
          :ok <- refresh_overlays(step.dir),
          {:ok, done} <- live_step(step, CodingAgentFramework.Store.start_bound()) do
       # No file of a person's stops a start: the launch files keep what it lacks.
-      if done.skipped, do: Logger.warning("caf accounts: " <> skipped_text(step.live, done))
+      if done.skipped, do: Logger.warning("caf accounts: " <> skipped_text(step, done))
       {:ok, step.account}
     end
   end
@@ -299,7 +301,8 @@ defmodule CodingAgentFramework.Accounts do
   # F-447, F-895: Claude Code watches the account's own `settings.json` (its user settings) and
   # never the `--settings` file, so this is the one file a running session reads again. The
   # managed rules (`managed_rules/1`) missing from it are added, and none is ever removed, so a
-  # rule a person added stays; the live keys are written by their rows. Every other key stays.
+  # rule a person added stays; the live keys are written by their rows, and `cleanupPeriodDays` is
+  # only raised (F-1053). Every other key stays.
   #
   # Answers the live keys the launch files leave out, and why the file was not written, or nil. A
   # link, a busy file and one that is no JSON object are left as they are: the launch files carry
@@ -308,7 +311,7 @@ defmodule CodingAgentFramework.Accounts do
     with {:ok, managed} <- managed_rules(shared) do
       path = Path.join(dir, "settings.json")
 
-      case UserFile.update(path, &user_change(&1, path, managed, live), live.file) do
+      case UserFile.update(path, &user_change(&1, path, managed, shared, live), live.file) do
         {:ok, _} -> written(settle(live, out), nil)
         {:skip, reason} -> {:ok, [], reason}
         {:refused, {:not_settings, _} = reason} -> {:ok, [], reason}
@@ -322,15 +325,23 @@ defmodule CodingAgentFramework.Accounts do
   defp written(failed, _skipped), do: failed
 
   # The keys alone, never a value.
-  defp skipped_text(live, done) do
+  defp skipped_text(%{live: live, shared: shared}, done) do
     stay = Map.keys(live.keys) -- done.in_settings
     keys = if stay == [], do: "no live key", else: Enum.join(stay, ", ")
-    "#{live.name}: #{inspect(done.skipped)} skipped, the launch files keep: #{keys}"
+    text = "#{live.name}: #{inspect(done.skipped)} skipped, the launch files keep: #{keys}"
+    days = KeepChats.key()
+
+    # A run without the launch files, such as a login, sweeps by what this file says.
+    if shared[days],
+      do: text <> "; the file may lack #{days}, so the account's old chats may be deleted",
+      else: text
   end
 
-  defp user_change(settings, path, managed, live) do
+  defp user_change(settings, path, managed, shared, live) do
     with {:ok, permissions} <- user_permissions(settings, path),
          {:ok, settings} <- live_change(settings, live) do
+      settings = KeepChats.raise_to(settings, shared[KeepChats.key()])
+
       # An empty managed list adds no key: a new file holds only the entries.
       added =
         for {key, rules} <- managed, rules != [], into: %{} do

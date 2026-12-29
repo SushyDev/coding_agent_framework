@@ -87,6 +87,60 @@ defmodule CodingAgentFramework.AccountsUserSettingsTest do
     assert JSON.decode!(File.read!(spare))["permissions"]["deny"] == ["WebFetch"]
   end
 
+  # F-1053: a session with no launch file deletes every chat older than this file says.
+  test "a prepare raises how long chats are kept, and never lowers it", ctx do
+    path = user_path(ctx.accounts, "work")
+    key = "cleanupPeriodDays"
+    keep = &%{settings: %{key => &1}}
+
+    # A missing file, and the launch files have it too.
+    assert {:ok, account} = Accounts.prepare(ctx.accounts, "work", keep.(3650))
+
+    for file <- [path, account.settings.parent, account.settings.delegate],
+        do: assert(%{^key => 3650} = JSON.decode!(File.read!(file)))
+
+    for {held, wanted} <- [
+          {30, 3650},
+          {3650, 3650},
+          {9999, 9999},
+          {1.0e4, 1.0e4},
+          {4000.5, 3650},
+          {0, 3650},
+          {-1, 3650},
+          {"9999", 3650},
+          {nil, 3650}
+        ] do
+      write!(path, %{key => held, "theme" => "dark"})
+      assert {:ok, _} = Accounts.prepare(ctx.accounts, "work", keep.(3650))
+      assert %{^key => ^wanted, "theme" => "dark"} = JSON.decode!(File.read!(path))
+    end
+
+    # A lower declaration, and one that dropped the key, leave the file's value.
+    for data <- [keep.(10), %{}] do
+      write!(path, %{key => 30})
+      assert {:ok, _} = Accounts.prepare(ctx.accounts, "work", data)
+      assert %{^key => 30} = JSON.decode!(File.read!(path))
+    end
+  end
+
+  test "a file that cannot take how long chats are kept is logged with what may follow", ctx do
+    path = user_path(ctx.accounts, "work")
+    data = %{settings: %{"cleanupPeriodDays" => 3650}}
+    log = fn data -> capture_log(fn -> Accounts.prepare(ctx.accounts, "work", data) end) end
+    says = "the account's old chats may be deleted"
+
+    write!(path, [])
+    text = log.(data)
+    assert text =~ "work: {:not_settings" and text =~ says
+    # Nothing is said of a key the config dropped.
+    refute log.(%{}) =~ says
+
+    File.rename!(path, path <> ".elsewhere")
+    File.ln_s!(path <> ".elsewhere", path)
+    text = log.(data)
+    assert text =~ "work: {:symlink" and text =~ says
+  end
+
   test "a user settings file that is not a JSON object is left as it is, and named", ctx do
     path = user_path(ctx.accounts, "work")
     File.mkdir_p!(Path.dirname(path))

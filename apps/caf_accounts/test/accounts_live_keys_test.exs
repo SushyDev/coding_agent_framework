@@ -308,8 +308,10 @@ defmodule CodingAgentFramework.AccountsLiveKeysTest do
     read = reader([2, 4, 6], &write!(ctx.user, %{"n" => &1}))
     more = %{live: Map.put(ctx.live, :read, read)}
 
-    log = capture_log(fn -> assert {:ok, _} = prepare(ctx, %{@key => false}, more) end)
+    declared = %{@key => false, "cleanupPeriodDays" => 3650}
+    log = capture_log(fn -> assert {:ok, _} = prepare(ctx, declared, more) end)
     assert log =~ "work: {:file_busy" and log =~ "keep: #{@key}"
+    assert log =~ "the account's old chats may be deleted"
     assert read!(ctx.user) == %{"n" => 6}
     assert launch(ctx, :parent)[@key] == false and launch(ctx, :delegate)[@key] == false
     assert %{state: :fresh, before: :error} = row(ctx)

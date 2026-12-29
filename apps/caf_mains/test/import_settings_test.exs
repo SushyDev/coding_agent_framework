@@ -67,6 +67,19 @@ defmodule CodingAgentFramework.ImportSettingsTest do
     assert %{"model" => "opus", @key => true} = read!(ctx.to)
   end
 
+  # F-1053: the key has no row, so the file is still the framework's, and no value is lowered.
+  test "an import keeps the longer time chats are kept", ctx do
+    days = "cleanupPeriodDays"
+
+    for {theirs, kept} <- [{%{}, 3650}, {%{days => 30}, 3650}, {%{days => 9999}, 9999}] do
+      File.rm(ctx.to)
+      assert {:ok, _} = ctx.prepare.(%{settings: %{@key => false, days => 3650}})
+      write!(ctx.from, Map.put(theirs, "model", "opus"))
+      assert {:ok, ["settings: settings.json copied" <> _ | _]} = Import.run(ctx.run)
+      assert %{"model" => "opus", ^days => ^kept} = read!(ctx.to)
+    end
+  end
+
   test "an import cut between the row and the file runs again to the same end", ctx do
     assert {:ok, _} = ctx.prepare.(%{})
     write!(ctx.from, %{"model" => "opus", @key => true})

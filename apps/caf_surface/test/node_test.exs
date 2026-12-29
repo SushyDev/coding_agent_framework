@@ -538,7 +538,9 @@ defmodule CodingAgentFramework.NodeTest do
     end
 
     settings = Path.join(c.home, "accounts/work/claude/settings.json")
-    assert %{"idleCompaction" => false} = settings |> File.read!() |> JSON.decode!()
+    # F-1053: how long chats are kept is a default, so a node's account has it too.
+    assert %{"idleCompaction" => false, "cleanupPeriodDays" => 3650} =
+             settings |> File.read!() |> JSON.decode!()
   end
 
   test "an instance's parts start in the order they did before the split", ctx do
