@@ -163,8 +163,10 @@ defmodule CodingAgentFramework.SettingsTest do
   test "a file replaced while the tree runs gets back how long chats are kept", ctx do
     days = "cleanupPeriodDays"
     agent!(ctx, "m1")
+    {:ok, _} = Declared.start(ctx.at, %{@key => true, days => 3650}, %{}, now())
     part = start!(ctx)
-    assert {:ok, 2} = Settings.declare(part, %{@key => true, days => 3650}, "operator")
+    # F-1055: an act may not name it, and keeps what the config declared.
+    assert {:ok, 3} = Settings.declare(part, %{@key => true}, "operator")
     settled(part)
 
     for lost <- [%{}, %{days => 30}] do
@@ -294,6 +296,8 @@ defmodule CodingAgentFramework.SettingsTest do
     refused = {:refused, {:config_only, ["env", "hooks"]}}
     assert Settings.declare(part, %{"hooks" => %{}, "env" => %{}}, "op") == refused
     assert Settings.declare(part, %{@key => false}, "op") == {:refused, :by_the_config}
+    refused = {:refused, {:config_only, ["cleanupPeriodDays"]}}
+    assert Settings.declare(part, %{"cleanupPeriodDays" => 4000}, "op") == refused
     assert {:ok, %{rev: 1}} = Declared.newest(ctx.at)
   end
 

@@ -32,6 +32,7 @@ defmodule CodingAgentFramework.Accounts.Declared do
       {2, %{"idleCompaction" => false}, "operator"}
   """
 
+  alias CodingAgentFramework.Accounts.KeepChats
   alias CodingAgentFramework.Store
 
   require Logger
@@ -124,8 +125,11 @@ defmodule CodingAgentFramework.Accounts.Declared do
   far; the kinds' own stay. Answers the new `rev`, also for the same settings: a contested key
   is then tried again. `by` says who acts and `now` is in ms.
 
-  Refused, and nothing stored: `{:refused, {:config_only, keys}}` for keys of `config_only/0`,
-  whatever their values; `{:refused, {:bad, :settings}}` for no map with string keys;
+  `cleanupPeriodDays` (`KeepChats`, F-1055) is the config's alone too: the new declaration keeps
+  the old one's.
+
+  Refused, and nothing stored: `{:refused, {:config_only, keys}}` for that key and those of
+  `config_only/0`, whatever their values; `{:refused, {:bad, :settings}}` for no map with string keys;
   `{:refused, {:not_json, :settings}}`; and `{:refused, :not_declared}` before the first start.
 
       iex> CodingAgentFramework.Accounts.Declared.act(%{db: "/none", host: "ws"}, %{"env" => %{}}, "op", 1)
@@ -144,8 +148,12 @@ defmodule CodingAgentFramework.Accounts.Declared do
 
   defp act_in(db, host, settings, by, now) do
     case last(db, host) do
-      nil -> {:refused, :not_declared}
-      old -> {:ok, put(db, host, old, :replaced, {settings, old.by_kind, by, now, false}).rev}
+      nil ->
+        {:refused, :not_declared}
+
+      old ->
+        settings = Map.merge(settings, Map.take(old.settings, [KeepChats.key()]))
+        {:ok, put(db, host, old, :replaced, {settings, old.by_kind, by, now, false}).rev}
     end
   end
 
@@ -157,7 +165,7 @@ defmodule CodingAgentFramework.Accounts.Declared do
   """
   @spec may_act(term) :: :ok | {:refused, term}
   def may_act(settings) when is_map(settings) do
-    own = Enum.filter(@config_only, &is_map_key(settings, &1))
+    own = Enum.filter([KeepChats.key() | @config_only], &is_map_key(settings, &1))
 
     cond do
       not Enum.all?(Map.keys(settings), &is_binary/1) -> {:refused, {:bad, :settings}}

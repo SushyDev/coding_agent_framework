@@ -56,6 +56,17 @@ defmodule CodingAgentFramework.ClaudeCLI.OptionsTest do
     assert Options.decode(Options.encode(@options)) == {:ok, @options}
   end
 
+  # F-1055: a row written before the key was refused.
+  test "stored options lose only the days, and are refused for another reserved key" do
+    days = ~s({"settings":{"cleanupPeriodDays":1,"theme":"dark"}})
+    assert Options.decode(days) == {:ok, %{settings: %{"theme" => "dark"}}}
+    assert Options.names_days?(days)
+    refute Options.names_days?(~s({"settings":{"theme":"dark"}}))
+
+    both = ~s({"settings":{"cleanupPeriodDays":1,"hooks":{}}})
+    assert Options.decode(both) == {:refused, {:bad_option, :settings, {:reserved, "hooks"}}}
+  end
+
   test "each bad value is refused before a launch, naming the option" do
     for {options, {option, why}} <- [
           {%{"other" => 1}, {"other", :unknown}},
@@ -67,6 +78,8 @@ defmodule CodingAgentFramework.ClaudeCLI.OptionsTest do
           {%{settings: %{"skillOverrides" => "off"}}, {:settings, {:bad_skill, "off"}}},
           {%{settings: %{"permissions" => %{"deny" => "Bash"}}},
            {:settings, {:bad_rules, "Bash"}}},
+          {%{settings: %{"cleanupPeriodDays" => 9999}},
+           {:settings, {:reserved, "cleanupPeriodDays"}}},
           {%{env: %{"PATH" => "/x"}}, {:env, {:reserved, "PATH"}}},
           {%{env: %{"TMUX_PANE" => "%1"}}, {:env, {:reserved, "TMUX_PANE"}}},
           {%{env: %{"CLAUDE_CODE_SIMPLE" => "1"}}, {:env, {:reserved, "CLAUDE_CODE_SIMPLE"}}},

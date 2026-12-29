@@ -10,6 +10,7 @@ defmodule CodingAgentFramework.SessionsLaunchSettingsTest do
 
   import CodingAgentFramework.SessionsSetup
   import CodingAgentFramework.TestHost
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.Accounts.LiveKeys
 
@@ -130,6 +131,38 @@ defmodule CodingAgentFramework.SessionsLaunchSettingsTest do
     assert %{"idleCompaction" => true} = recorded(ctx, "m1")
     # One file per name: a resume writes over the last start's.
     assert ["m1.settings.json"] = File.ls!(Path.dirname(own(ctx, "m1")))
+  end
+
+  # F-1055: a row written before the key was refused.
+  test "a row whose stored options name cleanupPeriodDays is rebuilt and resumed without it",
+       ctx do
+    launch = in_folder(ctx, "m1")
+    assert {:ok, _} = Sessions.start(ctx.sessions, "m1", ctx.account, launch)
+    %{session_id: id, id: row} = Table.get(ctx.table, "test", "m1")
+    stored = ~s({"settings":{"cleanupPeriodDays":1,"theme":"dark"}})
+    :ok = Table.update(ctx.table, row, options: stored)
+    {:ok, agents} = Agents.open(ctx.opts[:db], "test")
+
+    log =
+      capture_log(fn ->
+        assert {:ok, %{rebuilt: ["m1"], skipped: []}} =
+                 Sessions.rebuild_settings(agents, ctx.accounts, nil, nil)
+      end)
+
+    assert log =~ "m1's stored options name cleanupPeriodDays"
+    assert %{"theme" => "dark"} = file = own(ctx, "m1") |> File.read!() |> JSON.decode!()
+    refute Map.has_key?(file, "cleanupPeriodDays")
+    assert Table.get(ctx.table, "test", "m1").options == stored
+
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "m1", press: @press)
+
+    log =
+      capture_log(fn ->
+        assert {:ok, _} = Sessions.resume(ctx.sessions, "m1", ctx.account, id, launch)
+      end)
+
+    assert log =~ "m1's stored options name cleanupPeriodDays"
+    refute File.read!(own(ctx, "m1")) =~ "cleanupPeriodDays"
   end
 
   test "a row an earlier build wrote is not recorded, which is not an empty record" do
