@@ -3,7 +3,8 @@
 Run many Claude Code agents on your own machines, and keep them reliable.
 
 You work with one chat per project. That chat hands work to other Claude Code sessions, each in
-its own git worktree, on whichever of your Claude accounts has the most room. Their tests and dev
+its own git worktree, on whichever of your Claude accounts has the most room for the days until
+its weekly reset. Their tests and dev
 servers run on any host you own. The framework starts, watches and stops all of them, delivers
 every message exactly once, and asks a person whenever it cannot decide. It is an Elixir and OTP
 library with SQLite tables, and an embedding app adds its own policies and screens on top.
@@ -16,7 +17,8 @@ library with SQLite tables, and an embedding app adds its own policies and scree
 - **A tree of agents.** Main sessions start delegates, delegates use Claude Code's own subagents,
   and each agent talks to its parent and its children.
 - **Every tool call is checked** by the app's policies before it runs.
-- **Balanced across accounts.** A session starts on the usable account with the most room, and
+- **Balanced across accounts.** A session starts on the usable account with the most room for the
+  days until its weekly reset, and
   moves to another account with one press, keeping its name.
 - **Jobs and services on any host**, run in an exact copy of the agent's worktree, with a pool of
   hosts placed by measured room.

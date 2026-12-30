@@ -1,7 +1,7 @@
 ----------------------------- MODULE AccountPick -----------------------------
 (***************************************************************************)
-(* Which account an agent goes to, compared across candidate rules (F-684, *)
-(* a model only: the live rule is unchanged). Each account has a weekly    *)
+(* Which account an agent goes to, compared across candidate rules (F-684; *)
+(* the live rule is "rate", F-1058). Each account has a weekly             *)
 (* allowance of Cap units and resets on its own day: the resets are        *)
 (* staggered and come in a fixed cyclic order, 1, 2, ..., N, 1, ...        *)
 (* `next` is the account that resets next, so an account's distance to    *)
@@ -16,8 +16,12 @@
 (* on its own account when that one has room.                              *)
 (*                                                                         *)
 (* The rules, constant Rule:                                               *)
-(*   "most_room"     the most room, the first at a tie (today's rule,      *)
-(*                   Usage.pick and Usage.Room.room/3);                    *)
+(*   "rate"          the live rule (Usage.pick/4, Usage.Room.standing/3):  *)
+(*                   the most room for each reset until the account's own; *)
+(*                   a move takes it among those with at least MinRoom     *)
+(*                   left, else among any with room;                       *)
+(*   "most_room"     the most room, the first at a tie (the rule before    *)
+(*                   F-1058);                                              *)
 (*   "soonest"       the soonest reset among those with room, so usage     *)
 (*                   that would expire unused is spent first;              *)
 (*   "soonest_room"  "soonest" among those with at least MinRoom left,     *)
@@ -82,13 +86,13 @@ CONSTANTS
     N,          \* the accounts, 1..N, in the order of their resets
     G,          \* the agents, 1..G; agent g's home is account ((g - 1) % N) + 1
     Cap,        \* an account's allowance, in units
-    MinRoom,    \* the room a pick prefers, for Rule "soonest_room"
+    MinRoom,    \* the room a pick prefers, for Rules "soonest_room" and "rate"
     MaxMoves,   \* the bound MovesBounded checks
     Rule,
     Compact,    \* an agent compacts before a move
     Break
 
-ASSUME Rule \in {"most_room", "soonest", "soonest_room", "home"}
+ASSUME Rule \in {"rate", "most_room", "soonest", "soonest_room", "home"}
 ASSUME Compact \in BOOLEAN
 ASSUME Break \in {"none", "Rebalance", "NoRepick", "WaitToCompact", "AnyTarget", "HalfMove"}
 
@@ -123,10 +127,18 @@ Targets(g) == IF Break = "AnyTarget" THEN Acc \ {at[g]} ELSE Room
 MostRoom(S) == CHOOSE a \in S : \A b \in S : used[a] < used[b] \/ (used[a] = used[b] /\ a <= b)
 Soonest(S) == CHOOSE a \in S : \A b \in S : Dist(a) <= Dist(b)
 
+\* The most room per reset until its own, itself counted: a / b > c / d as a * d > c * b.
+Rate(S) ==
+    LET over(a, b) == (Cap - used[a]) * (Dist(b) + 1) - (Cap - used[b]) * (Dist(a) + 1)
+    IN CHOOSE a \in S : \A b \in S : over(a, b) > 0 \/ (over(a, b) = 0 /\ a <= b)
+
 \* The rule's account for agent g among S, or 0 when S is empty.
 Pick(g, S) ==
     IF S = {} THEN 0
     ELSE CASE Rule = "most_room" -> MostRoom(S)
+           [] Rule = "rate" ->
+                LET roomy == {a \in S : at[g] = 0 \/ Cap - used[a] >= MinRoom}
+                IN IF roomy # {} THEN Rate(roomy) ELSE Rate(S)
            [] Rule = "soonest" -> Soonest(S)
            [] Rule = "soonest_room" ->
                 LET roomy == {a \in S : Cap - used[a] >= MinRoom}

@@ -152,9 +152,9 @@ The framework home must be short: macOS cuts a socket path at 104 bytes.
    (`{:no_signing_key, path}`).
 
 No reading of any account's allowance is written by hand. New work goes to the usable account
-(prepared and logged in, by `claude auth status`) with the most room in the tighter of its two
-windows, the first named at the same room; an account with no reading has the whole room
-(F-181). So the first start goes to `one`, the first name, its status line gives the first
+(prepared and logged in, by `claude auth status`) with the most weekly room for the time to its
+reset, the first named at a tie; an account with no reading has the whole room for a whole week
+(F-1058). So the first start goes to `one`, the first name, its status line gives the first
 real reading, and `three` is never picked.
 
 ## 1. The app starts, and the project is cloned
@@ -224,9 +224,8 @@ real reading, and `three` is never picked.
   begins `From demo-unit-hello on <its account> (report):`, holds the report and ends with a line `[delivery
   <uuid>]`, and the main session answers it. The commit is on `unit/hello` in
   `/Users/me/caf-e2e/worktrees/demo/demo-unit-hello`. `agents(caf)` shows the delegate `idle`;
-  the account it ran on is the usable one with the most room: `two`, which has no reading and
-  so has the whole room, unless `one`'s reading leaves the whole room too (0 % used in both
-  windows), when `one`, named first, wins. `demo-main` got one `prompt` notice per request,
+  the account it ran on is the one `Usage.pick/4` names. `two` has no reading, so it has the
+  whole room for a whole week. It wins unless `one`'s room by the time to its reset is as much. `demo-main` got one `prompt` notice per request,
   `From demo-unit-hello on <its account> (prompt): waiting on permission: …`, and each
   request's second answer read `{:refused, :settled}`.
 - **Record** `headless-permission`: what `prompts(caf, agent: "demo-unit-hello")` read

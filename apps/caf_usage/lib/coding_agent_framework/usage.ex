@@ -2,7 +2,7 @@ defmodule CodingAgentFramework.Usage do
   @moduledoc """
   Each account's allowance and its usage limit: the one reader of both (`docs/design.md`,
   "Usage limits" and "Allowance"; `model/tla/Limit.tla`'s `Read`), and `pick/4`, the account
-  with the most room.
+  new work goes to.
 
   The framework reads no credential and calls no API for it. Its sources, all Claude Code's:
 
@@ -80,17 +80,21 @@ defmodule CodingAgentFramework.Usage do
 
   @doc """
   The account new work goes to (a start, a resume that must leave its account; F-181, decided
-  by the operator): among the usable accounts of `among`, the one with the most room at `now`
-  (Unix seconds), the tighter of its two windows by `Room.room/3`, the first in `among` at the
-  same room. An account with no reading has the whole room. A spent one, by its windows or its
-  limit, is never picked, and credits never count as room. `Mains`, `Delegates` and the `Mover`
-  share it; the `Scheduler`'s gate reads the same room (`Usage.Allowance`).
+  by the operator): among the usable accounts of `among`, the one with the most weekly room for
+  the time left until its weekly reset at `now` (Unix seconds), by `Room.standing/3` (F-1058;
+  `model/tla/AccountPick.tla`'s "rate"), the first in `among` at a tie. So room about to be lost
+  at a reset is used first. One with less than 10 % of its five-hour window left comes after the
+  others. An account with no reading has the whole room for a whole week. A spent one
+  (`Room.room/3`), by its windows or its limit, is never picked, and credits never count as
+  room. `Mains`, `Delegates` and the `Mover` share it; the `Scheduler`'s gate reads the same
+  room (`Usage.Allowance`).
 
   Options: `usable:`, a function of an account's name answering `{:ok, _}` or `:ok` for one a
   launch may run on now and anything else for one it may not (the rule they share is
   `CodingAgentFramework.Logins.usable/3`: prepared and logged in), by default every account;
   `full_at:` and `model:` (the new work's model, whose own model limits count), as
-  `Room.room/3`'s.
+  `Room.room/3`'s; `week_least:` (percent), for a move: an account with no more weekly room than
+  that comes after the others, as in `Room.standing/3`.
 
   Answers `{:ok, account}`; `{:refused, {:none_usable, reasons}}`, each account's answer, when
   none is usable; `{:unknown, {:none_usable, reasons}}` when none is usable and at least one
@@ -100,15 +104,17 @@ defmodule CodingAgentFramework.Usage do
   `among`. Pure but for `usable`, and total over `readings`, a map of account to reading as
   `readings/2` gives it.
 
-      iex> readings = %{"a" => %{used: 80.0, resets_at: 200},
-      ...>              "b" => %{used: 30.0, resets_at: 200, five_used: 90.0, five_resets_at: 150},
-      ...>              "c" => %{used: 50.0, resets_at: 200}}
+      iex> readings = %{"a" => %{used: 80.0, resets_at: 600_000},
+      ...>              "b" => %{used: 30.0, resets_at: 600_000, five_used: 95.0, five_resets_at: 150},
+      ...>              "c" => %{used: 50.0, resets_at: 600_000}}
       iex> CodingAgentFramework.Usage.pick(readings, ["a", "b", "c"], 100)
       {:ok, "c"}
       iex> CodingAgentFramework.Usage.pick(readings, ["a", "b"], 160)
       {:ok, "b"}
       iex> CodingAgentFramework.Usage.pick(readings, ["a", "new"], 100)
       {:ok, "new"}
+      iex> CodingAgentFramework.Usage.pick(readings, ["a", "new"], 500_000)
+      {:ok, "a"}
       iex> CodingAgentFramework.Usage.pick(%{"a" => %{used: 10.0, resets_at: 200, limited_until: 150}}, ["a"], 100)
       {:refused, {:allowance, 150_000}}
       iex> CodingAgentFramework.Usage.pick(readings, ["a", "c"], 100, usable: &if(&1 == "c", do: {:refused, :x}, else: :ok))
@@ -132,15 +138,16 @@ defmodule CodingAgentFramework.Usage do
     ok = for {account, answer} <- checked, answer == :ok or match?({:ok, _}, answer), do: account
 
     rooms =
-      for {account, i} <- Enum.with_index(ok),
-          do: {account, i, Room.room(Map.get(readings, account), now, opts)}
+      for account <- ok,
+          do: {account, Room.room(Map.get(readings, account), now, opts)}
 
-    open = for {account, i, {:room, room}} <- rooms, do: {-room, i, account}
-    spent = for {_, _, {:spent, at}} <- rooms, do: at
+    open = for {account, {:room, _}} <- rooms, do: account
+    spent = for {_, {:spent, at}} <- rooms, do: at
 
     cond do
       open != [] ->
-        {:ok, open |> Enum.min() |> elem(2)}
+        # The first of the largest, so the first in `among` at a tie.
+        {:ok, Enum.max_by(open, &Room.standing(Map.get(readings, &1), now, opts))}
 
       spent != [] ->
         {:refused, {:allowance, Enum.min(spent)}}

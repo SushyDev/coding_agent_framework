@@ -213,6 +213,9 @@ defmodule CodingAgentFramework.Mover do
   alias CodingAgentFramework.Sessions.{Agents, Limit}
 
   @step 5_000
+  # An account with no more than this left of its week (percent) is about to be left again: the
+  # share at which `Limits` moves its agents is 90 % by default.
+  @week_least 10
   # The phases a step of the move takes, each in a task of its own.
   @phases ~w(draining stopping copying resuming verifying returning)
   # The longest a drain and its stop may take before the move is given up.
@@ -303,7 +306,8 @@ defmodule CodingAgentFramework.Mover do
 
   @doc """
   Moves agent `name`, for `actor`, to account `to:` (by default the one `Usage.pick/4` finds
-  among the others that are usable: by `usable:`, the most room). Answers at once with the
+  among the others that are usable: by `usable:`, then the most room for the days until its
+  reset, one with over 10 % of its week left first). Answers at once with the
   act it claimed, `{:ok, %{act, from, to}}` (`to` nil until the pick), the rest following on
   the act and the row (F-573). The pick runs after the answer: a refusal there settles the act
   `failed` with its reason, `{:account, to, reason}` for a named account `usable:` refuses
@@ -837,10 +841,12 @@ defmodule CodingAgentFramework.Mover do
   defp target(s, row, nil) do
     case Usage.readings(s.usage, timeout: @step) do
       {:ok, %{readings: readings}} ->
-        # F-181: among the usable others, the one with the most room; F-564: for the row's model.
+        # F-181: among the usable others, by the pick's rule; F-564: for the row's model. F-1058:
+        # one with too little of its week left comes last (Share.tla's PickBelow).
         Usage.pick(readings, s.accounts.names -- [row.account], System.os_time(:second),
           usable: s.usable,
-          model: newest(s, Map.get(row, :model))
+          model: newest(s, Map.get(row, :model)),
+          week_least: @week_least
         )
 
       :unread ->

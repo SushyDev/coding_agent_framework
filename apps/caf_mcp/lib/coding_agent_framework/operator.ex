@@ -395,7 +395,7 @@ defmodule CodingAgentFramework.Operator do
 
   @doc """
   Moves `agent`, a main session or a delegate, to account `to`, or with `nil` to the one with
-  the most room among the usable ones: drained, ended once idle, its transcript copied, resumed there under
+  the most room for the days until its reset among the usable ones: drained, ended once idle, its transcript copied, resumed there under
   the same name and session (`CodingAgentFramework.Mover`). Answers at once with the move's act,
   which settles when the move ends or its pick refuses it, and with `blockers`, what holds the
   drain now: each background command with the `task` that `stop_background/4` takes (F-888).

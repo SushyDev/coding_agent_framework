@@ -52,8 +52,8 @@ defmodule CodingAgentFramework.Mains do
   **A start** (`start_main/5`; the design's `start_main(project, name, brief)`) checks the
   project and its checkout, and that the name is free: no agent row, or a declared main session
   of that project; any other name, and the reserved names `framework` and the operator's, is
-  refused `{:running, name}`. It picks the usable account with the most room (`Usage.pick/4`:
-  by `usable:`, and the most room in the tighter window), declares the
+  refused `{:running, name}`. It picks the usable account with the most room for the days until its reset
+  (`Usage.pick/4`, by `usable:`), declares the
   agent row, and writes its own row `starting`, the lease's holder; with a `scheduler:` it asks
   for a lease, class `:main` (a person's main session, always admitted), module the project,
   holder `{"main", key}` (`Mains.Work`). Granted, the brief is stored in `Mailbox` from the
@@ -77,8 +77,8 @@ defmodule CodingAgentFramework.Mains do
   **A resume** (`resume_main/3`, F-177; `Move.tla`'s Resume) runs on the account its row
   names, where its conversation is: a conversation lives only in the account it ran on or was
   imported into. Only when that account is refused (not prepared, logged out, or its windows
-  spent by `allowance:`) does it go to the one with the most room among the others that are
-  not (`Usage.pick/4`), which first takes a copy of the conversation (`Transcripts.Copy`, the `Mover`'s
+  spent by `allowance:`) does it go to the one `Usage.pick/4` names among the others that are
+  not, which first takes a copy of the conversation (`Transcripts.Copy`, the `Mover`'s
   copy), an act `copy` in `Acts`, then resumes there under the same session id. A copy refused
   leaves the row on its own account, the start refused `{:copy, reason}`.
 
@@ -237,7 +237,7 @@ defmodule CodingAgentFramework.Mains do
   `Sessions.resume/6` on the account its row names, where its conversation is (F-177). When
   that account is refused (`{:not_prepared, account}`, `{:login, :logged_out}`, `{:allowance,
   retry_at}`), the conversation is first copied to the account `Usage.pick/4` finds among the
-  others not refused (the most room), and resumed there; with none, the resume is refused
+  others not refused, and resumed there; with none, the resume is refused
   `{:account, account, reason}`, or waits as a start does when every usable account is
   limited (`waiting: until`), and a copy refused `{:copy, reason}`, the row left on its
   account. Options: `model:` (else the model its row keeps), `effort:` (as `start_main/5`'s;
@@ -1722,7 +1722,7 @@ defmodule CodingAgentFramework.Mains do
 
   defp launchable(s, name), do: s.usable.(name)
 
-  # F-181: new work picks among the usable accounts, the one with the most room.
+  # F-181: new work picks among the usable accounts, by `Usage.pick/4`.
   # F-564: `opts` names the start's `model:` (nil: every model limit counts).
   defp pick(s, among, opts \\ []) do
     with {:ok, %{readings: readings}} <- Usage.readings(s.usage, timeout: @step),

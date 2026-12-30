@@ -21,8 +21,11 @@
 (*   Usage    each account's weekly share, which rises, and its reset,     *)
 (*            which starts a new window (a new crossing).                 *)
 (*                                                                         *)
-(* The target is the account the Mover's pick answers, the one with the   *)
-(* most room (Usage.pick/4). The healer moves only when that account is   *)
+(* The target is the account the Mover's pick answers (Usage.pick/4). Its *)
+(* rate, room by the time until the reset, is left abstract: the pick may *)
+(* name any account below the share, and one at or over it only when no   *)
+(* other is below it, then the one with the most room (PickBelow,         *)
+(* F-1058). The healer moves only when that account is                    *)
 (* below the share, and so has more room than the source. An account at   *)
 (* or over the share stays there until its reset, since a share only      *)
 (* rises within its window. So an agent never moves back into an account  *)
@@ -60,6 +63,7 @@ Breaks == {
     "Twice",      \* no claim per crossing: an agent moves again from the same window
     "NoCap",      \* no bound on the share moves open at once
     "Dialog",     \* an agent with a dialog open is moved
+    "RateAlone",  \* the pick may name an account over the share while another is below it
     "SameRoom"    \* the move goes whether or not the target has more room
 }
 
@@ -95,8 +99,14 @@ TypeOK ==
 \* The share moves open: claimed and not handed on, or under way.
 Open == {g \in Agents : pending[g] # None \/ moving[g] # None}
 
-\* The Mover's pick among the other accounts: the most room, the lowest share.
-Picked(src) == {a \in Accounts \ {src} : \A b \in Accounts \ {src} : used[a] <= used[b]}
+\* The Mover's pick among the other accounts: any below the share, by a rate left abstract;
+\* with none below it, the most room, the lowest share.
+Picked(src) ==
+    LET others == Accounts \ {src}
+        below == {a \in others : used[a] < Share}
+    IN CASE Break = "RateAlone" -> {a \in others : used[a] < Full}
+         [] Break # "RateAlone" /\ below # {} -> below
+         [] OTHER -> {a \in others : \A b \in others : used[a] <= used[b]}
 
 \* The healer moves only to an account below the share, which has more room than the source,
 \* itself at or over the share.
@@ -218,6 +228,12 @@ MoreRoom ==
 \* Each move goes to an account below the share.
 BelowShare ==
     [][\A g \in Agents : \A to \in Accounts : Claims(g, to) => used[to] < Share]_vars
+
+\* The pick names no account the healer refuses while another account would do, so an agent
+\* never stays on an account over the share because of the pick.
+PickBelow ==
+    \A src \in Accounts :
+        (\E a \in Accounts \ {src} : used[a] < Share) => \A to \in Picked(src) : used[to] < Share
 
 \* No agent is claimed for a move while a dialog is open on its screen.
 NotInDialog ==
