@@ -4274,6 +4274,39 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert HeadlessStandIn.taken(ctx.dir) == ["message #{u}"]
   end
 
+  # F-1080: the pick of another account names the model the resume launches on.
+  test "a resume that leaves its account passes over one full for its model", ctx do
+    {flags, usage} = three_accounts(ctx)
+    {id, name} = held_at_low(ctx)
+    model_full(ctx, usage, "side", "opus")
+    lose_flagged(ctx, flags, id, name)
+    {:ok, _} = resumed(ctx, id)
+    assert %{account: "spare"} = Agents.get(ctx.agents, name)
+  end
+
+  test "after a switch of model, the resume's pick reads the new model's window", ctx do
+    {flags, usage} = three_accounts(ctx)
+    {id, name} = held_at_low(ctx)
+    switch(ctx, name, {:model, "sonnet"})
+    model_full(ctx, usage, "side", "sonnet")
+    model_full(ctx, usage, "spare", "opus")
+    lose_flagged(ctx, flags, id, name)
+    {:ok, _} = resumed(ctx, id)
+    assert %{account: "spare"} = Agents.get(ctx.agents, name)
+  end
+
+  test "a resume with no other account with room for its model is refused", ctx do
+    {flags, usage} = three_accounts(ctx)
+    {id, name} = held_at_low(ctx)
+    model_full(ctx, usage, "side", "opus")
+    model_full(ctx, usage, "spare", "opus")
+    lose_flagged(ctx, flags, id, name)
+
+    assert {:ok, %{resumes: 0, text: text}} = settled(ctx, id, &(&1.status == "failed"))
+    assert text =~ "allowance"
+    assert %{account: "work", status: "stopped"} = Agents.get(ctx.agents, name)
+  end
+
   # F-209: an account the app does not flag keeps its resume, as before: no copy, no move.
   test "a resume on an account the app does not flag runs there, with no copy", ctx do
     acts = with_acts(ctx)
@@ -7299,6 +7332,43 @@ defmodule CodingAgentFramework.DelegatesTest do
     kept = start_supervised!({Agent, fn -> answer end}, id: make_ref())
     restart(ctx, [kept: fn -> Agent.get(kept, & &1) end] ++ more)
     kept
+  end
+
+  # Delegates over `work`, `side` and `spare`, with a `Usage` that knows all three. The app flags
+  # the last two, so a start runs on `work`; a test then says who is flagged.
+  defp three_accounts(ctx) do
+    {:ok, three} = Accounts.new(Path.join(ctx.dir, "home"), ["work", "side", "spare"])
+    for name <- ["side", "spare"], do: {:ok, _} = Accounts.prepare(three, name, %{})
+    usage = {Usage, accounts: three, host: "test", db: Path.join(ctx.dir, "caf.db")}
+    usage = start_supervised!(usage, id: make_ref())
+    {:ok, _} = Usage.read(usage)
+    flags = start_supervised!({Agent, fn -> ["side", "spare"] end}, id: make_ref())
+
+    usable = fn name ->
+      if name in Agent.get(flags, & &1),
+        do: {:refused, {:app, "flagged #{name}"}},
+        else: Accounts.ready(three, name)
+    end
+
+    restart(ctx, accounts: three, usage: usage, usable: usable)
+    {flags, usage}
+  end
+
+  # The delegate on `work`, its conversation written, is killed, and the app flags `work` alone.
+  defp lose_flagged(ctx, flags, id, name) do
+    %{session_id: sid, cwd: cwd} = Agents.get(ctx.agents, name)
+    conversation(ctx, "work", cwd, sid)
+    kill_delegate(ctx, id, [])
+    Agent.update(flags, fn _ -> ["work"] end)
+  end
+
+  # `account`'s record of a full window of one model family, a day long.
+  defp model_full(ctx, usage, account, family) do
+    resets = div(Agent.get(ctx.clock, & &1), 1000) + 86_400
+    window = "seven_day_" <> family
+    limit = %{"status" => "rejected", "resetsAt" => resets, "rateLimitType" => window}
+    fact = %{at: System.os_time(:millisecond), evidence: %{"source" => "test"}, limit: limit}
+    {:ok, _} = Usage.take(usage, account, fact)
   end
 
   defp two(ctx) do

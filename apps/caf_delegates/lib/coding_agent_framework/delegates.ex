@@ -5865,7 +5865,7 @@ defmodule CodingAgentFramework.Delegates do
     deadline = with {:ok, p} <- Map.fetch(s.projects, agent.project), do: deadline(s, p)
 
     with {:ok, p} <- Map.fetch(s.projects, agent.project) |> known(agent.project),
-         {:ok, account, moved} <- resume_account(s, agent.account),
+         {:ok, account, moved} <- resume_account(s, agent.account, newest(s, switched(s, row))),
          :ok <- OnHost.resumes(s.on_host, s.db, row.name),
          {:ok, _} <-
            if(uuid,
@@ -5999,7 +5999,7 @@ defmodule CodingAgentFramework.Delegates do
   defp went_on(s, row, agent, from) do
     with {:ok, p} <- Map.fetch(s.projects, agent.project) |> known(agent.project),
          deadline = deadline(s, p),
-         {:ok, account, moved} <- resume_account(s, agent.account),
+         {:ok, account, moved} <- resume_account(s, agent.account, newest(s, switched(s, row))),
          {:ok, launched} <- launch_first(s, %{row | deadline: deadline}, how(agent)) do
       at = System.os_time(:millisecond)
       write(s, row, status: "going_on", called_at: at, deadline: deadline)
@@ -6015,17 +6015,18 @@ defmodule CodingAgentFramework.Delegates do
   # F-209 (F-207's new-2; `Move.tla`'s ResumeHere, CopyAsked and NoResumeOnRefused): a resume
   # runs on its agent row's account, where its conversation is, while `usable:` takes that
   # account. Refused there (the app flags it, or its login is gone), it runs on the account the
-  # pick finds among the others, its conversation copied there first, as a main session's resume
-  # does (F-177); with none usable it is refused with its own account's reason, and never runs
-  # on a refused account. A check that could not tell decides nothing: the next cue asks again.
-  # The windows are not read here: a resumed turn at a limit is the limit's (`Limit.tla`).
-  defp resume_account(s, own) do
+  # pick finds among the others for `model`, the one the resume launches on (F-1080), its
+  # conversation copied there first, as a main session's resume does (F-177); with none usable
+  # it is refused with its own account's reason, and never runs on a refused account. A check
+  # that could not tell decides nothing: the next cue asks again. Its own account's windows are
+  # not read here: a resumed turn at a limit is the limit's (`Limit.tla`).
+  defp resume_account(s, own, model) do
     case s.usable.(own) do
       {:ok, account} ->
         {:ok, account, nil}
 
       {:refused, why} ->
-        case pick(s, s.accounts.names -- [own]) do
+        case pick(s, s.accounts.names -- [own], model: model) do
           {:ok, account} -> {:ok, account, %{from: own, why: why}}
           {:refused, {:usage, :unread}} -> {:unknown, {:usage, :unread}}
           {:refused, {why, _}} = none when why in [:allowance, :kept_for_mains] -> none
@@ -6989,7 +6990,7 @@ defmodule CodingAgentFramework.Delegates do
   defp streamed(_s, _agent), do: {:unknown, :no_session}
 
   # F-564: `opts` names the start's `model:`, whose own model limits count.
-  defp pick(s, among, opts \\ []) do
+  defp pick(s, among, opts) do
     with {:ok, name} <- most_room(s, among || s.accounts.names, [usable: s.usable] ++ opts),
          do: Accounts.ready(s.accounts, name)
   end
