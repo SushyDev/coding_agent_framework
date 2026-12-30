@@ -435,7 +435,8 @@ defmodule CodingAgentFramework.Delegates do
   and `:options` (`ClaudeCLI.Options`), checked before the row and kept on the agent row,
   which its resume takes again; `:effort`, how hard the model thinks, one of
   `ClaudeCLI.efforts/0` (`low`, `medium`, `high`, `xhigh`, `max`), launched as `--effort <level>`
-  and kept on the delegate's row, which its resume launches with again (F-200), and refused
+  and kept on the delegate's row. A resume launches with the agent row's effort and model, as
+  `set_effort` and `set_model` last wrote them (F-200, F-1079). Any other value is refused
   `{:effort, value}` for any other value, before any row. With none named, the start takes
   the instance's `default_effort:` (`medium` unless the app says, F-508); a `default_effort:`
   of nil means no flag;
@@ -1613,7 +1614,7 @@ defmodule CodingAgentFramework.Delegates do
       with %{} = row <- Table.latest_of(s.db, s.host, name),
            %{project: project} <- agent(s, row),
            {:ok, p} <- Map.fetch(s.projects, project) |> known(project) do
-        {:ok, launch(s, row, p, how(agent(s, row)))}
+        {:ok, launch(s, switched(s, row), p, how(agent(s, row)))}
       else
         {:refused, _} = refused -> refused
         _ -> {:refused, {:no_delegate, name}}
@@ -2113,7 +2114,9 @@ defmodule CodingAgentFramework.Delegates do
   # row `launch_first/3` marked: an interactive one as its prompt, a headless one as the line
   # it writes right after the hold (F-152). `Mailbox` is told the answer.
   defp call_sessions(s, row, p, account, start, from, {how, launched}) do
-    launch = launch(s, row, p, how)
+    # A start's name may still have an earlier run's agent row, so only a resume reads it.
+    runs = if match?({:resume, _, _}, start), do: switched(s, row), else: row
+    launch = launch(s, runs, p, how)
 
     launch =
       case how do
@@ -2167,13 +2170,20 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   # An interactive delegate runs Claude Code's terminal interface, as a main session does: role
-  # `:parent`, kind `:delegate`, which keeps Remote Control off (F-275). The row's effort goes in
-  # at every launch, a resume's too, and none is no flag.
+  # `:parent`, kind `:delegate`, which keeps Remote Control off (F-275). The row's model and
+  # effort go in at every launch, a resume's too (`switched/2`), and no effort is no flag.
   defp launch(s, row, p, how) do
     role = if how == :interactive, do: :parent, else: :delegate
     tree = %{project: p, branch: row.branch}
     effort = if row[:effort], do: [effort: row.effort], else: []
     [role: role, kind: :delegate, worktree: tree, model: row.model] ++ effort ++ s.launch
+  end
+
+  # A resume runs on what the agent's row says (F-1079): `set_model` and `set_effort` write it
+  # there, while the delegate's row keeps the start's, which stands where the agent's has none.
+  defp switched(s, row) do
+    said = Map.take(agent(s, row) || %{}, [:model, :effort])
+    Map.merge(row, Map.reject(said, fn {_, value} -> is_nil(value) end))
   end
 
   # The model the row's launches on. `launch/4` gives the row's own name: `Sessions` replaces it and
