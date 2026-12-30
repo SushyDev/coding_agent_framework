@@ -240,9 +240,11 @@ defmodule CodingAgentFramework.MailboxNewsTest do
     assert {:ok, {:queued, id}} = notify.(:news)
     assert %{status: "queued", wake: 2} = row(ctx, id)
     assert {:refused, {:bad, :wake}} = notify.(:later)
-    # An agent's own message has no such value.
-    assert {:refused, {:bad, :wake}} =
+    # F-1069: `message/5` takes it for the operator; `MCP` refuses an agent's "news".
+    assert {:ok, {:queued, said}} =
              Mailbox.message(ctx.mailbox, "d1", "main", "Hi.", wake: :news)
+
+    assert %{status: "queued", wake: 2} = row(ctx, said)
   end
 
   describe "the bound" do

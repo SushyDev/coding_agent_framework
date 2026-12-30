@@ -448,7 +448,9 @@ defmodule CodingAgentFramework.Mailbox do
   order of its own (F-937). A host whose build does not know that order refuses it, and the row then
   becomes a `next_turn` row.
 
-  Option `:wake`: a boolean, true by default, else `{:refused, {:bad, :wake}}`. A message sent
+  Option `:wake`: a boolean, true by default, or `:news`, as `notify/4`'s (F-1069: for the
+  operator, since an agent's `message` tool takes only a boolean), else
+  `{:refused, {:bad, :wake}}`. A message sent
   with `wake: false` is quiet (F-488): it never starts a turn by itself. It rides the next row
   that wakes its addressee, ahead of that row's text, and no turn answers it. A quiet `now` row
   also goes into a running turn at its next tool call, as any `now` row (F-591): a tool call
@@ -1509,7 +1511,7 @@ defmodule CodingAgentFramework.Mailbox do
          true <- is_nil(ref) or (is_binary(ref) and ref =~ @ref) or {:refused, {:bad, :ref}},
          true <- is_boolean(quiet) or {:refused, {:bad, :quiet}},
          true <- mode in [:now, :next_turn] or {:refused, {:bad, :mode}},
-         true <- is_boolean(wake) or {:refused, {:bad, :wake}},
+         true <- wake in [true, false, :news] or {:refused, {:bad, :wake}},
          grants = Grants.read(s.grants),
          :ok <- Grants.may_message?(grants, from, to),
          :ok <- carried(s, grants, to),
@@ -2513,7 +2515,7 @@ defmodule CodingAgentFramework.Mailbox do
   # A waking message from a delegate's parent asks for work (`word/5`). One to a delegate on another
   # host is not settled here.
   defp word_due?(s, from, to, wake) do
-    wake and from != Grants.operator(s.grants) and home(s, to) == :here and
+    wake != false and from != Grants.operator(s.grants) and home(s, to) == :here and
       match?(%{from_agent: ^from}, Table.brief(s.db, to))
   end
 

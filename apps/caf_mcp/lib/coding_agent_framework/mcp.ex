@@ -2036,6 +2036,12 @@ defmodule CodingAgentFramework.MCP do
         opts ++
           for k <- ~w(ref quiet wake), Map.has_key?(args, k), do: {String.to_atom(k), args[k]}
 
+      # F-1069: the operator alone may call a message news; the tool's schema says a boolean.
+      opts =
+        if args["wake"] == "news" and caller == Grants.operator(ctx.grants),
+          do: Keyword.put(opts, :wake, :news),
+          else: opts
+
       # A null `mode` takes the default, as a missing one does.
       opts = if args["mode"] != nil, do: opts ++ [mode: mode(args["mode"])], else: opts
 

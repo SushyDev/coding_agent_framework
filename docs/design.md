@@ -1923,7 +1923,13 @@ the choice to its owner, whose own guard lets one answer in (a hold moves only f
 ask's answer and withdrawal share a key, a dialog's press is marked first); a late or second
 answer is refused `{:refused, :settled}`, and `{:withdraw, reason}` withdraws an ask. When a
 delegate's prompt opens, its parent gets one `now` notice through `Mailbox` (kind `prompt`, from the
-delegate, keyed by the prompt). The operator's `answer_startup` and `withdraw` go through it.
+delegate, keyed by the prompt). The notice is news (F-1069, "A word that asks nothing"), since a
+person is shown the prompt at once and a wake would cost the parent its whole context. So a parent
+that would answer a permission request sees it at its next tool call or waking message, or after
+`news_bound:`. An unreadable screen's prompt wakes, since the parent can redraw it. When a prompt
+closes, `Prompts` takes back a notice that has not gone in (`Mailbox.take_back/4`). It does so
+before it writes the close as a fact, and a start reads again each prompt with no such fact.
+The operator's `answer_startup` and `withdraw` go through it.
 F-182 added the `remedy` kind: the `Watch`'s symptom row the healer asked, open while it is
 `asked`, answered by `Watch.answer/5`; it is not told to the agent's parent, since it is the
 `Watch`'s wait, not the agent's. F-590 writes its text in plain sentences (`Watch.Words`, a
@@ -2448,7 +2454,8 @@ as an `intake` cue names its account, and at its start, through `decide_held/6`'
 it claims the call's key in `Acts` with the actor `refusals` and the reason `{:deny_only,
 why}` in the act's detail, answers the hold no retry (the hold's row names `refusals`), and
 tells the agent "The framework denied your <tool> call: only a deny can answer it: …". Then,
-for a delegate, its parent gets one `now` message (key `deny_only:<refusal_id>`) that names the
+for a delegate, its parent gets one `now` message, news (F-1069), (key `deny_only:<refusal_id>`)
+that names the
 agent, the tool, the command (at most 300 characters) and why, so the parent can start the
 delegate afresh or change its brief. A main session has no parent: the agent's own notice is
 all, and the operator is not told. A hold that ended before the answer frees the claim and
@@ -5884,7 +5891,8 @@ notice in the report's place, and its replies to messages go to the parent as be
 stall watchdog. A running row that is not idle has a stall state: its fix state's offset, which
 each tool call and each turn's end moves. When the offset has not moved for the app's
 `stall_bound:` (none by default), counted from when `Delegates` first read it, the parent is
-told once, by a waking `now` notice from `framework` under `stall:<host>:<row id>:<offset>`. The
+told once, by a `now` notice from `framework` under `stall:<host>:<row id>:<offset>`. It wakes,
+except when the read saw a permission request held: then it is news (F-1069). The
 notice names what the read saw: a turn running, background work still open, a permission
 request held, or rows to the delegate waiting to go in. A new offset starts the time again, so
 a delegate that makes progress is never told (`StallOnlyPastBound`). `Mailbox` takes the key
@@ -7672,6 +7680,10 @@ The sender of a notice says that it is news, by `Mailbox.notify/4` with `wake: :
   is not delivered, wakes.
 - A run was started again. Its end wakes.
 - A delegate's command has run for long, told to the parent.
+- A delegate waits on a person (F-1069, "Prompts"), its call was denied as only a deny can answer
+  it, or it has stalled on a held permission request.
+- A message of the operator's sent with `wake: "news"` (`Operator.message/4`). An agent's
+  `message` takes only a boolean.
 
 The notice that the operator allowed a refused call wakes, since it asks the agent to retry the call.
 

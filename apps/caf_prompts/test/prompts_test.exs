@@ -27,7 +27,7 @@ defmodule CodingAgentFramework.PromptsTest do
   alias CodingAgentFramework.{SessionsSetup, Stream, Watch}
 
   @subject_read_bound 1_000
-  alias CodingAgentFramework.PromptsTest.{LoseAct, SlowSettle}
+  alias CodingAgentFramework.PromptsTest.{LoseAct, MuteMailbox, SlowSettle}
 
   @trust "Yes, I trust this folder"
   # The press bound a dialog's press waits (F-828); the tree gives the Inlet's.
@@ -93,6 +93,88 @@ defmodule CodingAgentFramework.PromptsTest do
      sessions: sessions,
      popts: popts,
      prompts: prompts}
+  end
+
+  # F-1069: news may wait 15 minutes, so a prompt that closes before its notice went in takes
+  # the notice back.
+  test "a prompt settled before its notice went in is never told", ctx do
+    {id, row, holder} = asked_permission(ctx)
+    assert {:ok, :sent} = Prompts.answer(ctx.prompts, id, "allow", "sam")
+    Task.await(holder, scaled(5_000))
+    _ = :sys.get_state(ctx.prompts, scaled(5_000))
+    assert %{status: "undelivered"} = Mailbox.Table.get(ctx.mtable, row)
+  end
+
+  test "a notice already on its way stays when its prompt settles", ctx do
+    {id, row, holder} = asked_permission(ctx)
+    # As a waiter's mark leaves it, once no pass of `Mailbox` is left to run.
+    _ = :sys.get_state(ctx.mailbox, scaled(5_000))
+    now = System.os_time(:millisecond)
+    Mailbox.Table.update(ctx.mtable, row, status: "sending", via: "waiter", sent_at: now)
+    assert {:ok, :sent} = Prompts.answer(ctx.prompts, id, "allow", "sam")
+    Task.await(holder, scaled(5_000))
+    _ = :sys.get_state(ctx.prompts, scaled(5_000))
+    assert %{status: "sending"} = Mailbox.Table.get(ctx.mtable, row)
+  end
+
+  test "a prompt that closed while the inbox was down takes its notice back", ctx do
+    {id, row, holder} = asked_permission(ctx)
+    :ok = stop_supervised(Prompts)
+    # A parent's answer, which leaves no answer row of the inbox.
+    assert {:ok, :sent} = Intake.answer(ctx.intake, int(id), :allow, by: "main")
+    Task.await(holder, scaled(5_000))
+    prompts = start_supervised!({Prompts, ctx.popts})
+    _ = :sys.get_state(prompts, scaled(5_000))
+    assert %{status: "undelivered"} = Mailbox.Table.get(ctx.mtable, row)
+  end
+
+  test "a prompt opened two days before a start is not read for its notice", ctx do
+    {id, row, holder} = asked_permission(ctx)
+    :ok = stop_supervised(Prompts)
+    assert {:ok, :sent} = Intake.answer(ctx.intake, int(id), :allow, by: "main")
+    Task.await(holder, scaled(5_000))
+    later = fn -> System.os_time(:millisecond) + :timer.hours(48) end
+    prompts = start_supervised!({Prompts, ctx.popts ++ [clock: later]})
+    _ = :sys.get_state(prompts, scaled(5_000))
+    assert %{status: "queued"} = Mailbox.Table.get(ctx.mtable, row)
+  end
+
+  test "a Mailbox that does not answer is asked once in a pass", ctx do
+    sid = started(ctx, "d1")
+
+    holds =
+      for tool <- ["t1", "t2"] do
+        fields = %{"tool_use_id" => tool, "tool_name" => "Bash", "tool_input" => %{}}
+        holder = held(ctx, "PermissionRequest", sid, fields)
+        [id] = cued(ctx)
+        _ = :sys.get_state(ctx.prompts, scaled(5_000))
+        {int(id), holder}
+      end
+
+    :ok = stop_supervised(Prompts)
+
+    for {hold, holder} <- holds do
+      assert {:ok, :sent} = Intake.answer(ctx.intake, hold, :allow, by: "main")
+      Task.await(holder, scaled(5_000))
+    end
+
+    mute = start_supervised!({MuteMailbox, self()})
+    popts = Keyword.put(ctx.popts, :mailbox, mute) ++ [again_after: :timer.hours(1)]
+    prompts = start_supervised!({Prompts, popts})
+    _ = :sys.get_state(prompts, scaled(5_000))
+    assert_received {:take_back, "prompt:permission:" <> _}
+    refute_received {:take_back, _}
+  end
+
+  defp asked_permission(ctx) do
+    sid = started(ctx, "d1")
+    input = %{"command" => "git push"}
+    fields = %{"tool_use_id" => "t1", "tool_name" => "Bash", "tool_input" => input}
+    holder = held(ctx, "PermissionRequest", sid, fields)
+    [id] = cued(ctx)
+    _ = :sys.get_state(ctx.prompts, scaled(5_000))
+    assert [%{id: row}] = notices(ctx, "main")
+    {id, row, holder}
   end
 
   # A hook's post held by `Intake`, as its plug holds it: the decision it gets back is written.
@@ -244,7 +326,8 @@ defmodule CodingAgentFramework.PromptsTest do
 
     # The parent is told once, from its delegate, under the prompt's id: again after a cue and
     # after the inbox's restart, nothing more.
-    assert [%{from_agent: "d1", text: text, mode: "now"}] = notices(ctx, "main")
+    # F-1069: news, since a person is shown the request at once.
+    assert [%{from_agent: "d1", text: text, mode: "now", wake: 2}] = notices(ctx, "main")
     asked = asks("Bash", "command: git push")
     assert text == "waiting on permission: #{asked} (prompt #{id})"
     Prompts.cue(ctx.prompts, %{topic: "mailbox"})
@@ -2369,5 +2452,21 @@ defmodule CodingAgentFramework.PromptsTest.LoseAct do
     else
       {:reply, answer, s}
     end
+  end
+end
+
+defmodule CodingAgentFramework.PromptsTest.MuteMailbox do
+  @moduledoc false
+  use GenServer
+
+  def start_link(test), do: GenServer.start_link(__MODULE__, test)
+
+  @impl true
+  def init(test), do: {:ok, test}
+
+  @impl true
+  def handle_call({:take_back, key, _reason}, _from, test) do
+    send(test, {:take_back, key})
+    {:reply, {:unknown, :mute}, test}
   end
 end

@@ -3437,9 +3437,15 @@ defmodule CodingAgentFramework.Delegates do
         stall_why(why) <> ". Read its status with look."
 
     key = "stall:#{s.host}:#{row.id}:#{offset}"
-    notify = fn -> Mailbox.notify(s.mailbox, agent.parent, text, key: key, mode: :now) end
+    opts = [key: key, mode: :now, wake: stall_wake(why)]
+    notify = fn -> Mailbox.notify(s.mailbox, agent.parent, text, opts) end
     notice_answer(named(:mailbox_notify, notify))
   end
+
+  # F-1069: a held permission request is news, as its prompt is. A lost log is told first.
+  defp stall_wake(%{lost: _}), do: true
+  defp stall_wake(%{held: n}) when n > 0, do: :news
+  defp stall_wake(_why), do: true
 
   # F-974: every other reason is from before the cut, and only this end takes it.
   defp stall_why(%{lost: offset}) do

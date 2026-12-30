@@ -34,6 +34,7 @@ defmodule CodingAgentFramework.RefusalsHeldTest do
     def notify(test, to, text, opts) do
       :now = Keyword.fetch!(opts, :mode)
       send(test, {:notice, to, text, opts[:key]})
+      if opts[:wake], do: send(test, {:wake, to, opts[:key], opts[:wake]})
       {:ok, {:queued, 1}}
     end
   end
@@ -398,6 +399,10 @@ defmodule CodingAgentFramework.RefusalsHeldTest do
              "Your delegate app-unit's Bash call was denied at once, with no prompt: #{why}. " <>
                "The call: node. It cannot run this way; start the delegate afresh or change " <>
                "its brief."
+
+    # F-1069: the parent can do nothing about the call; the agent's own notice wakes it.
+    assert_received {:wake, "main", "deny_only:refusal:work:s1:toolu_21", :news}
+    refute_received {:wake, "app-unit", _, _}
 
     assert {:ok, _} = Refusals.allowed(c.refusals)
     refute_received {:notice, "main", _, _}

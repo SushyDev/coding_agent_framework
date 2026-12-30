@@ -800,6 +800,8 @@ defmodule CodingAgentFramework.Refusals do
            key: "deny_only:" <> call.refusal_id,
            from: agent,
            mode: :now,
+           # F-1069: news. The parent can do nothing about this call.
+           wake: :news,
            timeout: @timeout
          ) do
       {:ok, _} = ok -> ok

@@ -1166,6 +1166,7 @@ defmodule CodingAgentFramework.Prompts do
     """
 
     rows = Store.query(s.adb, sql, ["opened:#{s.host}:", "closed:#{s.host}:"])
+    s = unclosed(s)
 
     # Each prompt's rows the query found, newest first.
     found =
@@ -1182,6 +1183,31 @@ defmodule CodingAgentFramework.Prompts do
       shown = if open or cut, do: Map.put(s.shown, id, {"answering", nil}), else: s.shown
       %{s | seen: Map.put(s.seen, id, p), shown: shown}
     end)
+  end
+
+  # F-1069: a parent may have been told of any prompt of its delegate with no close fact,
+  # answered here or not, so the first read closes each one that is gone. Only a day back: an
+  # older notice has gone in, or its parent has no process.
+  defp unclosed(s) do
+    sql = """
+    SELECT o.detail FROM acts o
+    WHERE o.act = 'opened' AND o.actor = ?1 AND json_valid(o.detail)
+      AND json_extract(o.detail, '$.parent') IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM acts c WHERE c.target = o.target
+        AND c.state = ?2 || json_extract(o.detail, '$.prompt'))
+      AND o.claimed_at > ?3
+    """
+
+    since = s.clock.() - :timer.hours(24)
+
+    for [detail] <- Store.query(s.adb, sql, ["prompts:" <> s.host, "closed:#{s.host}:", since]),
+        d = decode(detail),
+        is_binary(d["prompt"]),
+        reduce: s do
+      s ->
+        p = Map.merge(asked(d), %{status: "open", hidden: nil, late: true})
+        %{s | seen: Map.put(s.seen, d["prompt"], p)}
+    end
   end
 
   # The `answer` rows of these prompts, by prompt id, oldest first. An answer's row is targeted
@@ -1324,7 +1350,8 @@ defmodule CodingAgentFramework.Prompts do
   end
 
   # Each close as a fact (F-270, from F-254's new-1): a prompt the last read listed and this one
-  # does not has closed, and one row in `Acts` names who closed it (`closer/2`), read from its
+  # does not has closed. Its notice to a parent is taken back first (F-1069), so a fact written
+  # says that is done. One row in `Acts` then names who closed it (`closer/2`), read from its
   # owner's row now, in the read that found it gone. Actor `prompts:<host>`, act `closed`, keyed
   # `closed:<host>:<prompt id>`, so it is written once across restarts; one not written stays
   # in `seen` and is tried again at the next read. With no ledger file nothing is read back, so
@@ -1335,10 +1362,17 @@ defmodule CodingAgentFramework.Prompts do
     open = Map.new(all, &{&1.id, &1})
     # A prompt the start's first read knew again from its closed rows closed while the inbox
     # was down (`rebuild/1`): its close is `late`.
-    tried =
-      for {id, p} <- s.seen,
-          not Map.has_key?(open, id),
-          do: {p, close(s, p, Map.get(p, :late, false))}
+    gone = for {id, p} <- s.seen, not Map.has_key?(open, id), do: p
+
+    # F-1069: a `Mailbox` that does not answer is asked once in a pass, since each call may take
+    # its whole timeout. The rest stay in `seen` for the next read.
+    {tried, _asked} =
+      Enum.map_reduce(gone, :ok, fn p, asked ->
+        case take_back(s, p, asked) do
+          :ok -> {{p, close(s, p, Map.get(p, :late, false))}, asked}
+          unknown -> {{p, unknown}, unknown}
+        end
+      end)
 
     left = for {p, done} <- tried, done != :ok, do: p
     # A close that waits on an answer row still open waits for that answer, not for the store.
@@ -1548,7 +1582,8 @@ defmodule CodingAgentFramework.Prompts do
         reduce: s do
       s ->
         text = "waiting on #{p.kind}: #{parent_text(p)} (prompt #{p.id})"
-        opts = [key: "prompt:" <> p.id, kind: :prompt, from: agent, mode: :now]
+        key = "prompt:" <> p.id
+        opts = [key: key, kind: :prompt, from: agent, mode: :now, wake: parent_wake(p.kind)]
 
         case Mailbox.notify(s.owners.mailbox, parent, text, opts) do
           # Stored now or before, or refused for good (a parent no edge reaches): told.
@@ -1557,6 +1592,24 @@ defmodule CodingAgentFramework.Prompts do
         end
     end
   end
+
+  # F-1069: a wake costs the parent a read of its whole context, and a person is shown these at
+  # once. An unreadable screen's prompt wakes, since the parent can redraw it.
+  defp parent_wake("unreadable"), do: true
+  defp parent_wake(_kind), do: :news
+
+  # F-1069: news may not be in yet when its prompt closes, and would then read as still open.
+  # A row already on its way goes in, so a refusal is as good as a take-back.
+  defp take_back(_s, %{parent: parent}, {:unknown, _} = asked) when is_binary(parent), do: asked
+
+  defp take_back(s, %{id: id, parent: parent}, _asked) when is_binary(parent) do
+    case Mailbox.take_back(s.owners.mailbox, "prompt:" <> id, "its prompt closed") do
+      {:unknown, _} = unknown -> unknown
+      _ -> :ok
+    end
+  end
+
+  defp take_back(_s, _prompt, _asked), do: :ok
 
   # BlockedCall.tla's Offered (F-567): the parent's notice names only what its `answer` takes.
   # Of a denial that is a deny; the last line, the operator's choices, gives way to it.
