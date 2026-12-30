@@ -1753,7 +1753,7 @@ defmodule CodingAgentFramework.MoverTest do
 
     assert {:ok, _} = move(ctx, "d1")
     assert_receive {:launch, step}, scaled(15_000)
-    {:ok, {:queued, id}} = Mailbox.notify(ctx.mailbox, "d1", "go on")
+    {:ok, {:queued, id}} = Mailbox.notify(ctx.mailbox, "d1", "go on", mode: :next_turn)
     assert %{status: "queued", uuid: uuid} = mrow(ctx, id)
     assert HeadlessStandIn.taken(ctx.dir) == [first_taken()]
 
@@ -1800,7 +1800,7 @@ defmodule CodingAgentFramework.MoverTest do
     write_transcript(ctx, "work", sid)
     reset = System.os_time(:second) + 3 * 3600
     File.write!(Path.join(ctx.dir, "limit"), "#{reset}")
-    {:ok, _} = Mailbox.notify(ctx.mailbox, "d1", "work on")
+    {:ok, _} = Mailbox.notify(ctx.mailbox, "d1", "work on", mode: :next_turn)
     assert {:ok, gone} = row_when(ctx, "d1", &Agents.free?/1)
     File.rm!(Path.join(ctx.dir, "limit"))
     limit = %{"until" => reset, "step" => "move", "line" => "stream:x", "goes" => 1}
@@ -1997,7 +1997,7 @@ defmodule CodingAgentFramework.MoverTest do
     tick(ctx, 1_000)
     state_of(mover())
 
-    assert [{:notify, "main", text, "drain:main:" <> _, :notice, "framework", _, _, _}] =
+    assert [{:notify, "main", text, "drain:main:" <> _, :notice, "framework", _, _, :now}] =
              MailboxGate.answered(d.gate)
 
     assert text =~ "b1 pid #{d.child.pid}" and text =~ "sleep" and text =~ "of subagent a1"
@@ -2073,7 +2073,7 @@ defmodule CodingAgentFramework.MoverTest do
     assert %{"cuts" => %{"b1" => ["ended"]}, "blockers" => []} = Agents.move(row).waits
     assert Agents.move(row).waits["escalated"] == nil
 
-    assert [{:notify, "main", text, key, :notice, "framework", _, _, _}] =
+    assert [{:notify, "main", text, key, :notice, "framework", _, _, :now}] =
              MailboxGate.answered(d.gate)
 
     assert text =~ "b1 (waits for run run-7)" and key =~ ~r/^drain:main:\d+:cut:b1$/

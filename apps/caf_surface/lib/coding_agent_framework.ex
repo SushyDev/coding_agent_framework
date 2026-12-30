@@ -2643,7 +2643,8 @@ defmodule CodingAgentFramework do
        when is_binary(agent) do
     text = "caf-run #{run}: #{what}, #{line}"
     # After a rerun the waiter still waits for the end, so it is news (F-1033).
-    opts = [key: "run:#{run}:#{what}", kind: :notice, wake: what != :rerun || :news]
+    wake = what != :rerun || :news
+    opts = [key: "run:#{run}:#{what}", kind: :notice, wake: wake, mode: :next_turn]
 
     case Mailbox.notify(mailbox.(), agent, text, opts) do
       {:ok, _} -> :ok
@@ -2660,7 +2661,7 @@ defmodule CodingAgentFramework do
   # A following service's swap or failure, told to its owner (F-710). Any answer but a stored
   # row goes back to `Services`, which keeps it as an `untold` act on the service (F-732).
   defp tell_service(mailbox, owner, text) do
-    case Mailbox.notify(mailbox.(), owner, text, kind: :notice) do
+    case Mailbox.notify(mailbox.(), owner, text, kind: :notice, mode: :next_turn) do
       {:ok, _} -> :ok
       other -> other
     end
@@ -2706,7 +2707,9 @@ defmodule CodingAgentFramework do
        when is_binary(agent) do
     text = "job #{job} (key #{read.key}) ended: #{reason}, exit #{inspect(read.exit)}"
 
-    case Mailbox.notify(mailbox.(), agent, text, key: "job:#{job}:ended", kind: :notice) do
+    opts = [key: "job:#{job}:ended", kind: :notice, mode: :next_turn]
+
+    case Mailbox.notify(mailbox.(), agent, text, opts) do
       {:ok, _} -> :ok
       {:refused, _} -> :ok
       other -> other
@@ -3548,7 +3551,7 @@ defmodule CodingAgentFramework do
            sampler: pid.(:sampler),
            sessions: pid.(:sessions),
            acts: pid.(:acts),
-           word: &Mailbox.notify(pid.(:mailbox), &1, &2, key: &3, kind: :notice),
+           word: &Mailbox.notify(pid.(:mailbox), &1, &2, key: &3, kind: :notice, mode: :next_turn),
            size: c.viewer
          }
        end},
@@ -3831,7 +3834,7 @@ defmodule CodingAgentFramework do
           transcript: &Transcripts.session(transcripts, &1, &2),
           folds: fn -> Stream.rows(stream) end,
           look: &Inlet.look(inlet, &1.name, &1.release),
-          word: &Mailbox.notify(mailbox, &1, &2, key: &3, kind: :notice),
+          word: &Mailbox.notify(mailbox, &1, &2, key: &3, kind: :notice, mode: :next_turn),
           resume: &resume_limited(mains, &1),
           go_on: &Delegates.go_on(delegates, &1, &2, &3, &4),
           room: &Mover.room(mover, &1.name),
@@ -3900,7 +3903,7 @@ defmodule CodingAgentFramework do
             host: host,
             holder: w.holder,
             programs: w.programs,
-            tell: &Mailbox.notify(mailbox, &1, &2, [kind: :notice] ++ &3),
+            tell: &Mailbox.notify(mailbox, &1, &2, [kind: :notice, mode: :next_turn] ++ &3),
             notify: notify,
             caf_run: Runs.wrapper(w.runs),
             runs: &Runs.Follow.called(pid.(:runs_follow), &1),

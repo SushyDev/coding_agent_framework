@@ -246,7 +246,7 @@ defmodule CodingAgentFramework.MailboxTest do
     assert {:ok, {:queued, _}} = Mailbox.message(m, "main", "d1", "second")
     # A quiet row still queued holds nothing (F-488), and a row to another name is not told.
     assert {:ok, {:queued, _}} = Mailbox.message(m, "main", "d2", "quiet", wake: false)
-    assert {:ok, {:queued, _}} = Mailbox.notify(m, "main", "Done.", key: "k")
+    assert {:ok, {:queued, _}} = Mailbox.notify(m, "main", "Done.", key: "k", mode: :next_turn)
 
     assert {:ok, %{open: open, answers: answers}} =
              Mailbox.due(m, ["d1", "d2"], ["key:k", "none"])
@@ -263,14 +263,23 @@ defmodule CodingAgentFramework.MailboxTest do
   # F-960: what `Delegates` reads to see whether an end is in a turn yet.
   test "notices answers the notices to a name stored after a row, and which are later", ctx do
     m = ctx.mailbox
-    {:ok, {:queued, _}} = Mailbox.notify(m, "d1", "Before.", key: "run:a:ended", wake: false)
+
+    {:ok, {:queued, _}} =
+      Mailbox.notify(m, "d1", "Before.", key: "run:a:ended", wake: false, mode: :next_turn)
+
     {:ok, {:queued, brief}} = Mailbox.message(m, "main", "d1", "Go.")
     %{uuid: uuid} = Table.get(ctx.mtable, brief)
     assert Mailbox.notices(m, "d1", uuid) == {:ok, []}
 
-    {:ok, {:queued, one}} = Mailbox.notify(m, "d1", "One.", key: "run:b:ended", wake: false)
-    {:ok, {:queued, _}} = Mailbox.notify(m, "d2", "Other.", key: "run:c:ended", wake: false)
-    {:ok, {:queued, _}} = Mailbox.notify(m, "d1", "Two.", key: "run:d:ended", kind: :notice)
+    {:ok, {:queued, one}} =
+      Mailbox.notify(m, "d1", "One.", key: "run:b:ended", wake: false, mode: :next_turn)
+
+    {:ok, {:queued, _}} =
+      Mailbox.notify(m, "d2", "Other.", key: "run:c:ended", wake: false, mode: :next_turn)
+
+    {:ok, {:queued, _}} =
+      Mailbox.notify(m, "d1", "Two.", key: "run:d:ended", kind: :notice, mode: :next_turn)
+
     %{uuid: first} = Table.get(ctx.mtable, one)
 
     assert {:ok, [%{key: "run:b:ended", later: true}, %{key: "run:d:ended", later: true}]} =
@@ -320,10 +329,15 @@ defmodule CodingAgentFramework.MailboxTest do
   # a notice keyed alike.
   test "an agent's key and a framework notice's key of like spelling each store a row", ctx do
     m = ctx.mailbox
-    assert {:ok, {:queued, notice}} = Mailbox.notify(m, "main", "Job ended.", key: "job:x")
+
+    assert {:ok, {:queued, notice}} =
+             Mailbox.notify(m, "main", "Job ended.", key: "job:x", mode: :next_turn)
+
     assert {:ok, {:queued, sent}} = Mailbox.message(m, "d1", "main", "hi", key: "job:x")
     assert notice != sent
-    assert {:ok, :stored_before} = Mailbox.notify(m, "main", "Job ended.", key: "job:x")
+
+    assert {:ok, :stored_before} =
+             Mailbox.notify(m, "main", "Job ended.", key: "job:x", mode: :next_turn)
   end
 
   # OnlyIntoEndedTurn, InOrder, AtMostOnce: the brief first, then the messages once its turn
@@ -694,7 +708,10 @@ defmodule CodingAgentFramework.MailboxTest do
              Mailbox.message(ctx.mailbox, "main", "d1", "fyi", wake: "no")
 
     {:ok, {:queued, q1}} = Mailbox.message(ctx.mailbox, "main", "d1", "fyi one", wake: false)
-    {:ok, {:queued, q2}} = Mailbox.notify(ctx.mailbox, "d1", "fyi two", wake: false)
+
+    {:ok, {:queued, q2}} =
+      Mailbox.notify(ctx.mailbox, "d1", "fyi two", wake: false, mode: :next_turn)
+
     cue(ctx)
 
     # Nothing goes: no turn starts, and neither row holds the agent's end.
@@ -859,7 +876,7 @@ defmodule CodingAgentFramework.MailboxTest do
     assert answers(ctx, brief) == []
 
     # The app's word is answered to the delegate's parent, the sender of its brief.
-    {:ok, {:queued, w}} = Mailbox.notify(mailbox(ctx), "d1", "A job ended.")
+    {:ok, {:queued, w}} = Mailbox.notify(mailbox(ctx), "d1", "A job ended.", mode: :next_turn)
     assert {:ok, %{uuid: wu}} = until(ctx, w, &(&1.status == "delivered"))
 
     {:ok, _} =
@@ -1175,7 +1192,9 @@ defmodule CodingAgentFramework.MailboxTest do
     # F-983: a word from the framework, such as a held wait's end, has a turn of its own after the
     # brief's. Its reply goes to the parent, and so does the report that waited for it.
     test "of the framework's is answered by the report that waited for it", ctx do
-      {:ok, {:queued, e}} = Mailbox.notify(mailbox(ctx), "d1", "Wait 7 on main landed")
+      {:ok, {:queued, e}} =
+        Mailbox.notify(mailbox(ctx), "d1", "Wait 7 on main landed", mode: :next_turn)
+
       %{uuid: uuid} = Table.get(ctx.mtable, e)
       report = report(ctx, "done #{uuid}")
       go(ctx)
@@ -1186,7 +1205,10 @@ defmodule CodingAgentFramework.MailboxTest do
     # That report is an earlier turn's, so the reply is news though its words are the same.
     test "of the framework's is told beside a report that was stored before it", ctx do
       report = report(ctx, "Done.")
-      {:ok, {:queued, e}} = Mailbox.notify(mailbox(ctx), "d1", "Wait 7 on main landed")
+
+      {:ok, {:queued, e}} =
+        Mailbox.notify(mailbox(ctx), "d1", "Wait 7 on main landed", mode: :next_turn)
+
       %{uuid: uuid} = Table.get(ctx.mtable, e)
       :ok = Table.update(ctx.mtable, report, text: "done #{uuid}")
       go(ctx)

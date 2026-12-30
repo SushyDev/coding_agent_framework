@@ -1140,7 +1140,8 @@ defmodule CodingAgentFramework.Mains do
         else: {head <> ", did not start: #{row.reason}.", true}
 
     key = "start:main:#{s.host}:#{row.id}:#{row.created_at}"
-    Mailbox.notify(s.mailbox, row.tell, text, key: key, kind: :notice, wake: wake)
+    opts = [key: key, kind: :notice, wake: wake, mode: :next_turn]
+    Mailbox.notify(s.mailbox, row.tell, text, opts)
   end
 
   # Schedule.tla: the row is the lease's holder, written before the lease is asked for.

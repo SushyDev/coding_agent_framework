@@ -666,7 +666,7 @@ defmodule CodingAgentFramework.Refusals do
             {_, reason} -> {:unknown, {:retry, reason}}
           end
         else
-          case notify(s, agent, Words.allowed(refusal, allowed.rule), key) do
+          case notify(s, agent, Words.allowed(refusal, allowed.rule), key, :now) do
             {:ok, _} -> ok
             {_, reason} -> {:unknown, {:notice, reason}}
           end
@@ -703,7 +703,7 @@ defmodule CodingAgentFramework.Refusals do
       case Intake.answer(s.intake, hold, :no_retry, by: by, timeout: @timeout) do
         {:ok, :sent} ->
           answer =
-            with {:ok, _} <- notify(s, agent, text, "deny:" <> call.refusal_id),
+            with {:ok, _} <- notify(s, agent, text, "deny:" <> call.refusal_id, :now),
                  {:ok, _} <- tell_parent(s, agent, call, own) do
               {:ok, :denied}
             else
@@ -799,6 +799,7 @@ defmodule CodingAgentFramework.Refusals do
     case mod.notify(server, parent, text,
            key: "deny_only:" <> call.refusal_id,
            from: agent,
+           mode: :now,
            timeout: @timeout
          ) do
       {:ok, _} = ok -> ok
@@ -830,7 +831,7 @@ defmodule CodingAgentFramework.Refusals do
         {:ok, :sent} ->
           # `now` (F-1060): a `next_turn` message waits for the turn's end, past the grant's.
           {answer, msg} =
-            case notify(s, agent, Words.once(call), once_key(call.refusal_id), mode: :now) do
+            case notify(s, agent, Words.once(call), once_key(call.refusal_id), :now) do
               {:ok, {:queued, id}} -> {{:ok, :allowed_once}, id}
               {_, reason} -> {{:unknown, {:notice, reason}}, nil}
             end
@@ -1132,6 +1133,7 @@ defmodule CodingAgentFramework.Refusals do
         mod.notify(server, main, Words.may_not_have_run(grant.agent, grant.tool),
           key: "once_unknown:" <> grant.refusal_id,
           kind: :notify,
+          mode: :now,
           timeout: @timeout
         )
       end
@@ -1183,9 +1185,9 @@ defmodule CodingAgentFramework.Refusals do
     end
   end
 
-  defp notify(s, agent, text, key, opts \\ []) do
+  defp notify(s, agent, text, key, mode) do
     {mod, server} = s.mailbox
-    mod.notify(server, agent, text, [key: key, timeout: @timeout] ++ opts)
+    mod.notify(server, agent, text, key: key, mode: mode, timeout: @timeout)
   end
 
   @impl true
@@ -1446,8 +1448,10 @@ defmodule CodingAgentFramework.Refusals do
     refusal = Table.get(s.db, s.host, row.refusal_id)
     text = Words.allowed(Map.put(row, :subagent, refusal && refusal.subagent), row.rule)
 
+    opts = [key: "allow:#{id}", mode: :now, timeout: @timeout]
+
     answer =
-      case mod.notify(server, row.agent, text, key: "allow:#{id}", timeout: @timeout) do
+      case mod.notify(server, row.agent, text, opts) do
         {:ok, _} -> {:ok, %{rule_id: id, rule: row.rule}}
         {:refused, reason} -> {:unknown, {:notice, reason}}
         {:unknown, reason} -> {:unknown, {:notice, reason}}

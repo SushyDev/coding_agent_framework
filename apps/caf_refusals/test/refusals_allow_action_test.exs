@@ -25,6 +25,7 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
     @moduledoc false
     # A `Mailbox` whose `notify/4` stores every notice and tells the test.
     def notify(test, to, text, opts) do
+      :now = Keyword.fetch!(opts, :mode)
       send(test, {:notice, to, text, opts[:key]})
       {:ok, {:queued, 1}}
     end

@@ -616,25 +616,27 @@ defmodule CodingAgentFramework.Mailbox do
   it quiet, as `message/5`'s does (F-488): it rides the addressee's next waking row. `:news` does
   the same up to `news_bound:`, and then wakes (F-1033): for a word that asks nothing. Option
   `:quiet`: true marks it as its sender's progress, as `message/5`'s does (F-449); it changes
-  only its widget. Option `:mode` (F-859): `:next_turn` (the default), or `:now`, as `message/5`'s:
-  the row goes into a running turn at its next tool call. Only a `:msg` may be `:now`. Answers
+  only its widget. Option `:mode` (F-1065), required: `:next_turn`, or `:now`, as `message/5`'s:
+  the row, of any kind, goes into a running turn at its next tool call. Every caller says which,
+  since a `next_turn` row waits for the turn's end. Answers
   `{:ok, {:queued, id}}`, `{:ok, :stored_before}`, or `{:refused, reason}` with no row
   (`{:bad, :kind}` for another kind, `{:bad, :wake}` or `{:bad, :quiet}` for one that is not
-  such a value, `{:bad, :mode}` for another mode or a `:now` of another kind).
+  such a value, `{:bad, :mode}` for no mode or another one).
 
-      Mailbox.notify(mailbox, "app-main", "Job mcp-a-7 ended: exit 0.", key: "job:mcp-a-7")
+      Mailbox.notify(mailbox, "app-main", "Job mcp-a-7 ended: exit 0.",
+        key: "job:mcp-a-7", mode: :next_turn)
       #=> {:ok, {:queued, 9}}
       Mailbox.notify(mailbox, "app-main", "waiting on a permission: Bash", key: "prompt:p",
-        kind: :prompt, from: "app-unit")
+        kind: :prompt, from: "app-unit", mode: :now)
       #=> {:ok, {:queued, 10}}
       Mailbox.notify(mailbox, "app-main", "Delegate app-unit, in progress: …", key: "turn:h:u",
-        kind: :notice, wake: false, quiet: true)
+        kind: :notice, wake: false, quiet: true, mode: :next_turn)
       #=> {:ok, {:queued, 11}}
   """
   def notify(mailbox, to, text, opts \\ []) do
     {key, kind} = {Keyword.get(opts, :key), Keyword.get(opts, :kind, :msg)}
     {from, wake} = {Keyword.get(opts, :from, @framework), Keyword.get(opts, :wake, true)}
-    {quiet, mode} = {Keyword.get(opts, :quiet, false), Keyword.get(opts, :mode, :next_turn)}
+    {quiet, mode} = {Keyword.get(opts, :quiet, false), Keyword.get(opts, :mode)}
     call(mailbox, {:notify, to, text, key, kind, from, wake, quiet, mode}, opts)
   end
 
@@ -1592,8 +1594,7 @@ defmodule CodingAgentFramework.Mailbox do
   # row's uuid, since it carries its own prefix, nor a message's key, whose prefix is `msg:`.
   defp handle_request({:notify, to, text, key, kind, from, wake, quiet, mode}, _from, s) do
     with true <- kind in [:msg, :notice, :prompt, :notify] or {:refused, {:bad, :kind}},
-         true <-
-           mode == :next_turn or (mode == :now and kind == :msg) or {:refused, {:bad, :mode}},
+         true <- mode in [:now, :next_turn] or {:refused, {:bad, :mode}},
          true <- wake in [true, false, :news] or {:refused, {:bad, :wake}},
          true <- is_boolean(quiet) or {:refused, {:bad, :quiet}},
          true <-
@@ -4707,7 +4708,7 @@ defmodule CodingAgentFramework.Mailbox do
   # would else never get it.
   defp now_rows(s, rows, handing, room) do
     rows
-    |> Enum.filter(&(&1.status == "queued" and &1.mode == "now" and &1.kind == "msg"))
+    |> Enum.filter(&(&1.status == "queued" and &1.mode == "now"))
     |> Enum.reduce_while({[], -2}, fn m, {taken, used} ->
       with false <- MapSet.member?(handing, m.id),
            {:ok, framed} <- framed(s, m),

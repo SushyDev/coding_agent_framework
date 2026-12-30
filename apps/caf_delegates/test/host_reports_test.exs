@@ -523,7 +523,7 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
   # The end of a piece of work, stored for the agent and given to it.
   defp ended(ctx, key, status \\ "delivered") do
     {:ok, {:queued, id}} =
-      Mailbox.notify(ctx.given.mailbox, "a", "It ended.", key: key, wake: false)
+      Mailbox.notify(ctx.given.mailbox, "a", "It ended.", key: key, wake: false, mode: :next_turn)
 
     Table.update(ctx.table, id, status: status)
     Table.get(ctx.table, id).uuid
@@ -933,7 +933,9 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
     end
 
     defp message(ctx) do
-      {:ok, {:queued, id}} = Mailbox.notify(ctx.given.mailbox, "a", "One more.", key: "more")
+      {:ok, {:queued, id}} =
+        Mailbox.notify(ctx.given.mailbox, "a", "One more.", key: "more", mode: :next_turn)
+
       Table.get(ctx.table, id)
     end
 

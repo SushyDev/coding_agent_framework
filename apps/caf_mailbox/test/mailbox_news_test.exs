@@ -143,7 +143,7 @@ defmodule CodingAgentFramework.MailboxNewsTest do
   end
 
   test "a notice is news when its sender says so", ctx do
-    notify = &Mailbox.notify(ctx.mailbox, "main", "It has started.", wake: &1)
+    notify = &Mailbox.notify(ctx.mailbox, "main", "It has started.", wake: &1, mode: :next_turn)
     assert {:ok, {:queued, id}} = notify.(:news)
     assert %{status: "queued", wake: 2} = row(ctx, id)
     assert {:refused, {:bad, :wake}} = notify.(:later)

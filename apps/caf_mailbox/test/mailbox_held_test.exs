@@ -99,7 +99,7 @@ defmodule CodingAgentFramework.MailboxHeldTest do
 
   # A reply or a notice is no message its sender waits on: only `msg` rows are told.
   test "a held notice is not itself told as held", ctx do
-    assert {:ok, _} = Mailbox.notify(ctx.mailbox, "d1", "a notice", key: "n1")
+    assert {:ok, _} = Mailbox.notify(ctx.mailbox, "d1", "a notice", key: "n1", mode: :next_turn)
     assert {:ok, {:queued, id}} = Mailbox.message(ctx.mailbox, "main", "d1", "a message")
     {:ok, [told]} = held_notices_until(ctx, "main", 1)
     assert told.text =~ "message #{id} to d1"

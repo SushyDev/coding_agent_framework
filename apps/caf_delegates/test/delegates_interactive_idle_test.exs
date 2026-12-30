@@ -55,7 +55,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveIdleTest do
     {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.dir, "caf.db"))
     rows = Enum.reject(Enum.map(1..20, &Mailbox.Table.get(mtable, &1)), &is_nil/1)
 
-    assert [%{to_agent: "main", text: notice}] =
+    assert [%{to_agent: "main", text: notice, mode: "now"}] =
              Enum.filter(rows, &(&1.from_agent == "framework" and &1.kind == "msg"))
 
     assert notice =~ "Delegate #{name} is idle with no report"
@@ -105,7 +105,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveIdleTest do
 
     Agent.update(ctx.clock, &(&1 + 1_000))
     settle(ctx)
-    assert [%{to_agent: "main", wake: 1, text: text}] = stalls(ctx)
+    assert [%{to_agent: "main", wake: 1, mode: "now", text: text}] = stalls(ctx)
     assert text =~ "Delegate #{name} has stalled: no tool call and no turn end for at least 60 s"
     assert text =~ "its turn reads running"
 

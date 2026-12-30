@@ -1078,7 +1078,10 @@ defmodule CodingAgentFramework.NodeTest do
     assert [json, words] = tool_texts(path, "screen", %{"agent" => "d1"})
     assert JSON.decode!(json) == %{"refused" => ["on_host", "mac"]}
     assert words == MCP.text({:refused, {:on_host, "mac"}})
-    assert {:ok, {:queued, _}} = Mailbox.notify(parts.mailbox, "d1", "a late end")
+
+    assert {:ok, {:queued, _}} =
+             Mailbox.notify(parts.mailbox, "d1", "a late end", mode: :next_turn)
+
     assert [_, _, _] = MCP.calls(parts.mcp)
 
     refute_file(node, "mcp/mcp.db")
@@ -1240,7 +1243,9 @@ defmodule CodingAgentFramework.NodeTest do
     db = Path.join(c.home, "caf.db")
 
     said = fn sup ->
-      Mailbox.notify(CodingAgentFramework.parts(sup).mailbox, "d1", "a late end")
+      Mailbox.notify(CodingAgentFramework.parts(sup).mailbox, "d1", "a late end",
+        mode: :next_turn
+      )
     end
 
     assert said.(start(c)) == {:refused, {:unknown_agent, "d1"}}
@@ -1292,7 +1297,7 @@ defmodule CodingAgentFramework.NodeTest do
     assert [report] = texts.("main")
     assert report =~ "It is done."
 
-    assert {:ok, _} = Mailbox.notify(parts.mailbox, "d1", "One more thing.")
+    assert {:ok, _} = Mailbox.notify(parts.mailbox, "d1", "One more thing.", mode: :next_turn)
     sent = fn -> Store.query(db, "SELECT kind FROM link_orders WHERE agent = 'd1'", []) end
 
     {:ok, _} =

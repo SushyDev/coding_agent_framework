@@ -16,6 +16,7 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
     @moduledoc false
     # The mail keeps one message for each key.
     def notify(test, to, text, opts) do
+      :now = Keyword.fetch!(opts, :mode)
       send(test, {:mail, self(), to, opts[:key], text})
       receive(do: ({:stored, answer} -> answer), after: (30_000 -> {:unknown, :no_word}))
     end

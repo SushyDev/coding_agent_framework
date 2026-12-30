@@ -1426,7 +1426,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     tick(ctx, 1_000)
     cue(ctx, current(ctx))
-    assert [%{to_agent: "main", text: text}] = notices(ctx)
+    assert [%{to_agent: "main", text: text, mode: "now"}] = notices(ctx)
     assert text =~ "Delegate #{name} has stalled: no tool call and no turn end for at least 60 s"
     assert text =~ "its last API request failed and was tried again (overloaded, attempt 2 of 10)"
 
@@ -1484,7 +1484,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     tick(ctx, 60_000)
     cue(ctx, current(ctx))
-    assert [%{to_agent: "main", text: text}] = notices(ctx)
+    assert [%{to_agent: "main", text: text, mode: "now"}] = notices(ctx)
     assert text =~ "Delegate #{name} is idle with no report"
 
     # Once per idle state: a later cue, and a restart whose bound then passes again, tell no more.
@@ -2082,7 +2082,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
 
     # Its end is stored before its part forgets it.
-    opts = [key: "run:run-1:ended", kind: :notice]
+    opts = [key: "run:run-1:ended", kind: :notice, mode: :next_turn]
     {:ok, {:queued, e}} = Mailbox.notify(ctx.mailbox, w.name, "caf-run run-1: ended", opts)
     work(w, %{open: []})
     %{uuid: eu} = Mailbox.Table.get(ctx.mtable, e)
@@ -2105,7 +2105,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     late = start_supervised!({__MODULE__.LateMarkMailbox, {mailbox(ctx), "sending"}})
     w = framework_work(ctx, %{open: ["run-1"]}, mailbox: late)
     held(ctx, w, ["run run-1"])
-    opts = [key: "run:run-1:ended", kind: :notice]
+    opts = [key: "run:run-1:ended", kind: :notice, mode: :next_turn]
     {:ok, {:queued, e}} = Mailbox.notify(ctx.mailbox, w.name, "caf-run run-1: ended", opts)
     work(w, %{open: []})
     %{uuid: eu} = Mailbox.Table.get(ctx.mtable, e)
@@ -2125,7 +2125,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     queued = start_supervised!({__MODULE__.LateMarkMailbox, {mailbox(ctx), "queued"}})
     w = framework_work(ctx, %{open: ["run-1"]}, mailbox: queued)
     held(ctx, w, ["run run-1"])
-    opts = [key: "run:run-1:ended", kind: :notice]
+    opts = [key: "run:run-1:ended", kind: :notice, mode: :next_turn]
     {:ok, {:queued, e}} = Mailbox.notify(ctx.mailbox, w.name, "caf-run run-1: ended", opts)
     work(w, %{open: []})
     %{uuid: eu} = Mailbox.Table.get(ctx.mtable, e)
@@ -5923,7 +5923,9 @@ defmodule CodingAgentFramework.DelegatesTest do
     took =
       for i <- 1..200, reduce: 0 do
         took ->
-          {:ok, {:queued, _}} = Mailbox.notify(mailbox(ctx), "main", "Note #{i}.", key: "n#{i}")
+          {:ok, {:queued, _}} =
+            Mailbox.notify(mailbox(ctx), "main", "Note #{i}.", key: "n#{i}", mode: :next_turn)
+
           began = System.monotonic_time(:microsecond)
           GenServer.cast(delegates, :seats)
           :sys.get_state(delegates, scaled(60_000))

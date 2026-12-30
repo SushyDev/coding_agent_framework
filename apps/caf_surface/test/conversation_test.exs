@@ -195,7 +195,9 @@ defmodule CodingAgentFramework.SurfaceConversationTest do
             Mailbox.message(parts.mailbox, "operator", "app-main", text, key: key)
 
     {:ok, {:queued, _}} = Mailbox.message(parts.mailbox, "operator", "app-main", "No key.")
-    {:ok, {:queued, _}} = Mailbox.notify(parts.mailbox, "app-main", "Job ended.", key: "job:7")
+
+    {:ok, {:queued, _}} =
+      Mailbox.notify(parts.mailbox, "app-main", "Job ended.", key: "job:7", mode: :next_turn)
 
     assert {:ok, %{queued: queued}} = CodingAgentFramework.conversation(instance, "app-main")
 

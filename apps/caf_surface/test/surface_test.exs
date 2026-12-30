@@ -1298,6 +1298,52 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert line =~ "/bin/caf-run' heavy 't2' 'app-main' -- 'make it'"
   end
 
+  # F-1065: the reason of a deny is a `now` message, so the turn that was denied reads it.
+  test "a deny's reason reaches the running turn at its next tool call", ctx do
+    {:ok, config} = Config.new(ctx.fields)
+    parts = start(config)
+    %{id: row} = Table.get(ctx.sessions, "ws", "app-main")
+    pid = String.to_integer(System.pid())
+    fields = [account: "work", session_id: "denied", status: "running", pid: pid]
+    :ok = Table.update(ctx.sessions, row, fields)
+
+    held = fn event, id ->
+      call = %{"tool_name" => "Bash", "tool_input" => %{"command" => "make it"}}
+      hook = %{"hook_event_name" => event, "session_id" => "denied", "tool_use_id" => id}
+      body = JSON.encode!(Map.merge(hook, call))
+
+      {:ok, {:held, hold, ref, _wait}} =
+        CodingAgentFramework.Intake.post(parts.intake, "work", body)
+
+      {hold, ref}
+    end
+
+    decided = fn {hold, ref} ->
+      assert_receive {^ref, {:decision, decision}}, scaled(10_000)
+      CodingAgentFramework.Intake.written(parts.intake, hold, ref)
+      decision
+    end
+
+    {hold, _} = denied = held.("PermissionDenied", "t1")
+    deny = {:deny, "Use the land tool instead."}
+    refusals = parts.refusals
+
+    answer =
+      Task.async(CodingAgentFramework.Refusals, :decide_held, [
+        refusals,
+        "operator",
+        "app-main",
+        hold,
+        deny
+      ])
+
+    decided.(denied)
+    assert {:ok, :denied} = Task.await(answer, scaled(10_000))
+
+    context = JSON.decode!(decided.(held.("PostToolUse", "t2")))["hookSpecificOutput"]
+    assert context["additionalContext"] =~ "Use the land tool instead."
+  end
+
   # A session's start through the app's hook (F-236).
   defmodule StartHooks do
     @behaviour CodingAgentFramework.ToolHooks

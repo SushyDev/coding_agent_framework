@@ -165,7 +165,7 @@ defmodule CodingAgentFramework.MailboxNowTest do
   # F-859: the framework's own word may be a `now` row; without the mode it waits for the turn's end.
   test "a `now` notify reaches a running turn at its next tool call, a plain one does not", ctx do
     main = main(ctx)
-    {:ok, {:queued, plain}} = Mailbox.notify(ctx.mailbox, "main", "Later.")
+    {:ok, {:queued, plain}} = Mailbox.notify(ctx.mailbox, "main", "Later.", mode: :next_turn)
     assert tool_call(ctx, main, "t1") == nil
     {:ok, {:queued, now}} = Mailbox.notify(ctx.mailbox, "main", "Done.", key: "k", mode: :now)
     %{uuid: uuid} = Table.get(ctx.mtable, now)
@@ -177,8 +177,23 @@ defmodule CodingAgentFramework.MailboxNowTest do
     assert {:ok, %{via: "tool_context"}} = until(ctx, now, &(&1.status == "delivered"))
     assert %{status: "queued", mode: "next_turn"} = Table.get(ctx.mtable, plain)
 
-    for opts <- [[mode: :later], [mode: nil], [mode: :now, kind: :notice]] do
+    for opts <- [[], [mode: :later], [mode: nil]] do
       assert Mailbox.notify(ctx.mailbox, "main", "No.", opts) == {:refused, {:bad, :mode}}
+    end
+  end
+
+  test "a `now` notify of every kind reaches a running turn", ctx do
+    main = main(ctx)
+
+    for {kind, i} <- Enum.with_index([:notice, :notify, :prompt]) do
+      opts = [key: "k:#{kind}", kind: kind, from: "main", mode: :now]
+      {:ok, {:queued, id}} = Mailbox.notify(ctx.mailbox, "main", "Word of a #{kind}.", opts)
+      %{uuid: uuid} = Table.get(ctx.mtable, id)
+
+      {hold, ref, context} = held_call(ctx, main, "k#{i}")
+      assert context =~ "Word of a #{kind}.\n\n[delivery #{uuid}]"
+      Intake.written(ctx.intake, hold, ref)
+      assert {:ok, %{via: "tool_context"}} = until(ctx, id, &(&1.status == "delivered"))
     end
   end
 

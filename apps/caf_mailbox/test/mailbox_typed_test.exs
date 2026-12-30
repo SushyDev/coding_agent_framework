@@ -78,7 +78,7 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     assert pid == main.pid
 
     {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "d1", "main", "two")
-    {:ok, {:queued, three}} = Mailbox.notify(ctx.mailbox, "main", "three")
+    {:ok, {:queued, three}} = Mailbox.notify(ctx.mailbox, "main", "three", mode: :next_turn)
     cue(ctx)
     assert %{status: "queued"} = Table.get(ctx.mtable, two)
     assert %{status: "queued"} = Table.get(ctx.mtable, three)
