@@ -128,6 +128,32 @@ defmodule CodingAgentFramework.SessionsRefreshStopTest do
     assert status(ctx) == "running"
   end
 
+  # F-1086 (`Move.tla`'s StopAskedAgain): a move asks its stop at each reader's cue, so a refusal
+  # writes no row. A refresh's row, read `stopping` and then `running`, is written.
+  test "a move's stop refused while a turn runs leaves the row as it was", ctx do
+    sessions = sessions(ctx)
+
+    assert {:ok, %{pid: pid}} =
+             Sessions.start(sessions, "alpha", ctx.account, on_screen(ctx, :running))
+
+    {:ok, _} =
+      await(fn ->
+        refused = Sessions.stop(sessions, "alpha", press: @press, for: :move)
+        if refused == {:refused, {:not_idle, "busy"}}, do: {:ok, refused}, else: refused
+      end)
+
+    # Every write of a row moves its `updated_at`.
+    before = Table.get(ctx.table, "test", "alpha")
+
+    for _ <- 1..3 do
+      assert {:refused, {:not_idle, "busy"}} =
+               Sessions.stop(sessions, "alpha", press: @press, for: :move)
+    end
+
+    assert Table.get(ctx.table, "test", "alpha") == before
+    assert alive?(pid)
+  end
+
   # A dialog the process itself waits on is part of its turn: the session file says `waiting`.
   test "an open dialog refuses the stop", ctx do
     sessions = sessions(ctx)

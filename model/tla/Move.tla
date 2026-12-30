@@ -1534,8 +1534,8 @@ StopUnanswered ==
 \* Mover's row says stopping until the process is gone, through this spec's `ending` too. Under
 \* TermAgain it asks on the answer alone, so it asks a stop whose SIGTERM went (`twice`).
 \* This spec folds a stop refused by a reading of the turn into IdleRead, which waits with the
-\* row stopping for the turn and the background commands to end. The code's row goes back to
-\* running on that refusal, and the Mover asks again at the reader's cue (registry, stream)
+\* row stopping for the turn and the background commands to end. The code reads the turn before
+\* it writes, so such a stop leaves its row running (F-1086), and the Mover asks again at the reader's cue (registry, stream)
 \* that the end of the turn, the dialog or the command sends: the step that enables IdleRead
 \* here. So the code's timer stands only where no such cue comes: an unknown answer, a reading
 \* that failed (unread), no blocker at all, or a row sending or a call, whose end is a cue that
