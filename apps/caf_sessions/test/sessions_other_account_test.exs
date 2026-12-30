@@ -8,7 +8,7 @@ defmodule CodingAgentFramework.SessionsOtherAccountTest do
   import CodingAgentFramework.SessionsSetup
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Accounts, HeadlessStandIn, Sessions, SessionsSetup}
+  alias CodingAgentFramework.{Accounts, HeadlessStandIn, Holder, Sessions, SessionsSetup}
   alias CodingAgentFramework.Sessions.Table
 
   setup {SessionsSetup, :sessions}
@@ -54,7 +54,8 @@ defmodule CodingAgentFramework.SessionsOtherAccountTest do
 
     assert {:ok, %{session_id: id}} = Sessions.start(ctx.sessions, "m1", ctx.account, launch)
     row = Table.get(ctx.table, "test", "m1")
-    assert {:ok, _} = Sessions.stop(ctx.sessions, "m1")
+    assert {:ok, _} = Sessions.stop(ctx.sessions, "m1", press: ctx.press)
+    freed(ctx, "m1")
     Table.update(ctx.table, row.id, ran_on: ~s(["other","work"]), session_id: id, resume: id)
     assert {:ok, _} = Sessions.resume(ctx.sessions, "m1", ctx.account, id, launch)
     assert File.read!(seen) == "[]\n[1]\n"
@@ -113,7 +114,7 @@ defmodule CodingAgentFramework.SessionsOtherAccountTest do
 
     assert {:ok, _} = resume(%{ctx | sessions: sessions}, ctx.account, id)
     assert asks(ctx, id) == 1
-    assert {:ok, _} = Sessions.stop(sessions, "d1")
+    stopped(%{ctx | sessions: sessions})
 
     again.(["third"], :third)
     refute_received {:third, _, _}
@@ -136,7 +137,18 @@ defmodule CodingAgentFramework.SessionsOtherAccountTest do
   defp resume(ctx, account, id),
     do: Sessions.resume(ctx.sessions, "d1", account, id, headless(ctx, :on_message))
 
-  defp stopped(ctx), do: assert({:ok, _} = Sessions.stop(ctx.sessions, "d1"))
+  # Its turn is over before the stop, and its name is free only once its dtach master ended too.
+  defp stopped(ctx) do
+    turn_ended(ctx, row(ctx).session_id)
+    assert {:ok, _} = Sessions.stop(ctx.sessions, "d1", press: ctx.press)
+    freed(ctx, "d1")
+  end
+
+  defp freed(ctx, name) do
+    absent = fn -> if Holder.state(ctx.holder, name) == {:ok, :absent}, do: {:ok, :absent} end
+    assert {:ok, :absent} = await(absent)
+  end
+
   defp row(ctx), do: Table.get(ctx.table, "test", "d1")
   defp ran_on(ctx), do: JSON.decode!(row(ctx).ran_on)
 
