@@ -315,7 +315,8 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     :ok = :file.write(ctx.hold, "g")
     assert told(ctx, early) == %{"ok" => %{"delegate" => "slow-unit-slow"}}
     assert Table.get(ctx.dtable, act).status in ~w(running finished)
-    assert [_one] = outcomes(ctx, call)
+    # F-1083: a good start is news.
+    assert [%{wake: 2}] = outcomes(ctx, call)
   end
 
   test "start_delegate refused after its claim tells the refusal as its message", ctx do
@@ -325,6 +326,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
              early = tool(ctx, "main", "start_delegate", args)
 
     assert %{"refused" => _reason} = told(ctx, early)
+    assert [%{wake: 1}] = outcomes(ctx, early["ok"]["call"])
     assert %{status: "refused"} = Table.get(ctx.dtable, act)
   end
 
@@ -625,6 +627,8 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
       %{text: text} = ctx
       assert %{"ok" => %{"report" => ^text, "outcome" => "message"}} = early = ends(ctx)
       assert %{"ok" => %{"done" => "stopped"}} = told(ctx, early)
+      # F-1083: the parent read the report in the first answer, so the good outcome is news.
+      assert [%{wake: 2}] = outcomes(ctx, early["ok"]["call"])
       assert %{status: "delivered", via: "call"} = report(ctx)
       assert Mailbox.take_report(ctx.mailbox, "main", "app-unit-one") == {:refused, :not_due}
     end
@@ -635,6 +639,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
       assert %{"ok" => ok} = early = ends(ctx)
       refute Map.has_key?(ok, "report")
       assert told(ctx, early) == %{"refused" => ["report", "sending"]}
+      assert [%{wake: 1}] = outcomes(ctx, ok["call"])
       assert %{status: "sending"} = report(ctx)
       assert Mailbox.told(ctx.mailbox, id, :written) == {:ok, :delivered}
     end
