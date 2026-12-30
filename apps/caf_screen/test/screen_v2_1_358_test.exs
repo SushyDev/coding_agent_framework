@@ -1,0 +1,134 @@
+defmodule CodingAgentFramework.Screen.V2_1_358Test do
+  # Each 2.1.358 fixture reads as the screen it holds. The fixtures are captures of the pinned
+  # program against the scripted server; their manifest names each one's state. A state that
+  # 2.1.354 was captured in too reads as there, where `screen_v2_1_354_test.exs` states each
+  # reading in full. Only what differs from one capture to the next is set aside.
+  use ExUnit.Case, async: true
+
+  alias CodingAgentFramework.Screen
+
+  @release "2.1.358"
+  @before "2.1.354"
+  @fixtures Path.expand("fixtures/2.1.358", __DIR__)
+  @fixtures_before Path.expand("fixtures/2.1.354", __DIR__)
+
+  @external_resource Path.join(@fixtures, "manifest.json")
+  @manifest JSON.decode!(File.read!(Path.join(@fixtures, "manifest.json")))
+  @manifest_before JSON.decode!(File.read!(Path.join(@fixtures_before, "manifest.json")))
+
+  @states @manifest["fixtures"] |> Enum.map(& &1["state"]) |> Enum.uniq()
+  @states_before @manifest_before["fixtures"] |> Enum.map(& &1["state"]) |> Enum.uniq()
+  # 2.1.354's captures of these two name another folder, so they have a test of their own.
+  @apart ~w(permission-menu-text-before-enter permission-menu-text-after-enter)
+  @shared Enum.filter(@states, &(&1 in @states_before and &1 not in @apart))
+
+  defp fixture(name, dir \\ @fixtures), do: File.read!(Path.join(dir, name))
+
+  defp read!(name) do
+    assert {:ok, screen} = Screen.read(fixture(name), @release)
+    screen
+  end
+
+  # The scripted server's port, the clock, and where a long path is cut differ from capture to
+  # capture.
+  defp steady(text) when is_binary(text) do
+    text
+    |> String.replace(~r/127\.0\.0\.1:\d+/, "127.0.0.1:0")
+    |> String.replace(~r/([A-Z][a-z]{2} \d+, (\d{4}, )?)?\d+(:\d\d)?[ap]m/, "<time>")
+    |> String.replace(~r/[a-z-]+…/, "…")
+  end
+
+  defp steady(list) when is_list(list), do: Enum.map(list, &steady/1)
+  defp steady(%{} = map), do: Map.new(map, fn {k, v} -> {steady(k), steady(v)} end)
+  defp steady({tag, value}), do: {tag, steady(value)}
+  defp steady(other), do: other
+
+  test "the manifest names this release, and each fixture with escapes and without" do
+    assert @manifest["claude_version"] == @release
+    fixtures = @manifest["fixtures"]
+    assert Enum.count(fixtures, & &1["escapes"]) == Enum.count(fixtures, &(!&1["escapes"]))
+  end
+
+  for state <- @shared, form <- ["txt", "ansi"] do
+    test "#{state}.#{form} reads as 2.1.354's" do
+      file = "#{unquote(state)}.#{unquote(form)}"
+      assert {:ok, before} = Screen.read(fixture(file, @fixtures_before), @before)
+      assert steady(read!(file)) == steady(before)
+    end
+  end
+
+  @yes "Yes"
+  @always "Yes, and always allow access to /work/repo from this project"
+  @auto "Yes, and switch to auto mode · auto mode handles these prompts for you"
+  @options [@yes, @always, @auto, "No"]
+
+  # A session with a name draws the box's rule under a menu, and then the menu's title is read too.
+  for {form, more} <- [
+        plain: %{kind: :permission},
+        named: %{
+          kind: :menu,
+          title: "Bash command",
+          detail: ["Touch a file", "touch ran", "Do you want to proceed?"]
+        }
+      ],
+      {selected, at} <- Enum.with_index(@options, 1),
+      ext <- ["txt", "ansi"] do
+    @more more
+    test "the #{form} Bash menu with its marker on option #{at} (#{ext})" do
+      menu = Map.merge(%{state: :dialog, options: @options, selected: unquote(selected)}, @more)
+      name = "permission-menu-#{unquote(form)}-marker-#{unquote(at)}.#{unquote(ext)}"
+      assert read!(name) == menu
+    end
+  end
+
+  test "tab on Yes turns it into the option that takes a text, and Esc leaves an idle box" do
+    amended = "Yes, and tell Claude what to do next"
+
+    assert %{selected: ^amended, options: [^amended | _]} =
+             read!("permission-menu-plain-tab.ansi")
+
+    assert read!("permission-menu-refused.ansi") == %{state: :idle, box: :empty}
+  end
+
+  test "a menu over a box that holds a person's text has no option marked, and none has keys" do
+    assert %{options: @options, selected: nil, text_in_box: true} =
+             menu = read!("permission-menu-text-before-enter.ansi")
+
+    assert Screen.option_keys(menu, @yes) == {:refused, :text_in_box}
+    assert %{options: @options, selected: @yes} = read!("permission-menu-text-after-enter.ansi")
+  end
+
+  test "auto mode's dialog for a check it cannot make, and the menu with no numbers after it" do
+    assert %{title: "Auto mode can't check actions in this session"} =
+             read!("auto-mode-unchecked-dialog.ansi")
+
+    for {at, selected} <- [{1, "No"}, {2, "Yes"}] do
+      assert %{options: ["No", "Yes"], selected: ^selected} =
+               read!("permission-menu-unnumbered-main-marker-#{at}.ansi")
+    end
+  end
+
+  test "the result lines of /model, /reload-plugins and /mcp reconnect all" do
+    assert {:ok, %{result: "Set model to Haiku 5.5" <> _}} =
+             Screen.result(fixture("model-switched.ansi"), @release, "/model haiku")
+
+    assert {:ok, %{result: "Reloaded" <> _}} =
+             Screen.result(fixture("reload-plugins.ansi"), @release, "/reload-plugins")
+
+    assert {:ok, %{result: :none_needed}} =
+             Screen.reconnect(fixture("mcp-reconnect-all.ansi"), @release, :all)
+  end
+
+  test "a menu taller than its pane is cut, and what stands of it is read" do
+    for {what, last, question} <- [
+          {"bash", " │ touch line-40-of-a-long-command", "Do you want to proceed?"},
+          {"write", "  60 line 60", "Do you want to create long.txt?"}
+        ] do
+      screen = fixture("permission-cut-#{what}.ansi")
+      assert {:unknown, {:unrecognized, @release}} = Screen.read(screen, @release)
+      assert {:ok, menu} = Screen.cut_menu(screen, @release)
+      assert %{question: ^question, selected: @yes} = menu
+      assert List.last(menu.rows) == last
+    end
+  end
+end

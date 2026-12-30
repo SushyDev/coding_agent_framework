@@ -7240,7 +7240,7 @@ reading for delegates:
   - `Delegates` reads the turn of a headless row only once its start is confirmed. Else the "Not
     logged in" on which a bare process ends would mark a healthy account.
   - The check may end a process only on a release whose start lines were recorded
-    (`Sessions.StartCheck.recorded/0`: 2.1.322 and 2.1.354). On any other the process runs, and
+    (`Sessions.StartCheck.recorded/0`: 2.1.322, 2.1.354 and 2.1.358). On any other the process runs, and
     `expects` names the release as `unchecked` and says what was `missing`. So a new pinned release
     needs a run of `cli_start_lines_test.exs`, then its line in that list.
   - An app with no such hook and no servers has nothing to check, and is not checked. Nor is a row
@@ -8892,7 +8892,7 @@ section.
   callback passes, allows or asks a call whose session, agent, tool and whole input match an
   unasked grant, the hook answers `ask`, actor `once`, and binds the grant to the call's
   `tool_use_id`. That call's `PermissionRequest` is answered `allow`, actor `once`, and the
-  grant is spent. The request has no `tool_use_id` on 2.1.322 and 2.1.354 (F-994), so one
+  grant is spent. The request has no `tool_use_id` on 2.1.322, 2.1.354 and 2.1.358 (F-994), so one
   without it spends the grant asked for a call of the same session, agent, tool and whole input;
   one with an id spends only that call's. A request with no id that finds no such grant is a
   problem row, not held. A deny or a correction from the app wins, and the grant stays until its

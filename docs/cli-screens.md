@@ -599,7 +599,7 @@ a `permission` prompt, and the `answer` tool answers it.
   `retrying: true`, and on a hooks' spinner running alone. `Screen.activity/2` gives the verb
   "Compacting conversation", the clock and `compacting: true`, and none of them on the retry line.
   **Acts**: `interrupt` (Escape) ends it: the box is idle and holds `/compact` and its hint again.
-  *Captured* on 2.1.322 and 2.1.354.
+  *Captured* on 2.1.322 and 2.1.354, and read live on 2.1.358.
 - **Test**: a summary answer held back (`ScriptedApi`'s `compact:` with `:hold`).
 
 ### S-76. Compacted

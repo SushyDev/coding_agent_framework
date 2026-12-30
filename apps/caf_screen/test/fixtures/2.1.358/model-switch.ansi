@@ -1,0 +1,40 @@
+
+[38;2;215;119;87m ▐[48;2;0;0;0m▛███▛█[39m[49m   [1mClaude Code[0m [38;2;168;168;168mv2.1.358[39m
+[38;2;215;119;87m▝▜[48;2;0;0;0m█████[49m█▀[39m  [38;2;168;168;168mSonnet 5.6 · Claude Max[39m
+[38;2;215;119;87m ▝▝   ▝▝ [39m  [38;2;168;168;168m/work/repo[39m
+
+[38;2;215;119;87m▎[39m [1mAuto mode is now Claude Code's default permission mode.[0m
+[38;2;215;119;87m▎[39m [38;2;168;168;168mAuto mode lets Claude handle permission prompts automatically. Claude checks each tool call for risky actions and prompt injection before executing, runs the
+[38;2;215;119;87m▎[39m [38;2;168;168;168mones it assesses as lower-risk, and blocks the rest.[39m
+[38;2;215;119;87m▎[39m [38;2;168;168;168m]8;id=awvmy8;https://code.claude.com/docs/en/permission-modes\https://code.claude.com/docs/en/permission-modes[39m]8;;\
+
+[38;2;168;168;168m[48;2;50;50;50m❯ [38;2;255;255;255mgo text now[39m
+
+[38;2;255;255;255m[49m●[39m A reply.
+
+[38;2;168;168;168m✻[39m [38;2;168;168;168mCogitated for 0s · done 1:23 AM[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[38;2;255;193;7m▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+[39m  [1m[38;2;255;193;7mSwitch model?[0m
+  [38;2;168;168;168mYour next response will be slower and use more tokens[39m
+
+  This conversation is cached for the current model. Switching to [1mHaiku 5.5[0m means the full history gets re-read.
+
+  [38;2;177;185;249m❯[39m [38;2;168;168;168m1. [38;2;177;185;249mYes, switch to Haiku 5.5[39m
+    [38;2;168;168;168m2. [39mNo, go back
+
+  [38;2;168;168;168menter to confirm · esc to cancel[39m

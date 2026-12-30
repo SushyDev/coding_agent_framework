@@ -95,6 +95,7 @@ defmodule CodingAgentFramework.Cli.McpReconnectTest do
   use CodingAgentFramework.CliCase, async: true
 
   alias CodingAgentFramework.Cli.McpReconnectTest.Slow
+  alias CodingAgentFramework.Example.Run
   alias CodingAgentFramework.{ScriptedApi, TestHost}
 
   @servers ~w(slow late gone spare)
@@ -118,6 +119,7 @@ defmodule CodingAgentFramework.Cli.McpReconnectTest do
   test "what /mcp reconnect prints, asks and cuts" do
     ctx = start_cli_tree!("reconnect", @script)
     ports = Map.new(@servers, &{&1, TestHost.free_port()})
+    settled!(ctx)
     allow!(ctx, ports)
 
     up(ports, "slow", "slow-1", [])
@@ -145,6 +147,22 @@ defmodule CodingAgentFramework.Cli.McpReconnectTest do
     note(ctx, "hold2 called", called(ctx, "go new", ~r/New done/))
 
     note(ctx, "calls open on slow and late, slow by name", open_calls(ctx))
+  end
+
+  # The `Settings` part writes every account's files again in a first pass that begins once the
+  # tree is up. Servers written before its end would be lost, so its end is waited for.
+  defp settled!(ctx) do
+    await!(
+      ctx,
+      "the settings' first pass",
+      fn ->
+        case TestHost.state_of(Run.parts(ctx.run).settings).pass do
+          nil -> {:ok, :done}
+          pass -> {:not_yet, pass}
+        end
+      end,
+      60_000
+    )
   end
 
   # Writes each account's own `mcp.json`, which goes with caf's file of the agent at its start,
@@ -257,8 +275,19 @@ defmodule CodingAgentFramework.Cli.McpReconnectTest do
         TestHost.scaled(60_000)
       )
 
+    # Not the main's second "Noted": both ends may reach it in one turn, which draws only one.
     ended =
-      TestHost.await_or_timeout(fn -> allowed(ctx, ~r/Noted two/) end, TestHost.scaled(120_000))
+      TestHost.await_or_timeout(
+        fn ->
+          allow_all(ctx, ctx.main)
+          results = subagent_results(ctx)
+
+          if length(results) == 2,
+            do: {:ok, tail(screen(ctx, ctx.main))},
+            else: {:not_yet, results}
+        end,
+        TestHost.scaled(60_000)
+      )
 
     record_screen!(ctx, ctx.main, "mcp-reconnect-open-calls-after")
 

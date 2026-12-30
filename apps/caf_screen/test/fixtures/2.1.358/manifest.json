@@ -1,0 +1,752 @@
+{
+  "claude_version": "2.1.358",
+  "tmux": "tmux 3.8",
+  "dry_run": false,
+  "source": "F-1061: the pinned binary in tmux against the CLI tier's scripted server, with a login made up for the test. The base folder is written /work.",
+  "fixtures": [
+    {
+      "file": "add-dir-dialog.txt",
+      "state": "add-dir-dialog",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "add-dir-dialog.ansi",
+      "state": "add-dir-dialog",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "api-error-500.txt",
+      "state": "api-error-500",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "api-error-500.ansi",
+      "state": "api-error-500",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "api-error-529.txt",
+      "state": "api-error-529",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "api-error-529.ansi",
+      "state": "api-error-529",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "api-error-timeout.txt",
+      "state": "api-error-timeout",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "api-error-timeout.ansi",
+      "state": "api-error-timeout",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "api-retrying-529.txt",
+      "state": "api-retrying-529",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "api-retrying-529.ansi",
+      "state": "api-retrying-529",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "api-retrying.txt",
+      "state": "api-retrying",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "api-retrying.ansi",
+      "state": "api-retrying",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "api-retrying-timeout.txt",
+      "state": "api-retrying-timeout",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "api-retrying-timeout.ansi",
+      "state": "api-retrying-timeout",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "ask-question.txt",
+      "state": "ask-question",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "ask-question.ansi",
+      "state": "ask-question",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "auto-mode-unchecked-dialog.txt",
+      "state": "auto-mode-unchecked-dialog",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "auto-mode-unchecked-dialog.ansi",
+      "state": "auto-mode-unchecked-dialog",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "box-newline.txt",
+      "state": "box-newline",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "box-newline.ansi",
+      "state": "box-newline",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "box-newline-ctrl-l.txt",
+      "state": "box-newline-ctrl-l",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "box-newline-ctrl-l.ansi",
+      "state": "box-newline-ctrl-l",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "box-paste-fold.txt",
+      "state": "box-paste-fold",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "box-paste-fold.ansi",
+      "state": "box-paste-fold",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "box-paste-fold-ctrl-l.txt",
+      "state": "box-paste-fold-ctrl-l",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "box-paste-fold-ctrl-l.ansi",
+      "state": "box-paste-fold-ctrl-l",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "box-short-ctrl-l.txt",
+      "state": "box-short-ctrl-l",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "box-short-ctrl-l.ansi",
+      "state": "box-short-ctrl-l",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "box-wrapped.txt",
+      "state": "box-wrapped",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "box-wrapped.ansi",
+      "state": "box-wrapped",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "box-wrapped-ctrl-l.txt",
+      "state": "box-wrapped-ctrl-l",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "box-wrapped-ctrl-l.ansi",
+      "state": "box-wrapped-ctrl-l",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "exited.txt",
+      "state": "exited",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "exited.ansi",
+      "state": "exited",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "idle-empty.txt",
+      "state": "idle-empty",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "idle-empty.ansi",
+      "state": "idle-empty",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "imports-dialog.txt",
+      "state": "imports-dialog",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "imports-dialog.ansi",
+      "state": "imports-dialog",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "imports-long-path.txt",
+      "state": "imports-long-path",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "imports-long-path.ansi",
+      "state": "imports-long-path",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "interrupted.txt",
+      "state": "interrupted",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "interrupted.ansi",
+      "state": "interrupted",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "login-expired.txt",
+      "state": "login-expired",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "login-expired.ansi",
+      "state": "login-expired",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "login-on-hold.txt",
+      "state": "login-on-hold",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "login-on-hold.ansi",
+      "state": "login-on-hold",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "main-idle-120.txt",
+      "state": "main-idle-120",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "main-idle-120.ansi",
+      "state": "main-idle-120",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "main-idle-400.txt",
+      "state": "main-idle-400",
+      "escapes": false,
+      "width": 400
+    },
+    {
+      "file": "main-idle-400.ansi",
+      "state": "main-idle-400",
+      "escapes": true,
+      "width": 400
+    },
+    {
+      "file": "main-text-400.txt",
+      "state": "main-text-400",
+      "escapes": false,
+      "width": 400
+    },
+    {
+      "file": "main-text-400.ansi",
+      "state": "main-text-400",
+      "escapes": true,
+      "width": 400
+    },
+    {
+      "file": "mcp-reconnect-all.txt",
+      "state": "mcp-reconnect-all",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "mcp-reconnect-all.ansi",
+      "state": "mcp-reconnect-all",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "model-switch.txt",
+      "state": "model-switch",
+      "escapes": false,
+      "width": 160
+    },
+    {
+      "file": "model-switch.ansi",
+      "state": "model-switch",
+      "escapes": true,
+      "width": 160
+    },
+    {
+      "file": "model-switched.txt",
+      "state": "model-switched",
+      "escapes": false,
+      "width": 160
+    },
+    {
+      "file": "model-switched.ansi",
+      "state": "model-switched",
+      "escapes": true,
+      "width": 160
+    },
+    {
+      "file": "not-logged-in.txt",
+      "state": "not-logged-in",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "not-logged-in.ansi",
+      "state": "not-logged-in",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "permission-create-file.txt",
+      "state": "permission-create-file",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "permission-create-file.ansi",
+      "state": "permission-create-file",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "permission-menu-named-marker-1.txt",
+      "state": "permission-menu-named-marker-1",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-named-marker-1.ansi",
+      "state": "permission-menu-named-marker-1",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-named-marker-2.txt",
+      "state": "permission-menu-named-marker-2",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-named-marker-2.ansi",
+      "state": "permission-menu-named-marker-2",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-named-marker-3.txt",
+      "state": "permission-menu-named-marker-3",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-named-marker-3.ansi",
+      "state": "permission-menu-named-marker-3",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-named-marker-4.txt",
+      "state": "permission-menu-named-marker-4",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-named-marker-4.ansi",
+      "state": "permission-menu-named-marker-4",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-named-refused.txt",
+      "state": "permission-menu-named-refused",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-named-refused.ansi",
+      "state": "permission-menu-named-refused",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-named-tab.txt",
+      "state": "permission-menu-named-tab",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-named-tab.ansi",
+      "state": "permission-menu-named-tab",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-plain-marker-1.txt",
+      "state": "permission-menu-plain-marker-1",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-plain-marker-1.ansi",
+      "state": "permission-menu-plain-marker-1",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-plain-marker-2.txt",
+      "state": "permission-menu-plain-marker-2",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-plain-marker-2.ansi",
+      "state": "permission-menu-plain-marker-2",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-plain-marker-3.txt",
+      "state": "permission-menu-plain-marker-3",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-plain-marker-3.ansi",
+      "state": "permission-menu-plain-marker-3",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-plain-marker-4.txt",
+      "state": "permission-menu-plain-marker-4",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-plain-marker-4.ansi",
+      "state": "permission-menu-plain-marker-4",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-plain-tab.txt",
+      "state": "permission-menu-plain-tab",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-plain-tab.ansi",
+      "state": "permission-menu-plain-tab",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-refused.txt",
+      "state": "permission-menu-refused",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-refused.ansi",
+      "state": "permission-menu-refused",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-text-after-enter.txt",
+      "state": "permission-menu-text-after-enter",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-text-after-enter.ansi",
+      "state": "permission-menu-text-after-enter",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-text-before-enter.txt",
+      "state": "permission-menu-text-before-enter",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-text-before-enter.ansi",
+      "state": "permission-menu-text-before-enter",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-unnumbered-main-marker-1.txt",
+      "state": "permission-menu-unnumbered-main-marker-1",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-unnumbered-main-marker-1.ansi",
+      "state": "permission-menu-unnumbered-main-marker-1",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-unnumbered-main-marker-2.txt",
+      "state": "permission-menu-unnumbered-main-marker-2",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "permission-menu-unnumbered-main-marker-2.ansi",
+      "state": "permission-menu-unnumbered-main-marker-2",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "permission-read-outside.txt",
+      "state": "permission-read-outside",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "permission-read-outside.ansi",
+      "state": "permission-read-outside",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "reload-plugins.txt",
+      "state": "reload-plugins",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "reload-plugins.ansi",
+      "state": "reload-plugins",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "security-notes.txt",
+      "state": "security-notes",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "security-notes.ansi",
+      "state": "security-notes",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "text-typed.txt",
+      "state": "text-typed",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "text-typed.ansi",
+      "state": "text-typed",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "theme-picker.txt",
+      "state": "theme-picker",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "theme-picker.ansi",
+      "state": "theme-picker",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "trust-dialog.txt",
+      "state": "trust-dialog",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "trust-dialog.ansi",
+      "state": "trust-dialog",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "turn-ended-after-tool.txt",
+      "state": "turn-ended-after-tool",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "turn-ended-after-tool.ansi",
+      "state": "turn-ended-after-tool",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "turn-ended.txt",
+      "state": "turn-ended",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "turn-ended.ansi",
+      "state": "turn-ended",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "turn-running.txt",
+      "state": "turn-running",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "turn-running.ansi",
+      "state": "turn-running",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "usage-limit-continuing-shortly.txt",
+      "state": "usage-limit-continuing-shortly",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "usage-limit-continuing-shortly.ansi",
+      "state": "usage-limit-continuing-shortly",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "usage-limit-menu.txt",
+      "state": "usage-limit-menu",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "usage-limit-menu.ansi",
+      "state": "usage-limit-menu",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "usage-limit-menu-model.txt",
+      "state": "usage-limit-menu-model",
+      "escapes": false,
+      "width": 200
+    },
+    {
+      "file": "usage-limit-menu-model.ansi",
+      "state": "usage-limit-menu-model",
+      "escapes": true,
+      "width": 200
+    },
+    {
+      "file": "usage-limit-off.txt",
+      "state": "usage-limit-off",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "usage-limit-off.ansi",
+      "state": "usage-limit-off",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "usage-limit-wait.txt",
+      "state": "usage-limit-wait",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "usage-limit-wait.ansi",
+      "state": "usage-limit-wait",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "usage-limit-went-on.txt",
+      "state": "usage-limit-went-on",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "usage-limit-went-on.ansi",
+      "state": "usage-limit-went-on",
+      "escapes": true,
+      "width": 120
+    }
+  ]
+}

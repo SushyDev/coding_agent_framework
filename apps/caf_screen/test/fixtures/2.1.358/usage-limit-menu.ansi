@@ -1,0 +1,40 @@
+
+[38;2;215;119;87m ▐[48;2;0;0;0m▛███▛█[39m[49m   [1mClaude Code[0m [38;2;168;168;168mv2.1.358[39m
+[38;2;215;119;87m▝▜[48;2;0;0;0m█████[49m█▀[39m  [38;2;168;168;168mOpus 5.6 · Claude Max[39m
+[38;2;215;119;87m ▝▝   ▝▝ [39m  [38;2;168;168;168m/work/repo[39m
+
+[38;2;215;119;87m▎[39m [1mAuto mode is now Claude Code's default permission mode.[0m
+[38;2;215;119;87m▎[39m [38;2;168;168;168mAuto mode lets Claude handle permission prompts automatically. Claude checks each tool call for risky actions and prompt injection before executing, runs the ones it assesses as lower-risk, and [39m
+[38;2;215;119;87m▎[39m [38;2;168;168;168mblocks the rest.[39m
+[38;2;215;119;87m▎[39m [38;2;168;168;168m]8;id=awvmy8;https://code.claude.com/docs/en/permission-modes\https://code.claude.com/docs/en/permission-modes]8;;\
+
+[48;2;50;50;50m❯ [38;2;255;255;255mgo lim[39m
+[38;2;168;168;168m[49m  ⎿  [38;2;255;107;128mYou've hit your weekly limit · resets Jan 3, 2027, 1:22am (UTC) · out of usage credits[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  [1mWhat do you want to do?[0m
+
+  [38;2;177;185;249m❯[39m [38;2;168;168;168m1. [38;2;177;185;249mStop and wait for limit to reset[39m
+    [38;2;168;168;168m2. [39mWait here, then continue automatically at Jan 3, 2027, 1:22am
+    [38;2;168;168;168m3. [39mSwitch to usage credits
+
+  [38;2;168;168;168menter to confirm · esc to cancel[39m
