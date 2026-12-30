@@ -56,6 +56,8 @@ defmodule CodingAgentFramework.Shell do
   @grace 500
   # How long a killed program's exit status is awaited before its port is closed.
   @close 1_000
+  # How often a run looks whether its queued input is through: the port tells no one when it is.
+  @look 50
   # The most of a program's own words in a logged line.
   @said 500
 
@@ -94,6 +96,9 @@ defmodule CodingAgentFramework.Shell do
   usual size holds whole, so the write does not wait on the reader. It fails when no one can
   read it any more: `{:unknown, :input_left}`, unless the status came first. The caller lives
   on, whether it traps exits or not. With input, nothing of the port is left in its mailbox.
+
+  A caller that is killed closes the stdin, so a program that reads to its end ends too. While
+  some of the input is not yet in the pipe, only the `:reaper` ends the program.
   """
   @spec run(Host.t(), String.t(), [String.t()], keyword) :: outcome
   def run(%Host{} = host, path, args, opts) do
@@ -120,8 +125,10 @@ defmodule CodingAgentFramework.Shell do
   end
 
   @doc """
-  The most bytes `run/4` writes to a program's stdin (`:input`): 16 384, the smallest pipe
-  buffer of the hosts the framework runs on, so the write is whole before the program reads.
+  The most bytes `run/4` writes to a program's stdin (`:input`): 16 384, the smallest usual pipe
+  buffer of the hosts the framework runs on, so the write is mostly whole before the program
+  reads. Linux gives a user with many pipes smaller ones. The port then holds the rest until
+  there is room.
 
       iex> CodingAgentFramework.Shell.input_max()
       16384
@@ -225,6 +232,7 @@ defmodule CodingAgentFramework.Shell do
   @spec tell(started, binary) :: :ok | {:refused, :input_left}
   def tell(%{port: port}, line) when byte_size(line) <= 512 do
     {watch, sent?} = send_input(port, line)
+    relink(port)
 
     # A failed write has ended the port by now. An end by any other reason came after the write.
     unread? =
@@ -405,7 +413,7 @@ defmodule CodingAgentFramework.Shell do
     said = if input, do: said(port, []), else: []
     {watch, _sent?} = if input, do: send_input(port, input), else: {nil, false}
     deadline = System.monotonic_time(:millisecond) + timeout
-    outcome = collect(host, port, pgid, {deadline, timeout, most, watch}, said)
+    outcome = collect(host, port, pgid, {deadline, timeout, most, watch}, input == nil, said)
     if outcome == {:unknown, :input_left}, do: left_unread(host, exe, pgid, said)
     if watch, do: forget(port, watch)
     # Dropped only once the exit was taken or the KILL sent: the reaper never aims at an ended
@@ -418,15 +426,16 @@ defmodule CodingAgentFramework.Shell do
 
   # A write no one can read ends the port with `:epipe`, which would end a linked caller too. So
   # the port is watched by a monitor, and the link, which closes it when the caller dies, is off
-  # for the write alone. A write the pipe did not take whole can fail later: then the link stays
-  # off, and the program ends with its caller by the reaper alone.
+  # until the write is through (`relink/1`).
   defp send_input(port, input) do
     watch = Port.monitor(port)
     Process.unlink(port)
-    sent? = command?(port, input)
-    if sent? and Port.info(port, :queue_size) == {:queue_size, 0}, do: link(port)
-    {watch, sent?}
+    {watch, command?(port, input)}
   end
+
+  # Links the port again if its queue is empty, and says whether it did. A write the pipe did not
+  # take whole can still fail. Only the caller writes, so an empty queue stays empty.
+  defp relink(port), do: Port.info(port, :queue_size) == {:queue_size, 0} and link(port)
 
   # A port that is closed takes nothing: its last messages say why.
   defp command?(port, input) do
@@ -488,12 +497,15 @@ defmodule CodingAgentFramework.Shell do
     end
   end
 
-  defp collect(host, port, pgid, {deadline, timeout, most, watch} = bounds, acc) do
+  # While the link is off, each turn tries to take it back, and waits at most `@look`.
+  defp collect(host, port, pgid, {deadline, timeout, most, watch} = bounds, linked?, acc) do
+    linked? = linked? or relink(port)
     left = max(deadline - System.monotonic_time(:millisecond), 0)
+    wait = if linked?, do: left, else: min(left, @look)
 
     receive do
       {^port, {:data, data}} ->
-        collect(host, port, pgid, bounds, keep([acc | data], most))
+        collect(host, port, pgid, bounds, linked?, keep([acc | data], most))
 
       {^port, {:exit_status, status}} ->
         {:ok, %{status: status, output: tail(acc, most)}}
@@ -502,9 +514,13 @@ defmodule CodingAgentFramework.Shell do
       {:DOWN, ^watch, :port, _, _} ->
         {:unknown, :input_left}
     after
-      left ->
-        if pgid, do: end_group(host.kill, port, pgid, watch), else: close(port, watch)
-        {:unknown, {:timeout, timeout}}
+      wait ->
+        if wait < left do
+          collect(host, port, pgid, bounds, linked?, acc)
+        else
+          if pgid, do: end_group(host.kill, port, pgid, watch), else: close(port, watch)
+          {:unknown, {:timeout, timeout}}
+        end
     end
   end
 
