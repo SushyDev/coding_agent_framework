@@ -1120,6 +1120,91 @@ defmodule CodingAgentFramework.MailboxTest do
     end
   end
 
+  describe "a headless delegate's own message (F-1072)" do
+    # The turn of the parent's message is held at its tool call until `finish/1`.
+    setup ctx do
+      {sid, brief} = started(ctx, "d1")
+      {:ok, {:queued, id}} = Mailbox.message(mailbox(ctx), "main", "d1", "ask now")
+      %{uuid: uuid} = Table.get(ctx.mtable, id)
+      {:ok, _} = await(fn -> Map.fetch(fold(ctx, sid).requests, "req-#{uuid}") end)
+      {:ok, m} = until(ctx, id, &(&1.status == "delivered"))
+      {:ok, sid: sid, brief: brief, m: m, text: "done #{uuid}"}
+    end
+
+    test "carries the turn's equal reply, which is due when the message is lost", ctx do
+      said = say(ctx)
+      assert %{status: "carried", replaced_by: ^said} = finish(ctx)
+      :ok = Table.update(ctx.mtable, said, created_at: 0)
+
+      {:ok, _} =
+        await(fn ->
+          cue(ctx)
+          Table.get(ctx.mtable, said).status == "undelivered" && {:ok, said}
+        end)
+
+      state_of(ctx.mailbox)
+      text = ctx.text
+      assert [%{status: "queued", wake: 1, text: ^text}] = answers(ctx, ctx.m.uuid)
+    end
+
+    test "from before the turn's message went in carries nothing", ctx do
+      said = say(ctx)
+      :ok = Table.update(ctx.mtable, said, created_at: ctx.m.delivered_at - 1)
+      assert %{status: "queued", wake: 1} = finish(ctx)
+    end
+
+    test "that is quiet carries nothing before it is delivered", ctx do
+      say(ctx, wake: false)
+      assert %{status: "queued", wake: 1} = finish(ctx)
+    end
+
+    test "that is quiet carries once it is delivered", ctx do
+      said = say(ctx, wake: false)
+      :ok = Table.update(ctx.mtable, said, status: "delivered")
+      assert %{status: "carried", replaced_by: ^said} = finish(ctx)
+    end
+
+    test "carries no reply of a turn that ended with an error", ctx do
+      say(ctx)
+      {:ok, _} = Stream.interrupt(ctx.stream, ctx.sid)
+      {:ok, _} = replied(ctx, ctx.m.uuid)
+
+      assert [%{status: "queued", wake: 1, subtype: "error_during_execution"}] =
+               answers(ctx, ctx.m.uuid)
+    end
+
+    test "carries the equal report", ctx do
+      said = say(ctx)
+      assert %{status: "carried", replaced_by: ^said} = reported(ctx, "success", false)
+    end
+
+    for {subtype, error} <- [{"error_during_execution", false}, {"success", true}] do
+      test "carries no report of an error, #{subtype} #{error}", ctx do
+        say(ctx)
+        assert %{status: "queued", wake: 1} = reported(ctx, unquote(subtype), unquote(error))
+      end
+    end
+
+    # The delegate's `message` tool.
+    defp say(ctx, opts \\ []) do
+      {:ok, {:queued, id}} = Mailbox.message(mailbox(ctx), "d1", "main", ctx.text, opts)
+      id
+    end
+
+    defp finish(ctx) do
+      {:ok, _} = Stream.write(ctx.stream, ctx.sid, {:answer, "req-#{ctx.m.uuid}", :allow})
+      {:ok, _} = replied(ctx, ctx.m.uuid)
+      [reply] = answers(ctx, ctx.m.uuid)
+      reply
+    end
+
+    defp reported(ctx, subtype, error) do
+      answer = {:reply, ctx.text, %{subtype: subtype, is_error: error}}
+      {:ok, {_, id}} = Mailbox.report(mailbox(ctx), "d1", "main", ctx.brief, answer)
+      Table.get(ctx.mtable, id)
+    end
+  end
+
   describe "a hook's message into a headless turn (F-950)" do
     # The turn is the brief's, held at its tool call until `go/3`.
     setup ctx do
