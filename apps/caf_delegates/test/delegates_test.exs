@@ -3714,6 +3714,72 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert %{model: ^model} = session_row(ctx, "app-unit-one")
   end
 
+  # F-1079: the agent's row decides what a resume launches on. `switch/3` writes it as
+  # `Mailbox.set_model/4` and `set_effort/4` do, once the running session confirmed.
+  test "a resume keeps the model the delegate was switched to", ctx do
+    {id, name} = held_at_low(ctx)
+    switch(ctx, name, {:model, "sonnet"})
+    assert {:ok, launch} = Delegates.launch(current(ctx), name)
+    assert {launch[:model], launch[:effort]} == {"sonnet", "low"}
+    kill_delegate(ctx, id, [])
+    {:ok, _} = resumed(ctx, id)
+    assert %{model: "sonnet", effort: "low"} = session_row(ctx, name)
+  end
+
+  test "a resume keeps the effort the delegate was switched to", ctx do
+    {id, name} = held_at_low(ctx)
+    switch(ctx, name, {:effort, "high"})
+    assert {:ok, launch} = Delegates.launch(current(ctx), name)
+    assert {launch[:model], launch[:effort]} == {"opus", "high"}
+    kill_delegate(ctx, id, [])
+    {:ok, _} = resumed(ctx, id)
+    assert %{model: "opus", effort: "high"} = session_row(ctx, name)
+  end
+
+  test "a resume of a delegate nobody switched keeps the start's model and effort", ctx do
+    {id, name} = held_at_low(ctx)
+    kill_delegate(ctx, id, [])
+    {:ok, _} = resumed(ctx, id)
+    assert %{model: "opus", effort: "low"} = session_row(ctx, name)
+  end
+
+  # A lost delegate is resumed once, so the later switch is read from the next resume's launch,
+  # which a move takes.
+  test "a later switch decides the resume after an earlier one", ctx do
+    {id, name} = held_at_low(ctx)
+    switch(ctx, name, {:model, "sonnet"})
+    kill_delegate(ctx, id, [])
+    # The resumed process holds its turn again, so it can be switched while it runs.
+    {:ok, _} = resumed(ctx, id)
+    assert %{model: "sonnet"} = session_row(ctx, name)
+    switch(ctx, name, {:model, "haiku"})
+    switch(ctx, name, {:effort, "high"})
+    assert {:ok, launch} = Delegates.launch(current(ctx), name)
+    assert {launch[:model], launch[:effort]} == {"haiku", "high"}
+  end
+
+  # F-1054 holds for the agent row's name too.
+  test "a resume on a switched model replaced since runs on the new one", ctx do
+    {id, name} = held_at_low(ctx)
+    switch(ctx, name, {:model, "sonnet"})
+    replaced = %{"sonnet" => "claude-sonnet-5-6"}
+    :sys.replace_state(ctx.sessions, &%{&1 | replaced_models: replaced}, scaled(5_000))
+    restart(ctx, replaced_models: replaced)
+    kill_delegate(ctx, id, [])
+    {:ok, _} = resumed(ctx, id)
+    assert %{model: "claude-sonnet-5-6"} = session_row(ctx, name)
+  end
+
+  # A held start has no agent row yet, so its own row decides.
+  test "a start held at a usage limit starts with the model and effort it named", ctx do
+    until = limit(ctx, 3_600)
+    assert {:ok, %{id: id, waiting: ^until}} = start_with(ctx, effort: "low")
+    assert session_row(ctx, "app-unit-one") == nil
+    Agent.update(ctx.clock, fn _ -> until + 120_000 end)
+    assert {:ok, _} = cue_until(ctx, id, &(&1.status == "finished"))
+    assert %{model: "opus", effort: "low"} = session_row(ctx, "app-unit-one")
+  end
+
   # F-932 (`Limit.tla`'s PickUnsure and StartBound): at its deadline a waiting start whose account
   # checks cannot tell asks again at each later pass. Usage not yet read, after a restart, takes
   # the same bound, which the row keeps. Past the row's deadline plus `check_wait:` (5 minutes by
@@ -6685,6 +6751,20 @@ defmodule CodingAgentFramework.DelegatesTest do
     %{session_id: sid} = session_row(ctx, Table.get(ctx.dtable, id).name)
     stream_row(ctx, id, &(&1.requests["req-" <> uuid] != nil))
     {:ok, _} = Stream.write(ctx.stream, sid, {:answer, "req-" <> uuid, :allow})
+  end
+
+  # A delegate started at effort `low` whose turn is held, so it runs until it is killed.
+  defp held_at_low(ctx) do
+    hold(ctx)
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} = start_with(ctx, effort: "low")
+    stream_row(ctx, id, &(&1.messages[u].state == :delivered))
+    {id, name}
+  end
+
+  defp switch(ctx, name, change) do
+    %{pid: pid} = session_row(ctx, name)
+    opts = [timeout: scaled(5_000)]
+    assert {:ok, _} = Sessions.switched(ctx.sessions, name, pid, change, opts)
   end
 
   defp session_row(ctx, name),
