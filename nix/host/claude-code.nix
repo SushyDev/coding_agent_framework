@@ -7,15 +7,15 @@
 
 claude-code.override {
   manifest = {
-    version = "2.1.354";
+    version = "2.1.358";
     platforms = {
       linux-x64 = {
         binary = "claude.zst";
-        checksum = "0c55b4b22dc71e21a9083c3850a413c9659d820ef7fd56dd3faaacd463317b3b";
+        checksum = "b6c7bb2d1f4e027908d26d995486368c4e28b394a9f2534d3dadfbc1660b3612";
       };
       darwin-arm64 = {
         binary = "claude.zst";
-        checksum = "a1b0784bb7e33f44664f9d5017838ccd266b2d63264b9087eb4b24e790a58ec0";
+        checksum = "10d701d71c8f1905ae74e59ce61f726a2a2e728f4759c0d3d8e700e15ea6d817";
       };
     };
   };

@@ -1,0 +1,24 @@
+ [2m│[0m touch line-26-of-a-long-command
+ [2m│[0m touch line-27-of-a-long-command
+ [2m│[0m touch line-28-of-a-long-command
+ [2m│[0m touch line-29-of-a-long-command
+ [2m│[0m touch line-30-of-a-long-command
+ [2m│[0m touch line-31-of-a-long-command
+ [2m│[0m touch line-32-of-a-long-command
+ [2m│[0m touch line-33-of-a-long-command
+ [2m│[0m touch line-34-of-a-long-command
+ [2m│[0m touch line-35-of-a-long-command
+ [2m│[0m touch line-36-of-a-long-command
+ [2m│[0m touch line-37-of-a-long-command
+ [2m│[0m touch line-38-of-a-long-command
+ [2m│[0m touch line-39-of-a-long-command
+ [2m│[0m touch line-40-of-a-long-command
+[38;2;80;80;80m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+[39m Do you want to proceed?
+ [38;2;177;185;249m❯[39m [38;2;168;168;168m1. [38;2;177;185;249mYes[39m
+   [38;2;168;168;168m2. [39mYes, and don’t ask again for: touch line-1-of-a-long-command *
+   [38;2;168;168;168m3. [39mYes, and switch to auto mode[38;2;168;168;168m · auto mode handles these prompts for you[39m
+   [38;2;168;168;168m4. [39mNo
+[38;2;255;193;7m ↑ 29 more lines [39m
+ [38;2;168;168;168mtab to amend · esc to cancel[39m
+[38;2;136;136;136m──────────────────────────────────────────────────────────────────────── f1014 ─

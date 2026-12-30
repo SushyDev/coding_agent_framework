@@ -15,7 +15,7 @@ defmodule CodingAgentFramework.Sessions.StartCheck do
   @type reason :: {:hooks_off, String.t() | nil} | {:servers_missing, [String.t()]}
 
   # The releases `cli_start_lines_test.exs` recorded: each hook case, and each kind of server.
-  @recorded ~w(2.1.322 2.1.354)
+  @recorded ~w(2.1.322 2.1.354 2.1.358)
 
   @doc "The Claude Code releases on which a start may fail by this check."
   @spec recorded() :: [String.t()]

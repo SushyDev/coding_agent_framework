@@ -36,8 +36,8 @@ defmodule CodingAgentFramework.CliCase do
   alias CodingAgentFramework.Sessions.Limit
   alias CodingAgentFramework.{KeychainStandIn, RealCase, ScriptedApi, Screen, TestHost, Usage}
 
-  # The release `devenv.nix` pins, whose screens the scenarios read (F-506; 2.1.354 since F-749).
-  @release "2.1.354"
+  # The release `devenv.nix` pins, whose screens the scenarios read (F-506; 2.1.358 since F-1061).
+  @release "2.1.358"
 
   using do
     quote do

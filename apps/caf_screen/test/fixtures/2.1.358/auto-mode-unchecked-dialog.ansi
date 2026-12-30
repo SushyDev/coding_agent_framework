@@ -1,0 +1,40 @@
+
+[38;2;215;119;87m ▐[48;2;0;0;0m▛███▛█[39m[49m   [1mClaude Code[0m [38;2;168;168;168mv2.1.358[39m
+[38;2;215;119;87m▝▜[48;2;0;0;0m█████[49m█▀[39m  [38;2;168;168;168mOpus 5.6 · Claude Max[39m
+[38;2;215;119;87m ▝▝   ▝▝ [39m  [38;2;168;168;168m/work/repo[39m
+
+
+[38;2;168;168;168m[48;2;50;50;50m❯ [38;2;255;255;255mgo bash now[39m
+
+[38;2;255;255;255m[49m●[39m Calling Bash.
+
+[38;2;168;168;168m●[39m Running nothing
+[38;2;168;168;168m  ⎿  $ sh -c 'exit 0'[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[38;2;177;185;249m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [1m[38;2;177;185;249mAuto mode can't check actions in this session[0m
+
+  Auto mode's safety check runs on the server. Your requests go through 127.0.0.1:20797, and the check isn't getting through.
+
+  You can stay in auto mode and approve each action that needs the check yourself.
+
+  Or you can leave for accept edits mode, which has no safety check, and auto mode stays off. These then run without asking: file edits and commands such as rm and cp in your working folders, some
+  tools, such as subagents and scheduled tasks, and anything allowed by rules that auto mode set aside, such as Bash(*). This turn stops, so its waiting actions don't run, but background tasks go
+  on. Claude goes on at your next message, or sooner.
+
+  To fix this, use a Claude model and have the gateway allow the check: https://code.claude.com/docs/en/llm-gateway-protocol#feature-pass-through
+
+  [38;2;168;168;168menter to stay in auto mode · shift+tab to leave for accept edits mode and stop · esc to cancel[39m

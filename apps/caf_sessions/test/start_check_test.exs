@@ -17,7 +17,7 @@ defmodule CodingAgentFramework.Sessions.StartCheckTest do
   defp fold(ran, listed, release),
     do: %{start_hook: ran, first_init: %{release: release, servers: listed}}
 
-  for release <- ~w(2.1.322 2.1.354) do
+  for release <- ~w(2.1.322 2.1.354 2.1.358) do
     test "on #{release} a hook with no line, or no server listed, fails the start" do
       release = unquote(release)
       assert release in StartCheck.recorded()

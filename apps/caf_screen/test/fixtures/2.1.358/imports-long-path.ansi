@@ -1,0 +1,40 @@
+
+[38;2;255;193;7m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [1m[38;2;255;193;7mAllow[0m [1m[38;2;255;193;7mexternal[0m [1m[38;2;255;193;7mCLAUDE.md[0m [1m[38;2;255;193;7mfile[0m [1m[38;2;255;193;7mimports?[0m
+
+  This project's CLAUDE.md or .claude/rules imports files outside the current working directory. Never allow this for
+  third-party repositories.
+
+  [38;2;168;168;168mExternal[39m [38;2;168;168;168mimports:[39m
+  [38;2;168;168;168m [39m [38;2;168;168;168m/work/shared-notes-with-a-deliberately-lo…e-path-onto-another-line/outside-file-with-a-long-name.md[39m
+
+  [38;2;168;168;168mImportant:[39m [38;2;168;168;168mOnly[39m [38;2;168;168;168muse[39m [38;2;168;168;168mClaude[39m [38;2;168;168;168mCode[39m [38;2;168;168;168mwith[39m [38;2;168;168;168mfiles[39m [38;2;168;168;168myou[39m [38;2;168;168;168mtrust.[39m [38;2;168;168;168mAccessing[39m [38;2;168;168;168muntrusted[39m [38;2;168;168;168mfiles[39m [38;2;168;168;168mmay[39m [38;2;168;168;168mpose[39m [38;2;168;168;168msecurity[39m [38;2;168;168;168mrisks[39m
+  [38;2;168;168;168m]8;id=zaxmda;https://code.claude.com/docs/en/security\https://code.claude.com/docs/en/security[39m]8;;\
+
+  [38;2;177;185;249m❯[39m [38;2;177;185;249mNo,[39m [38;2;177;185;249mdisable[39m [38;2;177;185;249mexternal[39m [38;2;177;185;249mimports[39m
+    Yes, allow external imports
+
+  [38;2;168;168;168menter[39m [38;2;168;168;168mto[39m [38;2;168;168;168mconfirm[39m [38;2;168;168;168m·[39m [38;2;168;168;168mesc[39m [38;2;168;168;168mto[39m [38;2;168;168;168mdisable[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
