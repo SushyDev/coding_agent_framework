@@ -10,6 +10,7 @@ defmodule CodingAgentFramework.SessionsOtherAccountTest do
 
   alias CodingAgentFramework.{Accounts, HeadlessStandIn, Holder, Sessions, SessionsSetup}
   alias CodingAgentFramework.Sessions.Table
+  alias CodingAgentFramework.Stream.Fold
 
   setup {SessionsSetup, :sessions}
 
@@ -68,16 +69,24 @@ defmodule CodingAgentFramework.SessionsOtherAccountTest do
       File.write!(Path.join(ctx.dir, "question"), unquote(stream))
 
       # The own account, so with no switch: the stand-in stops, and the start's deadline passes.
-      resume = Task.async(fn -> resume(ctx, ctx.account, id) end)
+      launch = headless(ctx, :on_message)
+      again = fn -> Sessions.resume(ctx.sessions, "d1", ctx.account, id, launch) end
+      resume = Task.async(again)
       {:ok, _} = await(fn -> if row(ctx).status == "starting", do: {:ok, :written} end)
       Agent.update(ctx.clock, &(&1 + 3_600_000))
 
       assert Task.await(resume, scaled(20_000)) == {:refused, :other_account}
       assert %{status: "stopped", reason: "other_account"} = row(ctx)
 
-      # A later stop with nothing said is not read as this one.
+      # It read no line, so `Stream` lets no other message in before that one (`Fold.check/2`). The
+      # next resume brings it again under its own uuid, as `Mailbox` does with a row due again.
+      uuid = launch[:first].uuid
+      held = {:refused, {:undelivered, uuid}}
+      stream_until(ctx, id, &(Fold.check(Fold.again(&1), {:message, "u2", "x"}) == held))
+
       File.rm!(Path.join(ctx.dir, "question"))
-      assert {:ok, _} = resume(ctx, ctx.account, id)
+      assert {:ok, _} = again.()
+      assert "message #{uuid}" in HeadlessStandIn.taken(ctx.dir)
     end
   end
 
@@ -153,5 +162,5 @@ defmodule CodingAgentFramework.SessionsOtherAccountTest do
   defp ran_on(ctx), do: JSON.decode!(row(ctx).ran_on)
 
   # How many launches of the conversation had the question turned off.
-  defp asks(ctx, id), do: Enum.count(HeadlessStandIn.taken(ctx.dir), &(&1 == "no_question #{id}"))
+  defp asks(ctx, id), do: Enum.count(HeadlessStandIn.no_question(ctx.dir), &(&1 == id))
 end

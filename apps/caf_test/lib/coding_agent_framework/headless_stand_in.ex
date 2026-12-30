@@ -71,8 +71,8 @@ defmodule CodingAgentFramework.HeadlessStandIn do
 
   With a file `<dir>/question` it stops as `claude -p` does before it goes on with another
   account's conversation (2.1.341, F-1066): with that text on the stream the file names, `stdout`
-  or `stderr`, and status 1. With `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG` set it goes on, and it records
-  `no_question <session id>`.
+  or `stderr`, and status 1. With `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG` set it goes on, and
+  `no_question/1` names its session.
 
   It records each line it takes in `<dir>/taken` (`message <uuid>`, `answer <id>`, `interrupt`,
   `end`, `invalid`, and `refused`, `ran`, `config_change` and `applied` above), its arguments in `<dir>/argv/<session id>`, and its pid in `<dir>/pids/`, so a test ends what it started by pid; it
@@ -118,6 +118,17 @@ defmodule CodingAgentFramework.HeadlessStandIn do
   end
 
   @doc """
+  The session id of each launch from `dir` that had `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG` set, in
+  order (F-1066).
+  """
+  def no_question(dir) do
+    case File.read(Path.join(dir, "no_question")) do
+      {:ok, text} -> String.split(text, "\n", trim: true)
+      _ -> []
+    end
+  end
+
+  @doc """
   Ends every stand-in started from `dir`, by the pid each recorded. A test that started none has
   no `pids` directory, and nothing to end.
   """
@@ -146,7 +157,7 @@ defmodule CodingAgentFramework.HeadlessStandIn do
     : 2>/dev/null > "DIR/pids/$$" || exit 0
     [ -n "$sid" ] && printf '%s\n' "${args[@]}" > "DIR/argv/$sid"
     rec() { printf '%s\n' "$1" >> "DIR/taken"; }
-    if [ -n "$CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG" ]; then rec "no_question $sid"
+    if [ -n "$CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG" ]; then printf '%s\n' "$sid" >> "DIR/no_question"
     elif [ -e "DIR/question" ]; then
       said='This session was started with another sign-in, and this run would send its history.'
       [ "$(< "DIR/question")" = stdout ] && printf '%s\n' "$said" || printf '%s\n' "$said" >&2

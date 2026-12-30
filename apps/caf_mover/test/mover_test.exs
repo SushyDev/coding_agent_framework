@@ -1763,6 +1763,8 @@ defmodule CodingAgentFramework.MoverTest do
     assert "--resume" in HeadlessStandIn.argv(ctx.dir, sid)
     assert {:ok, _} = mrow_when(ctx, id, &(&1.status == "delivered"))
     assert HeadlessStandIn.taken(ctx.dir) == [first_taken(), "message #{uuid}"]
+    # The start asks Claude Code's account question; the moved launch has it off (F-1066).
+    assert HeadlessStandIn.no_question(ctx.dir) == [sid]
   end
 
   # Move.tla's OwnWord and HeadlessResumeHasLine (F-193): a headless delegate moved with nothing
