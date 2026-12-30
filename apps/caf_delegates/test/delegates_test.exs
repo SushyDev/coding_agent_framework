@@ -3682,6 +3682,140 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert reason == CodingAgentFramework.Store.text({:unchecked, until + 120_000 + 500})
   end
 
+  # F-1074 (`Stall.tla`'s KeptForMains and StartsOnRoom): the accounts `kept:` answers are left out of
+  # every pick, read at each.
+  test "a start waits while the only account is kept for the mains, and starts once it is not",
+       ctx do
+    kept = keeping(ctx, {:ok, ["work"]})
+
+    assert {:ok, %{id: id, waiting: nil, reason: {:kept_for_mains, nil}, session_id: nil}} =
+             start(ctx, "app", "unit/one")
+
+    now = Agent.get(ctx.clock, & &1)
+    assert %{status: "waiting", until: nil, tell: "main", reason: reason} = row = get(ctx, id)
+    assert reason == ~s(["kept_for_mains",null]) and row.deadline == now + 300_000
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", "app-unit-one")
+    assert %{until: nil, reason: ^reason} = state
+
+    # A person's `wait` stands at the next picks, and an unknown answer picks nothing.
+    assert {:ok, :waiting} = Delegates.answer_wait(current(ctx), id, "wait", "sam")
+    tick(ctx, 300_000)
+    cue(ctx, current(ctx))
+    assert %{status: "waiting", waited: "sam", deadline: later} = get(ctx, id)
+    assert later == now + 600_000
+    Agent.update(kept, fn _ -> {:unknown, :asked_badly} end)
+    cue(ctx, current(ctx))
+    assert %{status: "waiting"} = get(ctx, id)
+
+    # A main left the account, or the setting is true again: the next pass starts it.
+    Agent.update(kept, fn _ -> {:ok, []} end)
+    Delegates.cue(current(ctx), %{topic: "usable", ids: []})
+    assert {:ok, %{report: "taken", reason: nil}} = cue_until(ctx, id, &(&1.status == "finished"))
+    assert %{account: "work"} = session_row(ctx, "app-unit-one")
+  end
+
+  test "a start waits for the other account's room, and its reason follows what holds it", ctx do
+    two_accounts(ctx, [])
+    kept = keeping(ctx, {:ok, ["side"]}, accounts: two(ctx))
+    until = limit(ctx, 3_600)
+    why = {:kept_for_mains, until}
+    assert {:ok, %{id: id, waiting: ^until, reason: ^why}} = start(ctx, "app", "unit/one")
+
+    # Kept no more, but not usable: the row waits for the limit's reset as any other.
+    Agent.update(kept, fn _ -> {:ok, []} end)
+
+    flagged = fn a ->
+      if a == "side", do: {:refused, :flagged}, else: Accounts.ready(two(ctx), a)
+    end
+
+    kept = keeping(ctx, {:ok, []}, accounts: two(ctx), usable: flagged)
+    cue(ctx, current(ctx))
+    margin = until + 120_000
+    assert %{status: "waiting", reason: nil, until: ^until, deadline: ^margin} = get(ctx, id)
+
+    # Then a main takes the account too.
+    Agent.update(kept, fn _ -> {:ok, ["work"]} end)
+    cue(ctx, current(ctx))
+    assert %{status: "waiting", reason: ~s(["kept_for_mains",null]), until: nil} = get(ctx, id)
+  end
+
+  test "a start whose kept accounts cannot be read is unknown, and writes no row", ctx do
+    keeping(ctx, {:unknown, {:bad_answer, App, nil}})
+    assert {:unknown, _} = start(ctx, "app", "unit/one")
+    assert Table.latest_of(ctx.dtable, "test", "app-unit-one") == nil
+  end
+
+  # With no cue at all, the row's own deadline is the bound.
+  test "a start kept waiting asks again by itself within check_wait", ctx do
+    t0 = System.monotonic_time(:millisecond)
+    base = Agent.get(ctx.clock, & &1)
+    moving = fn -> base + System.monotonic_time(:millisecond) - t0 end
+    kept = keeping(ctx, {:ok, ["work"]}, clock: moving, check_wait: @subject_check_wait)
+    assert {:ok, %{id: id, waiting: nil}} = start(ctx, "app", "unit/one")
+    Agent.update(kept, fn _ -> {:ok, []} end)
+
+    left = fn ->
+      case get(ctx, id).status do
+        "waiting" -> :waiting
+        status -> {:ok, status}
+      end
+    end
+
+    assert {:ok, _} = await(left, scaled(10_000))
+  end
+
+  @tag :on_host
+  test "a start on a host whose lent accounts are all kept is refused at once", ctx do
+    kept = start_supervised!({Agent, fn -> {:ok, ["work"]} end}, id: make_ref())
+    read = fn -> Agent.get(kept, & &1) end
+    db = with_host(%{ctx | dopts: Keyword.put(ctx.dopts, :kept, read)})
+    assert start_with(ctx, host: "mac") == {:refused, {:kept_for_mains, nil}}
+    Agent.update(kept, fn _ -> {:ok, []} end)
+    assert {:ok, %{start_id: id, account: "work"}} = start_with(ctx, host: "mac")
+    over(db, id)
+  end
+
+  test "a delegate on a kept account resumes there after a kill", ctx do
+    keeping(ctx, {:ok, []})
+    hold(ctx)
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
+    stream_row(ctx, id, &(&1.messages[u].state == :delivered))
+    keeping(ctx, {:ok, ["work"]})
+    kill_delegate(ctx, id, [])
+    File.rm!(Path.join(ctx.dir, "hold"))
+    {:ok, _} = resumed(ctx, id)
+    assert {:ok, %{resumes: 1}} = cue_until(ctx, id, &(&1.status == "finished"))
+    assert %{account: "work"} = Agents.get(ctx.agents, name)
+  end
+
+  # Its own account refused, a resume picks as a start does: never one kept for the mains.
+  test "a resume that must leave its account does not go to a kept one, and says so", ctx do
+    flags = two_accounts(ctx, ["side"])
+    hold(ctx)
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
+    stream_row(ctx, id, &(&1.messages[u].state == :delivered))
+    kill_delegate(ctx, id, [])
+
+    usable = fn a ->
+      if a in Agent.get(flags, & &1), do: {:refused, :flagged}, else: Accounts.ready(two(ctx), a)
+    end
+
+    Agent.update(flags, fn _ -> ["work"] end)
+    keeping(ctx, {:ok, ["side"]}, accounts: two(ctx), usable: usable)
+
+    failed = fn ->
+      Sessions.cue(ctx.sessions, %{topic: "stream:test", ids: []})
+      Sessions.viewer_argv(ctx.sessions, name)
+      cue(ctx, current(ctx))
+      if get(ctx, id).status == "failed", do: {:ok, :failed}, else: get(ctx, id)
+    end
+
+    assert {:ok, _} = await(failed, scaled(10_000))
+    assert %{account: "work"} = Agents.get(ctx.agents, name)
+    said = &(&1.kind == "notice" and &1.text =~ "accounts are kept for them")
+    assert {:ok, _} = await(fn -> ok(Enum.find(rows(ctx), said)) end)
+  end
+
   # F-503b, fact 8 (`Stall.tla`'s Stop): a start answered `wait` has no prompt left to leave,
   # and its parent's stop is its way out. A waiting start holds its place under its parent's
   # cap (`holding/3`), so the stop frees that seat; the branch then starts again as a new row.
@@ -6947,6 +7081,13 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     restart(ctx, [accounts: two, usable: usable] ++ more)
     flags
+  end
+
+  # Delegates starts again with `kept:` what the answered Agent holds (F-1074).
+  defp keeping(ctx, answer, more \\ []) do
+    kept = start_supervised!({Agent, fn -> answer end}, id: make_ref())
+    restart(ctx, [kept: fn -> Agent.get(kept, & &1) end] ++ more)
+    kept
   end
 
   defp two(ctx) do

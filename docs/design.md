@@ -2664,7 +2664,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `resources`, `lease`, `job_lease` | the `Scheduler`'s capacities and the capacity units each start asks for | seat 4, slot 2; another host's `{"slot", host}`, none by default (F-292) |
 | `pressure` | how the workstation's pressure is read; another host's is taken as `ok` (F-292) | the host's own |
 | `tool_hooks` | the app's `pre_tool_use`, `post_tool_use`, `stop` and `session_start` (F-236) callbacks, as `{module, opts}` (`ToolHooks`, F-195) | none |
-| `usable` | which accounts the app lets a start or a resume use, as `{module, opts}`: `usable?(account, opts, part)` answers `true` or `{false, reason}`, and the tree hands it to `Mains`, `Delegates` and the `Mover` beside `Logins.usable/3`, an account usable only if both say so (`Usable`, F-207) | none: the framework's check alone |
+| `usable` | which accounts the app lets a start or a resume use, as `{module, opts}`: `usable?(account, opts, part)` answers `true` or `{false, reason}`, and the tree hands it to `Mains`, `Delegates` and the `Mover` beside `Logins.usable/3`, an account usable only if both say so (`Usable`, F-207); its optional `share?(opts, part)` answers whether delegates may use the main sessions' accounts, read at each pick (F-1074) | none: the framework's check alone |
 | `merge_check` | whether a main session's `merge` may happen, as `{module, opts}`: `merge_check(args, opts, part)` answers `:ok` or `{:refused, reason}`, given the caller, project, repository, pull request and head read (F-481) | none: every merge refused `:no_merge_check` |
 | `wait_kinds` | what an agent may wait for with `hold_wait` beside `run`, `job`, `pid`, `line` and `service`, as `%{name => {module, opts}}`; the module implements `Waits.Kind` (F-888) | none |
 | `cuts` | which of the app's background commands only wait, so a move may end them, as `{module, opts}`; the module implements `Backgrounds.Cuts`, and its `results/2` writes what a cut script would have (F-888) | none: only a heavy command that the framework wrapped whole |
@@ -10867,7 +10867,10 @@ take (an open prompt, a stop, an interrupt) until it moves; `StartsOnRoom` says 
 starts once an account has room; `HeldShown` and `NoSilentExpiry` say a held mailbox is shown
 before its row is given up on; `PromptOwnerLive` says no prompt outlives its owner. Each 8 Dec
 behavior is a Break that fails: `StopRefusedWaiting`, `StopUnreadable`, `NoRecheck`,
-`PromptOfEnded`, `HeldHidden`. The usage limit's own steps stay in `Limit.tla`.
+`PromptOfEnded`, `HeldHidden`. The usage limit's own steps stay in `Limit.tla`. `KeptForMains`
+(F-1074) says no delegate is placed on a main session's account while the app keeps those
+(`Break_Stall_OnMains`); its start then waits, and `StartsOnRoom` covers that wait too
+(`Break_Stall_KeptNoRecheck`).
 
 `StartQueue.tla` (F-646) models a delegate's start whose lease is queued, through restarts of
 `Delegates`: the row keeps the start's request while the lease is queued, a restart empties
@@ -11038,7 +11041,11 @@ the one with the most weekly room for the time to its weekly reset (`Usage.pick/
 the operator, F-181 and F-1058; "Allowance" has the rule); a running agent moves only as "The
 move" below says. `AccountPick.tla` models this rule ("rate") and others that are not built: the
 most room (the rule until F-1058), the soonest reset first, the soonest reset with a hysteresis,
-and a home account per main. It also models
+and a home account per main. While the app's `share?/2` answers false (F-1074), each pick for a
+delegate leaves out the accounts of every host's main sessions that started and did not end, both
+while one moves (`Usable.kept/3`, `Mains.Work.accounts/1`, `Usage.pick/4`'s `kept:`). With no other
+account a start waits with `{:kept_for_mains, retry_at}`, and one on another host is refused so. It
+is no part of `usable:`, so a delegate resumes on the account it has. `AccountPick.tla` also models
 compaction at a move, on the old account while it has room and on the new one when it is
 limited. F-684's build note compares them on recorded usage.
 

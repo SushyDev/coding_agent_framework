@@ -58,6 +58,21 @@ defmodule CodingAgentFramework.Mains.Work do
     end)
   end
 
+  @doc """
+  The accounts that main sessions have now, each once: of every one that started and did not end,
+  on any host, both accounts while it moves (`Sessions.Agents.main_accounts/1`), and of each start
+  whose account is picked and whose lease or launch is still under way (F-1074). The starts are
+  read first: one that leaves them meanwhile has its agent row by then.
+
+      Mains.Work.accounts(work)
+      #=> ["work"]
+  """
+  @spec accounts(t) :: [String.t()]
+  def accounts(%__MODULE__{} = work) do
+    starting = for row <- Starts.starting_rows(work.db, work.host), do: row.account
+    Enum.uniq(starting ++ Agents.main_accounts(work.agents))
+  end
+
   defp parse(work, key) do
     # The id follows the last colon: a host's name may hold one.
     with [_, host, n] <- Regex.run(~r/\A(.*):(\d+)\z/, key),

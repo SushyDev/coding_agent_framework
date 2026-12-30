@@ -143,6 +143,20 @@ defmodule CodingAgentFramework.Sessions.Agents do
   def seats(%__MODULE__{db: db}), do: Table.seats(db)
 
   @doc """
+  The accounts of every host's main sessions that started and did not end (`ended?/1`), a stopped
+  one's too, each once. One under way to another account has both, from the move's first step
+  until its row is no longer moving (F-1074).
+  """
+  @spec main_accounts(t) :: [String.t()]
+  def main_accounts(%__MODULE__{db: db}) do
+    for row <- Table.mains(db),
+        account <- [row.account, row.move_from, row.move_to],
+        is_binary(account),
+        uniq: true,
+        do: account
+  end
+
+  @doc """
   The host's rows whose status is one of `statuses`, oldest first, filtered in the query
   (F-860c): a reader that needs a few statuses reads only them, not every ended agent.
   """

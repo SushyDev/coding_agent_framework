@@ -577,6 +577,8 @@ defmodule CodingAgentFramework.PromptsTest do
     dopts = [{:press, ctx.press} | dopts]
     dopts = dopts ++ [usage: usage, accounts: accounts, mailbox: ctx.mailbox, launch: []]
     dopts = dopts ++ [transcripts: start_supervised!(transcripts), projects: %{"app" => project}]
+    kept = start_supervised!({Agent, fn -> [] end}, id: :kept)
+    dopts = dopts ++ [kept: fn -> {:ok, Agent.get(kept, & &1)} end]
     delegates = start_supervised!({Delegates, dopts})
     popts = ctx.popts ++ [delegates: delegates, delegates_db: db]
     prompts = start_supervised!(Supervisor.child_spec({Prompts, popts}, id: :starts))
@@ -625,6 +627,15 @@ defmodule CodingAgentFramework.PromptsTest do
     assert %{act: "answer", outcome: "failed", reason: ~s(["claimed","main"])} = refused
     assert %{act: "leave", target: "app-unit-one", outcome: "verified"} = leave
     assert %{act: "answer", target: "app-unit-one", outcome: "verified"} = answer
+
+    # F-1074: a start kept off the mains' accounts is one too, with that reason and no default.
+    Agent.update(kept, fn _ -> ["work"] end)
+
+    assert {:ok, %{waiting: nil}} =
+             Delegates.start_delegate(delegates, "main", "app", "unit/two", "opus", "Go.")
+
+    assert {:ok, [%{deadline: nil, text: text}]} = Prompts.read(prompts, kind: "limit")
+    assert text =~ "app-unit-two waits to start: the main sessions' accounts are kept for them"
   end
 
   # F-181: an account whose login a check refused is a login prompt, with no agent, until a

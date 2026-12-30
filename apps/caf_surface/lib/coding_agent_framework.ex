@@ -3679,6 +3679,7 @@ defmodule CodingAgentFramework do
            run_ends: &Runs.Open.ends(open_runs(c, pid), &1, timeout: &2),
            lease: c.lease,
            usable: usable(c, w, pid),
+           kept: kept(c, w, pid),
            logged_out: &Logins.lost(pid.(:logins), &1, &2, timeout: 5_000),
            on_host: starts_there(c, w, pid),
            notify: notify
@@ -3699,6 +3700,7 @@ defmodule CodingAgentFramework do
            usage: pid.(:usage),
            acts: pid.(:acts),
            usable: usable(c, w, pid),
+           kept: kept(c, w, pid),
            account_check: AccountCheck.function(c.account_check, pid),
            launch: &launch(c, w, pid, &1, &2),
            programs: &launchable(c, &1),
@@ -5086,6 +5088,11 @@ defmodule CodingAgentFramework do
       end
     end
   end
+
+  # The accounts that each pick for a delegate leaves out (F-1074), read at each. It is no part of
+  # `usable/3`: a resume reads that too, and a delegate stays on the account it runs on.
+  defp kept(c, w, pid),
+    do: fn -> Usable.kept(c.usable, pid, fn -> Mains.Work.accounts(w.mains_work) end) end
 
   # F-642: the commit a delegate's worktree is at as its report or reply goes, which the row
   # names. Through `env`, with the git variables unset, so the caller's own repository is never

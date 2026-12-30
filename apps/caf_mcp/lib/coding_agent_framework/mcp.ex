@@ -56,7 +56,8 @@ defmodule CodingAgentFramework.MCP do
     too: no report comes, and what the caller does then (F-981). A report whose text another message from the delegate holds, which the
     parent has or gets, is refused `{:carried, said}`: `said.next` says so, and `delivery` is
     that message's mark (F-950). A start that waits at a
-    usage limit answers `%{delegate: name, waiting: until}` at once, as `start_delegate` does,
+    usage limit answers `%{delegate: name, waiting: until}` at once, with a `reason` in words when
+    the accounts are kept for the main sessions (F-1074), as `start_delegate` does,
     since no report comes before the reset; it comes later as a message (F-203). A report it
     took is `sending` by the call in `Mailbox` until the answer is written, then `told/3`
     `:written` when the write succeeded, or anything else (due again) when it failed
@@ -333,7 +334,7 @@ defmodule CodingAgentFramework.MCP do
 
   use GenServer
 
-  alias CodingAgentFramework.{Acts, Extension, Grants, Screen, Tmux}
+  alias CodingAgentFramework.{Acts, Extension, Grants, Screen, Tmux, Usage}
   alias CodingAgentFramework.MCP.{AgentView, HostWaits, Interrupted, Later, Renamed, Table}
   alias CodingAgentFramework.Store.Skip
 
@@ -2084,8 +2085,8 @@ defmodule CodingAgentFramework.MCP do
       case started do
         # A reset hours away outlasts any await (F-203, from F-196's new-3): the start's answer
         # is the tool's, and the report comes later as a message, as for `start_delegate`.
-        %{waiting: until} ->
-          {:ok, %{delegate: name, waiting: until}}
+        %{waiting: _} ->
+          started({:ok, Map.take(started, [:name, :waiting, :reason])})
 
         # So may a host that is closed now.
         %{waits: _} ->
@@ -4142,7 +4143,9 @@ defmodule CodingAgentFramework.MCP do
 
   # A start's answer, as the tool gives it: the delegate's name and how it was answered.
   defp started({:ok, %{name: name} = started}) do
-    how = Map.take(started, [:already, :again, :queued, :barred, :waiting, :host, :waits])
+    how =
+      Map.take(started, [:already, :again, :queued, :barred, :waiting, :reason, :host, :waits])
+
     {:ok, how |> worded() |> Map.put(:delegate, name)}
   end
 
@@ -4150,6 +4153,10 @@ defmodule CodingAgentFramework.MCP do
 
   # F-891: why a start on another host waits.
   defp worded(%{waits: why} = said), do: %{said | waits: HostWaits.text(why)}
+
+  # F-1074: why it waits while a main session's account may have room.
+  defp worded(%{reason: {:kept_for_mains, at}} = said),
+    do: %{said | reason: Usage.kept_words(at)}
 
   # F-1052: why a start on this host waits for its lease though a seat may be free.
   defp worded(%{barred: {:held, why}} = said),

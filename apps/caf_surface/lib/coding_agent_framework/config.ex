@@ -338,8 +338,9 @@ defmodule CodingAgentFramework.Config do
     or `{false, reason}`, and the tree hands it to every part that picks an account (`Delegates`,
     `Mains` and the `Mover`) beside the framework's own check (prepared, logged in): an account
     is usable only if both say so. A refused account reads in the pick's refusal as
-    `{:refused, {:app, reason}}`. `opts` is data, as `tool_hooks`' are. None by default: the
-    framework's check alone. A function in its place is refused, `{:refused, {:bad, :usable,
+    `{:refused, {:app, reason}}`. The module's optional `share?(opts, part)` answers whether
+    delegates may use the accounts the main sessions have (F-1074), true without it.
+    `opts` is data, as `tool_hooks`' are. None by default: the framework's check alone. A function in its place is refused, `{:refused, {:bad, :usable,
     {:not_usable, value}}}`, as is a module without `usable?/3`; options that hold a function,
     pid, port or reference `{:not_data, module}`, and a struct `{:not_data, module, {:struct,
     struct}}`;

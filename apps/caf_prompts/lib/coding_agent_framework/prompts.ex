@@ -234,7 +234,7 @@ defmodule CodingAgentFramework.Prompts do
   alias CodingAgentFramework.Prompts.Hosts
   alias CodingAgentFramework.Refusals.Rule
   alias CodingAgentFramework.{Sessions, Stream}
-  alias CodingAgentFramework.{Store, Watch}
+  alias CodingAgentFramework.{Store, Usage, Watch}
   alias CodingAgentFramework.Watch.Words
   alias CodingAgentFramework.Sessions.{Agents, Dialog, Limit, Menu}
 
@@ -2140,9 +2140,21 @@ defmodule CodingAgentFramework.Prompts do
         )
 
     for {owner, row, request} <- waiting, row.waited == nil do
-      text =
-        "#{owner} #{row.name} waits to start until a usage limit's reset at #{iso(row.until)}: " <>
-          "wait (the default at #{iso(row.deadline)}) or leave"
+      # F-1074: one that waits for an account not kept for the main sessions has no default: its
+      # deadline is only when it asks again.
+      kept = with {:ok, ["kept_for_mains", at]} <- decoded(row.reason), do: {:kept, at}
+
+      {text, opened, deadline} =
+        case kept do
+          {:kept, at} ->
+            {"#{owner} #{row.name} waits to start: #{Usage.kept_words(at)}. Wait or leave",
+             row.created_at, nil}
+
+          _limit ->
+            {"#{owner} #{row.name} waits to start until a usage limit's reset at " <>
+               "#{iso(row.until)}: wait (the default at #{iso(row.deadline)}) or leave",
+             row.updated_at, row.deadline}
+        end
 
       %{
         id: "limit:start:#{owner}:#{row.id}",
@@ -2154,11 +2166,14 @@ defmodule CodingAgentFramework.Prompts do
         subagent: nil,
         text: text,
         options: ~w(wait leave),
-        opened_at: row.updated_at,
-        deadline: row.deadline
+        opened_at: opened,
+        deadline: deadline
       }
     end
   end
+
+  defp decoded(nil), do: nil
+  defp decoded(reason), do: JSON.decode(reason)
 
   # A waiting main's request, or none when its kept bytes do not read (F-390): its prompt still
   # shows, so a person can leave it, and `Mains` refuses the row at its deadline.

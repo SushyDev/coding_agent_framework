@@ -42,11 +42,38 @@ defmodule CodingAgentFramework.Usable do
       end
 
       Config.new(..., usable: {App.Accounts, flagged: ["side"]})
+
+  **Accounts kept for the main sessions** (F-1074). The module may also implement
+  `share?(opts, part)`: whether delegates may use an account that a main session has. A module
+  without it, and a config with no `usable`, share every account. While it answers `false`, every
+  pick for a delegate leaves those accounts out: a start here or on another host, a held start's
+  new pick, a move by a usage limit or with no account named, and a resume that must leave its own
+  account. A person may still move a delegate to a named one, a delegate that runs on one stays
+  there, and the main sessions pick as before.
+
+  A main session has its account from its start until it ends, also while it is stopped, and both
+  accounts while it moves (`Mains.Work.accounts/1`). Both this and the app's answer are read at each
+  pick, so a change needs no reload. With no other account, a start here waits, with the reason
+  `{:kept_for_mains, retry_at}`. `retry_at` is when one of the others has room again (ms), or nil when
+  no time is known. One on another host is refused with that reason at once.
+
+      @impl true
+      def share?(_opts, _part), do: App.Settings.get(:share_main_accounts)
+
+  A waiting start asks again at every pass of `Delegates`, and at least each 5 minutes
+  (`check_wait:`). To have a changed setting taken at once, give `Delegates` a cue:
+
+      Delegates.cue(CodingAgentFramework.parts(caf).delegates, %{topic: "usable", ids: []})
+
+  An answer that is no boolean, a raise or an exit is an unknown, as `usable?/3`'s is: nothing is
+  picked, and a waiting start asks again.
   """
 
   @type part :: (atom -> pid | nil)
 
   @callback usable?(account :: String.t(), opts :: term, part) :: true | {false, term}
+  @callback share?(opts :: term, part) :: boolean
+  @optional_callbacks share?: 2
 
   @doc """
   Whether `module` implements `usable?/3`.
@@ -74,11 +101,43 @@ defmodule CodingAgentFramework.Usable do
   def check(nil, _account, _part), do: :ok
 
   def check({module, opts}, account, part) do
-    case module.usable?(account, opts, part) do
-      true -> :ok
-      {false, reason} -> {:refused, {:app, reason}}
+    asked(module, fn ->
+      case module.usable?(account, opts, part) do
+        true -> :ok
+        {false, reason} -> {:refused, {:app, reason}}
+        other -> {:unknown, {:bad_answer, module, other}}
+      end
+    end)
+  end
+
+  @doc """
+  The accounts that a pick for a delegate leaves out now: none while the app lets delegates share
+  the main sessions' accounts, else what `mains`, a function of no arguments, answers. The
+  `{:unknown, reason}` of a `share?/2` that raised, exited or answered no boolean is as `check/3`'s.
+
+      iex> CodingAgentFramework.Usable.kept(nil, fn _ -> nil end, fn -> ["work"] end)
+      {:ok, []}
+  """
+  @spec kept({module, term} | nil, part, (-> [String.t()])) ::
+          {:ok, [String.t()]} | {:unknown, term}
+  def kept(nil, _part, _mains), do: {:ok, []}
+
+  def kept({module, opts}, part, mains) do
+    shared =
+      if Code.ensure_loaded?(module) and function_exported?(module, :share?, 2),
+        do: asked(module, fn -> module.share?(opts, part) end),
+        else: true
+
+    case shared do
+      true -> {:ok, []}
+      false -> {:ok, mains.()}
+      {:unknown, _} = unknown -> unknown
       other -> {:unknown, {:bad_answer, module, other}}
     end
+  end
+
+  defp asked(module, ask) do
+    ask.()
   rescue
     e -> {:unknown, {:raised, module, Exception.message(e)}}
   catch

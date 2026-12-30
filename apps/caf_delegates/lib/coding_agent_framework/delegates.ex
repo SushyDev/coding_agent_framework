@@ -333,6 +333,8 @@ defmodule CodingAgentFramework.Delegates do
   tree's (F-828b); a stop with none is refused `{:bad, :press}`.
   With `on_host:` (`Delegates.OnHost`), a start may name another host, and a parent's cap counts
   its agents on every host. The hosts' tables are in the `db:` file.
+  `kept:` answers the accounts no pick may take now, `{:ok, accounts}` or `{:unknown, why}`
+  (F-1074), none by default.
   With `registry:` (the host's `Registry`), it starts interactive delegates, whose turn's end
   it reads from their session files. With `inlet:` (the host's `Inlet`), `intake:` (the host's
   `Intake`) and `intake_db:` (its file), a parent's fixes reach an interactive delegate as they
@@ -489,6 +491,13 @@ defmodule CodingAgentFramework.Delegates do
   deadline: an account with room starts them then, not at the reset (F-503b). Its parent's
   `stop` (`fix/5`, or the operator's, as that parent) refuses the row `stopped`, so the name
   may start again; `waiting/2` names the parent for a caller whose tree has no row of it yet.
+
+  **Accounts kept for the main sessions** (F-1074; `Stall.tla`'s KeptForMains): every pick leaves
+  out the accounts that `kept:` answers then. When no other can take the start, it waits as above,
+  its answer with `reason: {:kept_for_mains, retry_at}` and `waiting: retry_at`, which is nil when
+  no time is known. It asks again at every settle, and at the latest `check_wait:` after its last
+  pick at its deadline. `cue/2` with any topic brings a settle. On another host it is refused with
+  that reason. A resume on the delegate's own account does not read `kept:`.
 
   **Before the row** (F-331): an answer with `queued:` or `waiting:` comes before `Sessions`
   has the delegate's agent row, which is written only once the lease is granted, so
@@ -951,6 +960,7 @@ defmodule CodingAgentFramework.Delegates do
           mcp: Keyword.get(opts, :mcp, fn _ -> {:ok, nil} end),
           head: Keyword.get(opts, :head),
           usable: Keyword.get(opts, :usable, &Accounts.ready(s.accounts, &1)),
+          kept: Keyword.get(opts, :kept, fn -> {:ok, []} end),
           acts: Keyword.get(opts, :acts),
           start_id: Keyword.get(opts, :start_id),
           scheduler: Keyword.get(opts, :scheduler),
@@ -1496,9 +1506,10 @@ defmodule CodingAgentFramework.Delegates do
 
         # Limit.tla's StartRefusedAtLimit (F-196): every usable account is limited, so the row
         # waits for the soonest reset, its parent owed the outcome, and the caller is answered.
-        {:refused, {:allowance, until}} ->
+        # F-1074: or no account but the mains' own can take it, which its reason says.
+        {:refused, {_limit_or_kept, until} = why} ->
           kept = Map.put(Map.delete(start, :p), :project, project)
-          fields = %{until: until, deadline: until + s.margin, tell: parent, start: kept}
+          fields = Map.merge(held(s, why), %{tell: parent, start: kept})
 
           with id when is_integer(id) <- Table.waiting(s.db, Map.merge(row, fields), claim) do
             announce(s, id)
@@ -1506,9 +1517,9 @@ defmodule CodingAgentFramework.Delegates do
             superseded(s, old)
             row = row_now(s, id)
             s = keep_deadline(s, row)
-            limited(s, row, project, until)
-            answer = %{started(row, nil) | account: nil}
-            {:reply, {:ok, Map.put(answer, :waiting, until)}, s}
+            if fields.reason == nil, do: limited(s, row, project, until)
+            answer = Map.put(%{started(row, nil) | account: nil}, :waiting, until)
+            {:reply, {:ok, if(fields.reason, do: Map.put(answer, :reason, why), else: answer)}, s}
           else
             refused -> {:reply, refused, s}
           end
@@ -1832,7 +1843,7 @@ defmodule CodingAgentFramework.Delegates do
   # A pick that found an account, or refused at a limit (the start waits); any other refusal
   # refuses the start.
   defp picked_or_limited({:ok, _}), do: :ok
-  defp picked_or_limited({:refused, {:allowance, _}}), do: :ok
+  defp picked_or_limited({:refused, {why, _}}) when why in [:allowance, :kept_for_mains], do: :ok
   defp picked_or_limited(other), do: other
 
   # Schedule.tla: the row is the lease's holder, written before the lease is asked for. `from`
@@ -2260,7 +2271,9 @@ defmodule CodingAgentFramework.Delegates do
 
   defp answered(s, row, {:refused, why} = refused) do
     text = "The delegate was killed before its last reply, and its resume was refused: "
-    {refused, finish(s, row, "failed", {:notice, text <> inspect(why)})}
+    said = with {:kept_for_mains, at} <- why, do: Usage.kept_words(at)
+    said = if is_binary(said), do: said, else: inspect(why)
+    {refused, finish(s, row, "failed", {:notice, text <> said})}
   end
 
   defp answered(s, row, {:unknown, why} = unknown) do
@@ -2922,8 +2935,29 @@ defmodule CodingAgentFramework.Delegates do
     now = s.clock.()
     {due, early} = Enum.split_with(waiting, &(&1.deadline <= now))
 
-    room? = fn row -> match?({:ok, _}, pick(s, nil, model: newest(s, row))) end
-    due ++ Enum.filter(early, room?)
+    # An account with room, or another reason to wait than its row says (F-1074): the app's
+    # setting changed, or a main session took or left an account.
+    ripe? = fn row ->
+      case pick(s, nil, model: newest(s, row)) do
+        {:ok, _} -> true
+        {:refused, {:allowance, _}} -> row.reason != nil
+        {:refused, {:kept_for_mains, _} = why} -> row.reason != Store.text(why)
+        _none -> false
+      end
+    end
+
+    due ++ Enum.filter(early, ripe?)
+  end
+
+  # What a waiting row holds of why it waits. F-1074: the time an account kept for the mains is
+  # free again is not known, and the app gives no cue for its setting. So such a row asks again
+  # within `check_wait:`, and a cue brings it sooner.
+  defp held(s, {:allowance, until}), do: %{until: until, deadline: until + s.margin, reason: nil}
+
+  defp held(s, {:kept_for_mains, until} = why) do
+    ask = s.clock.() + s.check_wait
+    deadline = if until, do: min(until + s.margin, ask), else: ask
+    %{until: until, deadline: deadline, reason: Store.text(why)}
   end
 
   defp repick(s, row) do
@@ -2935,6 +2969,7 @@ defmodule CodingAgentFramework.Delegates do
 
       write(s, row,
         status: "starting",
+        reason: nil,
         called_at: now,
         deadline: deadline(s, p),
         start_id: s.start_id
@@ -2949,7 +2984,14 @@ defmodule CodingAgentFramework.Delegates do
              {:ok, start} <- request(row),
              do: limited(s, %{row | model: newest(s, row)}, start.project, until)
 
-        write(s, row, until: until, deadline: until + s.margin, waited: nil)
+        write(s, row, [waited: nil] ++ Map.to_list(held(s, {:allowance, until})))
+        keep_deadline(s, row_now(s, row.id))
+
+      # A person's answer to its prompt stands while the reason does.
+      {:refused, {:kept_for_mains, _} = why} ->
+        fields = held(s, why)
+        waited = if fields.reason == row.reason, do: row.waited
+        write(s, row, [waited: waited] ++ Map.to_list(fields))
         keep_deadline(s, row_now(s, row.id))
 
       {:refused, {:usage, :unread}} ->
@@ -3072,6 +3114,9 @@ defmodule CodingAgentFramework.Delegates do
   # The reason as `Store.text/1` kept it; a lease's refusal names its retry time.
   defp refusal(reason) when is_binary(reason) do
     case JSON.decode(reason) do
+      {:ok, ["kept_for_mains", at]} ->
+        Usage.kept_words(at)
+
       {:ok, ["lease", [["held", why], at]]} when is_integer(at) ->
         "this host is held (#{why}) and starts no delegate; ask again after #{iso(at)}"
 
@@ -5946,7 +5991,7 @@ defmodule CodingAgentFramework.Delegates do
         case pick(s, s.accounts.names -- [own]) do
           {:ok, account} -> {:ok, account, %{from: own, why: why}}
           {:refused, {:usage, :unread}} -> {:unknown, {:usage, :unread}}
-          {:refused, {:allowance, _}} = limited -> limited
+          {:refused, {why, _}} = none when why in [:allowance, :kept_for_mains] -> none
           {:refused, _none_usable} -> {:refused, why}
           unknown -> unknown
         end
@@ -6540,7 +6585,7 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   # A start waiting at a usage limit: its row alone, and the reset it waits for.
-  defp waiting(row), do: Map.put(starting(row), :until, row.until)
+  defp waiting(row), do: Map.merge(starting(row), Map.take(row, [:until, :reason]))
 
   defp stop_waiting(s, row, parent) do
     write(s, row, status: "refused", reason: "stopped", waited: parent, tell: nil)
@@ -6914,9 +6959,11 @@ defmodule CodingAgentFramework.Delegates do
 
   # F-181: among the usable accounts (prepared, logged in), by the pick's rule. A start on
   # another host is given its account by the same rule, among those the host is lent.
+  # F-1074: every pick here is a delegate's, so each leaves out what is kept for the mains.
   defp most_room(s, among, opts) do
-    with {:ok, %{readings: readings}} <- bounded(s, :usage, &Usage.readings(s.usage, timeout: &1)) do
-      Usage.pick(readings, among, div(s.clock.(), 1000), opts)
+    with {:ok, kept} <- store_read(s.kept),
+         {:ok, %{readings: readings}} <- bounded(s, :usage, &Usage.readings(s.usage, timeout: &1)) do
+      Usage.pick(readings, among, div(s.clock.(), 1000), [kept: kept] ++ opts)
     else
       :unread -> {:refused, {:usage, :unread}}
       other -> other

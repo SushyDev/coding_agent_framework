@@ -352,6 +352,13 @@ defmodule CodingAgentFramework.Watch.Words do
   defp clause(["allowance", at]) when is_integer(at),
     do: "its account has no usage room until #{at(at)}"
 
+  # F-1074: no account but the main sessions' own, which are kept for them.
+  defp clause(["kept_for_mains", nil]),
+    do: "the main sessions' accounts are kept for them, and no other account can take it"
+
+  defp clause(["kept_for_mains", at]) when is_integer(at),
+    do: "the main sessions' accounts are kept for them, and no other has room until #{at(at)}"
+
   # F-932: a start picked again whose account checks could not tell until its bound.
   defp clause(["unchecked", at]) when is_integer(at),
     do: "its accounts could not be checked until #{at(at)}"

@@ -6,7 +6,9 @@ defmodule CodingAgentFramework.Delegates.Table do
   agent row in `Sessions`, read through `Sessions.Agents`.
 
   `status` is `waiting` while a start refused at a usage limit waits for the soonest reset
-  (F-196): `until` is that reset (wall-clock ms, kept after as the reset it waited for),
+  (F-196): `until` is that reset (wall-clock ms, kept after as the reset it waited for), and one that
+  waits since the accounts are kept for the main sessions has `{:kept_for_mains, retry_at}` as its
+  `reason` and `retry_at`, perhaps nil, as `until` (F-1074),
   `deadline` the time its owner picks its account again (the reset plus the margin), `start`
   the start's request (its parent, project, options, metadata, brief and kind, as a term), and
   `waited` the person who answered its prompt `wait` for this reset, nil while it is open.
@@ -265,7 +267,7 @@ defmodule CodingAgentFramework.Delegates.Table do
   @spec waiting(db, map, (db -> :ok | refused)) :: integer | refused when refused: term
   def waiting(db, start, claim \\ fn _db -> :ok end) do
     now = System.os_time(:millisecond)
-    keys = ~w(host name branch model effort brief_uuid deadline until tell keep)a
+    keys = ~w(host name branch model effort brief_uuid deadline until tell keep reason)a
     first = [status: "waiting", resumes: 0, report: "none", called_at: now, created_at: now]
     blob = {:start, {:blob, :erlang.term_to_binary(start.start)}}
     fields = Enum.map(keys, &{&1, start[&1]}) ++ first ++ [blob, updated_at: now]
