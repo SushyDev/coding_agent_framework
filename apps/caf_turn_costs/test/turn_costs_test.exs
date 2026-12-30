@@ -156,6 +156,29 @@ defmodule CodingAgentFramework.TurnCostsTest do
   end
 
   describe "the read" do
+    test "groups by role and by the step of the call's input", %{db: db, path: path} do
+      agent(db, "role-main", nil, "app", "r1")
+      agent(db, "role-unit", "role-main", "app", "r2")
+
+      write(db, "r1", [
+        row("r1", 1, model: "steps", usage: usage(1, 1, 49_998, 0)),
+        row("r2", 2, model: "steps", usage: usage(1, 1, 49_998, 1), subagent: "a1")
+      ])
+
+      write(db, "r2", [row("r3", 3, model: "steps", usage: usage(10, 1, 100_000, 20_000))])
+      write(db, "r3", [row("r4", 4, model: "steps", usage: usage(1, 1))])
+
+      assert {:ok, %{groups: roles}} = TurnCosts.read(path, group_by: [:role], model: "steps")
+
+      assert Map.new(roles, &{&1.key.role, &1.turns}) ==
+               %{"main" => 1, "subagent" => 1, "delegate" => 1, nil => 1}
+
+      assert {:ok, %{groups: steps}} = TurnCosts.read(path, group_by: [:context], model: "steps")
+
+      assert Map.new(steps, &{&1.key.context, &1.turns}) ==
+               %{0 => 2, 50_000 => 1, 100_000 => 1}
+    end
+
     setup %{db: db} do
       agent(db, "app-main", nil, "app", "s-main")
       agent(db, "app-unit", "app-main", "app", "s-unit")
@@ -404,7 +427,9 @@ defmodule CodingAgentFramework.TurnCostsTest do
       assert ids.(from: from, until: until) == expected, inspect({from, until})
     end
 
-    for query <- [[from: 100], [from: 100, until: 200, group_by: [:model]]] do
+    grouped = [from: 100, group_by: [:role, :context]]
+
+    for query <- [[from: 100], [from: 100, until: 200, group_by: [:model]], grouped] do
       plans = TestPlan.plans(Store, ctx.db, fn -> TurnCosts.read(ctx.path, query) end)
       plans = Enum.filter(plans, &(&1 =~ ~r/(SCAN|SEARCH) t /))
       assert length(plans) >= 2

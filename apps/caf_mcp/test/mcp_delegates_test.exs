@@ -1085,14 +1085,20 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     pages = %{"agent" => "app-unit-one"}
     [%{"text" => text}] = content(ctx, "main", "transcript", pages)
     assert %{"ok" => %{"entries" => page, "next" => next, "older" => older}} = JSON.decode!(text)
-    assert length(page) == 20
+    assert length(page) == 8
     assert List.last(replies(page)) == "Listed dir 20."
 
     raw =
       tool(ctx, "main", "transcript", %{"agent" => "app-unit-one", "from" => 0, "raw" => true})
 
-    report(:transcript, byte_size(JSON.encode!(raw)), byte_size(text))
     assert byte_size(text) * 2 < byte_size(JSON.encode!(raw))
+
+    # With nothing said it is short; a named limit is what it was, and was the default.
+    assert byte_size(text) <= 4_100
+    [%{"text" => long}] = content(ctx, "main", "transcript", Map.put(pages, "limit", 20))
+    assert %{"ok" => %{"entries" => twenty}} = JSON.decode!(long)
+    assert length(twenty) == 20
+    report(:transcript, byte_size(long), byte_size(text))
 
     assert older_pages(ctx, pages, older, replies(page)) ==
              for(i <- 1..20, do: "Listed dir #{i}.")
