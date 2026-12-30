@@ -1426,7 +1426,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     tick(ctx, 1_000)
     cue(ctx, current(ctx))
-    assert [%{to_agent: "main", text: text, mode: "now"}] = notices(ctx)
+    assert [%{to_agent: "main", text: text, mode: "now", wake: 1}] = notices(ctx)
     assert text =~ "Delegate #{name} has stalled: no tool call and no turn end for at least 60 s"
     assert text =~ "its last API request failed and was tried again (overloaded, attempt 2 of 10)"
 
@@ -1442,6 +1442,19 @@ defmodule CodingAgentFramework.DelegatesTest do
     tick(ctx, 59_000)
     cue(ctx, current(ctx))
     assert [_] = notices(ctx)
+  end
+
+  # F-1069: the parent was told of the request by its prompt, and a person was shown it.
+  test "a stall on a held permission request is news", ctx do
+    restart(ctx, stall_bound: @subject_stall_bound)
+    hold(ctx)
+    assert {:ok, %{id: id, brief_uuid: u}} = start(ctx, "app", "unit/one")
+    stream_row(ctx, id, &is_map_key(&1.requests, "req-#{u}"))
+    stall_mark(ctx, id)
+    tick(ctx, 61_000)
+    cue(ctx, current(ctx))
+    assert [%{to_agent: "main", text: text, wake: 2}] = notices(ctx)
+    assert text =~ "it waits on 1 permission request(s)"
   end
 
   # Watchdog.tla's Look, Retry and Act (F-893, F-877): the pass reads a due row twice. A retry

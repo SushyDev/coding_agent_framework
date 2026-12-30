@@ -1144,6 +1144,15 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
 
   def rules(_pair, _context, _opts), do: {:ok, []}
 
+  # F-1069: the operator's word may be news; an agent's `message` takes a boolean alone.
+  test "the operator may call a message news, and an agent is refused", ctx do
+    start(ctx, "main", "app", "unit/one")
+    args = %{"to" => "app-unit-one", "text" => "FYI.", "wake" => "news"}
+    assert tool(ctx, "main", "message", args) == %{"refused" => ["bad", "wake"]}
+    assert {:ok, {:queued, id}} = Operator.message(ctx.mcp, "app-unit-one", "FYI.", wake: "news")
+    assert %{wake: 2} = Mailbox.Table.get(ctx.mtable, id)
+  end
+
   # F-488: `wake: false` stores a quiet row, which starts no turn; `look` shows it pending, and
   # it goes in with the next waking row, ahead of it.
   test "message with wake false wakes no one, shows pending in look, and rides the next", ctx do

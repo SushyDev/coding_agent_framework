@@ -127,6 +127,19 @@ defmodule CodingAgentFramework.MailboxNowTest do
     assert %{status: "delivered", via: "tool_context"} = Table.get(ctx.mtable, one)
   end
 
+  # F-1069: news waits to wake its addressee, not to reach a turn that runs.
+  test "a `now` row that is news reaches a running turn at its next tool call", ctx do
+    main = main(ctx)
+    opts = [mode: :now, wake: :news]
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "FYI.", opts)
+    assert %{status: "queued", wake: 2} = Table.get(ctx.mtable, one)
+
+    {hold, ref, context} = held_call(ctx, main, "t1")
+    assert context =~ "From d1 (message): FYI."
+    Intake.written(ctx.intake, hold, ref)
+    assert {:ok, %{via: "tool_context"}} = until(ctx, one, &(&1.status == "delivered"))
+  end
+
   # F-950: only a headless target's fold is told of a hook's message. An interactive one's reply is
   # read from its transcript, by the mark, so `Stream` is not asked, neither at the take nor at a put back.
   test "an interactive target's `now` row never asks Stream", ctx do

@@ -116,9 +116,20 @@ defmodule CodingAgentFramework.Operator do
   def unquote(:end)(mcp, agent, opts \\ []),
     do: MCP.operate(mcp, "end", forced(%{"agent" => agent}, opts))
 
-  @doc "Sends `text` to agent `to`, stored first and typed into an ended turn, as any message."
-  @spec message(GenServer.server(), String.t(), String.t()) :: answer
-  def message(mcp, to, text), do: MCP.operate(mcp, "message", %{"to" => to, "text" => text})
+  @doc """
+  Sends `text` to agent `to`, stored first and typed into an ended turn, as any message. Option
+  `:wake`: true by default; false for a message that never starts a turn; `"news"` for one that
+  goes into a running turn or with the next message that wakes `to`, and wakes by itself after
+  the Mailbox's `news_bound:` (F-1069).
+
+      Operator.message(mcp, "app-main", "The release is out.", wake: "news")
+      #=> {:ok, {:queued, 12}}
+  """
+  @spec message(GenServer.server(), String.t(), String.t(), keyword) :: answer
+  def message(mcp, to, text, opts \\ []) do
+    args = for {:wake, wake} <- opts, into: %{"to" => to, "text" => text}, do: {"wake", wake}
+    MCP.operate(mcp, "message", args)
+  end
 
   @doc """
   Interrupts `agent`'s turn, under a claim on its current state: a delegate's through

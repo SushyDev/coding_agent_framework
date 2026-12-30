@@ -129,7 +129,8 @@ defmodule CodingAgentFramework.PromptsUnreadableTest do
                scaled(5_000)
              )
 
-    assert %{from_agent: "d1", to_agent: "main", text: text} = notice
+    # F-1069: the parent can redraw it, so this one wakes.
+    assert %{from_agent: "d1", to_agent: "main", text: text, wake: 1} = notice
     assert text =~ "waiting on unreadable: screen unreadable"
     assert text =~ "(prompt #{id})"
     assert text =~ "interrupt (Escape, a person's only)"
