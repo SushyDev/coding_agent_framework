@@ -11,12 +11,14 @@ defmodule CodingAgentFramework.Runs.HostRuns do
   `commit` is the snapshot of the agent's worktree (`CodingAgentFramework.Runs.RunTree`). Without one, as from an
   older node, the run has its own host alone.
   `fetch`, when it is there, are the paths that come back, one a line (`CodingAgentFramework.Runs.RunBack`).
+  `timeout`, in ms, and `data` are there when the wrapper named them, and mean what they do for a run asked here.
   `run_over`, its body `%{"run" => id}`: that process is gone.
 
   **The order** `run`, its body the run's `"run"`, `"pid"`, `"start"`, `"class"` and `"line"`. The line is
   one that `CodingAgentFramework.Runs.Plug` would say to a wrapper here: `granted <lease>`, `refused <why>
   <time>` or, while it waits, `queued …`. It is nil when there is nothing to say yet. The order has the
-  process each time, so a node that lost its store watches it again (`lost/2`).
+  process each time, so a node that lost its store watches it again (`lost/2`). `"keeps"` names the options that this
+  instance took (`keeps/1`). An instance of an older release names none, so the node refuses the run.
 
   **A run on another host** (`model/tla/HostLog.tla`). Its order has `"job"` and `"host"` too, from when that job
   started. The row keeps the job whose order the node took (`taken`), since the node makes the log's file with it.
@@ -55,7 +57,7 @@ defmodule CodingAgentFramework.Runs.HostRuns do
   alias CodingAgentFramework.Store
 
   @columns ~w(host run agent fence pid start class command place wait age at state line over_at folder
-              tree job on_host taken size gap back owner)a
+              tree job on_host taken size gap back owner timeout data)a
   @key "host = ?1 AND run = ?2"
 
   @schema """
@@ -77,7 +79,9 @@ defmodule CodingAgentFramework.Runs.HostRuns do
       "size INTEGER",
       "gap TEXT",
       "back TEXT",
-      "owner TEXT"
+      "owner TEXT",
+      "timeout INTEGER",
+      "data TEXT"
     ]
   ]
   @commit ~r/\A[0-9a-f]{40,64}\z/
@@ -120,6 +124,7 @@ defmodule CodingAgentFramework.Runs.HostRuns do
     names = ~w(run pid start class command place wait)a
     run = names |> Map.new(&{&1, body[Atom.to_string(&1)]}) |> Map.put(:tree, body["commit"])
     run = Map.merge(run, %{back: body["fetch"], owner: body["owner"]})
+    run = Map.merge(run, %{timeout: body["timeout"], data: body["data"]})
     texts = [run.run, run.pid, run.start, run.class, run.command, run.place || "none"]
 
     good? =
@@ -127,6 +132,8 @@ defmodule CodingAgentFramework.Runs.HostRuns do
         is_integer(run.wait) and run.wait > 0 and run.owner in ["proven", "typed", nil] and
         (run.tree == nil or (is_binary(run.tree) and run.tree =~ @commit)) and
         (run.back == nil or (is_binary(run.back) and Runs.fetch_paths(run.back) != :bad)) and
+        (run.timeout == nil or (is_integer(run.timeout) and run.timeout > 0)) and
+        Runs.data(run.data) != :bad and
         match?({:ok, _}, Runs.caller(run.pid, run.start)) and not (run.run =~ ~r/\s/)
 
     if good?,
@@ -158,8 +165,18 @@ defmodule CodingAgentFramework.Runs.HostRuns do
     }
 
     body = if run[:job], do: Map.merge(body, away), else: body
+    body = if keeps(run) == [], do: body, else: Map.put(body, "keeps", keeps(run))
     %{agent: agent, kind: "run", fence: fence, body: Map.put(body, "line", line)}
   end
+
+  @doc """
+  The names of the options that `run` has, of those that an instance of an older release would drop.
+
+      iex> CodingAgentFramework.Runs.HostRuns.keeps(%{timeout: 5_000, data: nil})
+      ["timeout"]
+  """
+  @spec keeps(map) :: [String.t()]
+  def keeps(run), do: for(name <- [:timeout, :data], run[name] != nil, do: Atom.to_string(name))
 
   defp cues(host), do: [%{topic: "host_runs:#{host}"}]
 

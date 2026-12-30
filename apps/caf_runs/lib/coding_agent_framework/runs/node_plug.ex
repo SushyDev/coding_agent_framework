@@ -27,10 +27,16 @@ defmodule CodingAgentFramework.Runs.NodePlug do
   the link is down, one says so each `note_every:` ms.
 
   What this host can't do yet is refused with its name, `refused not_on_this_host - <what>`: `--host`,
-  `--pool`, a class other than `heavy`, and the ask `cancel` of a run elsewhere.
+  `--pool`, `--beside`, a class other than `heavy`, and the ask `cancel` of a run elsewhere. Only the agent's own
+  worktree goes to another host, so a sibling checkout would be missing there.
+
+  **`--timeout` and `--data`** go to the instance with the run, under the bounds of `Runs.Plug`. Each order names those
+  that the instance took. When one is missing, as from an instance of an older release, the wrapper is refused
+  `not_kept - <options>: <why>`, whatever the order says (rule 8 of `model/tla/HostRun.tla`). The wrapper ends, and so
+  its run is over, with a job that began.
 
   Options: `runs:`, a function that answers the `NodeAsker`'s pid or nil; `owner:`, as `Runs.Plug` takes it, or nil; `secret:`, as `Runs.Plug` takes it;
-  and `beat:`, `wait:` and `max_wait:`, with its defaults; `tail:`, how often a log's file is read, 1,000 ms;
+  and `beat:`, `wait:`, `max_wait:` and `max_timeout:`, with its defaults; `tail:`, how often a log's file is read, 1,000 ms;
   and `note_every:`, 5 minutes.
 
       iex> plug = CodingAgentFramework.Runs.NodePlug
@@ -44,7 +50,7 @@ defmodule CodingAgentFramework.Runs.NodePlug do
   @behaviour Plug
 
   alias CodingAgentFramework.{Copies, PhysicalPath, Runs}
-  alias CodingAgentFramework.Runs.{LogLines, NodeAsker, RunLog, RunTree}
+  alias CodingAgentFramework.Runs.{HostRuns, LogLines, NodeAsker, RunLog, RunTree}
 
   # How long past the run's wait the instance's own refusal is waited for, which says more.
   @slack 2_000
@@ -63,6 +69,7 @@ defmodule CodingAgentFramework.Runs.NodePlug do
       beat: Keyword.get(opts, :beat, Runs.Plug.beat()),
       wait: Keyword.get(opts, :wait, Runs.wait()),
       max_wait: Keyword.get(opts, :max_wait, Runs.max_wait()),
+      max_timeout: Keyword.get(opts, :max_timeout, Runs.max_timeout()),
       tail: Keyword.get(opts, :tail, 1_000),
       note_every: Keyword.get(opts, :note_every, 300_000)
     }
@@ -74,7 +81,7 @@ defmodule CodingAgentFramework.Runs.NodePlug do
       case elsewhere(fields) || Runs.ask(fields) do
         {:ok, ask} when is_map_key(fields, "follow") -> follow(conn, opts, ask, fields)
         {:ok, %{command: nil}} -> Runs.Plug.answer(conn, "refused bad_cmd -")
-        {:ok, ask} -> fetches(conn, opts, Map.put(ask, :cwd, fields["cwd"]), fields["fetch"])
+        {:ok, ask} -> options(conn, opts, Map.put(ask, :cwd, fields["cwd"]), fields)
         {:refused, {:bad, field}} -> Runs.Plug.answer(conn, "refused bad_#{field} -")
         what -> Runs.Plug.answer(conn, "refused not_on_this_host - #{what}")
       end
@@ -89,16 +96,18 @@ defmodule CodingAgentFramework.Runs.NodePlug do
       given.("cancel") -> "cancel"
       given.("host") -> "--host"
       given.("pool") -> "--pool"
+      given.("beside") -> "--beside"
       fields["class"] in ~w(delegate landing light) -> "class #{fields["class"]}"
       true -> nil
     end
   end
 
   # Before anything runs, as on the instance's own host.
-  defp fetches(conn, opts, ask, field) do
-    case Runs.fetch_paths(field) do
-      :bad -> Runs.Plug.answer(conn, "refused bad_fetch -")
-      paths -> lease(conn, opts, %{ask | fetch: paths})
+  defp options(conn, opts, ask, fields) do
+    case {Runs.fetch_paths(fields["fetch"]), Runs.data(fields["data"])} do
+      {:bad, _} -> Runs.Plug.answer(conn, "refused bad_fetch -")
+      {_, :bad} -> Runs.Plug.answer(conn, "refused bad_data -")
+      {paths, data} -> lease(conn, opts, %{ask | fetch: paths, data: data})
     end
   end
 
@@ -112,17 +121,15 @@ defmodule CodingAgentFramework.Runs.NodePlug do
       total > opts.max_wait ->
         Runs.Plug.answer(conn, "refused long_wait -")
 
+      ask.timeout != nil and ask.timeout > opts.max_timeout ->
+        Runs.Plug.answer(conn, "refused bad_timeout -")
+
       left <= 0 ->
         Runs.Plug.answer(conn, Runs.Plug.refused(:caller_gone, now))
 
       true ->
-        asked(
-          conn,
-          opts,
-          ask,
-          %{id: ask.id, first: first, total: total, until: mono() + left},
-          left
-        )
+        w = %{id: ask.id, first: first, total: total, until: mono() + left}
+        asked(conn, opts, ask, Map.put(w, :options, HostRuns.keeps(ask)), left)
     end
   end
 
@@ -133,12 +140,14 @@ defmodule CodingAgentFramework.Runs.NodePlug do
     run =
       Map.merge(run, %{command: ask.command, place: ask.place_key, wait: left, fetch: ask.fetch})
 
+    run = Map.merge(run, Map.take(ask, [:timeout, :data]))
+
     with asker when is_pid(asker) <- opts.runs.(),
          {:ok, owner} <- owner(opts.owner, ask),
          w = Map.put(w, :ref, Process.monitor(asker)),
          {:ok, conn, said} <- known(conn, w, asker, Map.put(run, :owner, owner), ask.cwd) do
       # An ask again was told its place before.
-      if said.job == nil and not NodeAsker.answer?(said) and ask.again,
+      if said.job == nil and not NodeAsker.answer?(said) and ask.again and unkept(w, said) == [],
         do: wait(Runs.Plug.chunked(conn), opts, w),
         else: told(conn, opts, w, said)
     else
@@ -260,7 +269,17 @@ defmodule CodingAgentFramework.Runs.NodePlug do
 
   # What the `NodeAsker` said of a run whose job this connection does not stream.
   defp told(conn, opts, w, said) do
+    unkept = unkept(w, said)
+
     cond do
+      unkept != [] ->
+        done(
+          conn,
+          w,
+          "refused not_kept - #{Enum.map_join(unkept, " ", &("--" <> &1))}: an instance of an older release " <>
+            "took the run without it; a job that began is ended"
+        )
+
       said.job != nil ->
         started = "started on #{said.host} (job #{said.job})\nfollowed\n"
         w = streamed(w, said, 0)
@@ -276,6 +295,14 @@ defmodule CodingAgentFramework.Runs.NodePlug do
         say(Runs.Plug.chunked(conn), opts, w, said.line)
     end
   end
+
+  # The options that the instance's last order does not name. A refusal is told as it is, as nothing ran. An ask that
+  # follows a job names none: its wrapper was told of a job only once they were kept.
+  defp unkept(%{options: options}, %{keeps: keeps, line: line}) when is_binary(keeps) do
+    if String.starts_with?(line || "", "refused"), do: [], else: options -- String.split(keeps)
+  end
+
+  defp unkept(_w, _said), do: []
 
   defp wait(conn, opts, %{id: id, ref: ref} = w) do
     left = w.until + @slack - mono()

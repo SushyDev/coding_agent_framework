@@ -722,6 +722,77 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
     said(run, "caf-run: fetch not_fetched unknown\n")
   end
 
+  @options "--timeout 90 --data 'suite 7'"
+
+  # Rule 8 of `HostRun.tla`.
+  test "a timeout and data go to the instance, and a run whose orders name them goes on", ctx do
+    {run, asked} = elsewhere(ctx, "toolu_1", @options)
+    assert %{"timeout" => 90_000, "data" => "suite 7"} = asked.body
+    keeps = %{"keeps" => ["timeout", "data"]}
+    order(ctx, asked, "queued (position 2)", keeps)
+    said(run, "caf-run: queued (position 2)\n")
+    order(ctx, asked, nil, Map.merge(keeps, %{"job" => job(asked), "host" => "box"}))
+    said(run, "caf-run: started on box (job run-toolu_1-1)")
+    ends(ctx, asked, 0, keeps, "ended timeout 90 fetch none")
+    assert ended(run) == {124, ""}
+    said(run, "passed its timeout of 90 s, and the host ended it")
+  end
+
+  for {what, line, more} <- [
+        {"queued", "queued (position 2)", %{}},
+        {"granted here", "granted 7", %{}},
+        {"started elsewhere", nil, %{"job" => "run-toolu_1-1", "host" => "box"}},
+        {"kept in part", "granted 7", %{"keeps" => ["timeout"]}}
+      ] do
+    test "an older instance that drops an option gets no run past its first order: #{what}",
+         ctx do
+      run = wrapped(ctx, "toolu_1", "echo ran", @options)
+      asked = fact(ctx, "run", "toolu_1")
+      order(ctx, asked, unquote(line), unquote(Macro.escape(more)))
+      assert ended(run) == {75, ""}
+      lost = if unquote(what) == "kept in part", do: "--data", else: "--timeout --data"
+
+      said(
+        run,
+        "caf-run: not run (not_kept #{lost}: an instance of an older release took the run"
+      )
+
+      fact(ctx, "run_over", "toolu_1")
+    end
+  end
+
+  test "a node that lost its store sees all the same that an option is not kept", ctx do
+    run = wrapped(ctx, "toolu_1", "echo ran", @options)
+    asked = fact(ctx, "run", "toolu_1")
+    :ok = stop_supervised(:asker)
+    Agent.update(ctx.link, &tap(&1, fn s -> Store.query(s.db, "DELETE FROM node_runs", []) end))
+    order(ctx, asked, "granted 7")
+    asker!(ctx)
+    assert ended(run) == {75, ""}
+    said(run, "not_kept --timeout --data")
+  end
+
+  test "an older instance's own refusal is told as it is", ctx do
+    run = wrapped(ctx, "toolu_1", "echo ran", @options)
+    order(ctx, fact(ctx, "run", "toolu_1"), "refused bad_place -")
+    assert ended(run) == {75, ""}
+    said(run, "caf-run: not run (bad_place)\n")
+  end
+
+  test "an option out of its bounds is refused, and the instance hears nothing", ctx do
+    for {id, opts, why} <- [
+          {"a", "--timeout 86401", "bad_timeout"},
+          {"b", "--data '#{String.duplicate("x", 2_001)}'", "bad_data"},
+          {"c", "--data 'one\ntwo'", "bad_data"}
+        ] do
+      run = wrapped(ctx, id, "echo ran", opts)
+      assert ended(run) == {75, ""}
+      said(run, "caf-run: not run (#{why})\n")
+    end
+
+    assert Agent.get(ctx.link, & &1.facts) == []
+  end
+
   test "a path that leads out of the worktree is refused, and the instance hears nothing", ctx do
     ctx = worktree(ctx)
     File.ln_s!(ctx.dir, Path.join(ctx.tree, "way"))
@@ -847,7 +918,9 @@ defmodule CodingAgentFramework.Runs.NodeRunsTest do
   end
 
   test "what this host cannot do yet is refused by its name, and stores nothing", ctx do
-    for {opts, what} <- [{"--host box", "--host"}, {"--pool", "--pool"}] do
+    beside = {"--beside /srv/sibling", "--beside"}
+
+    for {opts, what} <- [{"--host box", "--host"}, {"--pool", "--pool"}, beside] do
       run = wrapped(ctx, "toolu_1", "echo no", opts)
       assert ended(run) == {75, ""}
       said(run, "caf-run: not run (not_on_this_host #{what})")

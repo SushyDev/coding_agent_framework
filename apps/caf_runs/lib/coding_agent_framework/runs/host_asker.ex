@@ -43,7 +43,7 @@ defmodule CodingAgentFramework.Runs.HostAsker do
   function that answers the `Scheduler`'s pid or nil; `entry:`, a function of a row that answers `{:ok,
   %{needs, key, units}}` or a refusal, and with `away:` its `pool`, `db` and `forwards` too;
   `write:`, as `CodingAgentFramework.MCP.HostCaller` takes it; `max_wait:`,
-  `CodingAgentFramework.Runs.max_wait/0` by default; `again_after:`, 5,000; `say:`, 60,000; `keep:`, 7 days; `sweep:`, an hour; `away:`, as `Runs.Elsewhere` takes it, nil by default;
+  `CodingAgentFramework.Runs.max_wait/0` by default; `max_timeout:`, `Runs.max_timeout/0`; `again_after:`, 5,000; `say:`, 60,000; `keep:`, 7 days; `sweep:`, an hour; `away:`, as `Runs.Elsewhere` takes it, nil by default;
   and `folders:`, `%{at: at, over: fun}`, with `RunFolder`'s `at`. `fun` is called once for
   each look. It answers `{:ok, over?}`, which says of an agent whether it is over, or a refusal.
   """
@@ -88,6 +88,7 @@ defmodule CodingAgentFramework.Runs.HostAsker do
 
         bounds = [
           max_wait: Runs.max_wait(),
+          max_timeout: Runs.max_timeout(),
           again_after: 5_000,
           say: 60_000,
           keep: 7 * 24 * @hour,
@@ -259,6 +260,7 @@ defmodule CodingAgentFramework.Runs.HostAsker do
     answer =
       cond do
         row.wait > s.max_wait -> {:line, "refused long_wait -"}
+        row.timeout != nil and row.timeout > s.max_timeout -> {:line, "refused bad_timeout -"}
         # Its wait was for the lease, which it had.
         row.job != nil -> elsewhere(s, row, &Elsewhere.follow/1)
         left <= 0 -> {:line, Runs.Plug.refused(:caller_gone, now())}

@@ -25,6 +25,11 @@
 (*    node has the row again and watches the process, though it lost it.   *)
 (* 7. A person may pass over a fact. A `run` that was passed over is       *)
 (*    refused, and a `run_over` still counts.                              *)
+(* 8. An order names the options of the run that the instance took. When   *)
+(*    it lacks one that the wrapper asked for, as from an instance of an   *)
+(*    older release, the node says no to the wrapper, whatever the order   *)
+(*    says. The wrapper names its options at each ask, so a lost store of  *)
+(*    the node changes nothing here.                                       *)
 (*                                                                         *)
 (* The agent is not here: that it ends is one reason more for its command  *)
 (* to end. On a host with no scope for each agent the command may outlive  *)
@@ -69,7 +74,8 @@ Breaks == {
     "LostUnwatched",  \* it does not write the orders again for a new store
     "AskedOnce",      \* a restart of the instance does not ask the Scheduler again
     "RemovalKeeps",   \* a removal leaves the run's row as it is
-    "PassedIsSilent"  \* nobody tells the wrapper that its ask was passed over
+    "PassedIsSilent", \* nobody tells the wrapper that its ask was passed over
+    "OptionUnsaid"    \* the node does not see that an order lacks an option
 }
 
 ASSUME /\ Break \in Breaks /\ {MaxRestarts, MaxWipes, MaxSilences} \subseteq Nat
@@ -90,17 +96,18 @@ VARIABLES
     out,     \* the host was removed
     \* The world, and bounds.
     beat,    \* FALSE: the host has been silent past every bound
+    lacks,   \* TRUE: the wrapper asked for an option that the instance does not know. It never changes
     restarts, wipes, silences
 
 node == <<row, asked, ended, hello>>
 inst == <<ord, mine, ans, lease, out>>
-bounds == <<restarts, wipes, silences>>
+bounds == <<lacks, restarts, wipes, silences>>
 vars == <<wrap, node, inst, beat, bounds>>
 
 Init ==
     /\ wrap = "asks" /\ row = "none" /\ asked = "none" /\ ended = "none" /\ hello = FALSE
     /\ ord = "none" /\ mine = "none" /\ ans = "none" /\ lease = "none" /\ out = FALSE
-    /\ beat = TRUE /\ restarts = 0 /\ wipes = 0 /\ silences = 0
+    /\ beat = TRUE /\ lacks \in BOOLEAN /\ restarts = 0 /\ wipes = 0 /\ silences = 0
 
 -----------------------------------------------------------------------------
 \* The wrapper and the node.
@@ -116,12 +123,15 @@ TakeOrder ==
     /\ row' = IF row \in {"none", "open"} THEN (IF ans = "none" THEN "open" ELSE ans) ELSE row
     /\ UNCHANGED <<wrap, asked, ended, hello, mine, ans, lease, out, beat, bounds>>
 
+\* Rule 8. An order that only gives a place in the queue shows it sooner, which is as a GiveUp here.
+Unkept == lacks /\ Break # "OptionUnsaid"
+
 Start ==
-    /\ wrap = "asks" /\ row = "granted" /\ wrap' = "runs"
+    /\ wrap = "asks" /\ row = "granted" /\ ~Unkept /\ wrap' = "runs"
     /\ UNCHANGED <<node, inst, beat, bounds>>
 
 HearNo ==
-    /\ wrap = "asks" /\ row = "refused" /\ wrap' = "over"
+    /\ wrap = "asks" /\ (row = "refused" \/ (row = "granted" /\ Unkept)) /\ wrap' = "over"
     /\ UNCHANGED <<node, inst, beat, bounds>>
 
 \* The wait ends, or the wrapper is killed, with or without its agent.
@@ -151,7 +161,7 @@ Wipe ==
     /\ asked' = IF asked = "sent" THEN "lost" ELSE asked
     /\ ended' = IF ended = "sent" THEN "lost" ELSE ended
     /\ ord' = IF ord = "sent" THEN "over" ELSE ord
-    /\ UNCHANGED <<wrap, mine, ans, lease, out, beat, restarts, silences>>
+    /\ UNCHANGED <<wrap, mine, ans, lease, out, beat, lacks, restarts, silences>>
 
 -----------------------------------------------------------------------------
 \* The instance. The hello comes before any fact of the new store.
@@ -216,7 +226,7 @@ ReleaseLost ==
 Restart ==
     /\ restarts < MaxRestarts /\ restarts' = restarts + 1
     /\ lease' = IF lease = "queued" THEN "none" ELSE lease
-    /\ UNCHANGED <<wrap, node, ord, mine, ans, out, beat, wipes, silences>>
+    /\ UNCHANGED <<wrap, node, ord, mine, ans, out, beat, lacks, wipes, silences>>
 
 Remove ==
     /\ MayRemove /\ ~out /\ out' = TRUE /\ ord' = "over"
@@ -225,7 +235,7 @@ Remove ==
 
 Silent ==
     /\ beat /\ silences < MaxSilences /\ beat' = FALSE /\ silences' = silences + 1
-    /\ UNCHANGED <<wrap, node, inst, restarts, wipes>>
+    /\ UNCHANGED <<wrap, node, inst, lacks, restarts, wipes>>
 
 Beat ==
     /\ ~beat /\ beat' = TRUE
@@ -250,11 +260,14 @@ TypeOK ==
     /\ ord \in {"none", "sent", "over"} /\ mine \in {"none", "open", "over"}
     /\ ans \in {"none", "granted", "refused"}
     /\ lease \in {"none", "queued", "held", "released"}
-    /\ {hello, out, beat} \subseteq BOOLEAN
+    /\ {hello, out, beat, lacks} \subseteq BOOLEAN
 
 \* While the command lives its lease is held, unless a person removed the host. So none starts
 \* without one either.
 LeaseCoversRun == wrap = "runs" => lease = "held" \/ out
+
+\* No command runs without an option that its caller asked for.
+NoneLost == lacks => wrap # "runs"
 
 \* Once the process is gone, its lease goes: none stays for good.
 LeaseEnds == wrap = "over" ~> lease \in {"none", "released"}

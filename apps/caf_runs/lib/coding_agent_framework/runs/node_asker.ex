@@ -41,7 +41,8 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
 
   @typedoc """
   What is known of a run: the last `line`, or nil; `since`, when the link went down, or nil; and for a run on
-  another host its `job`, `host`, `size` and `gap`, as `NodeRuns` has them, with `logs`, where its log is.
+  another host its `job`, `host`, `size` and `gap`, as `NodeRuns` has them, with `logs`, where its log is. `keeps` is
+  the row's, and empty for a row whose order this node took before it kept that.
   """
   @type said :: %{
           line: String.t() | nil,
@@ -50,6 +51,7 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
           host: String.t() | nil,
           size: non_neg_integer | nil,
           gap: String.t() | nil,
+          keeps: String.t() | nil,
           logs: String.t()
         }
 
@@ -229,11 +231,13 @@ defmodule CodingAgentFramework.Runs.NodeAsker do
 
   defp all_told(s), do: s.waits |> Map.keys() |> Enum.reduce(s, &tell/2)
 
-  defp said(s, nil), do: said(s, %{line: nil, job: nil, on_host: nil, size: nil, gap: nil})
+  defp said(s, nil),
+    do: said(s, %{line: nil, job: nil, on_host: nil, size: nil, gap: nil, keeps: nil})
 
   defp said(s, row) do
     said = Map.merge(Map.take(row, [:line, :job, :size, :gap]), %{since: s.since, logs: s.logs})
     said = Map.put(said, :host, row.on_host)
+    said = Map.put(said, :keeps, row.keeps || if(row.line || row.job, do: ""))
 
     # One that has its answer, or goes elsewhere, does not wait for the link.
     if s.since == nil or row.job != nil or answer?(row),

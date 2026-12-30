@@ -8,7 +8,7 @@ defmodule CodingAgentFramework.Runs.HostRunsTest do
   import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.Runs.{HostAsker, HostRuns}
-  alias CodingAgentFramework.{Scheduler, Store}
+  alias CodingAgentFramework.{Runs, Scheduler, Store}
 
   doctest CodingAgentFramework.Runs.HostRuns
 
@@ -478,6 +478,18 @@ defmodule CodingAgentFramework.Runs.HostRunsTest do
     assert {:ok, _} = gone.(["app-fix/1", "lives/1"])
     fact(ctx, "run_over", "r1")
     assert {:ok, _} = gone.(["lives/1"])
+  end
+
+  test "a timeout over the bound is refused, and takes no lease", ctx do
+    fact(ctx, "run", "r1", %{"timeout" => Runs.max_timeout() + 1})
+    start(ctx)
+    assert_receive {:order, "r1", "refused bad_timeout -"}, scaled(5_000)
+    assert Scheduler.leases(Process.whereis(name(self()))) == []
+
+    for bad <- [%{"timeout" => 0}, %{"timeout" => "9"}, %{"data" => "a\nb"}, %{"data" => 7}] do
+      fact = %{agent: "app-fix", kind: "run", fence: 2, age: 0, body: Map.merge(body("r2"), bad)}
+      assert apply_fact(ctx, fact) == {:refused, {:bad_fact, "run"}}
+    end
   end
 
   test "a row goes after its end, and an open one never does", ctx do

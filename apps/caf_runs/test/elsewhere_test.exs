@@ -29,6 +29,16 @@ defmodule CodingAgentFramework.Runs.ElsewhereTest do
     assert git(c.repo, ["status", "--porcelain"]) == ""
   end
 
+  @subject_timeout 2_000
+
+  test "a run has the timeout and the data that its caller gave, and each order names them", c do
+    # Its end never comes by itself.
+    ask(c, "r1", held(c), %{"timeout" => @subject_timeout, "data" => "suite 7"})
+    asker!(c)
+    assert %{"line" => "ended timeout 2 " <> _, "keeps" => ["timeout", "data"]} = ended(c, "r1")
+    assert {:ok, %{data: "suite 7"}} = Follow.row(c.follow, "run-r1")
+  end
+
   # Rule 2.
   test "an instance that starts again copies on from the file's length, and the job ran once",
        c do
