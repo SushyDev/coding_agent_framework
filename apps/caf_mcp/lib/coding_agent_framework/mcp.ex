@@ -247,8 +247,10 @@ defmodule CodingAgentFramework.MCP do
     session read the rule back and its one retry notice is stored, `{:unknown,
     :no_read_back}` with none, or the refusal that wrote nothing; `allowed_actions` answers
     `%{rules: rows}`. Refused `:no_refusals` without `refusals:`.
-  - `cost(filters, group_by, limit, next)`: read-only, the turns' token costs as
-    `TurnCosts.read/2` answers them, from the `costs: {module, path}` option (F-487). The
+  - `cost(filters, group_by, rows, limit, next)`: read-only, the turns' token costs as
+    `TurnCosts.read/2` answers them, from the `costs: {module, path}` option (F-487). With no
+    `group_by`, groups by agent, at most 20 unless `limit` says; `rows: true` asks for the
+    turns themselves, and takes no `group_by`. The
     operator reads every row. A main reads only its own project's: its query's project is set
     to its own, and another is refused `:own_project_only`. Any other caller is refused
     `:mains_only`. Refused `:no_costs` without `costs:`.
@@ -362,14 +364,22 @@ defmodule CodingAgentFramework.MCP do
   @leases_max 100
   # A look's conversation entries (F-435): at most this many, newest last, in at most this many
   # bytes of JSON (about 1k tokens), each text cut at this many characters. A page of
-  # `transcript` holds `@page_entries` unless asked for up to `@page_max`, its texts cut at
+  # `transcript` asked for by `limit` holds up to `@page_max` entries, its texts cut at
   # `@page_cut`. Each reads at most `@conversation_bytes` of the file's end, or from its cursor.
   @look_entries 10
   @look_bytes 4_096
   @look_cut 500
-  @page_entries 20
   @page_max 100
   @page_cut 2_000
+  # A `transcript` read with no `limit`: this many entries, in about this many bytes of JSON,
+  # since every later call of its reader reads the answer again.
+  @short_entries 8
+  @short_bytes 4_000
+  # The entries' share at least, when long cursors take the rest.
+  @short_floor 2_000
+  @short_cuts [1_000, 500, 250, 120, 40]
+  @short_queue 3
+  @short_queued 120
   @conversation_bytes 262_144
   # The tools that read an agent on another host too.
   @host_reads ~w(look transcript)
@@ -767,16 +777,13 @@ defmodule CodingAgentFramework.MCP do
     %{
       name: "cost",
       description:
-        "Read-only: the tokens each turn cost (input, output, cache_read, cache_write), no prices. " <>
-          "A main reads only its own project's turns; a delegate may not read. " <>
-          "Filters: agent, agents, project, account, model, branch, cause_kind (what woke the turn: " <>
-          "start, message, wake, operator, operator_pasted, hook, task, peer, compact, subagent, " <>
-          "unknown), tool, subagent, from and until (ms). include: \"delegates\" " <>
-          "adds every agent under agent or agents. group_by: any of agent, parent, project, account, " <>
-          "model, branch, cause_kind, message_kind (the messages row a start or message names: " <>
-          "brief, resume, msg, reply, notice, answer, ...), chain, tool, day, hour; by tool a turn " <>
-          "counts once per tool, its tokens never split, and shared_turns counts those with more than one. Without " <>
-          "group_by, the rows, newest first. limit (default 100, at most 1000) and next (a cursor).",
+        "Token counts per turn, no prices. A main reads its own project only; a delegate may not. " <>
+          "Filters: agent, agents, project, account, model, branch, cause_kind (start, message, wake, " <>
+          "operator, operator_pasted, hook, task, peer, compact, subagent, unknown), tool, subagent, " <>
+          "from and until (ms). include: \"delegates\" adds those under agent or agents. group_by: " <>
+          "agent, parent, project, account, model, branch, cause_kind, message_kind, chain, tool " <>
+          "(a turn counts once per tool), day, hour, role (main, delegate, subagent), context (input " <>
+          "tokens, steps of 50000). Without it, totals and 20 agents; rows: true for turns. limit, next.",
       inputSchema: %{
         type: "object",
         properties:
@@ -789,6 +796,7 @@ defmodule CodingAgentFramework.MCP do
               agents: %{type: "array", items: %{type: "string"}},
               group_by: %{type: "array", items: %{type: "string"}},
               subagent: %{type: "boolean"},
+              rows: %{type: "boolean"},
               from: %{type: "integer"},
               until: %{type: "integer"},
               limit: %{type: "integer"}
@@ -836,8 +844,8 @@ defmodule CodingAgentFramework.MCP do
     %{
       name: "transcript",
       description:
-        "An agent's conversation entries, newest page first; pass next as from (newer) or older as before. " <>
-          "raw: true reads bytes from byte offset from.",
+        "An agent's newest entries, short unless limit is set; pass next as from, or older as before. " <>
+          "raw: true reads bytes from offset from.",
       inputSchema: %{
         type: "object",
         properties: %{
@@ -3182,7 +3190,7 @@ defmodule CodingAgentFramework.MCP do
 
         opts ->
           read = [timeout: ctx.step, widgets: widgets(ctx, a)] ++ widget_opts(ctx, a)
-          page(conversation(mod, t, a, opts ++ read))
+          page(conversation(mod, t, a, limited(opts) ++ read), opts)
       end
     end
   end
@@ -3192,11 +3200,11 @@ defmodule CodingAgentFramework.MCP do
     question =
       case read do
         {:raw, from} -> {:bytes, "transcript", from}
-        opts -> {:page, opts ++ [widgets: widgets(ctx, a)]}
+        opts -> {:page, limited(opts) ++ [widgets: widgets(ctx, a)]}
       end
 
     [answer] = ctx.host_reads.(host, a.name, [question])
-    shown = if match?({:raw, _}, read), do: lines(answer, false), else: page(answer)
+    shown = if match?({:raw, _}, read), do: lines(answer, false), else: page(answer, read)
     with {:ok, shown} <- shown, do: {:ok, Map.put(shown, :host, host)}
   end
 
@@ -3268,25 +3276,73 @@ defmodule CodingAgentFramework.MCP do
 
   defp look_entries(other), do: other
 
-  defp page({:ok, read}) do
-    answer = %{
-      entries: Enum.map(read.entries, &slim(&1, @page_cut)),
-      next: read[:next],
-      older: read[:older],
-      reset: read[:reset]
-    }
+  defp limited(opts), do: Keyword.put_new(opts, :limit, @short_entries)
 
-    answer = for {k, v} <- answer, v != nil, into: %{}, do: {k, v}
-    {:ok, Map.merge(answer, queue({:ok, read}))}
+  defp page({:ok, read}, opts) do
+    short? = not Keyword.has_key?(opts, :limit)
+
+    rest =
+      for {k, v} <- [next: read[:next], older: read[:older], reset: read[:reset]],
+          v != nil,
+          into: queue({:ok, read}, short?),
+          do: {k, v}
+
+    entries =
+      if short?,
+        do: short(read.entries, max(@short_floor, @short_bytes - size(rest))),
+        else: Enum.map(read.entries, &slim(&1, @page_cut))
+
+    {:ok, Map.put(rest, :entries, entries)}
   end
 
-  defp page(other), do: other
+  defp page(other, _opts), do: other
+
+  defp size(term), do: byte_size(JSON.encode!(json(term)))
+
+  # Every entry of the page, so the cursors stay true, within `bytes` together: the small ones
+  # first, so what they leave goes to the long ones.
+  defp short(entries, bytes) do
+    {shown, _} =
+      entries
+      |> Enum.with_index()
+      |> Enum.sort_by(fn {e, _} -> size(slim(e, hd(@short_cuts))) end)
+      |> Enum.map_reduce({bytes, length(entries)}, fn {e, i}, {left, n} ->
+        entry = fit(e, div(left, n))
+        {{i, entry}, {left - size(entry) - 1, n - 1}}
+      end)
+
+    shown |> Enum.sort() |> Enum.map(&elem(&1, 1))
+  end
+
+  # The longest cut of an entry within `bytes`, else only what names it. A cut one keeps its
+  # `offset`, as `slim/2` says.
+  defp fit(e, bytes) do
+    Enum.find_value(@short_cuts, fn cap ->
+      slim = slim(e, cap)
+      if size(slim) <= bytes, do: slim
+    end) || bare(e)
+  end
+
+  defp bare(e) do
+    slim =
+      e |> slim(List.last(@short_cuts)) |> Map.take([:kind, :agent, :name, :id, :done, :text])
+
+    if is_integer(e[:offset]), do: Map.put(slim, :offset, e.offset), else: slim
+  end
 
   # Claude Code's own queue after the lines read, its texts only, and only when it holds one.
-  defp queue({:ok, %{queue: [_ | _] = queue}}),
+  defp queue(read, short? \\ false)
+
+  defp queue({:ok, %{queue: [_ | _] = queue}}, false),
     do: %{queue: Enum.map(queue, &cut(&1.text, @look_cut))}
 
-  defp queue(_read), do: %{}
+  defp queue({:ok, %{queue: [_ | _] = queue}}, true) do
+    {shown, more} = Enum.split(queue, @short_queue)
+    more = if more == [], do: [], else: ["…[+#{length(more)} more]"]
+    %{queue: Enum.map(shown, &cut(&1.text, @short_queued)) ++ more}
+  end
+
+  defp queue(_read, _short?), do: %{}
 
   # The rows the framework still holds for the agent, a quiet one marked (F-488): it waits for
   # the next row that wakes the agent. A read that fails shows its outcome in their place.
@@ -3320,7 +3376,7 @@ defmodule CodingAgentFramework.MCP do
   end
 
   defp page_args(args) do
-    limit = Map.get(args, "limit", @page_entries)
+    limit = Map.get(args, "limit", @short_entries)
 
     cond do
       Map.get(args, "raw", false) != false ->
@@ -3331,7 +3387,7 @@ defmodule CodingAgentFramework.MCP do
 
       true ->
         {:ok,
-         [limit: limit] ++
+         if(Map.has_key?(args, "limit"), do: [limit: limit], else: []) ++
            for(
              k <- ~w(from before),
              Map.has_key?(args, k),
@@ -3623,9 +3679,11 @@ defmodule CodingAgentFramework.MCP do
   # The operator and a main session the tree holds read any screen; any other caller, a
   # delegate or a name the tree does not hold, reads only its own subtree.
   @cost_keys ~w(agent agents project account model branch cause_kind tool subagent from until
-                include group_by limit next)
+                include group_by limit next rows)
   @cost_groups ~w(agent parent project account model branch cause_kind message_kind chain tool
-                  day hour)
+                  day hour role context)
+  # `cost` with no `group_by` and no `rows`: its groups by agent, at most this many.
+  @cost_agents 20
   @cost_atoms Map.new(@cost_keys ++ @cost_groups, &{&1, String.to_atom(&1)})
 
   # The tool's JSON arguments as `TurnCosts.read/2`'s query: only known keys become atoms.
@@ -3633,8 +3691,12 @@ defmodule CodingAgentFramework.MCP do
     case Enum.find(Map.keys(args), &(&1 not in @cost_keys)) do
       nil ->
         groups = args["group_by"] || []
+        rows = Map.get(args, "rows", false)
 
         cond do
+          not is_boolean(rows) or (rows and groups != []) ->
+            {:refused, {:bad, :rows}}
+
           not (is_list(groups) and Enum.all?(groups, &(&1 in @cost_groups))) ->
             {:refused, {:bad, :group_by}}
 
@@ -3643,7 +3705,7 @@ defmodule CodingAgentFramework.MCP do
 
           true ->
             query =
-              for {key, value} <- args, into: %{} do
+              for {key, value} <- Map.delete(args, "rows"), into: %{} do
                 case key do
                   "group_by" -> {:group_by, Enum.map(value, &@cost_atoms[&1])}
                   "include" -> {:include, :delegates}
@@ -3651,13 +3713,16 @@ defmodule CodingAgentFramework.MCP do
                 end
               end
 
-            {:ok, query}
+            {:ok, if(rows or groups != [], do: query, else: by_agent(query))}
         end
 
       key ->
         {:refused, {:bad, key}}
     end
   end
+
+  defp by_agent(query),
+    do: query |> Map.put(:group_by, [:agent]) |> Map.put_new(:limit, @cost_agents)
 
   defp cost_scope(ctx, caller, query) do
     if caller == Grants.operator(ctx.grants) do

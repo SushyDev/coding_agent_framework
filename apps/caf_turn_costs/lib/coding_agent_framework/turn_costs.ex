@@ -96,9 +96,11 @@ defmodule CodingAgentFramework.TurnCosts do
               cache_write subagent chain cause_kind cause_id tools agent parent project branch
               worktree partial written_at)a
   @sums ~w(input output cache_read cache_write)a
-  @keys ~w(agent parent project account model branch cause_kind message_kind chain tool day hour)a
+  @keys ~w(agent parent project account model branch cause_kind message_kind chain tool day hour role context)a
   @filters ~w(agent agents project account model branch cause_kind tool subagent from until
               include group_by limit next)a
+  # The width of a step of the group key `context`.
+  @context_step 50_000
   @limit 100
   @max_limit 1_000
   # The newest rows a `Tracker` source's read of every row answers.
@@ -264,7 +266,11 @@ defmodule CodingAgentFramework.TurnCosts do
     * `group_by:` a list of #{Enum.map_join(@keys, ", ", &"`#{&1}`")}. `day` and `hour` are
       of `at`, in UTC. Grouping by `tool` counts a turn once in each tool it called, never
       splitting its tokens, and `shared_turns` counts those that called more than one tool;
-      a turn with no tool is in the group whose `tool` is nil;
+      a turn with no tool is in the group whose `tool` is nil. `role` is `"subagent"` for a
+      turn of a subagent's file, whoever started it; else `"main"` for a row of an agent with
+      no `parent`, `"delegate"` for one with a parent, and nil for a row of no known agent.
+      `context` is the call's input, `input + cache_read + cache_write`, in steps of
+      #{@context_step}: the key is the step's lower bound, a number;
     * `limit:` (default #{@limit}, at most #{@max_limit}) and `next:` (the cursor a read
       answered).
 
@@ -559,6 +565,15 @@ defmodule CodingAgentFramework.TurnCosts do
   defp key_sql(:tool), do: "x.name"
   defp key_sql(:day), do: "strftime('%Y-%m-%d', b.at / 1000, 'unixepoch')"
   defp key_sql(:hour), do: "strftime('%Y-%m-%dT%H', b.at / 1000, 'unixepoch')"
+
+  defp key_sql(:role),
+    do:
+      "CASE WHEN b.subagent IS NOT NULL THEN 'subagent' WHEN b.agent IS NULL THEN NULL " <>
+        "WHEN b.parent IS NULL THEN 'main' ELSE 'delegate' END"
+
+  defp key_sql(:context),
+    do: "(b.input + b.cache_read + b.cache_write) / #{@context_step} * #{@context_step}"
+
   defp key_sql(key), do: "b.#{key}"
 
   defp rows(db, base, args, q) do

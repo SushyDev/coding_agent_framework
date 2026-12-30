@@ -13,6 +13,8 @@ defmodule CodingAgentFramework.MCPCostTest do
     %{name: "app-one", kind: "delegate", project: "app", parent: "main"}
   ]
 
+  @rows %{"rows" => true}
+
   defmodule Tree do
     @moduledoc false
     def agents(tree, _opts), do: {:ok, %{agents: tree}}
@@ -37,7 +39,7 @@ defmodule CodingAgentFramework.MCPCostTest do
       end)
     end
 
-    %{mcp: start(dir, {TurnCosts, path}), dir: dir}
+    %{mcp: start(dir, {TurnCosts, path}), dir: dir, db: db, path: path}
   end
 
   defp agents,
@@ -93,15 +95,18 @@ defmodule CodingAgentFramework.MCPCostTest do
   defp agents_of({:ok, %{rows: rows}}), do: Enum.map(rows, & &1.agent)
 
   test "the operator reads every project's turns", ctx do
-    assert agents_of(MCP.operate(ctx.mcp, "cost", %{})) |> Enum.sort() == ["lmain", "main"]
+    assert agents_of(MCP.operate(ctx.mcp, "cost", @rows)) |> Enum.sort() == ["lmain", "main"]
 
     assert {:ok, %{groups: [_, _]}} =
              MCP.operate(ctx.mcp, "cost", %{"group_by" => ["project"]})
   end
 
   test "a main reads only its own project's turns, and is refused another's", ctx do
-    assert agents_of(MCP.call(ctx.mcp, "main", "cost", %{})) == ["main"]
-    assert agents_of(MCP.call(ctx.mcp, "lmain", "cost", %{"project" => "lib"})) == ["lmain"]
+    assert agents_of(MCP.call(ctx.mcp, "main", "cost", @rows)) == ["main"]
+
+    assert agents_of(MCP.call(ctx.mcp, "lmain", "cost", Map.put(@rows, "project", "lib"))) == [
+             "lmain"
+           ]
 
     assert MCP.call(ctx.mcp, "main", "cost", %{"project" => "lib"}) ==
              {:refused, :own_project_only}
@@ -120,7 +125,53 @@ defmodule CodingAgentFramework.MCPCostTest do
     assert MCP.operate(ctx.mcp, "cost", %{"limit" => 5_000}) == {:refused, {:bad, :limit}}
 
     assert {:ok, %{rows: [_]}} =
-             MCP.operate(ctx.mcp, "cost", %{"agent" => "main", "include" => "delegates"})
+             MCP.operate(
+               ctx.mcp,
+               "cost",
+               Map.merge(@rows, %{"agent" => "main", "include" => "delegates"})
+             )
+  end
+
+  test "with no group_by it answers totals and 20 agents, no rows", ctx do
+    for i <- 1..30 do
+      name = "unit-#{i}"
+
+      Store.insert(ctx.db, "agents",
+        host: "ws",
+        name: name,
+        parent: "main",
+        project: "app",
+        account: "a",
+        session_id: name
+      )
+
+      rows = for j <- 1..5, do: %{row("#{name}-#{j}") | cache_read: i}
+
+      Store.transaction(ctx.db, fn ->
+        TurnCosts.write(ctx.db, "ws", "a", name, %{rows: rows, results: []})
+      end)
+    end
+
+    assert {:ok, %{groups: groups, totals: totals, next: next} = short} =
+             MCP.operate(ctx.mcp, "cost", %{})
+
+    refute Map.has_key?(short, :rows)
+    assert length(groups) == 20 and totals.turns == 152
+    assert hd(groups).key == %{agent: "unit-30"}
+    assert {:ok, %{groups: rest}} = MCP.operate(ctx.mcp, "cost", %{"next" => next})
+    assert length(rest) == 12
+
+    assert {:ok, %{rows: rows} = long} = MCP.operate(ctx.mcp, "cost", @rows)
+    assert length(rows) == 100
+
+    if System.get_env("CAF_F1057_SIZES") do
+      size = &byte_size(JSON.encode!(MCP.json({:ok, &1})))
+      IO.puts("cost: before #{size.(long)} bytes, now #{size.(short)} bytes")
+    end
+
+    for bad <- [%{"rows" => 1}, %{"rows" => true, "group_by" => ["agent"]}] do
+      assert MCP.operate(ctx.mcp, "cost", bad) == {:refused, {:bad, :rows}}
+    end
   end
 
   test "with no store it is refused", ctx do
