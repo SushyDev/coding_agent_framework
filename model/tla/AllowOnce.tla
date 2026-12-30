@@ -776,9 +776,9 @@ Next ==
 \* Refusals' steps and the clock are fair; the agent, its menus and Mailbox
 \* are not, and nothing says that an allow ever ends. A press that is asked ends by
 \* its bound, a hold by its deadline, and a hand-on by its transport. A message that is
-\* handed on and put back for ever is taken back in between.
+\* handed on and put back for ever is taken back in between, and does not stop the clock.
 Spec == /\ Init /\ [][Next]_vars
-        /\ WF_vars(Arm) /\ WF_vars(Close) /\ WF_vars(Write) /\ WF_vars(TellLast) /\ WF_vars(Tick)
+        /\ WF_vars(Arm) /\ WF_vars(Close) /\ WF_vars(Write) /\ WF_vars(TellLast) /\ SF_vars(Tick)
         /\ WF_vars(Deliver \/ PutBack) /\ SF_vars(TakeBack)
         /\ WF_vars(Send) /\ WF_vars(AnswerUnknown(FALSE)) /\ WF_vars(Look) /\ WF_vars(HoldEnds)
 
