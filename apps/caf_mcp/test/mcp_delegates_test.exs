@@ -574,15 +574,16 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     assert {:ok, %{held: []}} = Delegates.fix_state(ctx.delegates, "main", "app-unit-two")
     refute "answer #{req}" in HeadlessStandIn.taken(ctx.dir)
 
-    # run_delegate's report reached its caller; the other one is due for its parent's waiter.
+    # run_delegate's report reached its caller; the other one is on its way to its parent.
     assert row.report == "taken"
-    assert told(ctx, tool(ctx, "main", "end", two)) == %{"refused" => ["report", "queued"]}
+    {:ok, _} = Mailbox.take_report(ctx.mailbox, "main", "app-unit-two")
+    assert told(ctx, tool(ctx, "main", "end", two)) == %{"refused" => ["report", "sending"]}
 
     # Its report handed but not delivered is what the stop meets when it acts, after its claim:
     # the claim settles not verified, and since the stop acted on nothing its state is free
     # (F-231's new-6): a second stop of the same state is taken, and meets the same refusal.
     # Each answers once its claim is taken, and its outcome comes as a message (F-709).
-    assert told(ctx, tool(ctx, "main", "end", two)) == %{"refused" => ["report", "queued"]}
+    assert told(ctx, tool(ctx, "main", "end", two)) == %{"refused" => ["report", "sending"]}
 
     assert %{"ok" => %{"done" => "stopped", "settled" => %{"ok" => "verified"}}} =
              told(ctx, tool(ctx, "main", "end", %{"agent" => "app-unit-one"}))
@@ -609,6 +610,99 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     assert {:ok, _} = took(ctx, "interrupt")
     assert {:ok, _} = took(ctx, "end")
   end
+
+  # F-1076 (`StopClaim.tla`'s EndTakes): the parent mostly knows the report, which waits as news.
+  describe "an end of a delegate whose report waits as news" do
+    setup ctx do
+      %{"ok" => _} = started(ctx, "main", start_args("unit/one"))
+      {:ok, row} = cue_until(ctx, &(&1.status == "finished" and &1.report == "taken"))
+      {:ok, %{id: id, status: "queued"}} = Mailbox.answer_to(ctx.mailbox, row.brief_uuid)
+      :ok = Mailbox.Table.update(ctx.mtable, id, wake: 2)
+      %{report: id, text: row.text}
+    end
+
+    test "answers its text, once, and ends it", ctx do
+      %{text: text} = ctx
+      assert %{"ok" => %{"report" => ^text, "outcome" => "message"}} = early = ends(ctx)
+      assert %{"ok" => %{"done" => "stopped"}} = told(ctx, early)
+      assert %{status: "delivered", via: "call"} = report(ctx)
+      assert Mailbox.take_report(ctx.mailbox, "main", "app-unit-one") == {:refused, :not_due}
+    end
+
+    test "leaves a report that another delivery has, and is refused by it", ctx do
+      # Another call has the row: this process, until it says how its write went.
+      {:ok, %{id: id}} = Mailbox.take_report(ctx.mailbox, "main", "app-unit-one")
+      assert %{"ok" => ok} = early = ends(ctx)
+      refute Map.has_key?(ok, "report")
+      assert told(ctx, early) == %{"refused" => ["report", "sending"]}
+      assert %{status: "sending"} = report(ctx)
+      assert Mailbox.told(ctx.mailbox, id, :written) == {:ok, :delivered}
+    end
+
+    test "keeps the report from any other delivery until its answer is written", ctx do
+      answer =
+        ends(ctx, fn answer ->
+          :ok = Mailbox.Table.update(ctx.mtable, ctx.report, created_at: 0)
+          Mailbox.cue(ctx.mailbox, %{topic: "stream:test", ids: []})
+          assert Mailbox.take_report(ctx.mailbox, "main", "app-unit-one") == {:refused, :not_due}
+          assert %{status: "sending", via: "call"} = report(ctx)
+          # The stop waits for the write: the delegate runs still.
+          assert agent(ctx, "app-unit-one").status == "running"
+          answer
+        end)
+
+      assert %{"ok" => %{"done" => "stopped"}} = told(ctx, MCP.json(answer))
+      assert %{status: "delivered"} = report(ctx)
+    end
+
+    test "is refused when its answer is not written, and the report is due again", ctx do
+      %{text: text} = ctx
+      assert {:error, {:ok, %{report: ^text}} = lost} = ends(ctx, &{:error, &1})
+      assert told(ctx, MCP.json(lost)) == %{"refused" => ["report", "queued"]}
+      assert %{status: "queued", via: nil} = report(ctx)
+      assert %{"ok" => %{"report" => ^text}} = again = ends(ctx)
+      assert %{"ok" => %{"done" => "stopped"}} = told(ctx, again)
+    end
+
+    test "is refused when the process that writes its answer ends first", ctx do
+      test = self()
+
+      write = fn answer ->
+        send(test, {:lost, answer})
+        exit(:closed)
+      end
+
+      {pid, ref} = spawn_monitor(fn -> ends(ctx, write) end)
+
+      assert_receive {:lost, lost}, scaled(10_000)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :closed}, scaled(5_000)
+      assert told(ctx, MCP.json(lost)) == %{"refused" => ["report", "queued"]}
+      assert %{status: "queued"} = report(ctx)
+    end
+
+    test "that is refused after the take leaves the parent the text and says so", ctx do
+      %{text: text} = ctx
+
+      # A message to the delegate comes while the answer is written.
+      answer =
+        ends(ctx, fn answer ->
+          {:ok, _} = Mailbox.message(ctx.mailbox, "main", "app-unit-one", "One more.")
+          answer
+        end)
+
+      assert {:ok, %{report: ^text}} = answer
+      assert %{"refused" => _} = told(ctx, MCP.json(answer))
+      assert %{status: "delivered"} = report(ctx)
+      assert agent(ctx, "app-unit-one").status == "running"
+    end
+  end
+
+  defp ends(ctx), do: tool(ctx, "main", "end", %{"agent" => "app-unit-one"})
+
+  defp ends(ctx, write),
+    do: MCP.answer(ctx.mcp, "main", "end", %{"agent" => "app-unit-one"}, write, nil)
+
+  defp report(ctx), do: Mailbox.Table.get(ctx.mtable, ctx.report)
 
   test "resume starts a dead delegate again through Delegates' resume path, once", ctx do
     File.write!(Path.join(ctx.dir, "hold"), "")

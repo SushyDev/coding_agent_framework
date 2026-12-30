@@ -31,7 +31,7 @@ defmodule CodingAgentFramework.MailboxCopyTest do
     {:ok, mtable} = Table.open(db)
     mailbox = start_supervised!(Supervisor.child_spec({Mailbox, mopts}, id: :mailbox))
     {:ok, {:queued, _}} = Mailbox.brief(mailbox, "main", "d1", "Build it.", brief = Stream.uuid())
-    {:ok, mailbox: mailbox, mtable: mtable, brief: brief}
+    {:ok, mailbox: mailbox, mtable: mtable, brief: brief, mopts: mopts}
   end
 
   test "a line that the framework adds below a reply does not hide that the parent has it", ctx do
@@ -130,6 +130,26 @@ defmodule CodingAgentFramework.MailboxCopyTest do
     carried = {:refused, {:carried, %{id: said, uuid: uuid, status: "delivered"}}}
     assert Task.await(wait, scaled(15_000)) == carried
     assert Mailbox.await(m, "main", ctx.brief, 0) == carried
+  end
+
+  # F-1076: an `end` takes the report, news or not, and a restart before its answer was written
+  # makes it due again.
+  test "a report taken at once is due again after a restart, and only its parent takes it", ctx do
+    m = ctx.mailbox
+    assert Mailbox.take_report(m, "main", "d1") == {:refused, :not_due}
+    {:ok, {:queued, id}} = Mailbox.report(m, "d1", "main", ctx.brief, {:reply, "Built.", %{}})
+    :ok = Table.update(ctx.mtable, id, wake: 2)
+    assert Mailbox.take_report(m, "other", "d1") == {:refused, :not_due}
+    assert {:ok, %{id: ^id, text: "Built."}} = Mailbox.take_report(m, "main", "d1")
+    assert %{status: "sending", via: "call"} = Table.get(ctx.mtable, id)
+
+    :ok = stop_supervised(:mailbox)
+    m = start_supervised!(Supervisor.child_spec({Mailbox, ctx.mopts}, id: :mailbox))
+    {:ok, _} = await(fn -> if Table.get(ctx.mtable, id).status == "queued", do: {:ok, id} end)
+    assert Mailbox.told(m, id, :written) == {:refused, {:not_taken, "queued"}}
+    assert {:ok, %{id: ^id, text: "Built."}} = Mailbox.take_report(m, "main", "d1")
+    assert Mailbox.told(m, id, :written) == {:ok, :delivered}
+    assert Mailbox.take_report(m, "main", "d1") == {:refused, :not_due}
   end
 
   defp waiting(mailbox, key) do
