@@ -1026,7 +1026,7 @@ accounts a person logged in; no gate runs them (F-223).
 A pool host is set up from the base flake in `nix/host`, as
 [its README](../nix/host/README.md) describes.
 
-`Screen`'s fixtures are a real Claude Code session's screens, captured once per pinned release
+`bin/capture-screen` captures ten screens of a real, logged-in Claude Code session, run
 by a person with `devenv shell -- bin/capture-screen <home>/accounts/<account>/claude`. It runs
 Claude Code in a 120x40 pane on a tmux server of its own, types into the box itself, and asks
 you to answer each dialog in a second terminal it attaches to the pane. It scrubs paths and
@@ -1049,6 +1049,38 @@ Entering the shell writes this repository's own `pre-commit` hook into the commo
 spelling (`typos`) on the staged files, by absolute store paths, so a plain `git commit` outside
 the shell runs it. If `core.hooksPath` points at a global directory, that directory must hand off
 to this file when it exists. A `pre-commit` this repository did not write is never replaced.
+
+### Taking a new Claude Code release
+
+1. **Try it**, on Linux: `devenv shell -- bin/try-claude <version>`. It downloads the release, checks
+   it against the vendor's manifest, and runs the CLI tier with it, with a scripted model and no
+   login. Read the changelog between the pinned release and this one too: the tier shows only what
+   its tests look at.
+   - `pass`: go on.
+   - `fail`: each `differs` line names a test and why it failed. Try the pinned release the same
+     way. What fails on both is not the new release's. What fails on the new one alone is a unit of
+     its own, before the pin.
+   - `no answer`: the release was not tried. The line says why.
+2. **Record it.** Capture its screens against the CLI tier's scripted server into
+   `apps/caf_screen/test/fixtures/<version>/`, and compare them with the last release's. No script
+   in this repository captures them all yet (F-1062, new-1). Never record from a person's config,
+   login or home, and read each file before you commit it. Then, with `CAF_CLAUDE` the new program:
+   - add `Screen.Reading.V<version>` with a test on those captures;
+   - add the release to `Sessions.StartCheck` once `cli_start_lines_test.exs` recorded it;
+   - add it to `Accounts.LiveKeys.releases/0` once `cli_live_settings_test.exs` recorded it, its
+     hour-long pair included (`--only live_settings:hour`, about 70 minutes).
+   A release that is not in one of the last two lists still runs. The framework then says `unknown`
+   where it would have judged.
+3. **Pin it.** Put the version and each platform's checksum in `nix/host/claude-code.nix`, from
+   `https://downloads.claude.ai/claude-code-releases/<version>/manifest.zst.json`. Name the
+   version in `CliCase`'s `@pinned` too. Keep the older readings: hosts change one after another.
+4. **Land it**: the gates, `bin/check-host-flake`, and the CLI tier on the new pin. One pull request
+   holds the reading, the captures, the lists and the pin.
+5. **Update the hosts one after another**, a host with little work first. A running agent keeps its
+   program until it starts again; `handover` with `release:` moves the main sessions, one at a time.
+   Before the next host, look at an agent started on the new
+   release: its screen reads, a message reaches it, and a permission card comes and is answered.
+   If one of these fails, put that host's pin back, and leave the others.
 
 ### Running the example app
 

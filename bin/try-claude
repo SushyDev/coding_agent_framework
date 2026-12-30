@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Says whether the framework can read a Claude Code release, before anything pins it:
+#
+#   devenv shell -- bin/try-claude 2.1.358
+#   devenv shell -- bin/try-claude 2.1.358 --program /path/to/claude
+#
+# It builds the release as devenv.nix builds the pinned one, from the vendor's own manifest and
+# its checksum (nix/try-claude.nix), or takes the program at --program, which must print that
+# version. Then it runs the CLI tier with it: real Claude Code, a scripted model, no login and no
+# tokens. A release with no `Screen.Reading` of its own is read by the newest older one, in this
+# run's test VM alone (`CodingAgentFramework.TryRelease`).
+#
+# The last line is the answer, and the exit code says the same:
+#
+#   0  pass: every test of the tier passed
+#   1  fail: a "differs" line above it names each test that failed, with the first line of why
+#   2  no answer: the release could not be had, or the run ended with no failed test to name
+#
+# The whole output of the run is in the log it names. A loaded host can fail a test too: try the
+# pinned release the same way, and what fails on both is not the new release's.
+set -euo pipefail
+
+usage="usage: bin/try-claude <version> [--program <path>]"
+no_answer() {
+  echo "no answer: $*" >&2
+  exit 2
+}
+
+version="" program=""
+while (($#)); do
+  case "$1" in
+    --program) program="${2:-}"; [[ -n "$program" ]] || no_answer "$usage"; shift ;;
+    -h | --help) echo "$usage"; exit 0 ;;
+    -*) no_answer "$usage" ;;
+    *) [[ -z "$version" ]] || no_answer "$usage"; version="$1" ;;
+  esac
+  shift
+done
+[[ "$version" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]] || no_answer "$usage"
+# Before the program runs at all, even for its version: on a Mac it could open the keychain.
+[[ "$OSTYPE" != darwin* ]] || no_answer "a trial runs on Linux only (docs/build-notes/F-1062.md)"
+[[ -n "${CAF_CLAUDE:-}" && -n "${CAF_ENV:-}" ]] ||
+  no_answer "run it inside devenv: devenv shell -- bin/try-claude $version"
+
+cd "$(dirname "$0")/.."
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/try-claude.XXXXXX")"
+log="$tmp/run.log"
+
+if [[ -z "$program" ]]; then
+  built="$(nix build --impure --no-link --print-out-paths --file nix/try-claude.nix \
+    --argstr version "$version" 2>"$log")" ||
+    no_answer "Claude Code $version could not be built; see $log"
+  program="$built/bin/claude"
+fi
+[[ "$program" == /* && -x "$program" ]] || no_answer "$program is no absolute path to a program"
+
+# It reads its config directory even for --version, so it gets a new one, and no variable of ours.
+mkdir "$tmp/home"
+says="$("$CAF_ENV" -i HOME="$tmp/home" CLAUDE_CONFIG_DIR="$tmp/home" DISABLE_AUTOUPDATER=1 \
+  "$program" --version </dev/null 2>&1)" || no_answer "$program --version failed: $says"
+[[ "$says" == "$version "* ]] || no_answer "$program is not $version, it says: $says"
+
+echo "Trying Claude Code $version ($program). Log: $log"
+status=0
+CAF_CLAUDE="$program" CAF_TRY_RELEASE="$version" \
+  mix test --only cli:true apps/caf_real/test </dev/null >"$log" 2>&1 || status=$?
+
+# ExUnit prints a failed test as "  1) test <name> (<module>)", its file and line, then why.
+differs=0 name="" at=""
+while IFS= read -r line; do
+  if [[ "$line" =~ ^\ +[0-9]+\)\ test\ (.*)\ \(.*\)$ ]]; then
+    name="${BASH_REMATCH[1]}" at=""
+  elif [[ -n "$name" && -z "$at" ]]; then
+    at="${line#"${line%%[! ]*}"}"
+  elif [[ -n "$name" && "$line" == *[!\ ]* ]]; then
+    echo "differs: $at: $name: ${line#"${line%%[! ]*}"}"
+    differs=$((differs + 1)) name=""
+  elif [[ "$line" == "try-claude: "* || "$line" == "Result: "* ]]; then
+    echo "${line#try-claude: }"
+  fi
+done <"$log"
+
+if ((status == 0)); then
+  echo "pass: Claude Code $version"
+elif ((differs > 0)); then
+  echo "fail: Claude Code $version, $differs differ"
+  exit 1
+else
+  no_answer "the run ended with exit $status and no failed test; see $log"
+fi
