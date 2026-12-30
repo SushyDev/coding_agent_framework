@@ -1064,9 +1064,13 @@ defmodule CodingAgentFramework.NodeTest do
 
   test "a tool call of an agent on a node is made by the instance, and its answer comes back",
        ctx do
-    %{node: node, tree: tree, c: c, parts: parts} = world = linked(ctx)
+    loaded = [loaded: %{delegate: ["message"]}]
+    %{node: node, tree: tree, c: c, parts: parts} = world = linked(ctx, loaded)
     {path, _session} = ordered(ctx, world)
     there = CodingAgentFramework.parts(tree)
+
+    # F-1082: the node lists its agents' tools itself, so its own config marks them.
+    assert for(%{_meta: _, name: n} <- MCP.tools(there.mcp, "d1"), do: n) == ["message"]
 
     # No start through the instance asked for it, so it has no place in the instance's tree.
     assert tool_call(path, "agents", %{}) == %{"refused" => ["unknown_agent", "d1"]}

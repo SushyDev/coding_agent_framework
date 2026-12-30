@@ -1407,7 +1407,19 @@ defmodule CodingAgentFramework.MCP do
   bundles (`CodingAgentFramework.Extension`), checked whole at start, which stops with the
   first refusal: their tools are served beside the framework's, each listed and called only
   where its scope holds the caller (`Grants.may_call?/3`), and called as `Extension.run/4`
-  within its `timeout`, or `:tool_timeout` less `:margin`. `:widget_rules` (optional, F-478)
+  within its `timeout`, or `:tool_timeout` less `:margin`.
+
+  `:loaded` (optional, F-1082) is `%{main: [name], delegate: [name]}`, each list empty when
+  left out: the tools an agent has loaded from its start, the framework's or the app's. Claude
+  Code defers any other MCP tool, so the agent calls `ToolSearch` before it can call it, and
+  again after a compaction. `tools/list` marks each named tool that the agent sees with
+  `_meta: {"anthropic/alwaysLoad": true}`: `main` for a main session, `delegate` for any other
+  agent. The operator's list has no mark, and a name adds no tool to a list. `loaded/2` checks
+  it. Choose the few tools that nearly every turn uses: each one's schema is in the cached
+  start of every call. A changed list changes the start of the prompt, so it costs one cache
+  write in each running session at its next reload.
+
+  `:widget_rules` (optional, F-478)
   is the app's widget rules, as `Transcripts.conversation/3` takes them, for `look` and
   `transcript`, `{module, opts}` (`CodingAgentFramework.WidgetRules`); their version is
   `module.version(opts)`, asked within the rules' bound at each read. `:host_reads` (optional, F-891) is
@@ -1455,13 +1467,57 @@ defmodule CodingAgentFramework.MCP do
   def answer_rule, do: @answer_rule
 
   @doc """
+  The check `start_link/1` runs on its `loaded:`, beside this endpoint's own tools and the
+  app's, `app`, as `extensions/3` answers them. Answers both lists, or why it is refused:
+  `{:loaded, value, :not_a_map}`, `{:loaded, key, :unknown_key}`,
+  `{:loaded, key, :not_names}` (not a list of strings), `{:loaded, name, :no_tool}`, or
+  `{:loaded, old, {:renamed, new}}` for a renamed tool's old name or an alias.
+
+      iex> CodingAgentFramework.MCP.loaded(%{main: ["message"]}, [])
+      {:ok, %{main: ["message"], delegate: []}}
+      iex> CodingAgentFramework.MCP.loaded(%{delegate: ["stop"]}, [])
+      {:refused, {:loaded, "stop", {:renamed, "end"}}}
+  """
+  @spec loaded(term, [map]) ::
+          {:ok, %{main: [String.t()], delegate: [String.t()]}} | {:refused, term}
+  def loaded(%{} = loaded, app) do
+    lists = Map.merge(%{main: [], delegate: []}, loaded)
+    unknown = Enum.find(Map.keys(loaded), &(&1 not in [:main, :delegate]))
+    bad = Enum.find([:main, :delegate], &(not strings?(lists[&1])))
+
+    cond do
+      unknown != nil -> {:refused, {:loaded, unknown, :unknown_key}}
+      bad != nil -> {:refused, {:loaded, bad, :not_names}}
+      true -> known(lists, Enum.map(@tools ++ app, & &1.name))
+    end
+  end
+
+  def loaded(other, _app), do: {:refused, {:loaded, other, :not_a_map}}
+
+  defp known(lists, names) do
+    case Enum.find(lists.main ++ lists.delegate, &(&1 not in names)) do
+      nil -> {:ok, lists}
+      name -> {:refused, {:loaded, name, unserved(name)}}
+    end
+  end
+
+  # Why no tool has `name`: an alias or a renamed tool has a new one.
+  defp unserved(name) do
+    case {Renamed.tool(name), Renamed.refusal(name)} do
+      {^name, {:unknown_tool, _}} -> :no_tool
+      {^name, {:renamed, _, new}} -> {:renamed, new}
+      {new, _} -> {:renamed, new}
+    end
+  end
+
+  @doc """
   The tools `agent` sees, as its `tools/list` answers them: the framework's but the operator's
   own (`answer_startup`, `withdraw`, `reload_plugins`, `set_model`, `set_effort`,
   `allow_action`, `remove_allowed`, `allowed_actions`, `hold_host`, `release_host`,
   `resume_quiet`, `login_start`, `login_screen`, `login_send`, which only the operator sees,
   and `merge`, which only a main session sees), then the app's
   that its scope holds (`Grants.may_call?/3`), in the order the app gave them. An agent the tree
-  does not hold sees none of the app's.
+  does not hold sees none of the app's. A tool that `loaded:` names for this agent has `_meta`.
 
       MCP.tools(mcp, "app-fix") |> Enum.map(& &1.name) |> Enum.take(-1)
       #=> ["board_cards"]
@@ -1484,7 +1540,24 @@ defmodule CodingAgentFramework.MCP do
     own = if main?, do: own, else: Enum.reject(own, &(&1.name == "merge"))
     # An app with no test database server lists no `test_db_reset` (F-699).
     own = if ctx.test_dbs, do: own, else: Enum.reject(own, &(&1.name == "test_db_reset"))
-    own ++ app_tools(ctx, agent)
+    mark(own ++ app_tools(ctx, agent), loaded_names(ctx, agent, main?))
+  end
+
+  defp loaded_names(ctx, agent, main?) do
+    cond do
+      agent == Grants.operator(ctx.grants) -> []
+      main? -> ctx.loaded.main
+      true -> ctx.loaded.delegate
+    end
+  end
+
+  # Claude Code's per-tool always load (F-1082).
+  defp mark(tools, names) do
+    Enum.map(tools, fn tool ->
+      if tool.name in names,
+        do: Map.put(tool, :_meta, %{"anthropic/alwaysLoad" => true}),
+        else: tool
+    end)
   end
 
   @doc """
@@ -4382,6 +4455,7 @@ defmodule CodingAgentFramework.MCP do
          true <- efforts?(efforts) or {:refused, {:bad, :efforts}},
          ext = Keyword.get(opts, :extensions, []),
          {:ok, app} <- extensions(ext, tool_timeout, margin),
+         {:ok, loaded} <- loaded(Keyword.get(opts, :loaded, %{}), app),
          :ok <- File.mkdir_p(Path.join(dir, "agents")),
          {:ok, db} <- Table.open(Keyword.get(opts, :db, Path.join(dir, "mcp.db"))) do
       ctx =
@@ -4395,6 +4469,7 @@ defmodule CodingAgentFramework.MCP do
       step = Keyword.get(opts, :step, @step)
       ctx = Map.merge(ctx, %{step: step, cap: cap, tool_timeout: tool_timeout, margin: margin})
       ctx = Map.put(ctx, :tools, tools(efforts))
+      ctx = Map.put(ctx, :loaded, loaded)
       ctx = Map.put(ctx, :mover, Keyword.get(opts, :mover))
       ctx = Map.put(ctx, :sessions, Keyword.get(opts, :sessions))
       ctx = Map.put(ctx, :costs, Keyword.get(opts, :costs))
