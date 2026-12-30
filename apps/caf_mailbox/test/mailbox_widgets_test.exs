@@ -95,7 +95,9 @@ defmodule CodingAgentFramework.MailboxWidgetsTest do
     assert %{kind: "delivery.reply", ref: "r1", data: %{reply_to: ^sent_uuid, body: "Yes."}} =
              widget(ctx, "main", "r1")
 
-    {:ok, {:queued, notice}} = Mailbox.notify(m, "d1", "Job 7 ended.", kind: :notice)
+    {:ok, {:queued, notice}} =
+      Mailbox.notify(m, "d1", "Job 7 ended.", kind: :notice, mode: :next_turn)
+
     notice_uuid = delivered(ctx, notice)
 
     assert %{kind: "delivery.notice", data: %{from: "framework", body: "Job 7 ended."}} =

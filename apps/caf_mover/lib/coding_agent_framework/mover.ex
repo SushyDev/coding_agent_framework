@@ -1788,7 +1788,7 @@ defmodule CodingAgentFramework.Mover do
 
       tell = fn text ->
         with {:ok, _} = stored <-
-               Mailbox.notify(s.mailbox, row.name, text, key: key, kind: :notice) do
+               Mailbox.notify(s.mailbox, row.name, text, key: key, kind: :notice, mode: :now) do
           :ok = waits(s, row, Enum.map(held, &Map.put(&1, "cut", "cutting")), %{}, false)
           stored
         end
@@ -2023,7 +2023,7 @@ defmodule CodingAgentFramework.Mover do
     key = "drain:#{row.name}:#{bound(row)}"
 
     told =
-      case Mailbox.notify(s.mailbox, row.name, text, key: key, kind: :notice) do
+      case Mailbox.notify(s.mailbox, row.name, text, key: key, kind: :notice, mode: :now) do
         {:ok, _} -> "agent"
         other -> inspect(other)
       end
@@ -2236,7 +2236,7 @@ defmodule CodingAgentFramework.Mover do
 
     key = "move:standing:#{row.name}:#{row.move_deadline}"
 
-    case Mailbox.notify(s.mailbox, parent, text, key: key, kind: :notice) do
+    case Mailbox.notify(s.mailbox, parent, text, key: key, kind: :notice, mode: :next_turn) do
       {:ok, _} -> parent
       {_, reason} -> {:not_told, parent, reason}
     end
@@ -2410,7 +2410,7 @@ defmodule CodingAgentFramework.Mover do
   defp own_word(s, row) do
     key = "move:#{row.name}:#{row.move_deadline}"
 
-    case Mailbox.notify(s.mailbox, row.name, @moved, key: key, kind: :notice) do
+    case Mailbox.notify(s.mailbox, row.name, @moved, key: key, kind: :notice, mode: :next_turn) do
       {:ok, _} -> :ok
       {_, why} -> {:unknown, {:word, why}}
     end
@@ -2584,7 +2584,7 @@ defmodule CodingAgentFramework.Mover do
 
     key = "move:stranded:#{row.name}:#{row.move_deadline}"
 
-    case Mailbox.notify(s.mailbox, parent, text, key: key, kind: :notice) do
+    case Mailbox.notify(s.mailbox, parent, text, key: key, kind: :notice, mode: :next_turn) do
       {:ok, _} -> parent
       {_, reason} -> {:not_told, parent, reason}
     end

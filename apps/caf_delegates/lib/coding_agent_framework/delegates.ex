@@ -3047,7 +3047,8 @@ defmodule CodingAgentFramework.Delegates do
   defp tell_start(s, row) do
     key = "start:#{s.host}:#{row.id}:#{row.created_at}"
     # A start that did not happen wakes: no report comes of it.
-    opts = [key: key, kind: :notice, wake: row.status == "refused" || :news]
+    wake = row.status == "refused" || :news
+    opts = [key: key, kind: :notice, wake: wake, mode: :next_turn]
     notify = fn -> Mailbox.notify(s.mailbox, row.tell, start_text(row), opts) end
 
     named(:mailbox_start_told, notify)
@@ -3423,7 +3424,7 @@ defmodule CodingAgentFramework.Delegates do
         "#{div(ms, 1000)} s ago and nothing is due to it."
 
     key = "idle:#{s.host}:#{row.id}:#{offset}"
-    notify = fn -> Mailbox.notify(s.mailbox, agent.parent, text, key: key) end
+    notify = fn -> Mailbox.notify(s.mailbox, agent.parent, text, key: key, mode: :now) end
     notice_answer(named(:mailbox_notify, notify))
   end
 
@@ -3436,7 +3437,7 @@ defmodule CodingAgentFramework.Delegates do
         stall_why(why) <> ". Read its status with look."
 
     key = "stall:#{s.host}:#{row.id}:#{offset}"
-    notify = fn -> Mailbox.notify(s.mailbox, agent.parent, text, key: key) end
+    notify = fn -> Mailbox.notify(s.mailbox, agent.parent, text, key: key, mode: :now) end
     notice_answer(named(:mailbox_notify, notify))
   end
 
@@ -4713,7 +4714,7 @@ defmodule CodingAgentFramework.Delegates do
   defp tell_turn(s, row, agent, %{uuid: uuid, text: text}) do
     text = "Delegate #{row.name}, in a turn of its own after its report:\n\n" <> text
     key = "turn:#{s.host}:#{uuid}"
-    opts = [key: key, kind: :notice, wake: false]
+    opts = [key: key, kind: :notice, wake: false, mode: :next_turn]
     notify = &Mailbox.notify(s.mailbox, agent.parent, text, [timeout: &1] ++ opts)
     {stored, s} = telling(s, :mailbox_notify, notify)
     {match?({:ok, _}, stored), s}
@@ -5473,7 +5474,8 @@ defmodule CodingAgentFramework.Delegates do
         "A later message asks again."
 
     parent = agent(s, row).parent
-    notify = &Mailbox.notify(s.mailbox, parent, text, key: key, kind: :notice, timeout: &1)
+    opts = [key: key, kind: :notice, mode: :next_turn]
+    notify = &Mailbox.notify(s.mailbox, parent, text, [timeout: &1] ++ opts)
 
     case telling(s, :mailbox_notify, notify) do
       {:not_made, s} ->
@@ -5895,7 +5897,7 @@ defmodule CodingAgentFramework.Delegates do
     if resume? and not live? do
       {:refused, {:finished, :gone}}
     else
-      case Mailbox.notify(s.mailbox, row.name, text, key: key, kind: :notice) do
+      case Mailbox.notify(s.mailbox, row.name, text, key: key, kind: :notice, mode: :next_turn) do
         {:ok, _} -> if resume?, do: {:ok, :live}, else: {:ok, :stored}
         other -> other
       end

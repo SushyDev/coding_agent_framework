@@ -1548,7 +1548,7 @@ defmodule CodingAgentFramework.Prompts do
         reduce: s do
       s ->
         text = "waiting on #{p.kind}: #{parent_text(p)} (prompt #{p.id})"
-        opts = [key: "prompt:" <> p.id, kind: :prompt, from: agent]
+        opts = [key: "prompt:" <> p.id, kind: :prompt, from: agent, mode: :now]
 
         case Mailbox.notify(s.owners.mailbox, parent, text, opts) do
           # Stored now or before, or refused for good (a parent no edge reaches): told.

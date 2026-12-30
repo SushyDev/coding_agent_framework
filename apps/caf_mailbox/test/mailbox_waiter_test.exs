@@ -161,7 +161,7 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
     main = main(ctx)
     m = mailbox(ctx)
     {:ok, {:queued, q1}} = Mailbox.message(m, "d1", "main", "fyi one", wake: false)
-    {:ok, {:queued, q2}} = Mailbox.notify(m, "main", "fyi two", wake: false)
+    {:ok, {:queued, q2}} = Mailbox.notify(m, "main", "fyi two", wake: false, mode: :next_turn)
 
     # The turn ends and its waiter waits: the quiet rows give it nothing.
     turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
@@ -196,12 +196,13 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
   test "a report drops its chain's progress still queued, and carries the rest", ctx do
     main = main(ctx)
     m = mailbox(ctx)
-    opts = [kind: :notice, wake: false, quiet: true]
+    opts = [kind: :notice, wake: false, quiet: true, mode: :next_turn]
     {:ok, {:queued, p}} = Mailbox.notify(m, "main", "progress", [key: "turn:h:u1"] ++ opts)
     {:ok, {:queued, o}} = Mailbox.notify(m, "main", "another's", [key: "turn:h:u9"] ++ opts)
     assert %{status: "queued", wake: 0, quiet: 1} = Table.get(ctx.mtable, p)
 
-    assert {:refused, {:bad, :quiet}} = Mailbox.notify(m, "main", "x", quiet: "yes")
+    assert {:refused, {:bad, :quiet}} =
+             Mailbox.notify(m, "main", "x", quiet: "yes", mode: :next_turn)
 
     assert {:refused, {:bad, :drops}} =
              Mailbox.report(m, "d1", "main", "brief-1", {:reply, "Done.", %{}}, drops: "k")

@@ -97,6 +97,7 @@ defmodule CodingAgentFramework.MCPTest do
 
     # A `Mailbox` that stores every outcome's message (F-709).
     def notify(test, to, text, opts) do
+      :now = Keyword.fetch!(opts, :mode)
       send(test, {:notify, to, text, opts[:key]})
       {:ok, {:queued, 1}}
     end

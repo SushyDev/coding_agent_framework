@@ -244,7 +244,7 @@ defmodule CodingAgentFramework.PromptsTest do
 
     # The parent is told once, from its delegate, under the prompt's id: again after a cue and
     # after the inbox's restart, nothing more.
-    assert [%{from_agent: "d1", text: text}] = notices(ctx, "main")
+    assert [%{from_agent: "d1", text: text, mode: "now"}] = notices(ctx, "main")
     asked = asks("Bash", "command: git push")
     assert text == "waiting on permission: #{asked} (prompt #{id})"
     Prompts.cue(ctx.prompts, %{topic: "mailbox"})

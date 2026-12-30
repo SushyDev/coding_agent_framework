@@ -26,6 +26,7 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
     @moduledoc false
     # A `Mailbox` for `Refusals` whose `notify/4` tells the test of every notice.
     def notify(test, to, text, opts) do
+      :now = Keyword.fetch!(opts, :mode)
       send(test, {:notice, to, text, opts[:key]})
       {:ok, {:queued, 1}}
     end

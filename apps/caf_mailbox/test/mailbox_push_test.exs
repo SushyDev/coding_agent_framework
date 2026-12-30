@@ -67,7 +67,11 @@ defmodule CodingAgentFramework.MailboxPushTest do
 
     # A second store of the same ask's push is dropped by its key.
     assert {:ok, :stored_before} =
-             Mailbox.notify(ctx.mailbox, "main", text, key: "notify:#{id}", kind: :notify)
+             Mailbox.notify(ctx.mailbox, "main", text,
+               key: "notify:#{id}",
+               kind: :notify,
+               mode: :next_turn
+             )
 
     assert length(notify_rows(ctx.mtable)) == 1
 
@@ -151,7 +155,8 @@ defmodule CodingAgentFramework.MailboxPushTest do
              Mailbox.notify(ctx.mailbox, "d1", "waiting on a question: Base",
                key: "prompt:p1",
                kind: :prompt,
-               from: "d2"
+               from: "d2",
+               mode: :next_turn
              )
 
     assert notify_rows(ctx.mtable) == []

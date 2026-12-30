@@ -409,7 +409,7 @@ defmodule CodingAgentFramework.Delegates.HostReports do
   end
 
   defp tell(s, row, {:notice, key, text}) do
-    opts = [key: key, kind: :notice, timeout: s.timeout]
+    opts = [key: key, kind: :notice, mode: :next_turn, timeout: s.timeout]
     stored(row, Mailbox.notify(s.mailbox, row.parent, text, opts))
   end
 

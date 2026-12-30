@@ -400,7 +400,9 @@ defmodule CodingAgentFramework.DelegatesInteractiveSetup do
   The framework's notice, handed to the delegate's waiter.
   """
   def told(ctx, w, key, text, kind \\ :notice) do
-    {:ok, {:queued, id}} = Mailbox.notify(ctx.mailbox, w.name, text, key: key, kind: kind)
+    {:ok, {:queued, id}} =
+      Mailbox.notify(ctx.mailbox, w.name, text, key: key, kind: kind, mode: :next_turn)
+
     Mailbox.cue(ctx.mailbox, %{topic: "transcripts:test:work", ids: []})
     assert_receive {:waiter, handed}, scaled(10_000)
     %{id: id, text: handed}

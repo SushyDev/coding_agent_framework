@@ -37,6 +37,7 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
 
     # A `Mailbox` that stores every outcome's message (F-709), each a `now` row (F-859).
     def notify(test, to, text, opts) do
+      :now = Keyword.fetch!(opts, :mode)
       :now = opts[:mode]
       send(test, {:notify, to, text, opts[:key]})
       {:ok, {:queued, 1}}
@@ -386,6 +387,7 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
     @moduledoc false
     # A `Mailbox` that stores nothing.
     def notify(test, _to, _text, opts) do
+      :now = Keyword.fetch!(opts, :mode)
       send(test, {:not_stored, opts[:key], self()})
       {:unknown, {:timeout, 5}}
     end
@@ -440,6 +442,7 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
     @moduledoc false
     # A `Mailbox` that stores an outcome only once the test says so.
     def notify(test, _to, _text, opts) do
+      :now = Keyword.fetch!(opts, :mode)
       send(test, {:storing, opts[:key], self()})
       bound = CodingAgentFramework.TestHost.scaled(5_000)
       receive(do: (:store -> {:ok, {:queued, 1}}), after: (bound -> {:unknown, :no_word}))

@@ -27,6 +27,7 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
     # whose `status/3` answers the status the test set, `queued` until it says otherwise. A message
     # is taken back as `Mailbox` does it, by that status.
     def notify({test, _status}, to, text, opts) do
+      :now = Keyword.fetch!(opts, :mode)
       send(test, {:notice, to, text, opts[:key]})
       {:ok, {:queued, 7}}
     end
@@ -537,6 +538,7 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
       assert grant_end(c) == "unknown"
       assert [%{to_agent: "app-unit", from_agent: "framework", text: text} = row] = told(c)
       assert row.reply_to == "key:once_unknown:refusal:work:s1:toolu_1"
+      assert row.mode == "now"
       assert text =~ "<<#{@told}>>"
       refute text =~ "build"
       assert {:ok, [%{outcome: "unknown", detail: detail}]} = Acts.rows(c.acts, act: "grant_end")

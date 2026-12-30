@@ -65,7 +65,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     for more <- [[hosts: nil], [hosts: hosts]] do
       mailbox = start(ctx, [grants: Grants.new(fn -> tree end)] ++ more)
       assert Mailbox.message(mailbox, "main", "d1", "hello") == refused
-      assert Mailbox.notify(mailbox, "d1", "a late end") == refused
+      assert Mailbox.notify(mailbox, "d1", "a late end", mode: :next_turn) == refused
       assert Mailbox.message(mailbox, "main", "d2", "x") == {:refused, {:unknown_agent, "d2"}}
       {:ok, db} = Store.open(ctx.db, "")
       assert Store.query(db, "SELECT count(*) FROM messages", []) == [[0]]

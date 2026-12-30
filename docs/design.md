@@ -1922,7 +1922,7 @@ keeps a hold's on its row). `CodingAgentFramework.prompts/2` reads them (filters
 the choice to its owner, whose own guard lets one answer in (a hold moves only from `held`, an
 ask's answer and withdrawal share a key, a dialog's press is marked first); a late or second
 answer is refused `{:refused, :settled}`, and `{:withdraw, reason}` withdraws an ask. When a
-delegate's prompt opens, its parent gets one notice through `Mailbox` (kind `prompt`, from the
+delegate's prompt opens, its parent gets one `now` notice through `Mailbox` (kind `prompt`, from the
 delegate, keyed by the prompt). The operator's `answer_startup` and `withdraw` go through it.
 F-182 added the `remedy` kind: the `Watch`'s symptom row the healer asked, open while it is
 `asked`, answered by `Watch.answer/5`; it is not told to the agent's parent, since it is the
@@ -2224,7 +2224,7 @@ removal settles, read back or unknown, the text is written as any allow). Otherw
 refusal is allowed once), writes its row, adds `/<prefix>.claude/settings.local.json` to the
 checkout's `info/exclude` (F-382's new-4), and merges the rule into the file by a temporary
 file and a rename, every other key and rule kept. The read-back is looked for on each `intake`
-cue and once at the deadline, without blocking the writer; the notice is `Mailbox.notify/4`
+cue and once at the deadline, without blocking the writer; the notice is a `now` `Mailbox.notify/4`
 under the key `allow:<rule_id>`, so a restart stores it once. A removal waits the same way while
 the session runs, answers at once when it no longer does, and is refused `:removed` or
 `:waiting` (its allow still waits); a text another live row of the file names stays in it. When
@@ -2282,7 +2282,7 @@ allow, `{:settled, id}` once the hold ended or its deadline passed, and `{:claim
 another decision holds the call.
 `Refusals.decide_held/6` decides it: `"allow"` writes the exact rule with every refusal
 `allow_action` has, and its `ConfigChange` read-back answers the hold `retry` in place of
-the notice; a deny answers no retry and tells the agent the reason through `Mailbox` (key
+the notice; a deny answers no retry and tells the agent the reason through a `now` `Mailbox` message (key
 `deny:<refusal_id>`). A deny whose hold ended before its answer frees its claim (`Acts`'
 `free: true`), so the refusal row may still be allowed. Its deadline answers an empty body:
 the denial stands and nothing is claimed, so its refusal row may still be allowed. Until
@@ -2389,7 +2389,7 @@ the plug's mark that it wrote the `allow`. The grant ends `unknown` when its las
 or the `allow`, has no such mark, or when `Intake` lost the grant. Before the deadline `Intake`
 does not end a grant whose `allow` is on its way; at the deadline it does, with no second wait.
 `unknown` alone gives the person a message, one per grant: `Refusals` asks the main session at the
-root of the agent's tree to push it (`Mailbox.notify/4`, kind `:notify`, key
+root of the agent's tree to push it (`Mailbox.notify/4`, `now`, kind `:notify`, key
 `once_unknown:<refusal_id>`), before it writes the end. It names the agent and the tool, never the
 input. If no main session takes it, the card's `unknown` stands alone, and one line in the log says
 so. A `Refusals` that starts again reads the `allow_once` acts of the last day with no end, and
@@ -2448,7 +2448,7 @@ as an `intake` cue names its account, and at its start, through `decide_held/6`'
 it claims the call's key in `Acts` with the actor `refusals` and the reason `{:deny_only,
 why}` in the act's detail, answers the hold no retry (the hold's row names `refusals`), and
 tells the agent "The framework denied your <tool> call: only a deny can answer it: …". Then,
-for a delegate, its parent gets one message (key `deny_only:<refusal_id>`) that names the
+for a delegate, its parent gets one `now` message (key `deny_only:<refusal_id>`) that names the
 agent, the tool, the command (at most 300 characters) and why, so the parent can start the
 delegate afresh or change its brief. A main session has no parent: the agent's own notice is
 all, and the operator is not told. A hold that ended before the answer frees the claim and
@@ -5377,7 +5377,7 @@ The framework's own waiter hook is left out, and so is a group below a named com
 groups cannot be read (macOS), each row is named with `unread`, the reason. A move's answer
 has the same list, `blockers`, from one read of 5 s at most, so the caller need not wait for
 the bound. The `Mover`'s `drain:` option (10 minutes by default) is the bound. Past it,
-with a blocker left, the move escalates once: a framework word to the agent names the blocker
+with a blocker left, the move escalates once: a `now` framework word to the agent names the blocker
 and asks it to end or detach it (`Mailbox` delivers that word, and only it, to a moving
 session), and a `drain_blocked` symptom in `Watch` names it to the operator. caf ends no blocker
 that works; one that only waits is cut first (below). The move's deadline is set from the drain's start. Past the deadline the move is
@@ -5406,7 +5406,7 @@ bound, when only background commands hold a main session's move, each step does 
 1. **Ask** `Backgrounds.waiting/4` which of them only wait, all in 10 s. One that works or is not known holds
    the move anyway, so then none is ended and the move escalates as above.
 2. **Hold** a wait of 24 h in the agent's name for what each waits for. The wait's row says `holder: mover`.
-3. **Tell** the agent, with a message that wakes it. A command may be reported as "failed 137". The agent must
+3. **Tell** the agent, with a `now` message that wakes it. A command may be reported as "failed 137". The agent must
    not start it again, since the wait is held and wakes it.
 4. **Cut** them side by side (`Backgrounds.cut/6`). The look asks once more, and needs the same thing to wait
    for and the held wait still open.
@@ -5854,7 +5854,7 @@ it (RowsRepaired; `Break_Delegate_NoRepair`).
 a running row with no call under way, whose turn has ended by its kind's rule (a headless
 one's `Stream` fold; an interactive one's session file, as its report's read takes it), with
 no row to it queued or sending in `Mailbox`, for longer than the app's bound (`idle_bound:`),
-is told to its parent by a notice from `framework` (`Mailbox.notify/4`). Never a kill, never a
+is told to its parent by a `now` notice from `framework` (`Mailbox.notify/4`). Never a kill, never a
 nudge into the delegate. Its idle state is the row with its fix state's offset, which any event
 of the delegate moves, so a turn that starts ends it, as a report taken or the delegate's end
 does. The bound runs from when `Delegates` first read the state, in memory, so a restart starts
@@ -5874,7 +5874,7 @@ notice in the report's place, and its replies to messages go to the parent as be
 stall watchdog. A running row that is not idle has a stall state: its fix state's offset, which
 each tool call and each turn's end moves. When the offset has not moved for the app's
 `stall_bound:` (none by default), counted from when `Delegates` first read it, the parent is
-told once, by a waking notice from `framework` under `stall:<host>:<row id>:<offset>`. The
+told once, by a waking `now` notice from `framework` under `stall:<host>:<row id>:<offset>`. The
 notice names what the read saw: a turn running, background work still open, a permission
 request held, or rows to the delegate waiting to go in. A new offset starts the time again, so
 a delegate that makes progress is never told (`StallOnlyPastBound`). `Mailbox` takes the key
@@ -8521,9 +8521,12 @@ which would say it never went in. Each of those settles is a row in `Acts` as th
 `MarkerSettle`). The `message` tool takes `mode`: `now`, the default, or `next_turn`; a null
 mode is the default, and any other value is refused `{:bad, :mode}`. A `now` row to a session
 whose turn runs goes in as the `additionalContext` of that turn's next held `PostToolUse`
-answer, by the `tool_context` transport. A `next_turn` row waits for the turn's end. Only a
-message has a mode: a brief, a reply, a notice and an answer go at the turn's end. The app's or
-the framework's own word (`Mailbox.notify/4`) goes at the turn's end unless its `mode:` is `now`.
+answer, by the `tool_context` transport. A `next_turn` row waits for the turn's end. A brief, a
+reply and an answer go at the turn's end. The app's or the framework's own word
+(`Mailbox.notify/4`, any kind) requires `mode:` (F-1065), with no default: a call without it is
+refused `{:bad, :mode}`. These are `now`: a delegate's idle and stall notice, the allow and deny
+notices, the deny-only word to the parent, `once_unknown`, a delegate's prompt told to its
+parent, and a move's drain notice and cut. Every other word of the framework is `next_turn`.
 
 - **Take.** `Intake` asks `Mailbox.tool_context/6` once the app's `post_tool_use` callback (a
   pass without one) answered a pass, a context or a replacement, never for a subagent's call (its
