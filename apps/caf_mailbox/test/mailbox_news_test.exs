@@ -52,6 +52,44 @@ defmodule CodingAgentFramework.MailboxNewsTest do
     end
   end
 
+  # F-1084 (`Owed.tla`'s End and CarriedIsHeld): the parent ended the delegate.
+  describe "the parent's own end" do
+    # The reply to the message is delivered, and the word names it, not the report: it wakes.
+    setup ctx do
+      m = asked(ctx)
+      {:ok, {:queued, held}} = answered(ctx, m, {:reply, "It runs."}, [])
+      :ok = Table.update(ctx.mtable, held, status: "delivered")
+      %{m: m, held: held}
+    end
+
+    test "carries a queued word whose reply the parent has, across restarts", ctx do
+      id = word(ctx, ctx.m, {:reply, "It runs."})
+      assert %{status: "queued", wake: 1} = row(ctx, id)
+      :ok = stop_supervised(:mailbox)
+      ctx = %{ctx | mailbox: start(ctx.mopts)}
+      assert {:ok, :carried} = had(ctx, "It runs.")
+      :ok = stop_supervised(:mailbox)
+      start(ctx.mopts)
+      held = ctx.held
+      assert %{status: "carried", replaced_by: ^held} = row(ctx, id)
+    end
+
+    for {what, reply} <- [{"a reply the parent has not got", "Landed."}, {"no reply", nil}] do
+      test "leaves a word with #{what}", ctx do
+        id = word(ctx, ctx.m, {:reply, unquote(reply)})
+        assert {:ok, :left} = had(ctx, unquote(reply) || "Landed.")
+        assert %{status: "queued", wake: 1} = row(ctx, id)
+      end
+    end
+
+    test "leaves a word that has gone in", ctx do
+      id = word(ctx, ctx.m, {:reply, "It runs."})
+      :ok = Table.update(ctx.mtable, id, status: "delivered")
+      assert {:ok, :left} = had(ctx, "It runs.")
+      assert %{status: "delivered"} = row(ctx, id)
+    end
+  end
+
   describe "the end of the work" do
     test "is news once the delegate's own message woke its parent since it was asked", ctx do
       m = asked(ctx)
@@ -368,6 +406,9 @@ defmodule CodingAgentFramework.MailboxNewsTest do
   end
 
   # The last turn began after everything the delegate said.
+  defp had(ctx, reply),
+    do: Mailbox.word_had(ctx.mailbox, "d1", ctx.m.uuid, reply, "word:#{ctx.m.id}")
+
   defp word(ctx, m, what) do
     opts = [key: "word:#{m.id}", since: System.os_time(:millisecond) + 60_000]
     {:ok, {:queued, id}} = Mailbox.word(ctx.mailbox, "d1", m.uuid, what, opts)

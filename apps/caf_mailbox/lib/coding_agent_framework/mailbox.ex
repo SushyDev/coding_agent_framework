@@ -1113,6 +1113,20 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   @doc """
+  The parent of delegate `name` ended it (F-1084). The word stored under `key` for message `uuid`,
+  with the reply `reply`, is `carried` when it is still `queued` and the parent has a delivered row
+  with that reply since its message went in: it says nothing new, so it wakes nobody. Any other
+  word is left as it is. Answers `{:ok, :carried}` or `{:ok, :left}`.
+
+      Mailbox.word_had(mailbox, "app-fix", uuid, "Landed.", "word:" <> uuid)
+      #=> {:ok, :carried}
+  """
+  @spec word_had(GenServer.server(), String.t(), String.t(), String.t(), String.t(), keyword) ::
+          {:ok, :carried | :left} | {:refused, term} | {:unknown, term}
+  def word_had(mailbox, name, uuid, reply, key, opts \\ []),
+    do: call(mailbox, {:word_had, name, uuid, reply, key}, Keyword.take(opts, [:timeout]))
+
+  @doc """
   What was stored since row `above` (F-654): `{:ok, %{last: id, to: names}}`, `last` the newest
   row's id (0 with none) and `to` the addressees of the rows above `above`, each once. With
   `above` nil, `to` is `:all`: a reader with no mark reads every name itself. `Delegates`' seat
@@ -2251,6 +2265,22 @@ defmodule CodingAgentFramework.Mailbox do
 
       _none ->
         {:reply, {:refused, :not_due}, s}
+    end
+  end
+
+  # `Owed.tla`'s End and CarriedIsHeld (F-1084): the row the word names is found as `held/6` does.
+  defp handle_request({:word_had, name, uuid, reply, key}, _from, s) do
+    with %{from_agent: parent, to_agent: ^name} = m <- Table.by_uuid(s.db, uuid),
+         %{from_agent: @framework, to_agent: ^parent, status: "queued"} = word <-
+           Table.answer(s.db, "key:" <> key),
+         given = m.delivered_at || m.created_at,
+         id when is_integer(id) <- Table.carrier(s.db, name, parent, reply, given),
+         %{status: "delivered"} <- Table.get(s.db, id) do
+      :ok = Table.carry_queued(s.db, word.id, id)
+      announce(s, word.id)
+      {:reply, {:ok, :carried}, s}
+    else
+      _left -> {:reply, {:ok, :left}, s}
     end
   end
 

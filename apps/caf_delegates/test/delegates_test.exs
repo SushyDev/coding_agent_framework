@@ -1645,8 +1645,15 @@ defmodule CodingAgentFramework.DelegatesTest do
   # F-938 (`Owed.tla`): the message's reply comes with its command still open. The command's end
   # begins a turn of its own, whose reply is the word its parent is owed: one waking row, and no
   # quiet one of the same turn, also when `Delegates` restarts between the reply and the word.
-  for restart? <- [false, true] do
-    test "a headless delegate's parent hears once that the work ended, restart: #{restart?}",
+  # F-1084: then the parent ends it. With the reply delivered to the parent, the queued word is
+  # carried; the operator's forced end leaves it.
+  for {restart?, how, status} <- [
+        {false, :end, "carried"},
+        {true, :end, "carried"},
+        {false, {:end, :force}, "queued"}
+      ] do
+    test "a headless delegate's parent hears once that the work ended, restart: #{restart?}, " <>
+           "then #{inspect(how)}",
          ctx do
       fifo = Path.join(ctx.dir, "bg.fifo")
       {_, 0} = System.cmd(program!(:mkfifo), [fifo])
@@ -1679,6 +1686,19 @@ defmodule CodingAgentFramework.DelegatesTest do
       assert text ==
                "Delegate #{name} has ended the work your message #{m} asked for:\n\n" <>
                  "the command ended"
+
+      # The parent gets the reply by another row, and its report, before it ends the delegate.
+      {:ok, {:queued, _}} = Mailbox.message(ctx.mailbox, name, "main", "the command ended")
+
+      for %{from_agent: ^name, id: r} <- rows(ctx),
+          do: :ok = Mailbox.Table.update(ctx.mtable, r, status: "delivered")
+
+      {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+
+      assert {:ok, :stopped} =
+               Delegates.fix(current(ctx), "main", name, unquote(Macro.escape(how)), state)
+
+      assert [%{id: ^told, status: unquote(status)}] = turn_notices(ctx)
 
       cue(ctx, current(ctx))
       cue(ctx, restart(ctx))

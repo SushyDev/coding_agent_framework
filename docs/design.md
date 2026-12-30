@@ -8116,7 +8116,7 @@ rest. At rest means that:
 | its own message woke the parent in the last turn, in other words | the same notice, with `wake: false` |
 | its process is gone and it had gone on, or work was open | a waking notice that says so, with its last reply |
 | background work stays open past `open_bound:` | the same, with the bound |
-| the parent ended it | nothing: the debt is closed, also when the stop answered `unknown` and the process then ended |
+| the parent ended it | nothing: the debt is closed, also when the stop answered `unknown` and the process then ended. A word still queued from before the end is `carried` when the parent holds its reply (F-1084) |
 | the operator ended it by force | the notice that its process is gone, as the end is not the parent's |
 | its last reply cannot be read, for a notice that would hold it | nothing for 60 s of reads, then the notice, which says so |
 

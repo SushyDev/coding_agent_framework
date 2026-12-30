@@ -1054,6 +1054,9 @@ defmodule CodingAgentFramework.Delegates do
           # or `:unknown` once that stop could not tell; and since when a last reply that a
           # notice is to hold could not be read.
           worded: %{},
+          # F-1084: the word stored for a row, `{uuid, reply, key}`, which its parent's end may
+          # carry. Memory only: after a restart such a word wakes, as it did before.
+          stored_words: %{},
           parent_ends: %{},
           word_cuts: %{},
           # F-608: the rows an earlier build left running behind a newer start are not yet
@@ -3186,7 +3189,7 @@ defmodule CodingAgentFramework.Delegates do
 
     s =
       Enum.reduce(
-        ~w(own turns answered worded parent_ends word_cuts quiet rests reads)a,
+        ~w(own turns answered worded stored_words parent_ends word_cuts quiet rests reads)a,
         s,
         fn key, s ->
           Map.update!(s, key, &Map.take(&1, ids))
@@ -4512,8 +4515,24 @@ defmodule CodingAgentFramework.Delegates do
     call = &Mailbox.word(s.mailbox, row.name, word.uuid, what, [timeout: &1] ++ opts)
 
     case telling(s, :mailbox_word, call) do
-      {{:ok, _}, s} -> no_word(put_in(s.worded[row.id], word.uuid), row)
+      {{:ok, stored}, s} -> no_word(word_stored(s, row, word, what, stored, opts), row)
       {_not_told, s} -> s
+    end
+  end
+
+  # F-1084 (`Owed.tla`'s End). A call that is not answered leaves the word to wake.
+  defp word_had(s, row, {uuid, reply, key}),
+    do: Mailbox.word_had(s.mailbox, row.name, uuid, reply, key, timeout: @step)
+
+  defp word_stored(s, row, word, what, stored, opts) do
+    s = put_in(s.worded[row.id], word.uuid)
+
+    case {what, stored} do
+      {{:reply, reply}, {:queued, _}} when is_binary(reply) ->
+        put_in(s.stored_words[row.id], {word.uuid, reply, opts[:key]})
+
+      _no_reply_row ->
+        s
     end
   end
 
@@ -6568,10 +6587,13 @@ defmodule CodingAgentFramework.Delegates do
   # The stop, in a task that answers `from`.
   defp handed(s, row, from, opts, said) do
     me = self()
+    # Not the operator's forced end, which is not the parent's.
+    word = if opts[:force] == false, do: s.stored_words[row.id]
 
     Task.start(fn ->
       reply = Sessions.stop(s.sessions, row.name, opts)
       unless match?({:ok, _}, reply), do: GenServer.cast(me, {:parent_end, row.id, reply})
+      if match?({:ok, _}, reply) and word, do: word_had(s, row, word)
       GenServer.reply(from, stopped(reply, said))
       # The process is gone once Sessions answers: the row is read again for its end.
       GenServer.cast(me, :cue)
