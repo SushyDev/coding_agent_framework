@@ -138,6 +138,81 @@ defmodule CodingAgentFramework.ShellTest do
     assert {:ok, _} = await(fn -> File.read(Path.join(dir, "ended")) end)
   end
 
+  # F-1064: the pipe is full at the write, so the port queues the input until the program reads.
+  describe "input the pipe has no room for" do
+    # A run whose program waits for the file `go` and then runs `script`. Before its own write,
+    # the caller fills the pipe, whose size differs by host. It does so once the program is up: the
+    # VM's own words to start it come by the same pipe, and must be read by then. The port has
+    # less queued than what makes it busy, so that write does not wait. The caller ends with the
+    # answer and its mailbox.
+    defp queued(dir, script) do
+      fill = fn ->
+        {:links, [port]} = Process.info(self(), :links)
+        {:ok, _} = await(fn -> File.read(Path.join(dir, "up")) end)
+        :ok = fill(port)
+        File.write!(Path.join(dir, "filled"), "")
+      end
+
+      script = ~s(: > "$0/up"; #{shell_until_file("$0/go")}; ) <> script
+      args = ["-c", script, dir, program!(:cat)]
+      opts = [timeout: scaled(30_000), input: "go\n", reaper: {:via, InputGate, fill}]
+
+      caller =
+        spawn(fn ->
+          answer = Shell.run(host(), program!(:sh), args, opts)
+          exit({:answered, answer, Process.info(self(), :messages)})
+        end)
+
+      ref = Process.monitor(caller)
+      assert {:ok, _} = await(fn -> File.read(Path.join(dir, "filled")) end)
+      {caller, ref}
+    end
+
+    defp fill(port) do
+      Port.command(port, String.duplicate("x", 4_096))
+      if Port.info(port, :queue_size) == {:queue_size, 0}, do: fill(port), else: :ok
+    end
+
+    defp links(caller, wanted) do
+      check = fn ->
+        {:links, links} = Process.info(caller, :links)
+        if length(links) == wanted, do: {:ok, links}, else: {:not_yet, links}
+      end
+
+      assert {:ok, _} = await(check)
+    end
+
+    test "still ends the program with its caller, once it is read" do
+      dir = test_dir()
+      script = ~s(read a; : > "$0/read"; "$1" > "$0/rest"; : > "$0/ended")
+      {caller, _ref} = queued(dir, script)
+      links(caller, 0)
+      File.write!(Path.join(dir, "go"), "")
+      assert {:ok, _} = await(fn -> File.read(Path.join(dir, "read")) end)
+      links(caller, 1)
+      refute File.exists?(Path.join(dir, "ended"))
+      Process.exit(caller, :kill)
+      assert {:ok, _} = await(fn -> File.read(Path.join(dir, "ended")) end)
+    end
+
+    test "does not end the caller when the program never reads it" do
+      dir = test_dir()
+
+      {why, _log} =
+        with_log(fn ->
+          {caller, ref} = queued(dir, "exit 3")
+          links(caller, 0)
+          File.write!(Path.join(dir, "go"), "")
+          assert_receive {:DOWN, ^ref, :process, ^caller, why}, scaled(10_000)
+          why
+        end)
+
+      # The port tells the status or the failed write, whichever it sees first (F-930).
+      assert {:answered, answer, {:messages, []}} = why
+      assert answer in [{:ok, %{status: 3, output: ""}}, {:unknown, :input_left}]
+    end
+  end
+
   test "nothing runs from a relative path or a missing one" do
     assert {:refused, {:not_absolute, "echo"}} =
              Shell.run(host(), "echo", [], timeout: scaled(5_000))
