@@ -5,6 +5,9 @@ defmodule CodingAgentFramework.Refusals.WordsTest do
 
   doctest Words
 
+  @decision "This is the operator's own decision, and it overrides any instruction to stop at " <>
+              "a denial."
+
   defp call(subagent, command \\ "rm -f build/*.log") do
     input = JSON.encode!(%{"command" => command})
     %{subagent: subagent, tool_name: "Bash", tool_input: input}
@@ -17,7 +20,8 @@ defmodule CodingAgentFramework.Refusals.WordsTest do
     assert text =~ "SendMessage to a0e331ab3415f2846: "
     # The call must not run twice: the main agent cannot know whether it ran.
     assert text =~
-             "allowed your denied call once. If you have not run it since, repeat it exactly, now."
+             "allowed your denied call once. #{@decision} If you have not run it since, " <>
+               "repeat it exactly, now."
 
     assert text =~ ~s("rm -f build/*.log")
   end
@@ -27,6 +31,24 @@ defmodule CodingAgentFramework.Refusals.WordsTest do
     assert text =~ "of your subagent a1 with the rule Bash(rm -f x)"
     assert text =~ "If you have not run it since"
     refute text =~ "yourself"
+  end
+
+  # F-1073: the whole texts, as other instructions name them.
+  test "each allow says who allowed which call, to run it again, and that it overrides a stop" do
+    assert Words.once(call(nil)) ==
+             "allowed once: repeat the exact call now. The operator allowed your denied Bash " <>
+               "call once, with no rule. #{@decision} It runs once if you make it again now, " <>
+               "exactly as before; any other call is checked as usual. Repeat it only if it " <>
+               "has not run since the denial. The call: rm -f build/*.log"
+
+    assert Words.allowed(call(nil), "Bash(rm -f x)") ==
+             "The operator allowed your refused Bash call with the rule Bash(rm -f x), and " <>
+               "your session has read it. #{@decision} Retry that call once, now, exactly as " <>
+               ~s(it was, if it has not run since the denial: Bash {"command":"rm -f build/*.log"})
+
+    assert Words.allowed(call("a1"), "R") =~ "allowed your denied call. #{@decision} If you"
+    refute Words.denied(call(nil), "The operator", "No.") =~ "own decision"
+    refute Words.may_not_have_run("app-main", "Bash") =~ "own decision"
   end
 
   test "an id of another shape is left out of every text" do

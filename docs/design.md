@@ -2289,8 +2289,10 @@ your <tool> call". The answer is refused, in the model's order, `{:operator_only
 allow, `{:settled, id}` once the hold ended or its deadline passed, and `{:claimed, by}` while
 another decision holds the call.
 `Refusals.decide_held/6` decides it: `"allow"` writes the exact rule with every refusal
-`allow_action` has, and its `ConfigChange` read-back answers the hold `retry` in place of
-the notice; a deny answers no retry and tells the agent the reason through a `now` `Mailbox` message (key
+`allow_action` has, and its `ConfigChange` read-back answers the hold `retry`. Once that
+was sent, the agent also gets the retry notice, since Claude Code's line for `retry` names no
+person (F-1073). A press under a rule in force does the same. A deny answers no retry and tells the
+agent the reason through a `now` `Mailbox` message (key
 `deny:<refusal_id>`). A deny whose hold ended before its answer frees its claim (`Acts`'
 `free: true`), so the refusal row may still be allowed. Its deadline answers an empty body:
 the denial stands and nothing is claimed, so its refusal row may still be allowed. Until

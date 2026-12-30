@@ -70,7 +70,7 @@ defmodule CodingAgentFramework.Refusals do
 
   **A held denial** (F-490d, `model/tla/BlockedCall.tla`). `decide_held/6` decides a
   classifier's denial while `Intake` still holds its `PermissionDenied`: its approval writes the
-  same exact rule, and its read-back answers the hold `retry` in place of the notice; its deny
+  same exact rule, and its read-back answers the hold `retry`, then stores the notice; its deny
   answers no retry and tells the agent why; its allow once (F-660) answers `retry` with a
   one-use grant in `Intake` and writes no rule. Each claims the state an allow of the call's refusal
   row claims, so the row the transcript later shows cannot be allowed a second time.
@@ -210,16 +210,18 @@ defmodule CodingAgentFramework.Refusals do
   `allow:refusal:<account>:<session>:<tool_use_id>`, so a call is decided once, held or later.
 
   - `:allow`: the call's exact rule is written and read back as `allow_action/5` writes it,
-    with each of its refusals, and then the hold answers `retry` (`Intake.answer/4`) in place
-    of the notice. Answers `{:ok, %{rule_id: id, rule: text}}` once the hold answered,
-    `{:unknown, {:retry, reason}}` when the rule was read back but the hold could not be
+    with each of its refusals, and then the hold answers `retry` (`Intake.answer/4`). Once that
+    was sent, the agent also gets the notice of `allow_action/5`: the hook's own line names no
+    person (F-1073). Answers `{:ok, %{rule_id: id, rule: text}}` once the notice is stored,
+    `{:unknown, {:notice, reason}}` when it was not, `{:unknown, {:retry, reason}}`, with no
+    notice, when the rule was read back but the hold could not be
     answered (its deadline passed), or `{:unknown, :no_read_back}` when the session did not
     read the rule back by `wait:`. Then the hold answers no retry at once (F-500,
     `BlockedCall.tla`'s `GiveUp`): the denial stands, the rule stays written and listed, and the
     call is decided, so neither a second decision nor an allow of its refusal row is taken.
     A call whose rule is in force and was read back is decided as `allow_action/5` decides
-    it, with nothing written: denied before the read-back, the hold answers `retry` at once
-    and the answer is `{:ok, %{rule_id: id, rule: text, already: true}}`; denied after it,
+    it, with nothing written: denied before the read-back, the hold answers `retry` at once,
+    the notice follows, and the answer is `{:ok, %{rule_id: id, rule: text, already: true}}`; denied after it,
     `{:refused, :classifier_holds}`, the hold left for a deny.
   - `:allow_once` (F-660, `BlockedCall.tla`'s `AllowOnce`): no rule is written. The hold answers
     `retry` through `Intake.answer/4`'s `:retry_once`, which stores a one-use grant for the
@@ -642,8 +644,9 @@ defmodule CodingAgentFramework.Refusals do
 
   # Allow.tla's PressAgain and BlockedCall.tla's PressAgain answering `already`: the call was
   # refused before its rule, in force, was read back, so its retry runs. The act is claimed and
-  # nothing is written; the agent is told to retry, by the notice or by the hold's `retry`. A
-  # hold that ended before its answer leaves the call undecided, as `deny_held/6`'s does.
+  # nothing is written; the agent is told to retry by the notice, after the hold's `retry` when
+  # the call is held. A hold that ended before its answer leaves the call undecided, as
+  # `deny_held/6`'s does.
   defp already(s, by, agent, refusal, hold, allowed) do
     ok = {:ok, %{rule_id: allowed.id, rule: allowed.rule, already: true}}
 
@@ -658,18 +661,24 @@ defmodule CodingAgentFramework.Refusals do
     key = "allow:" <> refusal.refusal_id
 
     with {:ok, act} <- Acts.claim(s.acts, by, agent, key, act_name, detail: detail) do
+      sent =
+        if hold,
+          do: Intake.answer(s.intake, hold, :retry, by: by, timeout: @timeout),
+          else: {:ok, :sent}
+
       answer =
-        if hold do
-          case Intake.answer(s.intake, hold, :retry, by: by, timeout: @timeout) do
-            {:ok, :sent} -> ok
-            {:refused, _} = refused -> {:free, refused}
-            {_, reason} -> {:unknown, {:retry, reason}}
-          end
-        else
-          case notify(s, agent, Words.allowed(refusal, allowed.rule), key, :now) do
-            {:ok, _} -> ok
-            {_, reason} -> {:unknown, {:notice, reason}}
-          end
+        case sent do
+          {:ok, :sent} ->
+            case notify(s, agent, Words.allowed(refusal, allowed.rule), key, :now) do
+              {:ok, _} -> ok
+              {_, reason} -> {:unknown, {:notice, reason}}
+            end
+
+          {:refused, _} = refused ->
+            {:free, refused}
+
+          {_, reason} ->
+            {:unknown, {:retry, reason}}
         end
 
       case answer do
@@ -1427,39 +1436,25 @@ defmodule CodingAgentFramework.Refusals do
     end
   end
 
-  # BlockedCall.tla's Retry: a held denial's rule, read back, answers its hold `retry`, the
-  # agent's cue to make the call again, in place of the notice. `Intake.answer/4` is called from
-  # this process, bounded at 5 s (`@timeout`), as `deny_held/6`'s is.
-  defp read_back(s, {:allow, id} = key, %{hold: hold} = row, read) when is_integer(hold) do
-    answer =
-      case Intake.answer(s.intake, hold, :retry, by: row.by, timeout: @timeout) do
-        {:ok, :sent} -> {:ok, %{rule_id: id, rule: row.rule}}
-        {_, reason} -> {:unknown, {:retry, reason}}
-      end
-
-    Table.update_allowed(s.db, id, state: "ok", read_at: read)
-    Acts.answered(s.acts, row.act, answer)
-    done(s, key, answer)
-  end
-
   # Allow.tla's AllowRead then Notice: the notice is stored once, under the rule's key, and only
-  # then does the act answer ok.
+  # then does the act answer ok. BlockedCall.tla's Retry: a held denial's hold is answered `retry`
+  # first. Claude Code's line for it names no person, and an agent told to stop at a denial stops
+  # there, so the notice follows (F-1073), and only an answer that was sent has one.
+  # `Intake.answer/4` is called from this process, bounded at 5 s (`@timeout`), as
+  # `deny_held/6`'s is.
   defp read_back(s, {:allow, id} = key, row, read) do
-    {mod, server} = s.mailbox
-    # The allow's row does not keep whose call it was; the refusal's does.
-    refusal = Table.get(s.db, s.host, row.refusal_id)
-    text = Words.allowed(Map.put(row, :subagent, refusal && refusal.subagent), row.rule)
-
-    opts = [key: "allow:#{id}", mode: :now, timeout: @timeout]
+    text = Words.allowed(Map.put(row, :subagent, subagent(s, row)), row.rule)
 
     answer =
-      case mod.notify(server, row.agent, text, opts) do
-        {:ok, _} -> {:ok, %{rule_id: id, rule: row.rule}}
-        {:refused, reason} -> {:unknown, {:notice, reason}}
-        {:unknown, reason} -> {:unknown, {:notice, reason}}
+      with {:ok, _} <- retry(s, row),
+           {:ok, _} <- notify(s, row.agent, text, "allow:#{id}", :now) do
+        {:ok, %{rule_id: id, rule: row.rule}}
+      else
+        {:retry, reason} -> {:unknown, {:retry, reason}}
+        {_, reason} -> {:unknown, {:notice, reason}}
       end
 
-    state = if match?({:ok, _}, answer), do: "ok", else: "unknown"
+    state = if row.hold || match?({:ok, _}, answer), do: "ok", else: "unknown"
     Table.update_allowed(s.db, id, state: state, read_at: read)
     Acts.answered(s.acts, row.act, answer)
     done(s, key, answer)
@@ -1470,6 +1465,26 @@ defmodule CodingAgentFramework.Refusals do
     Table.update_allowed(s.db, id, remove_state: "ok")
     Acts.answered(s.acts, row.remove_act, answer)
     done(s, key, answer)
+  end
+
+  defp retry(_s, %{hold: nil}), do: {:ok, :not_held}
+
+  defp retry(s, %{hold: hold, by: by}) do
+    case Intake.answer(s.intake, hold, :retry, by: by, timeout: @timeout) do
+      {:ok, :sent} = sent -> sent
+      {_, reason} -> {:retry, reason}
+    end
+  end
+
+  # The allow's row does not keep whose call it was. The hold does while it waits, and the
+  # refusal's row after it, which a held call has not yet.
+  defp subagent(s, %{hold: nil} = row) do
+    refusal = Table.get(s.db, s.host, row.refusal_id)
+    refusal && refusal.subagent
+  end
+
+  defp subagent(s, %{hold: hold}) do
+    with {:ok, call} <- held(s, hold), do: call.subagent, else: (_ -> nil)
   end
 
   # A session names its local settings by its own working directory, which is physical, and the
