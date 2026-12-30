@@ -1,7 +1,7 @@
 defmodule CodingAgentFramework.TryReleaseTest do
   use ExUnit.Case, async: true
 
-  alias CodingAgentFramework.{Screen, TryRelease}
+  alias CodingAgentFramework.{Screen, TestHost, TryRelease}
 
   doctest TryRelease
 
@@ -24,8 +24,8 @@ defmodule CodingAgentFramework.TryReleaseTest do
   end
 
   if :os.type() == {:unix, :darwin} do
-    @tag :tmp_dir
-    test "on a Mac bin/try-claude refuses before it runs the program at all", %{tmp_dir: dir} do
+    test "on a Mac bin/try-claude refuses before it runs the program at all" do
+      dir = TestHost.test_dir()
       claude = script!(dir, "claude", "touch '#{dir}/ran'")
       assert {out, 2} = try!(dir, "", 0, ["2.1.9996", "--program", claude])
       assert out =~ "no answer: a trial runs on Linux only"
@@ -34,11 +34,9 @@ defmodule CodingAgentFramework.TryReleaseTest do
   end
 
   # No Claude Code runs here: `mix` is a stand-in that prints what ExUnit prints.
-  @tag :tmp_dir
   @tag skip: :os.type() == {:unix, :darwin} && "a trial runs on Linux only"
-  test "bin/try-claude answers pass, fail with each test that differs, or no answer", %{
-    tmp_dir: dir
-  } do
+  test "bin/try-claude answers pass, fail with each test that differs, or no answer" do
+    dir = TestHost.test_dir()
     claude = script!(dir, "claude", "echo '2.1.9996 (Claude Code)'")
 
     script!(dir, "mix", """
