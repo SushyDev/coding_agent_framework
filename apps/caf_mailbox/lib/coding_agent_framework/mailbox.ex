@@ -1016,7 +1016,9 @@ defmodule CodingAgentFramework.Mailbox do
   @doc """
   The ids of the rows to `to` still `queued` or `sending`: `{:ok, ids}`. A quiet row still
   `queued` is left out (F-488): it waits for a row that wakes `to`, so it holds no stop, end or
-  seat, and is `ended` with `to`. With `status: :sending`, only those `sending`. `Sessions` reads it before a stop, through the `open_to:`
+  seat, and is `ended` with `to`. With `status: :sending`, only those `sending`. With
+  `status: :waking`, news still before its bound is left out too: it is no stall (F-1077).
+  `Sessions` reads it before a stop, through the `open_to:`
   function the embedding app hands it:
 
       open_to = fn name, which -> Mailbox.open_to(mailbox, name, status: which) end
@@ -1031,16 +1033,18 @@ defmodule CodingAgentFramework.Mailbox do
   `{:ok, %{open: ids by name, answers: rows by key}}`. A name with no open row has `[]`. A key
   with no answer yet is left out. `Delegates`' settle asks this once for all its rows, and asks
   `open_to/3` again of a row it is about to act on. `words` has, by name, the message for which a
-  delegate may still owe its parent a word (`word/5`), as `Table.words/2` gives it.
+  delegate may still owe its parent a word (`word/5`), as `Table.words/2` gives it. `news` has
+  the ids in `open` that are news before its bound (F-1033), still `queued`.
 
       Mailbox.due(mailbox, ["app-fix", "app-idle"], [brief_uuid])
-      #=> {:ok, %{open: %{"app-fix" => [42], "app-idle" => []}, words: %{},
+      #=> {:ok, %{open: %{"app-fix" => [42], "app-idle" => []}, news: [], words: %{},
       #=>   answers: %{brief_uuid => %{id: 40, status: "delivered", …}}}}
   """
   @spec due(GenServer.server(), [String.t()], [String.t()], keyword) ::
           {:ok,
            %{
              open: %{String.t() => [integer]},
+             news: [integer],
              answers: %{String.t() => map},
              words: %{String.t() => map}
            }}
@@ -2195,7 +2199,8 @@ defmodule CodingAgentFramework.Mailbox do
   defp handle_request({:open_to, to, which}, _from, s) do
     ids =
       for %{to_agent: ^to} = m <- Table.open_rows(s.db),
-          (which == :open and holds?(m)) or m.status == "sending",
+          (which == :open and holds?(m)) or (which == :waking and holds?(m) and not news?(m)) or
+            m.status == "sending",
           do: m.id
 
     {:reply, {:ok, ids}, s}
@@ -2206,7 +2211,9 @@ defmodule CodingAgentFramework.Mailbox do
     ids = Enum.group_by(held, & &1.to_agent, & &1.id)
     answers = for key <- keys, {:ok, row} <- [answer_shown(s, key)], into: %{}, do: {key, row}
     open = Map.new(names, &{&1, Map.get(ids, &1, [])})
-    {:reply, {:ok, %{open: open, answers: answers, words: Table.words(s.db, names)}}, s}
+    news = for m <- held, news?(m), do: m.id
+    reply = %{open: open, news: news, answers: answers, words: Table.words(s.db, names)}
+    {:reply, {:ok, reply}, s}
   end
 
   defp handle_request({:notices, to, uuid, later}, _from, s) do
@@ -4853,6 +4860,9 @@ defmodule CodingAgentFramework.Mailbox do
 
   # A row that does not go in by itself now: a quiet one, or news before its bound (F-1033).
   defp rides?(m), do: m.wake in [0, 2]
+
+  # News before its bound, not yet on its way in.
+  defp news?(m), do: m.status == "queued" and m.wake == 2
 
   # Whether an open row holds its addressee's stop, end and seat (`open_to/3`).
   defp holds?(m), do: not (m.status == "queued" and quiet?(m))

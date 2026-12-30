@@ -93,9 +93,9 @@ defmodule CodingAgentFramework.Delegates do
 
   **A delegate idle with no report** (F-150, `Delegate.tla`'s `IdleNoticed`): a running row
   whose turn has ended by its kind's rule (`Sessions.Turn`; an interactive one's session file),
-  with no row to it open in `Mailbox`, for longer than the app's `idle_bound:`, is told to its
-  parent once per idle state, by `Mailbox.notify/4` under the state's key. Never a kill or a
-  nudge into the delegate. The state ends when a turn starts, a report is taken, or it ends.
+  with no row to it open in `Mailbox`, news before its bound included (F-1077), for longer
+  than the app's `idle_bound:`, is told to its parent once per idle state, by
+  `Mailbox.notify/4` under the state's key. Never a kill or a nudge into the delegate. The state ends when a turn starts, a report is taken, or it ends.
 
   **A stalled delegate** (F-673, `Watchdog.tla`): a running row that is not idle, whose fix
   state's offset (each tool call and each turn's end moves it) has not moved for the app's
@@ -3282,11 +3282,12 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   # F-960: an idle delegate whose report waits for the framework's work is not idle for nothing.
+  # Nor is one that news waits for (F-1077): the notice would say nothing is due to it.
   defp idle_now(s, row, agent) do
     case idle_state(%{s | shared: nil}, row, agent, :now) do
       {:idle, offset, nil} = idle ->
         names = Map.get(s.open_work[row.id] || %{}, :names, [])
-        if names == [], do: idle, else: {:wait, offset, names}
+        if names == [], do: unless_due(s, row, idle), else: {:wait, offset, names}
 
       # `Watchdog.tla`'s WorkNotStall: its turn ended with work open, and the open bound ends that
       # wait. Without the bound, as after a brief's turn with no reply text, a stall is told.
@@ -3295,6 +3296,15 @@ defmodule CodingAgentFramework.Delegates do
 
       state ->
         state
+    end
+  end
+
+  # The stall read found no row but news before its bound, which `open_to/2` still counts.
+  defp unless_due(s, row, {:idle, offset, nil} = idle) do
+    case open_to(%{s | shared: nil}, row) do
+      {:ok, []} -> idle
+      {:ok, _news} -> {:wait, offset, []}
+      _unread -> :unread
     end
   end
 
@@ -3403,7 +3413,7 @@ defmodule CodingAgentFramework.Delegates do
          {:ok, fold} <- followed(s, agent),
          {:ok, turn} <- turn_state(s, agent, fold),
          held = Enum.count(Map.get(fold, :requests) || %{}, &match?({_, %{state: :held}}, &1)),
-         {:ok, open} <- if(turn == :ended, do: open_to(s, row), else: {:ok, []}) do
+         {:ok, open} <- if(turn == :ended, do: stall_open(s, row), else: {:ok, []}) do
       mark = Stream.Fold.progress(fold)
       why = %{turn: turn, held: held, open: length(open), retrying: fold[:retrying]}
       why = if lost?(fold), do: Map.put(why, :lost, fold.offset), else: why
@@ -5736,6 +5746,23 @@ defmodule CodingAgentFramework.Delegates do
       {:refused, why} -> Acts.settle(acts, act, :failed, reason: why, free: true)
       {:unknown, why} when not asked -> Acts.settle(acts, act, :failed, reason: why, free: true)
       _ -> Acts.answered(acts, act, answer)
+    end
+  end
+
+  # The rows that wait to go in, as a stall counts them: news that is not due yet waits on
+  # purpose (F-1077), so it is no stall. It still holds a stop, an end and a seat (`open_to/2`).
+  defp stall_open(s, %{name: name}) do
+    case s.shared[:mail] do
+      %{open: %{^name => ids}, news: news} ->
+        note(:mail)
+        {:ok, ids -- news}
+
+      :unread ->
+        note(:mail)
+        heard(:unread)
+
+      _none ->
+        bounded(s, :mailbox, &Mailbox.open_to(s.mailbox, name, status: :waking, timeout: &1))
     end
   end
 
