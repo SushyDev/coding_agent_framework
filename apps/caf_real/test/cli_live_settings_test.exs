@@ -328,8 +328,12 @@ defmodule CodingAgentFramework.Cli.LiveSettingsTest do
     end
   end
 
-  defp note(ctx, name, posts, text),
-    do: record(ctx, name, "posts: #{inspect(posts, limit: :infinity)}\n#{text}")
+  # Printed too: the run may go to another host, whose records do not come back.
+  defp note(ctx, name, posts, text) do
+    text = "posts: #{inspect(posts, limit: :infinity)}\n#{text}"
+    IO.puts("#{ctx.project} #{name}, #{text}")
+    record(ctx, name, text)
+  end
 end
 
 # Two modules, so the two sessions wait out the same hour. The CLI compacts an idle session at
