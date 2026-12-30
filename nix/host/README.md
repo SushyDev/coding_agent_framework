@@ -98,8 +98,9 @@ The options, all under `services.caf-host`:
   launchd daemon `org.caf.postgres` on darwin (`UserName=caf`, logging to
   `<home>/caf-postgres.log`). The first start runs initdb into `dataDir`; a `dataDir` that
   exists without `PG_VERSION` is refused, not written over. The server listens on no TCP address
-  (`listen_addresses = ''`), only on its socket in `socketDir` with mode `0700`, and its one
-  role is the user, by peer authentication. It is not the host's `services.postgresql`, which
+  (`listen_addresses = ''`), only on its socket in `socketDir` with mode `0700`, and
+  the user is its superuser, by peer authentication. A role that a test makes with a password logs
+  in with it (F-1068). It is not the host's `services.postgresql`, which
   stays the host's own. It is not restarted when it stops. On darwin it waits at boot until
   `/nix/store` is mounted, as the module's other daemons do. It writes `/etc/caf-host/postgres`,
   one world-readable line: `socketDir`, the port (the `port` setting, 5432 unless set) and the

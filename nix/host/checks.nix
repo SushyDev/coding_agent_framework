@@ -171,9 +171,9 @@ let
       (if setting "unix_socket_directories" == [ "unix_socket_directories = '${cfg.postgres.socketDir}'" ]
           && setting "unix_socket_permissions" == [ "unix_socket_permissions = '0700'" ]
        then null else "the socket's directory or mode")
-      (if lib.hasInfix "\nlocal all caf peer\n" pg.hba.text
-          && lib.length (lib.filter (l: l != "" && !lib.hasPrefix "#" l) (lib.splitString "\n" pg.hba.text)) == 1
-       then null else "an auth rule other than the user's peer rule")
+      (if lib.filter (l: l != "" && !lib.hasPrefix "#" l) (lib.splitString "\n" pg.hba.text)
+          == [ "local all caf peer" "local all all scram-sha-256" ]
+       then null else "auth rules other than the user's peer rule, then a password for any other role")
       (if under cfg.postgres.dataDir && under cfg.postgres.socketDir then null else "a directory outside the home")
       (if lib.hasInfix (plain "${pg.conf}") (plain pg.start.text) && lib.hasInfix "--username=caf" (plain pg.start.text)
        then null else "the start script runs another config or role")
