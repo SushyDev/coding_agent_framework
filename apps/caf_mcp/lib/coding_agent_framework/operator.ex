@@ -299,10 +299,16 @@ defmodule CodingAgentFramework.Operator do
 
       Operator.allow_action(mcp, "app-unit", "refusal:work:s1:toolu_1")
       #=> {:ok, %{rule_id: 3, rule: "Bash(mix test --only unit)"}}
+
+  Option `once: true` writes no rule and allows the call once again, after an allow once that
+  ended unused (F-1078): `{:ok, :allowed_once}`, or that function's refusals of it.
   """
-  @spec allow_action(GenServer.server(), String.t(), String.t()) :: answer
-  def allow_action(mcp, agent, refusal_id),
-    do: MCP.operate(mcp, "allow_action", %{"agent" => agent, "refusal_id" => refusal_id})
+  @spec allow_action(GenServer.server(), String.t(), String.t(), once: boolean) :: answer
+  def allow_action(mcp, agent, refusal_id, opts \\ []) do
+    args = %{"agent" => agent, "refusal_id" => refusal_id}
+    args = if opts[:once], do: Map.put(args, "once", true), else: args
+    MCP.operate(mcp, "allow_action", args)
+  end
 
   @doc """
   Takes rule `rule_id` an allow wrote out of its file, keeping every other key and rule, and

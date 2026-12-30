@@ -1078,12 +1078,12 @@ defmodule CodingAgentFramework.Intake do
   What became of the answer of act `act` (`answer/4`'s `act:`) to held denial `hold`, for an asker
   that does not know whether it came (F-1020, `AllowOnce.tla`'s Look):
 
-  - `{:ok, :given}`: the hold was answered with a retry;
+  - `{:ok, :given}`: the hold was answered with a retry, by this act or an older one;
   - `{:ok, :held}`: it is still held, with no answer;
   - `{:ok, :over}`: it ended with no retry.
 
-  A hold still held takes no answer of that act, or of an older one, from then on: one that was
-  still on its way is refused. So the two calls may arrive in any order.
+  From then on the hold takes no answer of that act, or of an older one, and no
+  `{:again, act, wait}` of it (`grant/4`): one that was still on its way is refused. So the two calls may arrive in any order.
 
       Intake.void(intake, 41, 12)
       #=> {:ok, :held}
@@ -1114,7 +1114,12 @@ defmodule CodingAgentFramework.Intake do
     the request's `allow`; `{:ok, :unknown}` when the last answer under it, the `ask` or the `allow`,
     may not have been read; else `{:ok, :expired_unused}`. Before its deadline a grant whose
     `allow` is still on its way is not ended: `{:refused, {:answering, deadline}}`, and an intake
-    cue says when that `allow` ended. The same word is answered again until the grant's backstop.
+    cue says when that `allow` ended. The same word is answered again until the grant's backstop;
+  - `{:again, act, wait}` (F-1078, `AllowOnce.tla`'s IntakeGivesAgain): gives a new grant for the
+    call, its time as `{:retry_once, wait}` counts it. Answers as `:read`. Refused `:grant_open`
+    while the hold has a grant, `{:void, act}` once `void/4` named that act, `:no_call` for a hold
+    that was not answered with a retry, and `:pre_tool_use_not_held`. The caller knows that the
+    last grant ended unused.
 
   Refused `{:refused, :no_grant}` for a hold with no grant (none was given, it was ended, its
   backstop dropped it, or this process restarted).
@@ -1124,7 +1129,12 @@ defmodule CodingAgentFramework.Intake do
       Intake.grant(intake, 41, :end)
       #=> {:ok, :expired_unused}
   """
-  @spec grant(GenServer.server(), integer, :read | :arm | :end, keyword) ::
+  @spec grant(
+          GenServer.server(),
+          integer,
+          :read | :arm | :end | {:again, integer, pos_integer},
+          keyword
+        ) ::
           {:ok,
            %{spent: boolean, deadline: integer, until: integer}
            | :ran
@@ -1132,8 +1142,9 @@ defmodule CodingAgentFramework.Intake do
            | :unknown}
           | {:refused, term}
           | {:unknown, term}
-  def grant(intake, hold, action, opts \\ []) when action in [:read, :arm, :end],
-    do: call(intake, {:grant, hold, action}, opts)
+  def grant(intake, hold, action, opts \\ [])
+      when action in [:read, :arm, :end] or (is_tuple(action) and elem(action, 0) == :again),
+      do: call(intake, {:grant, hold, action}, opts)
 
   @doc """
   Stores a person's allow of one call until `until` (wall-clock ms), for an `Intake` with
@@ -1396,6 +1407,8 @@ defmodule CodingAgentFramework.Intake do
           grants: %{},
           # F-1020: how each grant that `Refusals` ended did, by its id, until its backstop timer.
           ended_grants: %{},
+          # F-1078: an answered denial's hold -> the newest act that may give it no grant.
+          voids: %{},
           # F-878: the previous secret declared, or nil, and which secret each session posted.
           previous: Keyword.get(opts, :previous),
           secret_posts: SecretPosts.new(),
@@ -1522,7 +1535,7 @@ defmodule CodingAgentFramework.Intake do
 
       # AllowOnce.tla's Request with no id (F-994).
       %{problem: {:bad, "tool_use_id"}} = row ->
-        store(once_request(state, account, row), account, from, state)
+        store(once_request(state, row), account, from, state)
 
       # F-891: only a person answers these, and nobody on a node can ask one.
       %{event: event, problem: nil} = row
@@ -1536,6 +1549,26 @@ defmodule CodingAgentFramework.Intake do
 
   defp handle_request(:pre_tool_use?, _from, state),
     do: {:reply, {:ok, state.pre_tool_use != nil}, state}
+
+  # AllowOnce.tla's IntakeGivesAgain: the denied call is read from its row, so an Intake that
+  # started since gives the grant too. The word of the last grant goes.
+  defp handle_request({:grant, hold, {:again, act, wait}}, _from, state) do
+    {:ok, retry} = denied_response(:retry)
+
+    with true <- state.pre_tool_use != nil or {:refused, :pre_tool_use_not_held},
+         true <- act > Map.get(state.voids, hold, 0) or {:refused, {:void, act}},
+         false <- is_map_key(state.grants, hold) && {:refused, :grant_open},
+         [%{decision: ^retry} = row] <- Table.rows_by_id(state.db, [hold]),
+         of = %{account: row.account, session: row.session_id},
+         {:ok, key, refusal} <- denied_call(state, hold, of) do
+      state = put_grant(state, hold, key, refusal, wait)
+      state = %{state | ended_grants: Map.delete(state.ended_grants, hold)}
+      {:reply, {:ok, times(state, state.grants[hold])}, state}
+    else
+      {:refused, _} = refused -> {:reply, refused, state}
+      _ -> {:reply, {:refused, :no_call}, state}
+    end
+  end
 
   # AllowOnce.tla's Arm and Close: `Refusals` arms the grant at the message's delivery and ends
   # it, and the end is what the closed prompt shows.
@@ -1571,7 +1604,7 @@ defmodule CodingAgentFramework.Intake do
 
     case {state.holds[id], Table.rows_by_id(state.db, [id])} do
       {_, [%{decision: ^retry}]} ->
-        {:reply, {:ok, :given}, state}
+        {:reply, {:ok, :given}, put_in(state.voids[id], act)}
 
       {%{kind: :denied} = hold, _} when not is_map_key(hold, :deciding) ->
         {:reply, {:ok, :held}, put_in(state.holds[id][:void], act)}
@@ -3070,9 +3103,10 @@ defmodule CodingAgentFramework.Intake do
   end
 
   # An allow once's grant (F-660, `BlockedCall.tla`). Its key names the call as the denial's
-  # post did: the session, a subagent's id, the tool and its whole input.
-  defp grant_key(account, session, event),
-    do: {account, session, event["agent_id"], event["tool_name"], event["tool_input"]}
+  # post did: the session, a subagent's id, the tool and its whole input. It leaves the account
+  # out: a session that moves keeps its id, and so its grant (F-1078, AllowOnce.tla's Moves).
+  defp grant_key(session, event),
+    do: {session, event["agent_id"], event["tool_name"], event["tool_input"]}
 
   # The call of a held denial, read from its row: the hold keeps no data of its own. With it the
   # refusal's id, in the form `Refusals` gives it, for the log.
@@ -3080,7 +3114,7 @@ defmodule CodingAgentFramework.Intake do
     with [%{data: data}] when is_binary(data) <- Table.rows_by_id(state.db, [id]),
          {:ok, %{"tool_name" => tool} = event} when is_binary(tool) <- JSON.decode(data) do
       refusal = "refusal:#{hold.account}:#{hold.session}:#{event["tool_use_id"]}"
-      {:ok, grant_key(hold.account, hold.session, event), refusal}
+      {:ok, grant_key(hold.session, event), refusal}
     else
       _ -> {:refused, :no_call}
     end
@@ -3122,16 +3156,16 @@ defmodule CodingAgentFramework.Intake do
   defp near_miss(%{grants: grants} = state, %{kind: :tool, data: data} = hold)
        when grants != %{} and is_binary(data) do
     with {:ok, %{} = event} <- JSON.decode(data),
-         {_, _, _, tool, input} = key = grant_key(hold.account, hold.session, event),
+         {_, _, tool, input} = key = grant_key(hold.session, event),
          false <- Enum.any?(grants, fn {_, g} -> g.key == key end) do
       at = now()
       near = fn g -> free?(g) and at < g.deadline and g.near < @near_misses end
 
-      for {id, g} <- grants, near.(g), put_elem(g.key, 4, input) == key, reduce: state do
+      for {id, g} <- grants, near.(g), put_elem(g.key, 3, input) == key, reduce: state do
         state ->
           Logger.info(
             "Intake: a #{tool} call is not the one allowed once by #{g.refusal}: it differs in " <>
-              differs(elem(g.key, 4), input)
+              differs(elem(g.key, 3), input)
           )
 
           update_in(state.grants[id].near, &(&1 + 1))
@@ -3228,7 +3262,7 @@ defmodule CodingAgentFramework.Intake do
     state = put_in(state.holds[id][:once], {grant_id, call})
 
     update_in(state.grants[grant_id], fn %{key: key} = grant ->
-      %{grant | call: call, answer: :sent, key: if(input, do: put_elem(key, 4, input), else: key)}
+      %{grant | call: call, answer: :sent, key: if(input, do: put_elem(key, 3, input), else: key)}
     end)
   end
 
@@ -3279,7 +3313,7 @@ defmodule CodingAgentFramework.Intake do
   # none: its request is answered, so the `ask` would go to nobody.
   defp grant_for(state, %{kind: :tool, data: data} = hold) when not is_map_key(hold, :deciding) do
     with {:ok, %{"tool_use_id" => call} = event} <- JSON.decode(data || ""),
-         key = grant_key(hold.account, hold.session, event),
+         key = grant_key(hold.session, event),
          at = now(),
          true <- at < hold.ends + @margins.tool,
          [{id, _} | _] <-
@@ -3298,9 +3332,9 @@ defmodule CodingAgentFramework.Intake do
   # call that a grant was asked for, by its session, subagent, tool and whole input. Any other
   # stays a problem row that nobody holds: Bandit does not tell a held request that its menu was
   # answered in the terminal (F-121), so its card would stay open until the hold's deadline.
-  defp once_request(state, account, row) do
+  defp once_request(state, row) do
     with {:ok, event, request} <- Event.unnamed(row.data) do
-      key = grant_key(account, request.session_id, event)
+      key = grant_key(request.session_id, event)
 
       case asked_grant(state, key, fn _call -> true end) do
         {:ok, grant_id} -> Map.merge(request, %{key: own_key(request), grant: grant_id})
@@ -3333,7 +3367,7 @@ defmodule CodingAgentFramework.Intake do
 
   defp request_grant(state, hold, row) do
     with {:ok, %{"tool_use_id" => call} = event} <- JSON.decode(row.data || ""),
-         do: asked_grant(state, grant_key(hold.account, hold.session, event), &(&1 == call))
+         do: asked_grant(state, grant_key(hold.session, event), &(&1 == call))
   end
 
   # BlockedCall.tla's GrantSpend: the asked call's PermissionRequest is allowed and its grant

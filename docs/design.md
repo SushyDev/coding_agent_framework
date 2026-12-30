@@ -2387,14 +2387,27 @@ F-1060: the message is a `now` row, so a running turn reads it at its next tool 
 mode it waited for the turn's end, and a busy agent read it after the grant had ended. One tool
 call may still take longer than a few minutes, so `grant_wait:` is an hour. The agent's end gives
 the message up, which ends the grant. So does a restart of `Intake`, which keeps grants in memory.
-A new session ends nothing by itself, but the grant's key names the old session, so no call of the
-new one takes it.
+
+F-1078: a grant ends with its session (`AllowOnce.tla`'s `EndsWithSession`), since no call of
+another one can use it: on the `sessions` cue that shows the agent's row ended, or with another
+session. Its end has `why` `session_ended`. A resume keeps the session, and so does a move to another
+account, so the grant's key leaves the account out and the repeat runs there.
+
+F-1078: the operator may allow a call once again, after a grant that ended `expired_unused`
+(`AllowOnce.tla`'s `Again`): `allow_action` with `once: true`. It is a new grant for the same denial,
+which `Intake` gives from the denial's row (`Intake.grant/4`'s `{:again, act, wait}`). The act, the end
+and the message of the `n`th grant have `:<n>` after the refusal's id in their keys, so each is
+kept and claimed once, and the closed prompt goes on showing the first one's end. After `ran` or
+`unknown` the call may have run, so it is refused. A cut press is never sent again, since an
+`Intake` that restarted could then give a grant whose call has run. `Intake.void/4` refuses the act
+from then on, and what `Intake` has is watched: the new grant, or the word of the last one.
 
 `AllowOnce.tla`'s `NoLateMessage`: `Refusals` takes the message back
 (`Mailbox.take_back/4`, by its key) before it ends the grant, and as soon as the grant is spent. So
 no transport takes a "repeat it now" for a grant that is over. If the message went in meanwhile, the
-grant is armed in place of its end. While a transport has the message, or `Mailbox` gives no answer,
-the grant's deadline moves on by one window at a time. A grant that is spent or lost ends once that
+grant is armed in place of its end. While a transport has the message, the grant's
+deadline moves on by one window at a time. While `Mailbox` gives no answer it does not move: the
+grant ends there, with `why` `mailbox_silent` (F-1078). That message may still go in later. A grant that is spent or lost ends once that
 message went in or is due again, and at its deadline at the latest. The agent may repeat the call on
 the hook's `retry` alone, and the message may arrive in that same tool call. So its text says to
 repeat the call only if it has not run since the denial. An end `expired_unused` whose

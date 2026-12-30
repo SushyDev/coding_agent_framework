@@ -305,6 +305,11 @@ defmodule CodingAgentFramework.MCPTest do
     # A `Refusals` that allows every refusal as rule 3 (F-385), so the test sees who reached it.
     # Its refusal `t2` is the same command again, so rule 3 answers it (F-389), and `t3` the same
     # command while rule 3's removal waits on its read-back (F-392).
+    def allow_action(test, by, agent, refusal_id, once: true) do
+      send(test, {:allow_again, by, agent, refusal_id})
+      {:ok, :allowed_once}
+    end
+
     def allow_action(test, by, agent, refusal_id, _opts) do
       send(test, {:allow_action, by, agent, refusal_id})
 
@@ -1269,6 +1274,7 @@ defmodule CodingAgentFramework.MCPTest do
 
     for {name, args} <- [
           {"allow_action", %{"agent" => "app-fix", "refusal_id" => "refusal:w:s1:t1"}},
+          {"allow_action", %{"agent" => "app-fix", "refusal_id" => "r", "once" => true}},
           {"remove_allowed", %{"rule_id" => 3}},
           {"allowed_actions", %{}}
         ] do
@@ -1276,6 +1282,10 @@ defmodule CodingAgentFramework.MCPTest do
     end
 
     refute_received {:allow_action, _, _, _}
+    refute_received {:allow_again, _, _, _}
+    again = Operator.allow_action(operator, "app-fix", "refusal:w:s1:t1", once: true)
+    assert again == {:ok, :allowed_once}
+    assert_received {:allow_again, "op", "app-fix", "refusal:w:s1:t1"}
     refute_received {:remove_allowed, _, _}
     refute_received {:allowed, _}
 
