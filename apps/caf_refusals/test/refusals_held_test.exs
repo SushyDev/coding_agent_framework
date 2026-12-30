@@ -19,13 +19,13 @@ defmodule CodingAgentFramework.RefusalsHeldTest do
 
   defmodule Ended do
     @moduledoc false
-    # An `Intake` stand-in whose every hold has ended.
+    # An `Intake` stand-in that gives every answer `reply`: by default, each hold has ended.
     use GenServer
     @impl true
-    def init(nil), do: {:ok, nil}
+    def init(reply), do: {:ok, reply || {:refused, {:not_held, "expired"}}}
     @impl true
-    def handle_call({:answer, _id, _decision, _by, _act}, _from, s),
-      do: {:reply, {:refused, {:not_held, "expired"}}, s}
+    def handle_call({:answer, _id, _decision, _by, _act}, _from, reply),
+      do: {:reply, reply, reply}
   end
 
   defmodule Box do
@@ -113,25 +113,47 @@ defmodule CodingAgentFramework.RefusalsHeldTest do
 
   # Claude Code's `PermissionDenied` post for a `Bash` call, held: answers the task that waits
   # on the hook's response and the held row's id, once a cue names it.
-  defp deny(c, tool_use_id, command) do
-    body =
-      JSON.encode!(%{
-        "hook_event_name" => "PermissionDenied",
-        "session_id" => "s1",
-        "tool_use_id" => tool_use_id,
-        "tool_name" => "Bash",
-        "tool_input" => %{"command" => command},
-        "reason" => "It runs code the task did not ask for."
-      })
+  defp deny(c, tool_use_id, command, more \\ %{}) do
+    body = %{
+      "hook_event_name" => "PermissionDenied",
+      "session_id" => "s1",
+      "tool_use_id" => tool_use_id,
+      "tool_name" => "Bash",
+      "tool_input" => %{"command" => command},
+      "reason" => "It runs code the task did not ask for."
+    }
 
-    task =
-      Task.async(fn ->
-        Plug.Test.conn(:post, "/hooks/work", body)
-        |> Plug.Conn.put_req_header("x-caf-secret", @secret)
-        |> Intake.Plug.call(Intake.Plug.init(intake: c.intake, secret: @secret))
-      end)
-
+    task = Task.async(fn -> post(c, Map.merge(body, more)) end)
     {task, held(c, tool_use_id)}
+  end
+
+  defp post(c, body) do
+    Plug.Test.conn(:post, "/hooks/work", JSON.encode!(body))
+    |> Plug.Conn.put_req_header("x-caf-secret", @secret)
+    |> Intake.Plug.call(Intake.Plug.init(intake: c.intake, secret: @secret))
+  end
+
+  # The operator's allow of `hold`, whose rule the session reads back once it is written.
+  defp allow_read_back(c, refusals, hold) do
+    wait = [wait: scaled(15_000)]
+
+    press =
+      Task.async(fn -> Refusals.decide_held(refusals, "op", "app-unit", hold, :allow, wait) end)
+
+    path = Settings.path(c.work)
+
+    assert {:ok, _} =
+             await(fn -> if File.exists?(path), do: {:ok, path}, else: {:not_yet, path} end)
+
+    post(c, %{
+      "hook_event_name" => "ConfigChange",
+      "session_id" => "s1",
+      "source" => "local_settings",
+      "file_path" => path
+    })
+
+    Refusals.cue(refusals, %{topic: "intake:h:work"})
+    Task.await(press, scaled(20_000))
   end
 
   # Every hold, decided ones too: `Refusals` takes the same cue and may deny a delegate's hold
@@ -209,7 +231,7 @@ defmodule CodingAgentFramework.RefusalsHeldTest do
                wait: scaled(15_000)
              )
 
-    # The session read the rule back before the retry went: the hold's answer is the notice. The
+    # The session read the rule back before the retry went. The
     # stand-in records that only after its post, which is what the allow waits for, and applies the
     # file last.
     applied = fn ->
@@ -225,7 +247,13 @@ defmodule CodingAgentFramework.RefusalsHeldTest do
              "retry" => true
            }
 
-    refute_received {:notice, _, _, _}
+    # F-1073: the hook's line names no person, so the agent also reads who allowed the call.
+    key = "allow:#{rule_id}"
+    assert_received {:notice, "app-unit", text, ^key}
+    assert text =~ "The operator allowed your refused Bash call with the rule"
+    assert text =~ "overrides any instruction to stop at a denial"
+    # It wakes an agent whose turn has ended: it is stored with no `wake:` of its own.
+    refute_received {:wake, _, _, _}
     assert {:ok, [%{rule_id: ^rule_id, state: "ok"}]} = Refusals.allowed(c.refusals)
 
     say(claude, "u2", "bash mix test --only unit")
@@ -247,6 +275,8 @@ defmodule CodingAgentFramework.RefusalsHeldTest do
              Refusals.decide_held(c.refusals, "op", "app-unit", before, :allow)
 
     assert output(before_task)["hookSpecificOutput"]["retry"] == true
+    assert_received {:notice, "app-unit", text, "allow:refusal:work:s1:toolu_10"}
+    assert text =~ "overrides any instruction to stop at a denial"
 
     # A hold denied after the read-back was denied under the rule: the classifier holds it, and
     # an allow is refused. F-660: in this interactive session allow once could still answer it,
@@ -272,6 +302,51 @@ defmodule CodingAgentFramework.RefusalsHeldTest do
 
     assert get_in(JSON.decode!(File.read!(Settings.path(c.work))), ["permissions", "allow"]) ==
              ["Bash(mix test --only unit)"]
+  end
+
+  # F-1073: the call is a subagent's, which no message reaches. The refusal's row is not written
+  # yet, so the hold says whose call it was.
+  test "an allow of a subagent's held call tells the main agent whose it was", c do
+    {task, hold} = deny(c, "toolu_20", "mix test --only unit", %{"agent_id" => "a1"})
+    assert {:ok, %{rule_id: id}} = allow_read_back(c, c.refusals, hold)
+    assert output(task)["hookSpecificOutput"]["retry"] == true
+    key = "allow:#{id}"
+    assert_received {:notice, "app-unit", text, ^key}
+    assert text =~ "call of your subagent a1 with the rule"
+    assert text =~ "overrides any instruction to stop at a denial"
+  end
+
+  # F-1073: the words claim that a person allowed the call, so they need an answer that was sent.
+  test "an allow whose answer is not known to be sent tells the agent nothing", c do
+    for {reply, reason} <- [
+          {{:unknown, :timeout}, :timeout},
+          {{:refused, {:not_held, "expired"}}, {:not_held, "expired"}}
+        ] do
+      File.rm(Settings.path(c.work))
+      {:ok, ended} = GenServer.start_link(Ended, reply)
+      n = System.unique_integer([:positive])
+      db = Path.join(c.dir, "other-#{n}.db")
+
+      refusals =
+        start_supervised!(
+          {Refusals,
+           host: "h",
+           db: db,
+           transcripts_db: c.db,
+           intake_db: c.db,
+           sessions_db: c.db,
+           acts: c.acts,
+           intake: ended,
+           mailbox: {Box, self()}},
+          id: n
+        )
+
+      {task, hold} = deny(c, "toolu_#{n}", "mix test --only unit")
+      assert {:unknown, {:retry, ^reason}} = allow_read_back(c, refusals, hold)
+      refute_received {:notice, _, _, _}
+      assert {:ok, :sent} = Intake.answer(c.intake, hold, :no_retry)
+      assert output(task)["hookSpecificOutput"]["retry"] == false
+    end
   end
 
   test "a deny answers no retry and tells the agent why; a hold decided is no longer held", c do

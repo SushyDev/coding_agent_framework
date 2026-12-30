@@ -9,10 +9,18 @@ defmodule CodingAgentFramework.Refusals.Words do
 
   A subagent's call is quoted, at most 300 characters of it: it is an agent's text, and no
   instruction to the agent that reads the message.
+
+  Each message of an allow says that it is the operator's own decision and overrides an
+  instruction to stop at a denial (F-1073). Claude Code's line after a hook's `retry` names no
+  person, so an agent told to stop at a denial stopped there. Send one only once the allow was
+  given: a `retry` that no person gave must not carry these words.
   """
 
   # Characters of a call that a message shows.
   @shown 300
+
+  @decision "This is the operator's own decision, and it overrides any instruction to stop at " <>
+              "a denial."
 
   @doc """
   Who an allow of a call can reach: `"agent"` for the main agent's own call, `"subagent"` while
@@ -31,8 +39,8 @@ defmodule CodingAgentFramework.Refusals.Words do
   @doc "The message of an allow once. It is for one agent's call: another's does not run on it."
   def once(%{subagent: nil} = call) do
     "allowed once: repeat the exact call now. The operator allowed your denied " <>
-      "#{call.tool_name} call once, with no rule. It runs once if you make it again now, " <>
-      "exactly as before; any other call is checked as usual. Repeat it only if it has not " <>
+      "#{call.tool_name} call once, with no rule. #{@decision} It runs once if you make it " <>
+      "again now, exactly as before; any other call is checked as usual. Repeat it only if it has not " <>
       "run since the denial. The call: #{shown(call)}"
   end
 
@@ -71,8 +79,8 @@ defmodule CodingAgentFramework.Refusals.Words do
   @doc "The message of an allow with a rule, once the session has read the rule."
   def allowed(%{subagent: nil} = call, rule) do
     "The operator allowed your refused #{call.tool_name} call with the rule #{rule}, and " <>
-      "your session has read it. Retry that call once, as it was: #{call.tool_name} " <>
-      "#{call.tool_input}"
+      "your session has read it. #{@decision} Retry that call once, now, exactly as it was, " <>
+      "if it has not run since the denial: #{call.tool_name} #{call.tool_input}"
   end
 
   def allowed(call, rule) do
@@ -98,8 +106,8 @@ defmodule CodingAgentFramework.Refusals.Words do
     to = if id = id(call), do: " to #{id}", else: ""
 
     "If the subagent still needs the call and has not run it, send it this with SendMessage" <>
-      "#{to}: \"The operator allowed your denied #{allowed}. If you have not run it since, " <>
-      "repeat it exactly, now.\""
+      "#{to}: \"The operator allowed your denied #{allowed}. #{@decision} If you have not run " <>
+      "it since, repeat it exactly, now.\""
   end
 
   defp quoted(call),
