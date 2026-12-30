@@ -1497,7 +1497,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     {id, name} = bare(ctx)
     :ok = __MODULE__.DeafStream.deafen(ctx.mopts[:stream])
     {:ok, {:queued, _}} = Mailbox.message(ctx.mailbox, "main", name, "News.", wake: :news)
-    :ok = Mailbox.Table.news_due(ctx.mtable, System.system_time(:millisecond))
+    Mailbox.Table.news_due(ctx.mtable, System.system_time(:millisecond))
     assert {:stall, _} = stall_read(ctx, id)
     assert [%{to_agent: "main", text: text}] = notices(ctx)
     assert text =~ "1 row(s) to it wait to go in"
@@ -3491,6 +3491,87 @@ defmodule CodingAgentFramework.DelegatesTest do
   # names it, so a run on another host shows which half of the order broke.
   defp queue(entries, delegates),
     do: inspect(for(e <- entries, do: {e.pid == delegates, e.req.id, e.asked_at, e.seq}))
+
+  # F-1081: news waits for `news_bound:`, so a free seat is not asked for until then. The bound
+  # is long enough for the checks before it.
+  @subject_news_bound 4_000
+
+  test "news alone asks for a seat only at its bound, and then goes in", ctx do
+    {ctx, id, name} = seat_free(ctx, news_bound: scaled(@subject_news_bound))
+    mid = said(ctx, name, "News.", wake: :news)
+    assert {"free", nil} = seat_of(ctx, id)
+    # Mailbox's own cue at the bound: no row is stored then, so nothing else tells of it.
+    wired(ctx, mid)
+    goes_in(ctx, id, mid)
+  end
+
+  test "a waking row asks for the seat at once and takes the news along", ctx do
+    {ctx, id, name} = seat_free(ctx, [])
+    news = said(ctx, name, "News.", wake: :news)
+    assert {"free", nil} = seat_of(ctx, id)
+    waking = said(ctx, name, "Go on.", [])
+    assert {_, ^waking} = seat_of(ctx, id)
+    goes_in(ctx, id, waking)
+    assert Mailbox.Table.get(ctx.mtable, news).status != "queued"
+  end
+
+  test "news still asks for its seat after a restart of Delegates", ctx do
+    {ctx, id, name} = seat_free(ctx, news_bound: scaled(@subject_news_bound))
+    mid = said(ctx, name, "News.", wake: :news)
+    restart(ctx, scheduler: ctx.scheduler)
+    cue(ctx, current(ctx))
+    assert {"free", nil} = seat_of(ctx, id)
+    wired(ctx, mid)
+    goes_in(ctx, id, mid)
+  end
+
+  # Mailbox takes no name, so its restart takes Delegates along, as a supervisor would.
+  test "news still asks for its seat after a restart of Mailbox", ctx do
+    {ctx, id, name} = seat_free(ctx, news_bound: scaled(@subject_news_bound))
+    mid = said(ctx, name, "News.", wake: :news)
+    GenServer.stop(mailbox(ctx))
+    Process.put(:mailbox, start_mailbox(ctx))
+    restart(ctx, scheduler: ctx.scheduler)
+    cue(ctx, current(ctx))
+    assert {"free", nil} = seat_of(ctx, id)
+    wired(ctx, mid)
+    goes_in(ctx, id, mid)
+  end
+
+  # A finished delegate with its seat free, under a Mailbox whose cues come to this test.
+  defp seat_free(ctx, more) do
+    test = self()
+    mopts = [{:notify, &send(test, {:mail, &1})} | more] ++ ctx.mopts
+    ctx = with_seats(%{ctx | mopts: mopts}, 1)
+    ctx = %{ctx | mopts: [{:delegate, &Work.delegate(ctx.work, &1)} | ctx.mopts]}
+    id = finished(ctx, "unit/seat")
+    {ctx, id, Table.get(ctx.dtable, id).name}
+  end
+
+  # A message from the parent, with `Mailbox`'s cue of its store handed to `Delegates`.
+  defp said(ctx, name, text, opts) do
+    {:ok, {:queued, id}} = Mailbox.message(mailbox(ctx), "main", name, text, opts)
+    wired(ctx, id)
+    id
+  end
+
+  # Hands `Delegates` the next cue `Mailbox` writes of row `id`, and waits for its pass.
+  defp wired(ctx, id) do
+    assert_receive {:mail, %{ids: [^id]} = cue}, scaled(20_000)
+    Delegates.cue(current(ctx), cue)
+    state_of(current(ctx))
+  end
+
+  defp seat_of(ctx, id) do
+    row = Table.get(ctx.dtable, id)
+    {row.seat, row.asked_for}
+  end
+
+  # Mailbox puts no row into a delegate with its seat free, so a row gone in had its grant.
+  defp goes_in(ctx, id, mid) do
+    {:ok, _} = cue_until(ctx, id, &(&1.asked_for != nil))
+    {:ok, _} = mailbox_until(ctx, mid, &(&1.status != "queued"))
+  end
 
   # A Mailbox that reads the seat and a Scheduler of `n` seats, with a parent's cap of 3.
   defp with_seats(ctx, n, more \\ []) do

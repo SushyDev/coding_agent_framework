@@ -3423,7 +3423,7 @@ defmodule CodingAgentFramework.Delegates do
          {:ok, fold} <- followed(s, agent),
          {:ok, turn} <- turn_state(s, agent, fold),
          held = Enum.count(Map.get(fold, :requests) || %{}, &match?({_, %{state: :held}}, &1)),
-         {:ok, open} <- if(turn == :ended, do: stall_open(s, row), else: {:ok, []}) do
+         {:ok, open} <- if(turn == :ended, do: waking_open(s, row), else: {:ok, []}) do
       mark = Stream.Fold.progress(fold)
       why = %{turn: turn, held: held, open: length(open), retrying: fold[:retrying]}
       why = if lost?(fold), do: Map.put(why, :lost, fold.offset), else: why
@@ -5417,10 +5417,10 @@ defmodule CodingAgentFramework.Delegates do
     s
   end
 
-  # SeatAsked: a row stored after the last ask waits. The row says asking first, so the
+  # SeatAsked: a row stored after the last ask can go in now (F-1081). The row says asking first, so the
   # Scheduler's owner reads it live from its grant on; then it asks under this ask's id.
   defp seat_step(s, row, agent, "free") do
-    case open_to(s, row) do
+    case waking_open(s, row) do
       {:ok, ids} -> seat_asked(s, row, agent, ids)
       _unread -> s
     end
@@ -5456,8 +5456,10 @@ defmodule CodingAgentFramework.Delegates do
   # did not answer last time. A row stored during the pass is above that mark: its cue makes the
   # next pass. With no mark (a new process's first pass) it reads every name. A pass whose Mailbox
   # read does not answer changes nothing, and one more pass comes after `again_after:` (F-860).
+  # F-1081: news not yet due asks nothing, and no row is stored when it comes due. `Mailbox`
+  # cues then, and the settle that cue brings asks at the row's own step (NewsDue).
   # `Team.tla`'s SeatRead, SeatStep, NoLostAsk; `Break_Team_SeatMarkAtEnd`,
-  # `Break_Team_SeatNoFullPass`.
+  # `Break_Team_SeatNoFullPass`, `Break_Team_SeatNewsUnsaid`.
   defp seats(%{scheduler: nil} = s), do: s
 
   defp seats(s) do
@@ -5483,7 +5485,7 @@ defmodule CodingAgentFramework.Delegates do
   defp seat_pass(s, %{status: "finished", seat: "free"} = row) do
     agent = agent(s, row)
 
-    case Agents.running?(agent) && open_to(s, row) do
+    case Agents.running?(agent) && waking_open(s, row) do
       false -> s
       {:ok, ids} -> seat_asked(s, row, agent, ids)
       _unread -> update_in(s.seat_names, &MapSet.put(&1, row.name))
@@ -5759,9 +5761,10 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  # The rows that wait to go in, as a stall counts them: news that is not due yet waits on
-  # purpose (F-1077), so it is no stall. It still holds a stop, an end and a seat (`open_to/2`).
-  defp stall_open(s, %{name: name}) do
+  # The rows that can go in now: news that is not due yet waits on purpose, so it is no stall
+  # (F-1077) and asks for no seat (F-1081). It still holds a stop, an end and a seat already
+  # held (`open_to/2`).
+  defp waking_open(s, %{name: name}) do
     case s.shared[:mail] do
       %{open: %{^name => ids}, news: news} ->
         note(:mail)
