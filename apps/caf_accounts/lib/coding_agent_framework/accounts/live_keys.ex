@@ -101,7 +101,7 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
       true
   """
   @spec releases() :: [String.t()]
-  def releases, do: ["2.1.322", "2.1.354"]
+  def releases, do: ["2.1.322", "2.1.354", "2.1.358"]
 
   @doc """
   The live keys the shared settings declare that go to `settings.json`. A key a kind's settings

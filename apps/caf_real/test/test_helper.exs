@@ -10,6 +10,14 @@ IO.puts(
     "test timeout #{CodingAgentFramework.TestHost.test_timeout()} ms"
 )
 
+# A trial of a release (`bin/try-claude`), which may have no reading of its own yet.
+if release = System.get_env("CAF_TRY_RELEASE") do
+  case CodingAgentFramework.TryRelease.read!(release) do
+    :own -> IO.puts("try-claude: #{release} has a reading of its own")
+    {:older, from} -> IO.puts("try-claude: #{release} has no reading, so #{from}'s is used")
+  end
+end
+
 # The real Claude Code runs only under `mix test.real` (`--only real`) and `mix test.cli`
 # (`--only cli:true`); every other run of the suite, the gates' among them, leaves these tests
 # out. Each test's own timeout is ExUnit's 60 s, scaled as its waits are (F-342).

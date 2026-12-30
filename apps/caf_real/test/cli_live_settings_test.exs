@@ -328,8 +328,12 @@ defmodule CodingAgentFramework.Cli.LiveSettingsTest do
     end
   end
 
-  defp note(ctx, name, posts, text),
-    do: record(ctx, name, "posts: #{inspect(posts, limit: :infinity)}\n#{text}")
+  # Printed too: the run may go to another host, whose records do not come back.
+  defp note(ctx, name, posts, text) do
+    text = "posts: #{inspect(posts, limit: :infinity)}\n#{text}"
+    IO.puts("#{ctx.project} #{name}, #{text}")
+    record(ctx, name, text)
+  end
 end
 
 # Two modules, so the two sessions wait out the same hour. The CLI compacts an idle session at
@@ -360,6 +364,8 @@ for {module, change} <- [{IdleControlTest, nil}, {IdleTurnedOffTest, false}] do
 
       result = await_compaction(ctx, 62 * 60_000)
       record(ctx, "idle", "posts: #{inspect(posts)}\ncompaction: #{inspect(result)}\n")
+      # The run may go to another host, whose records do not come back: its output does.
+      IO.puts("#{name} on #{release()}: compaction #{inspect(result)}, posts #{inspect(posts)}")
       record_screen!(ctx, ctx.main, "idle-screen", "after the idle hour")
       # Without the control's compaction the other session's quiet hour proves nothing.
       if @change == nil, do: assert({:ok, _} = result)

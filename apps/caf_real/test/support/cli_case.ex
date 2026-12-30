@@ -37,7 +37,7 @@ defmodule CodingAgentFramework.CliCase do
   alias CodingAgentFramework.{KeychainStandIn, RealCase, ScriptedApi, Screen, TestHost, Usage}
 
   # The release `devenv.nix` pins, whose screens the scenarios read (F-506; 2.1.358 since F-1061).
-  @release "2.1.358"
+  @pinned "2.1.358"
 
   using do
     quote do
@@ -174,11 +174,11 @@ defmodule CodingAgentFramework.CliCase do
     path
   end
 
-  @doc "The release whose screens the scenarios read, the one `devenv.nix` pins."
-  def release, do: @release
+  @doc "The release whose screens the scenarios read: the one `devenv.nix` pins, or a trial's own."
+  def release, do: System.get_env("CAF_TRY_RELEASE", @pinned)
 
   @doc "What caf's `Screen` reads of agent `name`'s pane now."
-  def reading(ctx, name), do: Screen.read(RealCase.capture(ctx, name, true), @release)
+  def reading(ctx, name), do: Screen.read(RealCase.capture(ctx, name, true), release())
 
   @doc "Agent `name`'s limit mark, its row's `usage_limit` field (`Sessions.Limit.of/1`)."
   def mark(ctx, name), do: Limit.of(RealCase.row(ctx, name))
@@ -229,7 +229,7 @@ defmodule CodingAgentFramework.CliCase do
         name
       )
 
-    read = Screen.read(ansi, @release)
+    read = Screen.read(ansi, release())
 
     if seen == :ok do
       base = Path.join(RealCase.records_dir(ctx), "#{ctx.project}-#{what}")
