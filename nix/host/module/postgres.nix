@@ -1,6 +1,7 @@
 # The caf user's own PostgreSQL server: its config files and the script its unit runs. Both
 # platforms' units run the same script as the user. The server listens on a Unix socket under
-# the user's home and on no TCP address, and its one role is the user, by peer authentication.
+# the user's home and on no TCP address. The user is its superuser, by peer authentication; a role
+# that a test makes logs in with its password.
 #
 # It is not the host's `services.postgresql`: a host runs one of those, and the host's own user
 # may already run it for something else.
@@ -37,8 +38,10 @@ let
       toString v;
 
   hba = fpkgs.writeText "caf-postgres-hba.conf" ''
-    # Written by the caf-host module: the user, over the Unix socket, by its uid. Nothing else.
+    # Written by the caf-host module, for the Unix socket alone: the user by its uid, and any other
+    # role, which a test makes to see what such a role may do, by its password.
     local all ${user} peer
+    local all all scram-sha-256
   '';
 
   ident = fpkgs.writeText "caf-postgres-ident.conf" ''
