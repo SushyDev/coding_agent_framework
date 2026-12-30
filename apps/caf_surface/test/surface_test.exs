@@ -29,6 +29,17 @@ defmodule CodingAgentFramework.SurfaceTest do
   alias CodingAgentFramework.Intake.OwedCalls
   alias CodingAgentFramework.Sessions.{Agents, Table}
 
+  test "the app reads the limits' history and the waits from the store's file" do
+    home = test_dir()
+    path = Path.join(home, "caf.db")
+    {:ok, _} = CodingAgentFramework.Usage.Table.open(path)
+    {:ok, _} = Acts.Table.open(path)
+    config = struct(Config, home: home)
+
+    assert CodingAgentFramework.usage_history(config, []) == {:ok, %{rows: [], next: nil}}
+    assert CodingAgentFramework.limit_waits(config, []) == {:ok, %{rows: [], next: nil}}
+  end
+
   setup do
     dir = test_dir()
     repo = Path.join(dir, "repo")

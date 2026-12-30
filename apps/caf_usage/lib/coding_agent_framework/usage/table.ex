@@ -1,7 +1,8 @@
 defmodule CodingAgentFramework.Usage.Table do
   @moduledoc """
   `Usage`'s tables, in one SQLite file the caller names: `usage_readings`, one row per account
-  that has a reading, and `usage_reads`, one row once `Usage` has read at all. Its table code
+  that has a reading, `usage_reads`, one row once `Usage` has read at all, and `usage_history`
+  (`Usage.History`), what each reading was over time. Its table code
   is `CodingAgentFramework.Reader`'s, from `meta/0`.
 
   `CodingAgentFramework.Usage` is the one writer. Anyone may open the file and read: before the
@@ -14,7 +15,7 @@ defmodule CodingAgentFramework.Usage.Table do
   """
 
   alias CodingAgentFramework.Reader
-  alias CodingAgentFramework.Usage.Reading
+  alias CodingAgentFramework.Usage.{History, Reading}
 
   @data ~w(used resets_at five_used five_resets_at seen_at problem source limited_until limit_window
            can_spend evidence five_seen_at five_source model_limits)a
@@ -68,7 +69,7 @@ defmodule CodingAgentFramework.Usage.Table do
   @spec meta() :: Reader.meta()
   def meta do
     %{
-      schema: @schema,
+      schema: @schema <> History.schema(),
       open: [added: @added, when_added: @backfill],
       table: "usage_readings",
       reads: "usage_reads",
@@ -109,13 +110,16 @@ defmodule CodingAgentFramework.Usage.Table do
   def rows_by_id(db, ids), do: Reader.rows_by_id(meta(), db, ids)
 
   @doc """
-  Applies `changes` and records the read at `at` (ms), in one transaction. Returns each changed
+  Applies `changes`, records the read at `at` (ms) and appends what matters to the history, in
+  one transaction. Returns each changed
   row as `{account, id}`, and whether this was the first read.
   """
   @spec write(db, [change], integer) :: {:ok, %{ids: [{String.t(), integer}], first: boolean}}
   def write(db, changes, at) do
-    [%{keyed: keyed, first: first}] =
-      Reader.write(meta(), db, [{[], changes, [one: 1, read_at: at]}])
+    {[%{keyed: keyed, first: first}], :ok} =
+      Reader.write(meta(), db, [{[], changes, [one: 1, read_at: at]}], fn ->
+        History.append(db, changes, at)
+      end)
 
     {:ok, %{ids: keyed, first: first}}
   end

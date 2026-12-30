@@ -1506,6 +1506,7 @@ defmodule CodingAgentFramework.Delegates do
             superseded(s, old)
             row = row_now(s, id)
             s = keep_deadline(s, row)
+            limited(s, row, project, until)
             answer = %{started(row, nil) | account: nil}
             {:reply, {:ok, Map.put(answer, :waiting, until)}, s}
           else
@@ -2944,6 +2945,10 @@ defmodule CodingAgentFramework.Delegates do
       s
     else
       {:refused, {:allowance, until}} ->
+        with true <- until != row.until,
+             {:ok, start} <- request(row),
+             do: limited(s, %{row | model: newest(s, row)}, start.project, until)
+
         write(s, row, until: until, deadline: until + s.margin, waited: nil)
         keep_deadline(s, row_now(s, row.id))
 
@@ -2956,6 +2961,23 @@ defmodule CodingAgentFramework.Delegates do
 
       {:unknown, _} ->
         again_or_refused(s, row)
+    end
+  end
+
+  # Once per time waited for, so that the app can tell how often the limits held a start back.
+  # The wait does not depend on it, so a ledger that cannot write it only loses the record.
+  defp limited(%{acts: nil}, _row, _project, _until), do: :ok
+
+  defp limited(s, row, project, until) do
+    detail = [detail: %{project: project, model: row.model, until: until}]
+    record = fn -> Acts.record(s.acts, actor(s), row.name, :limited, :verified, detail) end
+
+    case named(:acts_record, record) do
+      {:ok, _} ->
+        :ok
+
+      other ->
+        Logger.warning("delegates: a wait for #{row.name} was not recorded: #{inspect(other)}")
     end
   end
 
