@@ -2056,6 +2056,17 @@ defmodule CodingAgentFramework.DelegatesTest do
     defp holding(ctx, text), do: Enum.filter(rows(ctx), &(&1.text =~ text))
   end
 
+  # The end of the wait that `w` holds, brought into its running turn by a hook.
+  defp ended_by_hook(ctx, w) do
+    opts = [key: "wait:test:7", mode: :now]
+    {:ok, {:queued, e}} = Mailbox.notify(ctx.mailbox, w.name, "Wait 7 on main landed", opts)
+    deadline = System.os_time(:millisecond) + scaled(5_000)
+    sid = session_row(ctx, w.name).session_id
+    assert {:ok, %{ids: [^e]}} = Mailbox.tool_context(ctx.mailbox, w.name, sid, 10_000, deadline)
+    assert {:ok, [^e]} = Mailbox.settle_tool_context(ctx.mailbox, [e], :delivered)
+    work(w, %{ends: []})
+  end
+
   # A headless delegate whose brief's turn ended with its command open, and the command's FIFO.
   defp background(ctx) do
     fifo = Path.join(ctx.dir, "bg.fifo")
@@ -2217,16 +2228,11 @@ defmodule CodingAgentFramework.DelegatesTest do
     {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
     stream_row(ctx, w.id, &Map.has_key?(&1.requests, "req-" <> mu))
 
-    opts = [key: "wait:test:7", mode: :now]
-    {:ok, {:queued, e}} = Mailbox.notify(ctx.mailbox, w.name, "Wait 7 on main landed", opts)
-    deadline = System.os_time(:millisecond) + scaled(5_000)
-    sid = session_row(ctx, w.name).session_id
-    assert {:ok, %{ids: [^e]}} = Mailbox.tool_context(ctx.mailbox, w.name, sid, 10_000, deadline)
-    assert {:ok, [^e]} = Mailbox.settle_tool_context(ctx.mailbox, [e], :delivered)
-    work(w, %{ends: []})
+    ended_by_hook(ctx, w)
     tick(ctx, 60_000)
     held(ctx, w, ["wait 7"])
 
+    sid = session_row(ctx, w.name).session_id
     {:ok, _} = Stream.write(ctx.stream, sid, {:answer, "req-" <> mu, :allow})
 
     assert {:ok, %{taken_by: "result", text: text}} =
@@ -2234,6 +2240,54 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     assert text =~ "Its last reply to its brief:\n\ndone #{w.brief}"
     assert text =~ "done #{mu}"
+  end
+
+  # F-1070: a held wait's end goes into the turn of the parent's own message. The report quotes that
+  # turn's reply, which went to the parent on its own too. One of the two wakes, in either order.
+  for first <- [:report, :reply] do
+    test "a wait that ends in the turn of the parent's message wakes it once, #{first} first",
+         ctx do
+      w = framework_work(ctx, %{ends: ["wait:7"]})
+      u = w.brief
+      held(ctx, w, ["wait 7"])
+      {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", w.name, "ask me now")
+      {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+      stream_row(ctx, w.id, &Map.has_key?(&1.requests, "req-" <> mu))
+      ended_by_hook(ctx, w)
+      sid = session_row(ctx, w.name).session_id
+      {:ok, _} = Stream.write(ctx.stream, sid, {:answer, "req-" <> mu, :allow})
+      answer = fn key -> Enum.find(rows(ctx), &(&1.reply_to == key)) end
+
+      # Only the part that is to be first is told of the turn's end.
+      {:ok, _} =
+        await(fn ->
+          {:ok, _} = Stream.read(ctx.stream)
+
+          if unquote(first) == :report do
+            Delegates.cue(current(ctx), %{topic: "stream:test", ids: []})
+            state_of(current(ctx))
+            if answer.(u), do: {:ok, 1}
+          else
+            cued(mailbox(ctx), %{topic: "stream:test", ids: []})
+            if answer.(mu), do: {:ok, 1}
+          end
+        end)
+
+      {:ok, _} = await(fn -> cue(ctx, current(ctx)) && if(answer.(u), do: {:ok, 1}) end)
+      {:ok, _} = await(fn -> cue(ctx, current(ctx)) && if(answer.(mu), do: {:ok, 1}) end)
+      [report, reply] = [answer.(u), answer.(mu)]
+      assert report.text =~ "Its last reply to its brief:\n\ndone #{u}"
+      assert reply.text == "done #{mu}"
+
+      if unquote(first) == :report do
+        assert %{status: "carried", replaced_by: by} = reply
+        assert %{id: ^by, wake: 1} = report
+        assert report.text =~ reply.text
+      else
+        assert %{wake: 1, status: "queued"} = reply
+        assert %{wake: 2, status: "queued"} = report
+      end
+    end
   end
 
   test "a held wait holds a headless report to the bound, which names it", ctx do

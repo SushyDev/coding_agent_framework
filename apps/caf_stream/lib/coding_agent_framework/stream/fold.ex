@@ -487,7 +487,7 @@ defmodule CodingAgentFramework.Stream.Fold do
           do: {id, task[:name]}
 
     own? = not Enum.any?(uuids, &is_map_key(messages, &1))
-    turn = %{own: own? && (uuid || true), work: fresh, reply: result(result)}
+    turn = %{own: own? && (uuid || true), work: fresh, reply: result(result), uuids: uuids}
 
     if limited?(result) or logged_out(result) != nil do
       messages
@@ -516,9 +516,12 @@ defmodule CodingAgentFramework.Stream.Fold do
 
   # A turn another message began, in which the chain's last command ended, closes it.
   defp chain(%{chain: %{closed: false, work: work} = c} = m, _had, false, turn) when work == %{},
-    do: %{m | chain: %{c | outside: said(turn.reply, nil), closed: true}}
+    do: %{m | chain: %{c | outside: outside(turn), closed: true}}
 
   defp chain(m, _had, _in?, _turn), do: m
+
+  defp outside(%{reply: reply, uuids: uuids}),
+    do: with(%{} = said <- said(reply, nil), do: Map.put(said, :uuids, uuids))
 
   defp said(%{text: ""}, before), do: before
   defp said(reply, _before), do: reply
@@ -538,7 +541,8 @@ defmodule CodingAgentFramework.Stream.Fold do
   commands still open by task id (nil for one with none), `reply`, the last result of it that has
   a text, as `outcome/2` answers one, `own`, the uuids of the results it went on after, and
   `closed`: false, or the uuid of the turn of the delegate's own that closed it, or true.
-  `outside` is the reply of a turn that another message began and that closed it, else nil.
+  `outside` is the reply of a turn that another message began and that closed it, with `uuids`, the
+  messages its result names (F-1070; not there in a fold an earlier build stored), else nil.
 
    iex> alias CodingAgentFramework.Stream.Fold
    iex> fold = Fold.mark(Fold.new(), {:message, "u1", "hi"}, "", 0)

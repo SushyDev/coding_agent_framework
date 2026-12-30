@@ -240,7 +240,7 @@ defmodule CodingAgentFramework.Mailbox do
   alias CodingAgentFramework.Stream
   alias CodingAgentFramework.{ClaudeCLI, Programs, Transcripts, Widget}
   alias CodingAgentFramework.Sessions.{Agents, Due, Hosts, Turn}
-  alias CodingAgentFramework.Mailbox.{Ask, Table, Transport}
+  alias CodingAgentFramework.Mailbox.{Ask, Quoted, Table, Transport}
   alias CodingAgentFramework.Stream.Fold
 
   @step 5_000
@@ -674,6 +674,10 @@ defmodule CodingAgentFramework.Mailbox do
   `superseded`, its `replaced_by` the new one, and is never delivered. Either answers as stored.
   When the result has a `turn`, the uuids of the messages that its turn answered beside the brief
   (F-950, a headless delegate's), a reply carries the report only when it answers one of them.
+  With `outside_of`, the uuids of the messages whose turn's reply the report quotes (`Quoted`), a
+  reply to one of them that `to` has or gets with that text is not told again (F-1070): the report
+  is news, and names that reply once it is delivered. With nothing else to tell it is carried. An
+  error wakes.
   With `host_turn`, the turn's id in `host_turns`, the report carries the answers of that turn that come after
   it (F-891).
 
@@ -700,6 +704,7 @@ defmodule CodingAgentFramework.Mailbox do
           %{from: from, kind: "reply", text: text, subtype: result[:subtype]}
           |> Map.merge(%{is_error: result[:is_error], head: opts[:head], turn: result[:turn]})
           |> Map.merge(%{host_turn: result[:host_turn], since: opts[:since], tail: opts[:tail]})
+          |> Map.put(:outside_of, result[:outside_of])
 
         {:notice, text} ->
           %{from: @framework, kind: "notice", text: text}
@@ -2393,9 +2398,14 @@ defmodule CodingAgentFramework.Mailbox do
       row.to != operator &&
         Table.carrier(s.db, row.from, row.to, row.text, since, row[:turn])
 
-    row = if tail, do: %{row | text: row.text <> "\n\n" <> tail}, else: row
+    row =
+      cond do
+        carrier -> carried(row, carrier)
+        row.to == operator -> row
+        true -> told_in_part(s, row)
+      end
 
-    row = if carrier, do: Map.merge(row, %{status: "carried", replaced_by: carrier}), else: row
+    row = if tail, do: %{row | text: row.text <> "\n\n" <> tail}, else: row
 
     # A row may supersede the one that carries it, and is then due itself (F-965).
     {id, freed} =
@@ -2415,6 +2425,30 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   defp walk_put(s, row, _since), do: put(s, row)
+
+  defp carried(row, id), do: Map.merge(row, %{status: "carried", replaced_by: id})
+
+  # `Carried.tla`'s Report (F-1070): the parent has or gets the reply that the report quotes, by a
+  # row that wakes. The rest is news. A row still on its way may never go in, so it is not named.
+  defp told_in_part(s, %{outside_of: [_ | _] = uuids, is_error: error} = row)
+       when error != true do
+    with {own, reply} <- Quoted.split(row.text),
+         id when is_integer(id) <- Table.twin(s.db, uuids, row.to, reply),
+         %{is_error: failed} = held when failed != 1 <- Table.get(s.db, id) do
+      case {own, held} do
+        {nil, _held} -> carried(row, id)
+        {_, %{status: "delivered"}} -> %{row | text: Quoted.named(own, held.uuid)} |> news()
+        {_, %{wake: 1}} -> news(row)
+        _news_or_quiet -> row
+      end
+    else
+      _none -> row
+    end
+  end
+
+  defp told_in_part(_s, row), do: row
+
+  defp news(row), do: Map.put(row, :wake, :news)
 
   defp word_row(s, name, m, what, opts) do
     row = %{from: @framework, to: m.from, uuid: Stream.uuid(), kind: "notice"}
@@ -2444,7 +2478,9 @@ defmodule CodingAgentFramework.Mailbox do
         row
 
       %{status: "delivered"} = held ->
-        row = %{row | text: lead <> ". Its last reply is the text of delivery #{held.uuid}."}
+        in_it = if Quoted.split(held.text), do: "in ", else: ""
+        text = ". Its last reply is #{in_it}the text of delivery #{held.uuid}."
+        row = %{row | text: lead <> text}
         if report?(s, held), do: Map.put_new(row, :wake, :news), else: row
 
       %{reply_to: to} when to == m.uuid ->
@@ -3587,13 +3623,13 @@ defmodule CodingAgentFramework.Mailbox do
         ended = for({u, _} <- fold.messages, turn_ended?(Fold.outcome(fold, u)), do: u) do
       for m <- Table.unanswered(s.db, sid, ended),
           to = sender(s, m),
-          mates = hooked_with(fold, m.uuid) ++ reported(s, m),
+          mates = hooked_with(fold, m.uuid) ++ reported(s, m, fold, m.uuid),
           do: reply_row(s, m, to, Fold.outcome(fold, m.uuid), mates, open?(fold, m.uuid))
 
       for m <- Table.unanswered_rides(s.db, sid, ended),
           to = sender(s, m),
           %{uuid: carrier} <- [Table.get(s.db, m.at)],
-          mates = reported(s, m),
+          mates = reported(s, m, fold, carrier),
           do: reply_row(s, m, to, Fold.outcome(fold, carrier), mates, open?(fold, carrier))
     end
   end
@@ -3626,15 +3662,25 @@ defmodule CodingAgentFramework.Mailbox do
 
   # F-983: a report that waited for the framework's message, such as a held wait's end, is the reply
   # to it, and the parent gets both. The report may be stored first. One stored before the message
-  # is another turn's, and an equal text of it carries nothing.
-  defp reported(s, %{from_agent: @framework} = m) do
-    with %{uuid: brief} <- Table.brief(s.db, m.to_agent),
+  # is another turn's, and an equal text of it carries nothing. The report also quotes the reply to
+  # any message whose turn ended the brief's work (F-1070). `uuid` is the message `m` went in by.
+  defp reported(s, m, fold, uuid) do
+    with true <- m.from_agent == @framework or ended_work?(s, fold, uuid),
+         %{uuid: brief} <- Table.brief(s.db, m.to_agent),
          %{id: id} when id > m.id <- Table.answer(s.db, brief),
          do: [brief],
          else: (_ -> [])
   end
 
-  defp reported(_s, _m), do: []
+  # By the fold, never by the text: two turns may end with the same short words. An error wakes.
+  defp ended_work?(s, fold, uuid) do
+    turn = [uuid | Fold.same_turn(fold, uuid) || []]
+    quoted = for {_, %{chain: %{outside: %{uuids: uuids}}}} <- fold.messages, u <- uuids, do: u
+
+    not match?({:result, %{is_error: true}}, Fold.outcome(fold, uuid)) and
+      (Enum.any?(turn, &(&1 in quoted)) or
+         Enum.any?(Table.by_uuids(s.db, turn), &(&1.from_agent == @framework)))
+  end
 
   defp hooked_with(fold, uuid),
     do: if(fold.messages[uuid][:hook], do: Fold.same_turn(fold, uuid) || [], else: [])

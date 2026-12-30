@@ -7,12 +7,14 @@ defmodule CodingAgentFramework.MailboxNewsTest do
   """
   use ExUnit.Case, async: true
 
-  import CodingAgentFramework.TestHost, only: [await: 1, state_of: 1]
+  import CodingAgentFramework.TestHost, only: [await: 1, scaled: 1, state_of: 1]
   alias CodingAgentFramework.{Grants, Mailbox, SessionsSetup, Stream}
-  alias CodingAgentFramework.Mailbox.Table
+  alias CodingAgentFramework.Mailbox.{Quoted, Table}
 
   # The bound whose timer one test waits for.
   @subject_news_bound 200
+
+  doctest Quoted
 
   setup {SessionsSetup, :sessions}
 
@@ -142,6 +144,97 @@ defmodule CodingAgentFramework.MailboxNewsTest do
     end
   end
 
+  # F-1070, `Carried.tla`'s Report. The brief's work ended in the turn of the parent's own message.
+  describe "a reply that the report quotes whole" do
+    for status <- ["queued", "delivered"] do
+      test "is carried by the report, #{status}, and is due when the report is lost", ctx do
+        m = asked(ctx)
+        report = report(ctx, Quoted.text("It runs.", "Green."), [])
+        :ok = Table.update(ctx.mtable, report, status: unquote(status))
+        {:ok, {:queued, id}} = answered(ctx, m, {:reply, "Green.\n"}, [])
+        assert %{status: "carried", replaced_by: ^report} = row(ctx, id)
+        assert {:ok, %{id: ^report}} = Mailbox.answer_to(ctx.mailbox, m.uuid)
+
+        if unquote(status) == "queued" do
+          ends(ctx, report, :undelivered)
+          assert %{status: "queued", wake: 1, text: "Green.\n"} = row(ctx, id)
+        end
+      end
+    end
+
+    test "wakes with any other text, and when its message came after the report", ctx do
+      m = asked(ctx)
+      report = report(ctx, Quoted.text("It runs.", "Green."), [])
+      {:ok, {:queued, id}} = answered(ctx, m, {:reply, "Green. One test is new."}, [])
+      assert %{status: "queued", wake: 1} = row(ctx, id)
+      :ok = Table.update(ctx.mtable, report, created_at: 1)
+      assert %{status: "queued", wake: 1} = row(ctx, reply(ctx, "Green.", []))
+    end
+
+    test "is named by the word for an older message too, which is news", ctx do
+      m = asked(ctx)
+      {:ok, _} = answered(ctx, m, {:reply, "It runs."}, [])
+      report = report(ctx, Quoted.text("It runs.", "Green."), [])
+      :ok = Table.update(ctx.mtable, report, status: "delivered")
+      assert %{wake: 2, text: text} = row(ctx, word(ctx, m, {:reply, "Green."}))
+      assert text =~ "Its last reply is in the text of delivery #{row(ctx, report).uuid}."
+    end
+  end
+
+  describe "a report that quotes a reply the parent" do
+    setup ctx do
+      m = asked(ctx)
+      {:ok, {:queued, id}} = answered(ctx, m, {:reply, "Green."}, [])
+      {:ok, m: m, reply: id}
+    end
+
+    test "has is news that names it", ctx do
+      :ok = Table.update(ctx.mtable, ctx.reply, status: "delivered")
+      assert %{status: "queued", wake: 2, text: text} = row = quoting(ctx, "It runs.")
+      assert text == Quoted.named("It runs.", row(ctx, ctx.reply).uuid)
+      refute text =~ "Green."
+      # It is still the answer to the brief, for a stop and for a call that waits.
+      id = row.id
+      assert {:ok, %{id: ^id, status: "queued"}} = Mailbox.answer_to(ctx.mailbox, ctx.brief)
+
+      assert {:ok, %{id: ^id, text: ^text}} =
+               Mailbox.await(ctx.mailbox, "main", ctx.brief, scaled(5_000))
+    end
+
+    # `Break_Carried_NameQueued`.
+    test "is still to get is news with its whole text", ctx do
+      assert %{status: "queued", wake: 2, text: text} = quoting(ctx, "It runs.")
+      assert text == Quoted.text("It runs.", "Green.")
+    end
+
+    test "has is carried when it tells nothing else, and is due when the reply is lost", ctx do
+      reply = ctx.reply
+      assert %{id: id, status: "carried", replaced_by: ^reply} = quoting(ctx, nil)
+      ends(ctx, reply, :undelivered)
+      assert %{status: "queued", wake: 1, text: text} = row(ctx, id)
+      assert text == Quoted.text(nil, "Green.")
+    end
+
+    # `Break_Carried_NewsOnNews`: neither of the two would wake.
+    test "is still to get as news wakes", ctx do
+      :ok = Table.update(ctx.mtable, ctx.reply, wake: 2)
+      assert %{status: "queued", wake: 1} = quoting(ctx, "It runs.")
+    end
+
+    for {title, reply, more} <- [
+          {"is of another turn", [], [outside_of: ["another"]]},
+          {"is of a turn that is not known", [], [outside_of: nil]},
+          {"ended with an error", [is_error: 1], []},
+          {"is told by a report with an error", [], [is_error: true]}
+        ] do
+      test "has wakes when the reply #{title}", ctx do
+        :ok = Table.update(ctx.mtable, ctx.reply, [status: "delivered"] ++ unquote(reply))
+        assert %{status: "queued", wake: 1, text: text} = quoting(ctx, "It runs.", unquote(more))
+        assert text == Quoted.text("It runs.", "Green.")
+      end
+    end
+  end
+
   test "a notice is news when its sender says so", ctx do
     notify = &Mailbox.notify(ctx.mailbox, "main", "It has started.", wake: &1, mode: :next_turn)
     assert {:ok, {:queued, id}} = notify.(:news)
@@ -249,6 +342,14 @@ defmodule CodingAgentFramework.MailboxNewsTest do
     reply = {:reply, text, %{}}
     {:ok, {:queued, id}} = Mailbox.report(ctx.mailbox, "d1", "main", ctx.brief, reply, opts)
     id
+  end
+
+  # The report of a delegate whose work ended in the turn of the message `ctx.m`.
+  defp quoting(ctx, own, more \\ []) do
+    result = Map.merge(%{outside_of: [ctx.m.uuid]}, Map.new(more))
+    reply = {:reply, Quoted.text(own, "Green."), result}
+    {:ok, {:queued, id}} = Mailbox.report(ctx.mailbox, "d1", "main", ctx.brief, reply)
+    row(ctx, id)
   end
 
   # No process of the parent's runs here, so the deliver bound gives its row up.

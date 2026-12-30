@@ -17,6 +17,7 @@ defmodule CodingAgentFramework.Delegates.Turn do
   """
 
   alias CodingAgentFramework.Delegates.Table
+  alias CodingAgentFramework.Mailbox.Quoted
   alias CodingAgentFramework.Sessions.Agents
   alias CodingAgentFramework.Stream.Fold
 
@@ -260,7 +261,8 @@ defmodule CodingAgentFramework.Delegates.Turn do
         {:finished, before}
 
       Enum.any?(result[:user_message_uuids] || [], &(&1 not in ours)) ->
-        {:finished, Map.merge(before, %{outside: result.text, turn: nil})}
+        outside = %{outside: result.text, outside_of: result.user_message_uuids}
+        {:finished, before |> Map.merge(outside) |> Map.put(:turn, nil)}
 
       true ->
         # The turn that closed a chain of its own is not looked for: its copy is known by its text.
@@ -269,8 +271,11 @@ defmodule CodingAgentFramework.Delegates.Turn do
     end
   end
 
-  defp chained(%{closed: closed} = chain, _fold) when closed != false,
-    do: {:finished, Map.put(chain.reply, :outside, chain.outside && chain.outside.text)}
+  # `outside_of`: the messages of the turn that `outside` answers, for `Mailbox.report/6` (F-1070).
+  defp chained(%{closed: closed, outside: outside} = chain, _fold) when closed != false do
+    of = %{outside: outside && outside.text, outside_of: outside && outside[:uuids]}
+    {:finished, Map.merge(chain.reply, of)}
+  end
 
   defp chained(chain, fold) do
     cond do
@@ -319,14 +324,7 @@ defmodule CodingAgentFramework.Delegates.Turn do
   @spec chain_reply(%{outside: String.t() | nil, reply: String.t() | nil}) :: String.t() | nil
   def chain_reply(%{outside: nil, reply: reply}), do: reply
 
-  def chain_reply(%{outside: outside, reply: reply}) do
-    own =
-      if reply, do: "Its last reply to its brief:\n\n" <> reply, else: "No reply to its brief."
-
-    own <>
-      "\n\nIts work then ended in a turn that another message began. That turn's reply:\n\n" <>
-      outside
-  end
+  def chain_reply(%{outside: outside, reply: reply}), do: Quoted.text(reply, outside)
 
   @doc """
   The open work `ids` of `Runs.Open`, as a parent reads them. A command is not here: it is named by what it
