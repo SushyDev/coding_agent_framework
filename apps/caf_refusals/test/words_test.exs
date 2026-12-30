@@ -60,6 +60,8 @@ defmodule CodingAgentFramework.Refusals.WordsTest do
 
   test "the main agent's own call reads as before" do
     assert Words.once(call(nil)) =~ ~r/\Aallowed once: repeat the exact call now\. /
+    # F-1060: the message may arrive after the call was repeated on the hook's `retry`.
+    assert Words.once(call(nil)) =~ "Repeat it only if it has not run since the denial."
 
     assert Words.denied(call(nil), "The operator", "Not this one.") ==
              "The operator denied your Bash call: Not this one."

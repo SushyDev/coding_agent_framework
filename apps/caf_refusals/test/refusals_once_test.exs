@@ -24,13 +24,25 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
   defmodule Box do
     @moduledoc false
     # A `Mailbox` whose `notify/4` tells the test of every notice and stores it as row 7, and
-    # whose `status/3` answers the status the test set, `queued` until it says otherwise.
+    # whose `status/3` answers the status the test set, `queued` until it says otherwise. A message
+    # is taken back as `Mailbox` does it, by that status.
     def notify({test, _status}, to, text, opts) do
       send(test, {:notice, to, text, opts[:key]})
       {:ok, {:queued, 7}}
     end
 
     def status({_test, status}, 7, _opts), do: {:ok, %{status: Agent.get(status, & &1)}}
+
+    def take_back({test, status}, key, _reason, _opts) do
+      was = Agent.get_and_update(status, &{&1, if(&1 == "queued", do: "undelivered", else: &1)})
+      send(test, {:take_back, key, was})
+
+      case was do
+        "sending" -> {:refused, :on_its_way}
+        "delivered" -> {:refused, :delivered}
+        _ -> {:ok, :taken_back}
+      end
+    end
   end
 
   defmodule Lossy do
@@ -365,7 +377,81 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
     assert output(task)["retry"] == true
 
     assert grant_end(c) == "expired_unused"
+    assert {:ok, [%{detail: detail}]} = Acts.rows(c.acts, act: "grant_end")
+    assert %{"why" => "not_delivered"} = JSON.decode!(detail)
+    assert_received {:take_back, "once:refusal:work:s1:toolu_1", "queued"}
     assert {:refused, :no_grant} = Intake.grant(c.intake, hold, :read)
+  end
+
+  # `AllowOnce.tla`'s TakeBack by its key, with the real `Mailbox`: also after a restart, which
+  # forgot the message's row.
+  @tag tree: ["app-unit"]
+  test "the message goes into the running turn, and is taken back before the grant ends", c do
+    {task, hold} = deny(c, "toolu_1", @star)
+    assert {:ok, :allowed_once} = allow_once(c, hold)
+    assert output(task)["retry"] == true
+    assert [%{status: "queued", mode: "now", id: id}] = once_mail(c)
+
+    c = restart(c)
+    watched(c, hold)
+    due(c, hold)
+    assert grant_end(c) == "expired_unused"
+    assert [%{id: ^id, status: "undelivered"}] = once_mail(c)
+  end
+
+  # Tick's move of the deadline, then Arm: the message is going in as the bound comes.
+  test "a message that is going in at the bound keeps the grant, which its delivery arms", c do
+    {_task, hold} = deny(c, "toolu_1", @star)
+    assert {:ok, :allowed_once} = allow_once(c, hold)
+    Agent.update(c.status, fn _ -> "sending" end)
+    due(c, hold)
+    assert %{armed: false} = state_of(c.refusals).grants[hold]
+    assert_received {:take_back, _, "sending"}
+    assert {:ok, %{spent: false}} = Intake.grant(c.intake, hold, :read)
+
+    # Due again, it is taken back at the next look; delivered, it arms the grant.
+    deliver(c)
+    assert %{armed: true} = state_of(c.refusals).grants[hold]
+    assert {:ok, []} = Acts.rows(c.acts, act: "grant_end")
+    due(c, hold)
+    assert grant_end(c) == "expired_unused"
+    assert {:ok, [%{detail: detail}]} = Acts.rows(c.acts, act: "grant_end")
+    refute Map.has_key?(JSON.decode!(detail), "why")
+  end
+
+  # The take-back finds the message delivered, though its cue has not come: the grant is armed.
+  test "a message delivered just before the bound arms the grant in place of its end", c do
+    {_task, hold} = deny(c, "toolu_1", @star)
+    assert {:ok, :allowed_once} = allow_once(c, hold)
+    Agent.update(c.status, fn _ -> "delivered" end)
+    due(c, hold)
+    assert %{armed: true} = state_of(c.refusals).grants[hold]
+    assert {:ok, []} = Acts.rows(c.acts, act: "grant_end")
+  end
+
+  test "a grant spent before its message arrived takes the message back, and ends ran", c do
+    {_task, hold} = deny(c, "toolu_1", @star)
+    assert {:ok, :allowed_once} = allow_once(c, hold)
+    repeat(c)
+    assert grant_end(c) == "ran"
+    assert_received {:take_back, "once:refusal:work:s1:toolu_1", "queued"}
+  end
+
+  # `AllowOnce.tla`'s NoLateMessage: a message that was going as the grant was spent may be due again.
+  test "a grant spent while its message is going in ends once the message went in or is back",
+       c do
+    {_task, hold} = deny(c, "toolu_1", @star)
+    assert {:ok, :allowed_once} = allow_once(c, hold)
+    Agent.update(c.status, fn _ -> "sending" end)
+    repeat(c)
+    over = fn -> with %{over: true} <- state_of(c.refusals).grants[hold], do: {:ok, :over} end
+    assert {:ok, :over} = await(over, scaled(10_000))
+    assert {:ok, []} = Acts.rows(c.acts, act: "grant_end")
+
+    Agent.update(c.status, fn _ -> "queued" end)
+    Refusals.cue(c.refusals, %{topic: "mailbox", ids: [7]})
+    assert grant_end(c) == "ran"
+    assert_received {:take_back, _, "queued"}
   end
 
   # The agent is mid-turn when the operator presses: it reads the message late. The window is
@@ -788,6 +874,8 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
 
   # What `Mailbox` stored for a person to be told.
   defp told(c), do: for(%{kind: "notify"} = row <- mail(c), do: row)
+
+  defp once_mail(c), do: for(%{reply_to: "key:once:" <> _} = row <- mail(c), do: row)
 
   defp mail(c) do
     {:ok, db} = Mailbox.Table.open(c.db)

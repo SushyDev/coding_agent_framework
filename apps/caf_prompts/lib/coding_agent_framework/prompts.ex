@@ -331,7 +331,8 @@ defmodule CodingAgentFramework.Prompts do
           by: String.t() | {:framework, atom},
           at: integer | nil,
           reason: term,
-          grant: String.t() | nil
+          grant: String.t() | nil,
+          grant_why: String.t() | nil
         }
 
   # The most closed prompts one page of `answered/3` holds, and its default.
@@ -443,6 +444,8 @@ defmodule CodingAgentFramework.Prompts do
   on it, `"expired_unused"` once it ended unspent (no repeat in its window, or its message never
   delivered), or `"unknown"` when nobody can tell whether it ran: an answer under it may not have
   been read, or `Intake` lost it (F-1020). Every other closed prompt's `grant` is nil.
+  `grant_why` is `"not_delivered"` beside an `"expired_unused"` whose message was taken back before
+  the agent read it (F-1060): the agent did not leave the allow unused. Else it is nil.
 
   It pages by when each prompt opened, since that is a fact for every prompt. Answers `{:ok,
   %{prompts: closed, next: cursor}}`, `next` nil for a page shorter than its limit (the last);
@@ -1216,9 +1219,15 @@ defmodule CodingAgentFramework.Prompts do
 
   # A denial answered `allow_once` ends as its grant did (F-691, `AllowOnce.tla`'s Close): the
   # `grant_end` fact `Refusals` wrote, else `open` while the grant may still run.
-  defp grant(p, %{detail: detail}), do: Map.put(p, :grant, decode(detail)["end"])
-  defp grant(%{status: "answered", choice: "allow_once"} = p, nil), do: Map.put(p, :grant, "open")
-  defp grant(p, nil), do: Map.put(p, :grant, nil)
+  defp grant(p, %{detail: detail}) do
+    ended = decode(detail)
+    Map.merge(p, %{grant: ended["end"], grant_why: ended["why"]})
+  end
+
+  defp grant(%{status: "answered", choice: "allow_once"} = p, nil),
+    do: Map.merge(p, %{grant: "open", grant_why: nil})
+
+  defp grant(p, nil), do: Map.merge(p, %{grant: nil, grant_why: nil})
 
   # An answer row that closed its prompt: the one taken, else one whose outcome is unknown. A
   # refused answer left it open, so it says nothing here.

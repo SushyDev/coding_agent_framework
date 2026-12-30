@@ -23,6 +23,19 @@
 (* delivered. The end is the card's state: `ran`, `expired_unused` or      *)
 (* `unknown`.                                                              *)
 (*                                                                         *)
+(* No message says "repeat it now" once its grant has ended (F-1060). A    *)
+(* message waits in `Mailbox` (`queued`), and a transport hands it on      *)
+(* (`going`): it goes in, or it is due again (`PutBack`). `Refusals` takes a*)
+(* waiting message back (`TakeBack`) before it ends the grant (`Close`), so*)
+(* a restart between the two leaves a grant with no message, never a message*)
+(* with no grant. A message that is going can't be taken back. Its grant   *)
+(* then lives on, one `Window` at a time (`Tick`), until the message went in*)
+(* or is due again. A grant that is spent needs its message no more, so it *)
+(* is taken back too, and one that is going holds its end: it may be due   *)
+(* again, and only an open grant takes it back. One that goes in after the *)
+(* spend can't be stopped. Its text says to repeat the call only if it has *)
+(* not run since, and a repeat runs nothing on the grant (`SpentIsOver`).  *)
+(*                                                                         *)
 (* A call runs on the grant in two steps. Its `PreToolUse` finds the      *)
 (* grant free and is answered `ask`, which binds the grant to that call   *)
 (* (`Make`). Claude Code then draws a menu, which posts a                  *)
@@ -129,8 +142,8 @@
 (* was marked in time, unless `Intake` restarted; `unknown` gives one      *)
 (* notice and no other end gives any; a key is freed, and a card says that *)
 (* nothing was given, only when no grant was or will be; a press after it  *)
-(* counts; the card says the word that `Intake` kept; and the card always  *)
-(* ends.                                                                   *)
+(* counts; the card says the word that `Intake` kept; no message is handed *)
+(* on once its grant has ended; and the card always ends.                  *)
 (*                                                                         *)
 (* Models the grant of CodingAgentFramework.Intake (`answer/4`'s           *)
 (* `:retry_once`, `grant/3`, a request's spend), the framework's wrap as   *)
@@ -143,6 +156,13 @@
 (*                                                                         *)
 (* Left abstract: the message's text, how `Mailbox` delivers it           *)
 (* (`Delivery.tla`), and a notice or an end that its store did not take.   *)
+(* A hand-on whose outcome stays unknown is one that went in, since nothing*)
+(* of it comes later. A hand-on ends within one `Window` of `DeliveryBound`*)
+(* here; in the code its transport ends it. `Mailbox` always says whether it*)
+(* took the message back; in the code no answer counts as going. The word  *)
+(* beside `expired_unused` that says the message never went in is left out:*)
+(* it is read from the message as it was taken back. So is a new session of*)
+(* the agent, whose calls the grant does not match.                        *)
 (* No time passes while a press is cut. The second ask for the end comes   *)
 (* at once here. In the code it comes on a cue, or shortly before          *)
 (* `Intake`'s own timer, after which it keeps no word.                     *)
@@ -207,7 +227,10 @@ Breaks == {
     "VoidsAll",    \* Intake refuses the next press too
     "CutIsUnknown", \* a cut press whose grant was given ends `unknown` at once
     "TellsUngiven", \* a cut press that gave nothing gives a notice
-    "EndGivesUp"   \* an end that was not heard is `unknown` at once
+    "EndGivesUp",  \* an end that was not heard is `unknown` at once
+    "NoTakeBack",  \* a grant ends with its message still waiting, as before F-1060
+    "SpentKeeps",  \* a spent grant ends with its message still waiting
+    "EndsGoing"    \* a grant ends while its message is going in
 }
 
 ASSUME Break \in Breaks
@@ -218,7 +241,9 @@ ASSUME Restarts \subseteq {"intake", "refusals"}
 ASSUME Cuts \subseteq {"press", "end"}
 
 None == -1
-MaxTime == DeliveryBound + Window
+\* A message still going at the delivery bound may arrive one window later.
+LastHandOn == DeliveryBound + Window
+MaxTime == LastHandOn + Window
 
 \* A call: its input and its number, which stand for its `tool_use_id`.
 Calls == Inputs \X (1..MaxRepeats)
@@ -236,7 +261,8 @@ Carried(answer) == IF answer \in {"plain", "note", "none"} THEN "own" ELSE answe
 
 VARIABLES
     now,         \* the clock
-    msg,         \* the message: "none", "queued", "delivered", "given_up"
+    msg,         \* the message: "none", "queued", "going", "delivered", "given_up",
+                 \* or "taken", taken back
     deliveredAt, \* when it was delivered, or None
     grant,       \* Intake's grant: "none" before it is given, "free", "asked", "spent", "dropped"
     bound,       \* the call the grant was asked for, or NoCall
@@ -389,10 +415,22 @@ HoldEnds ==
     /\ card' = IF press = "freed" THEN "ungiven" ELSE card
     /\ UNCHANGED <<pressOnly, msg, grant, found, told, press, act, way, void>>
 
-\* Mailbox settles the message delivered: the agent read it, perhaps
-\* mid-turn and late. Not fair: it may never come.
-Deliver ==
+\* A transport takes the message. Not fair: it may never come.
+HandOn ==
     /\ msg = "queued"
+    /\ msg' = "going"
+    /\ UNCHANGED <<now, deliveredAt, grant, armed, deadline, endVars, callVars>>
+
+\* Nothing of it went in: it is due again.
+PutBack ==
+    /\ msg = "going"
+    /\ msg' = "queued"
+    /\ UNCHANGED <<now, deliveredAt, grant, armed, deadline, endVars, callVars>>
+
+\* Mailbox settles the message delivered: the agent read it, perhaps
+\* mid-turn and late.
+Deliver ==
+    /\ msg = "going"
     /\ msg' = "delivered"
     /\ deliveredAt' = now
     /\ UNCHANGED <<now, grant, armed, deadline, endVars, callVars>>
@@ -584,7 +622,7 @@ Due ==
     \/ now >= deadline /\ (Break = "WaitsOn" => grant # "spent")
     \/ grant = "spent" /\ (allow = NoCall \/ Break = "EndsAtSpend")
     \/ /\ grant \in {"free", "asked"} /\ ~Blind
-       /\ \/ msg = "given_up"
+       /\ \/ msg \in {"given_up", "taken"}
           \/ msg = "queued" /\ now >= DeliveryBound
 
 \* What Intake answers as Refusals ends the grant.
@@ -612,11 +650,27 @@ Watches ==
     /\ Break # "NoClose" \/ grant = "spent"
     /\ ~(Break = "RestartForgets" /\ Blind)
 
+\* Refusals takes the waiting message back, before it ends the grant or as soon as
+\* the grant is spent. Mailbox knows it by the refusal's key, so a restart loses nothing.
+TakeBack ==
+    /\ Watches
+    /\ Due \/ grant \in {"spent", "dropped"}
+    /\ msg = "queued"
+    /\ Break # "NoTakeBack" /\ (Break = "SpentKeeps" => grant # "spent")
+    /\ msg' = "taken"
+    /\ UNCHANGED <<now, deliveredAt, grant, armed, deadline, endVars, callVars>>
+
+\* The message lets the grant end: it does not wait, and is not going in.
+Quiet ==
+    /\ msg = "queued" => Break = "NoTakeBack" \/ (Break = "SpentKeeps" /\ grant = "spent")
+    /\ msg = "going" => Break = "EndsGoing"
+
 \* Refusals ends the grant in Intake, and stores the notice of an unknown end. A
 \* cue may show it at any time that Intake has the grant no more.
 Close ==
     /\ Watches
     /\ Due \/ grant = "dropped"
+    /\ Quiet
     /\ found' = End
     /\ grant' = "dropped"
     /\ kept' = IF Break = "EndForgets" \/ grant = "dropped" THEN kept ELSE End
@@ -632,6 +686,7 @@ Unheard(handled) ==
     /\ unheard < 2
     /\ Watches
     /\ Due \/ grant = "dropped"
+    /\ Quiet
     /\ unheard' = unheard + 1
     /\ IF unheard = 1
          THEN grant' = "dropped" /\ kept' = "none"
@@ -688,18 +743,23 @@ RefusalsRestarts ==
     /\ UNCHANGED <<now, deliveredAt, grant, armed, deadline, kept, told, card, unheard, act, way,
                    void, hold, callVars>>
 
-\* Time moves on once Refusals has nothing to do now.
+\* Time moves on once Refusals has nothing to do now. While the message is going past its
+\* bound, Refusals moves the grant's deadline on before it comes.
 Tick ==
     /\ now < MaxTime
     /\ press = "watch"
     /\ ~ENABLED Arm
     /\ ~(Watches /\ Due)
     /\ found = "none"
+    /\ msg = "going" => now < LastHandOn
     /\ now' = now + 1
-    /\ UNCHANGED <<msg, deliveredAt, grant, armed, deadline, endVars, callVars>>
+    /\ deadline' = IF /\ msg = "going" /\ grant \in {"free", "asked"} /\ Watches
+                       /\ now' >= DeliveryBound /\ Break \notin {"EndsGoing", "ArmAtPress"}
+                     THEN now' + Window ELSE deadline
+    /\ UNCHANGED <<msg, deliveredAt, grant, armed, endVars, callVars>>
 
 Next ==
-    \/ Deliver \/ GiveUp \/ Arm \/ Close \/ Write \/ TellLast \/ Tick
+    \/ HandOn \/ PutBack \/ Deliver \/ GiveUp \/ Arm \/ TakeBack \/ Close \/ Write \/ TellLast \/ Tick
     \/ IntakeRestarts \/ RefusalsRestarts
     \/ Send \/ Answered \/ Look \/ PressAgain \/ HoldEnds
     \/ \E a \in 1..Presses : IntakeAnswers(a)
@@ -715,14 +775,16 @@ Next ==
 
 \* Refusals' steps and the clock are fair; the agent, its menus and Mailbox
 \* are not, and nothing says that an allow ever ends. A press that is asked ends by
-\* its bound, and a hold by its deadline.
+\* its bound, a hold by its deadline, and a hand-on by its transport. A message that is
+\* handed on and put back for ever is taken back in between, and does not stop the clock.
 Spec == /\ Init /\ [][Next]_vars
-        /\ WF_vars(Arm) /\ WF_vars(Close) /\ WF_vars(Write) /\ WF_vars(TellLast) /\ WF_vars(Tick)
+        /\ WF_vars(Arm) /\ WF_vars(Close) /\ WF_vars(Write) /\ WF_vars(TellLast) /\ SF_vars(Tick)
+        /\ WF_vars(Deliver \/ PutBack) /\ SF_vars(TakeBack)
         /\ WF_vars(Send) /\ WF_vars(AnswerUnknown(FALSE)) /\ WF_vars(Look) /\ WF_vars(HoldEnds)
 
 TypeOK ==
     /\ now \in 0..MaxTime
-    /\ msg \in {"none", "queued", "delivered", "given_up"}
+    /\ msg \in {"none", "queued", "going", "delivered", "given_up", "taken"}
     /\ deliveredAt \in {None} \cup (0..MaxTime)
     /\ grant \in {"none", "free", "asked", "spent", "dropped"}
     /\ bound \in Calls \cup {NoCall}
@@ -782,8 +844,11 @@ SpentIsOver == \A s \in spends : s.call \notin late
 InWindow == ranAt # None => ranAt < ranBy
 NotPast == grant \in {"free", "asked"} => now <= deadline
 
-\* Its time begins once: a grant that a dropped ask freed has what was left.
-OwnTime == deadline = IF armed THEN deliveredAt + Window ELSE DeliveryBound + Window
+\* Its time begins once: a grant that a dropped ask freed has what was left. Before the
+\* delivery only a message that was going past its bound moves the deadline, by the time gone.
+OwnTime ==
+    IF armed THEN deadline = deliveredAt + Window
+             ELSE deadline - Window \in {DeliveryBound} \cup (DeliveryBound..now)
 
 \* The window starts at delivery: a matching call made within `Window` of
 \* the delivery, the grant still free, is asked. One is free, too, whose ask
@@ -815,6 +880,10 @@ KnownRan ==
 
 \* The card says the word that Intake kept.
 SaysKept == card \in {"ran", "expired_unused", "unknown"} /\ kept # "none" => card = kept
+
+\* No message is delivered once Refusals ended its grant: none waits, and none is going.
+GrantEnded == found # "none" \/ kept # "none" \/ card \in {"ran", "expired_unused", "unknown"}
+NoLateMessage == GrantEnded => msg \notin {"queued", "going"}
 
 \* A key is freed, and a card says that nothing was given, only when no grant was
 \* given, and none is given later by an answer that was under way.

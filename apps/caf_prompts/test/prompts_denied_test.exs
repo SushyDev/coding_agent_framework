@@ -32,6 +32,7 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
 
     # An allow once's message stays on its way: its grant keeps its backstop (F-691).
     def status(_test, _id, _opts), do: {:ok, %{status: "queued"}}
+    def take_back(_test, _key, _reason, _opts), do: {:ok, :taken_back}
   end
 
   setup ctx do
@@ -62,6 +63,7 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
     intake = start_supervised!({Intake, iopts})
     on = [db: db, transcripts_db: db, intake_db: db, sessions_db: db, host: "h"]
     on = on ++ [acts: acts, intake: intake, mailbox: {Box, me}]
+    on = on ++ List.wrap(ctx[:grant_wait] && [grant_wait: ctx.grant_wait])
     refusals = start_supervised!({Refusals, on})
     # A test tagged `held:` hands `Refusals` no cue until it asks, so a hold stays held.
     unless ctx[:held], do: Agent.update(relay, fn _ -> refusals end)
@@ -358,7 +360,14 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
 
     run = post(c, "PermissionRequest", "toolu_7", "rm -f build/*.log")
     assert output(run)["hookSpecificOutput"]["decision"] == %{"behavior" => "allow"}
-    assert %{choice: "allow_once"} = closed_grant(c, id, "ran")
+    assert %{choice: "allow_once", grant_why: nil} = closed_grant(c, id, "ran")
+  end
+
+  @tag pre_tool_use: true, grant_wait: 1
+  test "the closed card says that an allow once's message never went in", c do
+    {_task, id} = deny(c, "toolu_5", "rm -f build/*.log")
+    assert {:ok, :allowed_once} = Prompts.answer(c.prompts, id, "allow_once", "sam")
+    assert %{grant_why: "not_delivered"} = closed_grant(c, id, "expired_unused")
   end
 
   @tag pre_tool_use: true
