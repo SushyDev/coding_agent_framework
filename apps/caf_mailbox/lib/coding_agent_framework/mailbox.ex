@@ -911,6 +911,23 @@ defmodule CodingAgentFramework.Mailbox do
     do: call(mailbox, {:withdraw, ask_id, reason}, opts)
 
   @doc """
+  Takes back the framework's message stored under `key` (`notify/4`'s), when what it says is no
+  longer true (F-1060, `AllowOnce.tla`'s `TakeBack`). `{:ok, :taken_back}`: it is `undelivered`,
+  now or since before, and no transport takes it. Its `attempt` is `["taken_back", reason]`. Else
+  nothing changes, and the answer says why: `{:refused, :delivered}`; `{:refused, :on_its_way}`, a
+  transport has it, and it goes in or is due again; `{:refused, :unknown}`, it may have gone in; or
+  `{:refused, :no_message}`, none is stored under `key`. The take-back and a transport's mark are
+  steps of this process, so only one of the two happens.
+
+      Mailbox.take_back(mailbox, "once:refusal:work:s1:toolu_1", "its allow once ended")
+      #=> {:ok, :taken_back}
+  """
+  @spec take_back(GenServer.server(), String.t(), String.t(), keyword) ::
+          {:ok, :taken_back} | {:refused, term} | {:unknown, term}
+  def take_back(mailbox, key, reason, opts \\ []) when is_binary(key) and is_binary(reason),
+    do: call(mailbox, {:take_back, key, reason}, opts)
+
+  @doc """
   Waits up to `timeout` ms for the answer to the row stored under `key` (a delegate's report,
   the answer to its brief) to `to`, and takes it for a call that answers with it
   (`run_delegate`): the `call` transport. Once it is `queued`, first among `to`'s rows from its
@@ -1715,6 +1732,38 @@ defmodule CodingAgentFramework.Mailbox do
       %{} -> {:reply, {:refused, :no_ask}, s}
       refused -> {:reply, refused, s}
     end
+  end
+
+  defp handle_request({:take_back, key, reason}, _from, s) do
+    m = Table.answer(s.db, "key:" <> key)
+
+    answer =
+      case m do
+        nil ->
+          {:refused, :no_message}
+
+        %{status: "queued"} ->
+          if MapSet.member?(handing(s), m.id) do
+            {:refused, :on_its_way}
+          else
+            write(s, m, status: "undelivered", attempt: {:taken_back, reason})
+            {:ok, :taken_back}
+          end
+
+        %{status: "delivered"} ->
+          {:refused, :delivered}
+
+        %{status: "unknown"} ->
+          {:refused, :unknown}
+
+        %{status: status} when status in ["undelivered", "ended"] ->
+          {:ok, :taken_back}
+
+        _sending ->
+          {:refused, :on_its_way}
+      end
+
+    {:reply, answer, s}
   end
 
   # F-644 (`Progress.tla`'s Report): the drop is in the report's own step, so no mark comes

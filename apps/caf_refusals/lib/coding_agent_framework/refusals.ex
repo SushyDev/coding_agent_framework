@@ -97,10 +97,11 @@ defmodule CodingAgentFramework.Refusals do
   @framework "framework"
   # The actor of a deny-only hold's deny (F-665): this process decided it, no person.
   @self "refusals"
-  # How long allow once's message may take to reach the agent (F-691): Mailbox's own wait for a
-  # waiter after its wake line, so a message to an idle session can still arrive.
-  @grant_wait 600_000
-  # How far back a start looks for an allow once with no end (F-1020). A grant lives minutes, and a
+  # How long allow once's message may take to reach the agent (F-1060): one tool call may run for
+  # long, and the message goes in after it. As long as Mailbox's own bound for a row of an agent
+  # with no process. Decided, not measured.
+  @grant_wait 3_600_000
+  # How far back a start looks for an allow once with no end (F-1020). A grant lives about an hour, and a
   # notice of a call allowed days ago helps nobody.
   @unended 86_400_000
   @tool_input_bound 16_384
@@ -140,7 +141,8 @@ defmodule CodingAgentFramework.Refusals do
   or a stand-in with its `notify/4`); without them `allow_action/5` and `remove_allowed/4` are
   refused `:no_acts` or `:no_mailbox`. `decide_held/6` also needs `intake:`, the host's
   `CodingAgentFramework.Intake`. Allow once's message may take `grant_wait:` ms to be delivered
-  (#{@grant_wait} by default, F-691); the mailbox stand-in then needs `status/3` too.
+  (#{@grant_wait} by default, F-1060); the mailbox stand-in then needs `status/3` and
+  `take_back/4` too.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
@@ -229,9 +231,11 @@ defmodule CodingAgentFramework.Refusals do
     subagent, and only its own repeat spends the grant; the message reaches the main agent,
     which is told whose call it was and what to pass on. The grant's window starts when that message is
     delivered (`Intake.grant/4`'s `:arm`); a message not delivered by `grant_wait:` ms, or given
-    up, ends it. Its end is a fact in `Acts`, act `grant_end`, keyed `grant:<refusal_id>`, its
-    detail's `end` `"ran"`, `"expired_unused"` or `"unknown"`, and a line in the log, with the
-    ms since the delivery (F-1001). `"unknown"`, when nobody can tell whether the call ran, also
+    up, ends it. The message goes in at the agent's next tool call (`mode: :now`), and is taken back
+    before the grant ends (`Mailbox.take_back/4`, F-1060). One that a transport has just then keeps
+    the grant until it went in or is due again. Its end is a fact in `Acts`, act `grant_end`, keyed `grant:<refusal_id>`, its
+    detail's `end` `"ran"`, `"expired_unused"` or `"unknown"`, with `why` `"not_delivered"` beside an
+    `"expired_unused"` whose message never went in, and a line in the log, with the ms since the delivery (F-1001). `"unknown"`, when nobody can tell whether the call ran, also
     asks the main session above the agent to push that to the person, once, key
     `once_unknown:<refusal_id>` (F-1020). Answers `{:ok, :allowed_once}`,
     or `{:unknown, {:notice, reason}}` when the message was not stored.
@@ -824,8 +828,9 @@ defmodule CodingAgentFramework.Refusals do
 
       case Intake.answer(s.intake, hold, decision, by: by, act: act, timeout: @timeout) do
         {:ok, :sent} ->
+          # `now` (F-1060): a `next_turn` message waits for the turn's end, past the grant's.
           {answer, msg} =
-            case notify(s, agent, Words.once(call), "once:" <> call.refusal_id) do
+            case notify(s, agent, Words.once(call), once_key(call.refusal_id), mode: :now) do
               {:ok, {:queued, id}} -> {{:ok, :allowed_once}, id}
               {_, reason} -> {{:unknown, {:notice, reason}}, nil}
             end
@@ -936,6 +941,7 @@ defmodule CodingAgentFramework.Refusals do
   defp grants(s, what) do
     Enum.reduce(s.grants, s, fn {hold, grant}, s ->
       case what do
+        {:delivered, _} when is_map_key(grant, :over) -> end_grant(s, hold)
         {:delivered, :all} -> grant_due(s, hold, false)
         {:delivered, ids} -> if grant.row in ids, do: grant_due(s, hold, false), else: s
         :spent -> if grant[:cut], do: cut_press(s, hold), else: spent(s, hold)
@@ -951,17 +957,19 @@ defmodule CodingAgentFramework.Refusals do
     end
   end
 
-  # The message's state decides: delivered arms the grant once; a message still on its way
+  # The message's state decides: delivered, or perhaps so, arms the grant once; one on its way
   # waits until `timer` (the delivery bound); a message given up, or none, ends the grant. An
   # armed grant ends at its timer, the deadline. The timer of a cut press asks what became of it.
   defp grant_due(s, hold, timer) do
     grant = s.grants[hold]
 
     case {grant.armed, message(s, grant.row)} do
+      _ when is_map_key(grant, :over) -> end_grant(s, hold, is_map_key(grant, :last))
       {true, _} when is_map_key(grant, :cut) -> if timer, do: cut_press(s, hold), else: s
       {true, _} -> if timer, do: end_grant(s, hold, is_map_key(grant, :last)), else: s
       {false, :delivered} -> arm_delivered(s, hold, grant)
       {false, :on_its_way} -> if timer, do: end_grant(s, hold), else: s
+      {false, :may_be_in} -> arm_grant(s, hold, grant)
       {false, :given_up} -> end_grant(s, hold)
     end
   end
@@ -974,6 +982,7 @@ defmodule CodingAgentFramework.Refusals do
     case mod.status(server, id, timeout: @timeout) do
       {:ok, %{status: "delivered"}} -> :delivered
       {:ok, %{status: status}} when status in ["queued", "sending"] -> :on_its_way
+      {:ok, %{status: "unknown"}} -> :may_be_in
       {:ok, _} -> :given_up
       # Mailbox did not answer: the timer reads it again, and the end then is the bound's.
       _ -> :on_its_way
@@ -1003,11 +1012,63 @@ defmodule CodingAgentFramework.Refusals do
     end
   end
 
+  # AllowOnce.tla's TakeBack, before Close (F-1060): the message says "repeat it now", so it is
+  # taken back before the grant ends, and a stop between the two leaves no message without a
+  # grant. One that went in meanwhile arms its grant. One that a transport has, or that Mailbox says
+  # nothing of, moves an unspent grant's deadline on, and is looked at again before it comes. A
+  # grant that is spent or lost is `over`: it only waits for that message, which may be due again,
+  # to its deadline at most. Each mailbox cue looks again.
+  defp end_grant(s, hold, last \\ false) do
+    grant = s.grants[hold]
+
+    case take_back(s, grant) do
+      :taken_back ->
+        close_grant(put_in(s.grants[hold], Map.put(grant, :taken_back, true)), hold, last)
+
+      :may_be_in when grant.armed ->
+        close_grant(s, hold, last)
+
+      how ->
+        answer = Intake.grant(s.intake, hold, :arm, timeout: @timeout)
+        times = with {:ok, times} <- answer, do: Map.take(times, [:deadline, :until])
+        grant = if is_map(times), do: Map.merge(grant, times), else: grant
+        left = Map.get(grant, :deadline, 0) - now()
+
+        case answer do
+          {:ok, %{spent: false, deadline: deadline, until: until}} ->
+            still = if how == :may_be_in, do: 0, else: div(until - deadline, 2)
+            grant = if how == :may_be_in, do: %{grant | armed: true}, else: grant
+            watch_grant(s, hold, grant, left - still)
+
+          _spent_or_lost when how == :on_its_way and left > 0 and not last ->
+            watch_grant(s, hold, Map.put(grant, :over, true), left)
+
+          _spent_or_lost ->
+            close_grant(s, hold, last)
+        end
+    end
+  end
+
+  # By its key, which a restart of this process knows too.
+  defp take_back(s, grant) do
+    {mod, server} = s.mailbox
+    key = once_key(grant.refusal_id)
+
+    case mod.take_back(server, key, "its allow once ended", timeout: @timeout) do
+      {:ok, :taken_back} -> :taken_back
+      {:refused, :no_message} -> :taken_back
+      {:refused, why} when why in [:delivered, :unknown] -> :may_be_in
+      _on_its_way_or_no_answer -> :on_its_way
+    end
+  end
+
+  defp once_key(refusal_id), do: "once:" <> refusal_id
+
   # AllowOnce.tla's Close: the grant is ended in Intake. One whose `allow` is on its way is not yet
   # (F-1020): Intake's cue of that answer's end, or the grant's deadline, comes back here. A grant
   # Intake no longer has (a restart of Intake) ends `unknown`, never a guess. So does one whose end
   # Intake did not answer, but only with the `last` ask.
-  defp end_grant(s, hold, last \\ false) do
+  defp close_grant(s, hold, last) do
     grant = s.grants[hold]
 
     case Intake.grant(s.intake, hold, :end, timeout: @timeout) do
@@ -1042,6 +1103,12 @@ defmodule CodingAgentFramework.Refusals do
   defp write_end(s, hold, outcome, word) do
     grant = s.grants[hold]
     detail = %{prompt: "denied:#{hold}", refusal_id: grant.refusal_id, hold: hold, end: word}
+
+    # Beside the word, so a reader that knows only the words still reads one (F-1060).
+    detail =
+      if word == "expired_unused" and grant[:taken_back],
+        do: Map.put(detail, :why, "not_delivered"),
+        else: detail
 
     Acts.record(s.acts, @self, grant.agent, :grant_end, outcome, [detail: detail],
       state: "grant:" <> grant.refusal_id
@@ -1116,9 +1183,9 @@ defmodule CodingAgentFramework.Refusals do
     end
   end
 
-  defp notify(s, agent, text, key) do
+  defp notify(s, agent, text, key, opts \\ []) do
     {mod, server} = s.mailbox
-    mod.notify(server, agent, text, key: key, timeout: @timeout)
+    mod.notify(server, agent, text, [key: key, timeout: @timeout] ++ opts)
   end
 
   @impl true

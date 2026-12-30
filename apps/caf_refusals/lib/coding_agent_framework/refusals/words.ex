@@ -32,7 +32,8 @@ defmodule CodingAgentFramework.Refusals.Words do
   def once(%{subagent: nil} = call) do
     "allowed once: repeat the exact call now. The operator allowed your denied " <>
       "#{call.tool_name} call once, with no rule. It runs once if you make it again now, " <>
-      "exactly as before; any other call is checked as usual. The call: #{shown(call)}"
+      "exactly as before; any other call is checked as usual. Repeat it only if it has not " <>
+      "run since the denial. The call: #{shown(call)}"
   end
 
   def once(call) do

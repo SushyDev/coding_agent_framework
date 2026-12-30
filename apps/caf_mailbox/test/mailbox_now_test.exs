@@ -182,6 +182,27 @@ defmodule CodingAgentFramework.MailboxNowTest do
     end
   end
 
+  # F-1060, `AllowOnce.tla`'s TakeBack: the framework's message goes in or is taken back, never both.
+  test "a message taken back reaches no tool call, and one taken by a tool call stays", ctx do
+    main = main(ctx)
+    back = &Mailbox.take_back(ctx.mailbox, &1, "it is over")
+    {:ok, {:queued, one}} = Mailbox.notify(ctx.mailbox, "main", "One.", key: "k1", mode: :now)
+    assert back.("k1") == {:ok, :taken_back}
+    assert %{status: "undelivered", attempt: attempt} = Table.get(ctx.mtable, one)
+    assert attempt =~ "taken_back"
+    assert tool_call(ctx, main, "t1") == nil
+    assert back.("k1") == {:ok, :taken_back}
+
+    {:ok, {:queued, two}} = Mailbox.notify(ctx.mailbox, "main", "Two.", key: "k2", mode: :now)
+    {hold, ref, context} = held_call(ctx, main, "t2")
+    assert context =~ "Two."
+    assert back.("k2") == {:refused, :on_its_way}
+    Intake.written(ctx.intake, hold, ref)
+    assert {:ok, _} = until(ctx, two, &(&1.status == "delivered"))
+    assert back.("k2") == {:refused, :delivered}
+    assert back.("none") == {:refused, :no_message}
+  end
+
   # F-858: Mailbox, Intake and the fold together. A `now` row goes in a running turn's tool call
   # context. Once it is delivered, the line Claude Code writes for that context shows it in the
   # conversation, once, in the turn it went into. The line is made by hand: its shape is not
