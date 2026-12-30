@@ -23,8 +23,19 @@ defmodule CodingAgentFramework.TryReleaseTest do
     assert_raise RuntimeError, ~r/no reading is older/, fn -> TryRelease.read!("0.0.1") end
   end
 
+  if :os.type() == {:unix, :darwin} do
+    @tag :tmp_dir
+    test "on a Mac bin/try-claude refuses before it runs the program at all", %{tmp_dir: dir} do
+      claude = script!(dir, "claude", "touch '#{dir}/ran'")
+      assert {out, 2} = try!(dir, "", 0, ["2.1.9996", "--program", claude])
+      assert out =~ "no answer: a trial runs on Linux only"
+      refute File.exists?(Path.join(dir, "ran"))
+    end
+  end
+
   # No Claude Code runs here: `mix` is a stand-in that prints what ExUnit prints.
   @tag :tmp_dir
+  @tag skip: :os.type() == {:unix, :darwin} && "a trial runs on Linux only"
   test "bin/try-claude answers pass, fail with each test that differs, or no answer", %{
     tmp_dir: dir
   } do
