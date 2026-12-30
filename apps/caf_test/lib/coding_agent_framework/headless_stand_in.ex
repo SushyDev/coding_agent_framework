@@ -69,6 +69,11 @@ defmodule CodingAgentFramework.HeadlessStandIn do
   - for `interrupt`: a cancel of the request pending, and a `result`;
   - `end_session` ends it; a line that is not a JSON object ends it with status 1.
 
+  With a file `<dir>/question` it stops as `claude -p` does before it goes on with another
+  account's conversation (2.1.341, F-1066): with that text on the stream the file names, `stdout`
+  or `stderr`, and status 1. With `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG` set it goes on, and it records
+  `no_question <session id>`.
+
   It records each line it takes in `<dir>/taken` (`message <uuid>`, `answer <id>`, `interrupt`,
   `end`, `invalid`, and `refused`, `ran`, `config_change` and `applied` above), its arguments in `<dir>/argv/<session id>`, and its pid in `<dir>/pids/`, so a test ends what it started by pid; it
   exits at once if that directory was already ended (`TestHost.end_recorded/2`). It ends after
@@ -141,6 +146,12 @@ defmodule CodingAgentFramework.HeadlessStandIn do
     : 2>/dev/null > "DIR/pids/$$" || exit 0
     [ -n "$sid" ] && printf '%s\n' "${args[@]}" > "DIR/argv/$sid"
     rec() { printf '%s\n' "$1" >> "DIR/taken"; }
+    if [ -n "$CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG" ]; then rec "no_question $sid"
+    elif [ -e "DIR/question" ]; then
+      said='This session was started with another sign-in, and this run would send its history.'
+      [ "$(< "DIR/question")" = stdout ] && printf '%s\n' "$said" || printf '%s\n' "$said" >&2
+      exit 1
+    fi
     ev() { printf '%s\n' "$1"; }
     field() { [[ $line =~ \"$1\":\"([^\"]*)\" ]] && printf '%s' "${BASH_REMATCH[1]}"; }
     # Epoch milliseconds; a string as JSON's string body.

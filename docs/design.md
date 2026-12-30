@@ -5472,6 +5472,16 @@ accounts. Go on with your task from where it stopped."), so every headless resum
 line (F-193, `Move.tla`'s `Headless`). The key is the row's `move_deadline`, so one resume
 stores one word; a word stored for the target's resume and not delivered is due again, and the
 way back carries it.
+Claude Code asks before it goes on with a conversation that another account began: in a pane
+since 2.1.339, and since 2.1.341 `claude -p` stops (F-1066). The operator's rule turns that off
+only where the framework moved the conversation. So the agent row keeps `ran_on`, the accounts
+its conversation was launched on. Each resume whose list names another account than the one it
+launches on has `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` in its environment: the move's, every later
+one on the new account, and the way back. `Sessions` adds it to every resume it makes, whoever
+asked, so `Mover`, `Delegates`, `Mains` and a node have no part in it. It stands in no settings
+file. A start never has it, nor has a conversation that only ran on its own account. A row that an
+earlier build wrote has no list: at the tree's start `Sessions` asks for it once (`ran_on:`), and
+the tree answers from the transcripts' rows of the session, else from its `copy` acts.
 The `Mover`'s own process only answers calls and reads cues (F-573, `Move.tla`'s `Calls`).
 Every slow step runs in a task of its own, one per row at a time: the account's pick and its
 `usable:` check (`claude auth status`), the drain's reads, the stop, the copy, the app's launch
@@ -7057,6 +7067,7 @@ reading for delegates:
   ```sh
   d=$1 f=$2 p=$3 s=$4; shift 4
   exec 3<>"$f" && : > "$f.open" || exit
+  printf -- '-- start %s\n' "$$" >> "$d/stderr.log"
   ( while t=$("$p" -o stat= -p $$); do case $t in *Z*) exit;; esac; "$s" 1; done ) </dev/null 3<&- &
   exec "$@" <&3 3<&- >>"$d/events.jsonl" 2>>"$d/stderr.log"
   ```
@@ -7245,6 +7256,10 @@ reading for delegates:
     needs a run of `cli_start_lines_test.exs`, then its line in that list.
   - An app with no such hook and no servers has nothing to check, and is not checked. Nor is a row
     of an older build, which has no `expects`.
+- **A stop at the account question is named** (F-1066). A `claude -p` that is gone at its start's
+  deadline with no init, and said `This session was started with`, is refused `:other_account`.
+  Its row is `stopped` with that reason, so it can be resumed. The words are read on both streams,
+  and only since the newest start: the wrapper writes a line in `stderr.log` at each.
 - **Claude Code's own bound on background work never acts** (F-893). For `-p` it stops background
   work some time after the last turn, 10 minutes by default
   (`CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`), but only once stdin has closed. A delegate's stdin

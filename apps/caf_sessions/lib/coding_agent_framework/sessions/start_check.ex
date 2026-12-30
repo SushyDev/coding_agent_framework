@@ -12,7 +12,10 @@ defmodule CodingAgentFramework.Sessions.StartCheck do
   recorded (`recorded/0`). On any other the answer is `:unchecked`, with what was missing.
   """
 
-  @type reason :: {:hooks_off, String.t() | nil} | {:servers_missing, [String.t()]}
+  alias CodingAgentFramework.Stream.Fold
+
+  @type reason ::
+          {:hooks_off, String.t() | nil} | {:servers_missing, [String.t()]} | :other_account
 
   # The releases `cli_start_lines_test.exs` recorded: each hook case, and each kind of server.
   @recorded ~w(2.1.322 2.1.354 2.1.358)
@@ -75,6 +78,21 @@ defmodule CodingAgentFramework.Sessions.StartCheck do
   defp missing(_hook, _servers, _ran, _init), do: nil
 
   @doc """
+  Whether the end of a headless process' `stderr.log` says that it stopped since another account
+  began its conversation (F-1066). Only what came after the newest start's line counts
+  (`ClaudeCLI.wrapper/4`), since each process of the session adds to the one file.
+
+      iex> alias CodingAgentFramework.Sessions.StartCheck
+      iex> said = "This session was started with another account.\\n"
+      iex> {StartCheck.other_account?("-- start 7\\n" <> said),
+      ...>  StartCheck.other_account?("-- start 7\\n" <> said <> "-- start 9\\n")}
+      {true, false}
+  """
+  @spec other_account?(binary) :: boolean
+  def other_account?(text),
+    do: text |> :binary.split("-- start ", [:global]) |> List.last() |> Fold.other_account?()
+
+  @doc """
   The failure an agent row's stored `reason` names, or nil for any other reason.
 
       iex> alias CodingAgentFramework.Sessions.StartCheck
@@ -84,6 +102,8 @@ defmodule CodingAgentFramework.Sessions.StartCheck do
       nil
   """
   @spec failure(String.t() | nil) :: reason | nil
+  def failure("other_account"), do: :other_account
+
   def failure(reason) when is_binary(reason) do
     case JSON.decode(reason) do
       {:ok, ["hooks_off", release]} -> {:hooks_off, release}
@@ -101,6 +121,9 @@ defmodule CodingAgentFramework.Sessions.StartCheck do
       "Claude Code took none of the MCP servers it was given (docs, tools)"
   """
   @spec text(reason) :: String.t()
+  def text(:other_account),
+    do: "Claude Code stopped, since another account began this conversation"
+
   def text({:hooks_off, release}),
     do: "Claude Code #{release} ran without the hooks it was given: no SessionStart hook ran"
 

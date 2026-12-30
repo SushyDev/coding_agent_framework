@@ -130,6 +130,17 @@ defmodule CodingAgentFramework.Transcripts.Table do
   end
 
   @doc """
+  The accounts under which `host`'s session `session_id` has a transcript row, the first read
+  first. A move adds its new account's row and leaves the old one's (F-1066).
+  """
+  @spec accounts(db, String.t(), String.t()) :: [String.t()]
+  def accounts(db, host, session_id) do
+    where = "host = ?1 AND session_id = ?2 ORDER BY id"
+    rows = Store.select(db, "transcripts_sessions", [:account], where, [host, session_id])
+    Enum.map(rows, & &1.account)
+  end
+
+  @doc """
   The writer's own view of its rows on a host, by `{account, session_id}`: each one's path,
   whole fold (its seam included, which `rows/3` leaves out), rewrites and problem. A writer
   loads them at its start.
