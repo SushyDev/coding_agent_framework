@@ -133,7 +133,7 @@ defmodule CodingAgentFramework.MoverTest do
 
   alias CodingAgentFramework.{Accounts, Acts, Mailbox, MailboxGate, Mover, MoverSetup, Sessions}
   alias CodingAgentFramework.{HeadlessStandIn, Holder, Stream, Transcripts, WaiterStandIn, Watch}
-  alias CodingAgentFramework.{ScopeStandIn, ScreenStandIn}
+  alias CodingAgentFramework.{ScopeStandIn, ScreenStandIn, Usage}
   alias CodingAgentFramework.StuckBackgrounds.Groups
   alias CodingAgentFramework.Sessions.Agents
 
@@ -719,6 +719,34 @@ defmodule CodingAgentFramework.MoverTest do
 
   # Move.tla's restart: the phase is a row, so a new Mover goes on from it; an act cut before
   # its row began nothing, and is settled at the next start.
+  # Share.tla's PickBelow (F-1058): `Limits` takes no account at 90 % of its week, so the pick
+  # names one below it, though the other's reset is so near that a start would go there.
+  test "a move's account is one with over 10 % of its week left, however soon another resets",
+       ctx do
+    {:ok, three} = Accounts.new(ctx.accounts.home, ["work", "spare", "third"])
+
+    for {name, used, hours} <- [{"work", 91, 90}, {"spare", 92, 6}, {"third", 50, 120}] do
+      {:ok, file} = Accounts.usage_file(three, name)
+      File.mkdir_p!(Path.dirname(file))
+      reset = System.os_time(:second) + hours * 3_600
+      week = %{"seven_day" => %{"used_percentage" => used, "resets_at" => reset}}
+      File.write!(file, JSON.encode!(%{"rate_limits" => week}))
+    end
+
+    db = Path.join(ctx.dir, "usage.db")
+    usage = start_supervised!({Usage, accounts: three, host: "test", db: db})
+    assert {:ok, _} = Usage.read(usage)
+    {:ok, %{readings: readings}} = Usage.readings(usage)
+    assert Usage.pick(readings, ["spare", "third"]) == {:ok, "spare"}
+
+    GenServer.stop(mover(), :shutdown)
+    opts = Keyword.merge(ctx.mover_opts, accounts: three, usage: usage, usable: fn _ -> :ok end)
+    MoverSetup.restart(%{ctx | mover_opts: opts})
+    {:ok, account} = Accounts.ready(ctx.accounts, "work")
+    assert {:ok, _} = headless(ctx, "d1", account)
+    assert Mover.room(mover(), "d1") == {:ok, "third"}
+  end
+
   # NoResumeOnRefused for a move (F-210), PickOnly: the app flags the target while the move waits
   # for the delegate's turn to end, so its resume reads `usable:` again and goes back to its own
   # account; with that one flagged too, it is left down with the app's reason.

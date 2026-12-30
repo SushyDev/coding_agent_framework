@@ -183,7 +183,7 @@ defmodule CodingAgentFramework.MCP do
     `%{done: value, claim: id, settled: settle's answer}`, or the fix's refusal or unknown.
   - `move(agent, to)`: `Grants.may_fix?/4`, a heal (the agent's own, any main session's, its
     parent's or the operator's, F-685), then the mover's `move/4` (`to` optional: by default
-    the usable account with the most room), which claims the act `move` in `Acts` and settles
+    the usable account with the most room for the days until its reset), which claims the act `move` in `Acts` and settles
     it when the move ends. Answers `%{act: id, from: account, to: account}` at once, `to` nil until
     the pick, which runs after the answer and settles the act with its refusal (F-573). A
     delegate's move claims the state its fixes claim, `Delegates.fix_state/3`'s, read first: a
@@ -1027,7 +1027,7 @@ defmodule CodingAgentFramework.MCP do
     %{
       name: "move",
       description:
-        "Moves an agent to another account (to: its name, or the usable one with the most room): yourself, your delegate, another main session or its delegate. Drained, ended once idle, resumed there; the call answers at once, and a self move resumes your next turn on the new account. " <>
+        "Moves an agent to another account (to: its name, or the usable one with the most room for the days until its reset): yourself, your delegate, another main session or its delegate. Drained, ended once idle, resumed there; the call answers at once, and a self move resumes your next turn on the new account. " <>
           "blockers in the answer is what holds the drain now: each background command with its task, which stop_background and TaskStop take, and its owner, the subagent that started it. " <>
           "cancel: true is the operator's: it ends a move still draining, refused, and the agent runs on where it is. " <>
           "look names what a drain waits on. Only a command that the app says just waits is ended, past the drain's bound: its wait is held for the agent. A delegate's never is (`not_main`).",

@@ -38,7 +38,8 @@ defmodule CodingAgentFramework.UsageTest do
     ])
   end
 
-  # A window's room, stated apart from `Room.room/3`: the whole of it once reset or unknown.
+  # What the pick orders by, stated apart from `Room`: the five-hour room up to 10 %, then the
+  # weekly room an hour. Every known reset here is within the five hours a rate counts at least.
   defp room_of(used, resets) when is_float(used) and is_integer(resets) and resets > @now,
     do: if(used >= 100.0, do: :spent, else: 100.0 - used)
 
@@ -47,14 +48,18 @@ defmodule CodingAgentFramework.UsageTest do
   defp expected(%{used: u, resets_at: r, five_used: fu, five_resets_at: fr, limited_until: l}) do
     rooms = [room_of(u, r), room_of(fu, fr)]
 
-    if :spent in rooms or (is_integer(l) and l > @now),
-      do: :spent,
-      else: Enum.min(rooms)
+    if :spent in rooms or (is_integer(l) and l > @now) do
+      :spent
+    else
+      [week, five] = rooms
+      known? = is_float(u) and is_integer(r) and r > @now
+      {min(five, 10.0), week * 24 / if(known?, do: 5, else: 168)}
+    end
   end
 
-  defp expected(_), do: 100.0
+  defp expected(_), do: {10.0, 100.0 * 24 / 168}
 
-  property "pick answers the most room, the tighter of the two windows, never a spent one" do
+  property "pick answers the most weekly room for the time to its reset, never a spent one" do
     check all(
             readings <- map(list_of({member_of(~w(a b c d)), reading_gen()}), &Map.new/1),
             among <- list_of(member_of(~w(a b c d e)), max_length: 6)
@@ -77,6 +82,37 @@ defmodule CodingAgentFramework.UsageTest do
           assert among == []
       end
     end
+  end
+
+  test "the order of the open accounts, case by case" do
+    day = 86_400
+    at = fn used, days -> %{used: used, resets_at: @now + round(days * day)} end
+    five = &Map.merge(&1, %{five_used: &2, five_resets_at: @now + 3_600})
+
+    for {name, a, b, picked} <- [
+          {"room lost sooner goes first", at.(76.0, 4.1), at.(77.0, 2.5), "b"},
+          {"at the same reset, the most room", at.(76.0, 3), at.(77.0, 3), "a"},
+          {"1 % that resets in a minute does not win", at.(99.0, 0.001), at.(40.0, 6), "b"},
+          {"a whole room about to reset does", at.(20.0, 0.001), at.(0.0, 7), "a"},
+          {"a nearly spent five hours comes last", five.(at.(20.0, 1), 91.0), at.(90.0, 6), "b"},
+          {"10 % of the five hours is enough", five.(at.(20.0, 1), 90.0), at.(90.0, 6), "a"},
+          {"both nearly spent: the more five-hour room", five.(at.(20.0, 1), 95.0),
+           five.(at.(90.0, 6), 92.0), "b"},
+          {"no reading is a whole week's room", nil, at.(80.0, 2), "a"},
+          {"no reading loses to a faster rate", nil, at.(60.0, 2), "b"},
+          {"a reset passed is as no reading", nil, at.(99.0, -1), "a"},
+          {"a reset passed, named first", at.(99.0, -1), nil, "a"},
+          {"an unknown reset is as no reading", nil, %{used: 50.0}, "a"},
+          {"a tie goes to the first", at.(50.0, 3), at.(50.0, 3), "a"}
+        ] do
+      assert {name, Usage.pick(%{"a" => a, "b" => b}, ~w(a b), @now)} == {name, {:ok, picked}}
+    end
+
+    # Share.tla's PickBelow: a move takes the one below the share, a start the one lost sooner.
+    readings = %{"a" => at.(92.0, 0.3), "b" => at.(50.0, 5)}
+    assert Usage.pick(readings, ~w(a b), @now) == {:ok, "a"}
+    assert Usage.pick(readings, ~w(a b), @now, week_least: 10) == {:ok, "b"}
+    assert Usage.pick(readings, ~w(a), @now, week_least: 10) == {:ok, "a"}
   end
 
   test "an old reading stays good: only its window's reset gives the room back" do

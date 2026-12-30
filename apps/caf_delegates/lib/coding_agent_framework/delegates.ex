@@ -26,8 +26,8 @@ defmodule CodingAgentFramework.Delegates do
   (`Delegates.Turn`): the parent's delegates the tree holds (`Sessions.Agents.active?/1`)
   whose report was not taken, and its starts under way here; a parent a move drains is refused `{:moving, parent}`. While a
   move of a delegate is under way (`Sessions.Agents.moving?/1`), its end is the move's, not a
-  kill, and its row waits for the move. It picks the usable account with the most room
-  (`Usage.pick/4`: by `usable:`, the most room in the tighter window), and writes its row first, as `starting`, with the uuid its brief will go in
+  kill, and its row waits for the move. It picks the usable account with the most room for the
+  days until its reset (`Usage.pick/4`, by `usable:`), and writes its row first, as `starting`, with the uuid its brief will go in
   under. With a `scheduler:`, it then asks for a lease, class `:delegate`, its module the
   project, on that account, naming the row as the lease's holder (`Delegates.Work` answers
   whether its work ended): granted, the start goes on; queued, it waits in this process for the
@@ -471,7 +471,7 @@ defmodule CodingAgentFramework.Delegates do
   the host's own cap counts, and the start waits for a seat. It answers at once, `{:ok, %{start_id,
   name, host, account, brief_uuid, session_id: nil}}`, or with `already: true` for a second start
   of the same delegate there. It needs `on_host:`, and is refused as `Delegates.OnHost.host/2` and
-  `HostSeats.ask/3` say. The account is the one with the most room of those lent to the host and
+  `HostSeats.ask/3` say. The account is the one `Usage.pick/4` names of those lent to the host and
   logged in there; when all are at their limit it is refused `{:allowance, until}`, and does not
   wait. `interactive:` and `keep:` are refused `{:not_on_a_host, name}`, and an option that no
   order carries `{:bad_option, name, _}`. `wait:` and `claimed:` have no use there. Whether the
@@ -6882,7 +6882,7 @@ defmodule CodingAgentFramework.Delegates do
          do: Accounts.ready(s.accounts, name)
   end
 
-  # F-181: among the usable accounts (prepared, logged in), the one with the most room. A start on
+  # F-181: among the usable accounts (prepared, logged in), by the pick's rule. A start on
   # another host is given its account by the same rule, among those the host is lent.
   defp most_room(s, among, opts) do
     with {:ok, %{readings: readings}} <- bounded(s, :usage, &Usage.readings(s.usage, timeout: &1)) do

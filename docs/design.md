@@ -14,7 +14,7 @@ project:
   Control. Main sessions of different projects talk to each other, and one can start a main
   session for a project that has none;
 - **delegates**: real Claude Code sessions a main session starts through the framework, on the
-  usable account with the most room, each in its own worktree. To the main session a delegate
+  usable account with the most room for the days until its reset, each in its own worktree. To the main session a delegate
   acts like a subagent: a brief goes in, a report comes back. Inside it, Claude Code's own
   subagents delegate further, on the delegate's account;
 - **a tree that talks along its edges**: an agent talks to its parent and its children, and main
@@ -5312,10 +5312,12 @@ A main session holds, and a view shows:
 - the command that attaches to its tmux session, and Open in Ghostty.
 
 **Moving it** starts on its own when the account reaches 90 % of its weekly allowance, or with
-one press at any level. It goes to the account with the most allowance left. The share step of
-`Limits` starts it (F-686, `Share.tla`): the share is its `share:` option (0.9), and each agent
+one press at any level. It goes to the account `Usage.pick/4` names among the others. The share step
+of `Limits` starts it (F-686, `Share.tla`): the share is its `share:` option (0.9), and each agent
 on the account moves once per weekly window, through the `Mover`, while the picked account is
-below the share and has more room. An agent moving, limited or showing a dialog is left alone,
+below the share and has more room. So the `Mover` gives the pick `week_least: 10`: an account
+with 10 % of its week left or less comes last, however soon it resets, and never hides one the
+healer would take (F-1058, `Share.tla`'s `PickBelow`). An agent moving, limited or showing a dialog is left alone,
 and at most `share_cap:` (3) such moves are open at once. The move goes:
 1. Drain: no new delegates, background commands or tool calls start. The drain stops what the
    framework starts (decided, F-142's new-2): `Mailbox` and `Delegates` start nothing, and while
@@ -5756,7 +5758,7 @@ A main session calls `start_delegate(project, branch, model, brief)`. The framew
 
 1. checks the project, the branch name, the cap of delegates, and any worktree already at the
    path (reused only when clean, on the branch, and held by no live agent);
-2. picks the account with the most allowance left;
+2. picks the account with the most weekly room for the time to its reset (`Usage.pick/4`);
 3. adds the worktree and runs the project's declared setup in it, so a fresh worktree has its
    dependencies and build state before the first command;
 4. stores the brief as a row in `Mailbox` under a uuid it chose, from the parent, before the
@@ -10947,10 +10949,11 @@ window, exact where the status line's reading may be hours old, so no start, res
 lease is granted on the account until then, in any class, and a refusal is `{:refused,
 {:allowance, retry_at}}` (`NoStartOnLimited`). New work (a start, a resume that must leave its
 account) picks among the usable accounts only, prepared, logged in (`Logins`) and not limited,
-the one with the most room in the tighter of its two windows (`Usage.pick/4`, decided by the
-operator, F-181); a running agent moves only as "The move" below says. `AccountPick.tla` models
-candidate rules for this pick, none of them built: the most room (today's), the soonest reset
-first, the soonest reset with a hysteresis, and a home account per main. It also models
+the one with the most weekly room for the time to its weekly reset (`Usage.pick/4`, decided by
+the operator, F-181 and F-1058; "Allowance" has the rule); a running agent moves only as "The
+move" below says. `AccountPick.tla` models this rule ("rate") and others that are not built: the
+most room (the rule until F-1058), the soonest reset first, the soonest reset with a hysteresis,
+and a home account per main. It also models
 compaction at a move, on the old account while it has room and on the new one when it is
 limited. F-684's build note compares them on recorded usage.
 
@@ -11737,10 +11740,22 @@ reads no credential and calls no API.
   draws its status line, so a new home could otherwise start no session. The first status line
   replaces it.
 - `pick` answers, among the usable accounts (prepared, logged in, and any the app's `usable`
-  lets), the one with the most room
-  in the tighter of its two windows, the first named at the same room; a spent one, by a window
+  lets), the one with the most weekly room for the time to its weekly reset (F-1058), the first
+  named at a tie; a spent one, by a window
   or by its limit, never, and credits never count as room. With none it refuses, saying why
   (`none_usable` with each account's reason, or `allowance` with the earliest reset).
+  `Usage.Room.standing/3` is the order of the accounts that are open:
+  - One with less than 10 % of its five-hour window left comes after the others, and of two such
+    the one with more of it left goes first.
+  - Then the larger rate goes first: the weekly room in percent, by the time to the reset. Room
+    that a reset would soon end is so used first, and an account that has to last longer is
+    spared.
+  - The time counts as five hours at least, one five-hour window. So 1 % that resets in a minute
+    does not win against a fresh week.
+  - An account with no reading, or whose reset is unknown or past, has its whole room for a whole
+    week: 14.3 % a day.
+  - A percent counts alike on accounts of any size. The rate falls more slowly on a larger
+    account, so that one gets more of the work with no weight declared.
 - A check flags an account whose sessions have run past their first answer with no new reading.
 - Answer dialogs through the held `PermissionRequest` hook, not by typing keys. Confirm a typed
   answer by its label, never by its position in the menu.
