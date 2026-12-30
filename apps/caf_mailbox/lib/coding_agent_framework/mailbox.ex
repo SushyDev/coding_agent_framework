@@ -35,7 +35,8 @@ defmodule CodingAgentFramework.Mailbox do
     the agent's due directory as a typed row's is below, and the line names that file (F-1026).
     While the file can't be written the row stays `queued`, and only a timer tries again
     (5 s). With no `home:` a row too long by itself is `undelivered`, and its sender is told;
-  - `call`, for a reply or a notice a waiting `run_delegate` takes (`await/4`), only before the
+  - `call`, for a report an `end` takes at once (`take_report/4`), and
+    for a reply or a notice a waiting `run_delegate` takes (`await/4`), only before the
     call's deadline; `told/3` settles it, and the end of the process that waits makes it due
     again;
   - `waiter`, for an interactive session (any agent row not headless), when `Mailbox` was
@@ -961,7 +962,19 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   @doc """
-  How the endpoint's write of row `id`, which `await/4` took, went: `:written` makes it
+  Takes the report of delegate `name` that is due to its parent `to`, for a call that answers with
+  it now (`end`, F-1076): `await/4`'s take by the same rules, with no wait. The caller then says
+  `told/3`, as after `await/4`. Answers `{:ok, %{id, from, kind, text}}`, or `{:refused, :not_due}`
+  when no report of its last brief is `queued`, in no hand and first among `to`'s rows from it.
+
+      Mailbox.take_report(mailbox, "app-main", "app-unit-review")
+      #=> {:ok, %{id: 5, from: "app-unit-review", kind: "reply", text: "Done."}}
+  """
+  def take_report(mailbox, to, name, opts \\ []),
+    do: call(mailbox, {:take_report, to, name}, opts)
+
+  @doc """
+  How the endpoint's write of row `id`, which `await/4` or `take_report/4` took, went: `:written` makes it
   `delivered`, anything else due again, first. Answers `{:ok, :delivered}`, `{:ok, :queued}`,
   or `{:refused, {:not_taken, status}}`.
   """
@@ -1997,6 +2010,20 @@ defmodule CodingAgentFramework.Mailbox do
         else
           {:noreply, s}
         end
+    end
+  end
+
+  defp handle_request({:take_report, to, name}, {pid, _tag}, s) do
+    with %{from_agent: ^to, uuid: key} <- Table.brief(s.db, name),
+         false <- Map.has_key?(s.waits, key),
+         %{} = answer <- Table.answer(s.db, key),
+         %{status: "queued", to_agent: ^to} = m <- holder(s, answer, 16),
+         false <- MapSet.member?(handing(s), m.id),
+         true <- first?(s, m) do
+      {row, s} = call_takes(s, m, answer.kind, pid)
+      {:reply, {:ok, row}, s}
+    else
+      _ -> {:reply, {:refused, :not_due}, s}
     end
   end
 
@@ -5428,18 +5455,21 @@ defmodule CodingAgentFramework.Mailbox do
   defp not_taken(_answer, m), do: {:carried, Map.take(m, [:id, :uuid, :status])}
 
   defp take(s, key, w, m, kind) do
-    taken? = System.monotonic_time(:millisecond) < w.deadline
-    if taken?, do: write(s, m, status: "sending", via: "call", at: nil, attempt: nil)
-    s = drop_wait(s, key)
-
-    if taken? do
-      {pid, _tag} = w.from
-      GenServer.reply(w.from, {:ok, %{id: m.id, from: m.from_agent, kind: kind, text: m.text}})
-      put_in(s.calls[m.id], Process.monitor(pid))
+    if System.monotonic_time(:millisecond) < w.deadline do
+      {row, s} = call_takes(s, m, kind, elem(w.from, 0))
+      GenServer.reply(w.from, {:ok, row})
+      drop_wait(s, key)
     else
       GenServer.reply(w.from, {:unknown, :timeout})
-      s
+      drop_wait(s, key)
     end
+  end
+
+  # The mark of a row that call `pid` answers with. Its end before `told/3` makes the row due again.
+  defp call_takes(s, m, kind, pid) do
+    write(s, m, status: "sending", via: "call", at: nil, attempt: nil)
+    s = put_in(s.calls[m.id], Process.monitor(pid))
+    {%{id: m.id, from: m.from_agent, kind: kind, text: m.text}, s}
   end
 
   # A wait that ends with no row writes nothing, so no write cues the drain that waits on it

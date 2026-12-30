@@ -443,6 +443,13 @@ its next tool call. An outcome `Mailbox` did not store is logged with its call's
 the operator. An extension's tool opts in with `later`, a function of the args. A plain
 `records` read stays synchronous.
 
+An end's first answer also holds the delegate's report, as `report`, when that report is still due
+to the parent (F-1076, `StopClaim.tla`'s EndTakes). The report waits as news, say, and without this
+the end would be refused by it. After its claim the end takes the row by the `call` transport
+(`Mailbox.take_report/4`), as a waiting `run_delegate` does. The stop goes on once the answer was
+written, which delivers the row. An answer that was not written makes the row due again, and the
+stop is then refused by the report. A report on its way by another transport is not taken.
+
 **A call whose caller is gone** (F-853, `LateCall.tla`). While the app restarts, a tool call
 can wait in the listening socket's backlog past its client's timeout. At that timeout the
 client closes its connection and reads "timed out", and it may make the call again. So

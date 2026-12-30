@@ -3,7 +3,8 @@
 (* What a stop of a delegate checks between its claim and its act (F-513), *)
 (* and what the operator's forced stop skips of it (F-516), and the way   *)
 (* out of a stop whose act ran but whose end was not confirmed (F-631),   *)
-(* and a parent's stop that says no report came (F-688).                  *)
+(* and a parent's stop that says no report came (F-688), and one whose     *)
+(* answer takes a report that waits (F-1076).                              *)
 (*                                                                         *)
 (* A parent or the operator stops one delegate: it reads the delegate's    *)
 (* state, claims it, and the act reads the state again and goes on only   *)
@@ -30,6 +31,7 @@
 (*   readable    a reply the framework can still read as the report; it   *)
 (*               is taken only when TakeComes (not, the f-488 case)        *)
 (*   held        taken from the delegate, its delivery to the parent due  *)
+(*   answering   held, and in the answer of the parent's stop (F-1076)     *)
 (*   delivered   the parent has it                                         *)
 (*   stuck       Mailbox settled it unknown, ended or kept: never clears  *)
 (*   unreported  a stop ended the delegate with none (F-454)               *)
@@ -49,6 +51,18 @@
 (* when its last turn left work open that no line ever ends. It writes   *)
 (* that report unreported. It keeps every other check: a held or stuck   *)
 (* report, or a row open to the delegate, still refuses it.               *)
+(*                                                                         *)
+(* A parent's stop takes a held report into its first answer, after its    *)
+(* claim and before its act (EndTakes, F-1076). The report is `answering`  *)
+(* then: `Mailbox` has it `sending` by a call, so nothing else hands it    *)
+(* on, and any other stop is refused by it. The stop's own act waits until *)
+(* the answer was written (AnswerWritten, the report delivered) or was not *)
+(* (AnswerLost, the report held again). A restart (Cut) is an answer lost. *)
+(* The text reaches the parent once, or the report is still held           *)
+(* (GivenOnce). A refused act changes nothing of that. Left abstract: an   *)
+(* answer written and not told before a restart, which goes again, as for  *)
+(* any call (Delivery.tla's `unsure`). TakeIsDelivered settles the report  *)
+(* at the take, so a lost answer loses it.                                 *)
 (*                                                                         *)
 (* A quiet row (`wake: false`, F-488) is not open: it starts no turn, and *)
 (* waits for a waking row to carry it, so while the delegate idles it may *)
@@ -99,7 +113,8 @@
 (* after the process ends does not resume it (F-454).                      *)
 (*                                                                         *)
 (* Fairness: the framework's steps and a turn's end happen while they stay *)
-(* possible, and the stop is asked again after each refusal. A write is   *)
+(* possible, and the stop is asked again after each refusal. A held report *)
+(* is handed on though stops take it and lose their answers (SF). A write is *)
 (* not fair and can come forever, between any claim and its act. The take *)
 (* of a readable report is fair only when TakeComes.                       *)
 (*                                                                         *)
@@ -130,10 +145,12 @@ Breaks == {
     "UnreportedInFlight", \* an unreported stop ends one whose report is held, on its way
     "QuietBlocks",        \* a quiet row queued to the delegate refuses its stop (F-738)
     "KeepsCut",           \* a cut stop keeps its state from the next (F-952)
+    "TakeIsDelivered",    \* a report that a stop's answer takes is delivered at the take (F-1076)
     "EndsByName"          \* a stop acts on whatever process runs under the agent's name
 }
 
 AllReports == {"none", "readable", "held", "delivered", "stuck", "unreported"}
+States == AllReports \cup {"answering"}
 
 ASSUME /\ Kind \in {"interactive", "headless"} /\ MaxMsgs \in Nat /\ Break \in Breaks
        /\ Force \in BOOLEAN /\ Reports \subseteq AllReports /\ Starting \in BOOLEAN
@@ -159,14 +176,17 @@ VARIABLES
     proc,      \* the agent's process: 0, or 1 once it was resumed
     of,        \* the process the stop claimed
     old,       \* the stop a restart cut: "under" way, or "done"; its process and its compare
-    wrong      \* ghost: a stop ended a process it was not claimed for
+    wrong,     \* ghost: a stop ended a process it was not claimed for
+    answer,    \* the parent's stop has a report in its answer, not written yet
+    given      \* ghost: how often the report's text reached the parent
 
 vars == <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut, report, starting, early,
-          atStop, spent, lost, quiet, proc, of, old, wrong>>
+          atStop, spent, lost, quiet, proc, of, old, wrong, answer, given>>
 
 \* What a line of the log leaves; and what every step but a stop's and a resume leaves.
 runs == <<proc, of, wrong>>
-stops == <<proc, of, wrong, old>>
+gives == <<answer, given>>
+stops == <<proc, of, wrong, old, gives>>
 
 \* Whether the stop's compare holds the offset.
 OffsetCompared ==
@@ -198,10 +218,11 @@ TypeOK ==
     /\ behind \in BOOLEAN /\ foldTurn \in {"idle", "running"}
     /\ pc \in {"none", "claimed", "stopped"}
     /\ moved \in BOOLEAN /\ ended \in BOOLEAN /\ cut \in BOOLEAN
-    /\ report \in AllReports /\ starting \in BOOLEAN /\ early \in BOOLEAN
-    /\ atStop \in {<<>>} \cup (AllReports \X BOOLEAN)
+    /\ report \in States /\ starting \in BOOLEAN /\ early \in BOOLEAN
+    /\ atStop \in {<<>>} \cup (States \X BOOLEAN)
     /\ spent \in {"none", "end", "other", "cut"} /\ lost \in BOOLEAN /\ quiet \in BOOLEAN
     /\ proc \in 0..1 /\ of \in 0..1 /\ wrong \in BOOLEAN
+    /\ answer \in BOOLEAN /\ given \in 0..2
     /\ old \in [st: {"none", "under", "done"}, of: 0..1, moved: BOOLEAN, early: BOOLEAN]
 
 Init ==
@@ -211,6 +232,7 @@ Init ==
     /\ starting \in IF Starting THEN BOOLEAN ELSE {FALSE}
     \* A starting row has no report yet.
     /\ report \in IF starting THEN {"none"} ELSE Reports
+    /\ answer = FALSE /\ given = IF report = "delivered" THEN 1 ELSE 0
     /\ early = FALSE /\ atStop = <<>> /\ lost = FALSE /\ quiet = FALSE
     /\ proc = 0 /\ of = 0 /\ wrong = FALSE
     /\ old = [st |-> "none", of |-> 0, moved |-> FALSE, early |-> FALSE]
@@ -221,7 +243,7 @@ Init ==
 \* state's key is a new one, which no claim holds.
 Line ==
     /\ behind' = TRUE /\ moved' = TRUE /\ spent' = "none"
-    /\ old' = [old EXCEPT !.moved = (old.st = "under")] /\ UNCHANGED runs
+    /\ old' = [old EXCEPT !.moved = (old.st = "under")] /\ UNCHANGED <<runs, gives>>
 
 Kept == UNCHANGED <<report, starting, early, atStop, lost, quiet>>
 
@@ -283,9 +305,34 @@ Take ==
 \* `Mailbox` delivers a held report to the parent; it needs no process.
 Hand ==
     /\ report = "held"
-    /\ report' = "delivered"
+    /\ report' = "delivered" /\ given' = given + 1
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut,
-                   starting, early, atStop, spent, lost, quiet, stops>>
+                   starting, early, atStop, spent, lost, quiet, runs, old, answer>>
+
+\* F-1076: the parent's stop takes the held report into its first answer. Not fair: a report in
+\* another hand is not taken, and the stop goes on.
+EndTakes ==
+    /\ pc = "claimed" /\ ~Force /\ report = "held" /\ ~answer
+    /\ answer' = TRUE
+    /\ report' = IF Break = "TakeIsDelivered" THEN "delivered" ELSE "answering"
+    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut,
+                   starting, early, atStop, spent, lost, quiet, runs, old, given>>
+
+\* The answer was written, and `Mailbox` is told so.
+AnswerWritten ==
+    /\ answer /\ answer' = FALSE
+    /\ report' = "delivered" /\ given' = given + 1
+    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut,
+                   starting, early, atStop, spent, lost, quiet, runs, old>>
+
+\* What becomes of a report whose answer was not written.
+Back == IF report = "answering" THEN "held" ELSE report
+
+\* The answer was not written: its write failed, or the process that writes it ended.
+AnswerLost ==
+    /\ answer /\ answer' = FALSE /\ report' = Back
+    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut,
+                   starting, early, atStop, spent, lost, quiet, runs, old, given>>
 
 \* The stop reads the state and claims it. A headless state is Stream's fold,
 \* which is behind when a line came since; an interactive one is read from
@@ -303,7 +350,7 @@ Claim ==
     /\ moved' = (~starting /\ Kind = "headless" /\ behind)
     /\ early' = starting /\ of' = proc
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, ended, cut, report, starting, atStop,
-                   spent, lost, quiet, proc, old, wrong>>
+                   spent, lost, quiet, proc, old, wrong, gives>>
 
 \* The stop names the process it was claimed for, and `Sessions` refuses it once another runs.
 Names(p) == p = proc \/ Break = "EndsByName"
@@ -311,7 +358,7 @@ Names(p) == p = proc \/ Break = "EndsByName"
 \* The act of a starting row (`stop_starting/3`): its held program ends, and the
 \* start settles refused. Refused report none under StartingRefused.
 StopStarting ==
-    /\ pc = "claimed" /\ starting /\ ~ended
+    /\ pc = "claimed" /\ ~answer /\ starting /\ ~ended
     /\ IF Break = "StartingRefused" /\ ~Force
          THEN pc' = "none" /\ UNCHANGED <<ended, atStop>>
          ELSE pc' = "stopped" /\ ended' = TRUE /\ atStop' = <<report, open>>
@@ -335,7 +382,7 @@ RefusedAs(p, mv, erl) ==
 Refused == RefusedAs(of, moved, early)
 
 Act ==
-    /\ pc = "claimed" /\ ~starting /\ ~ended
+    /\ pc = "claimed" /\ ~answer /\ ~starting /\ ~ended
     /\ IF Refused
          THEN /\ pc' = "none"
               /\ UNCHANGED <<ended, cut, report, atStop, wrong>>
@@ -345,13 +392,13 @@ Act ==
               /\ report' = Written
               /\ atStop' = <<report, open>>
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, starting, early, spent, lost, quiet,
-                   proc, of, old>>
+                   proc, of, old, gives>>
 
 \* F-631's field case: the act ran, the row written as it is before the stop is handed
 \* on, and the stop answered unknown with the process still up. The claim settles
 \* not_verified with an act's time, and its row holds the state's key.
 LostAct ==
-    /\ pc = "claimed" /\ ~starting /\ ~ended /\ ~lost /\ ~Refused
+    /\ pc = "claimed" /\ ~answer /\ ~starting /\ ~ended /\ ~lost /\ ~Refused
     /\ pc' = "none" /\ lost' = TRUE /\ spent' = "end"
     /\ report' = Written
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, ended, cut, starting, early,
@@ -359,7 +406,7 @@ LostAct ==
 
 \* The stop comes to a process another stop ended: `stopping` or `ended`, and it writes nothing.
 FindsEnded ==
-    /\ pc = "claimed" /\ ended
+    /\ pc = "claimed" /\ ~answer /\ ended
     /\ pc' = "stopped"
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, ended, cut, report, starting,
                    early, atStop, spent, lost, quiet, stops>>
@@ -370,8 +417,9 @@ Cut ==
     /\ pc = "claimed" /\ old.st = "none"
     /\ pc' = "none" /\ spent' = "cut"
     /\ old' = [st |-> "under", of |-> of, moved |-> moved, early |-> early]
-    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, ended, cut, report, starting,
-                   early, atStop, lost, quiet, runs>>
+    /\ answer' = FALSE /\ report' = Back
+    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, ended, cut, starting,
+                   early, atStop, lost, quiet, runs, given>>
 
 \* The cut stop's act, by the checks of Act or, on a row still starting, of StopStarting. A stop
 \* asked again after it ended the process answers that it is already stopped (F-461).
@@ -387,7 +435,7 @@ OldAct ==
               /\ report' = IF starting THEN report ELSE Written
               /\ atStop' = <<report, open>>
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, starting, early, spent, lost,
-                   quiet, proc, of>>
+                   quiet, proc, of, gives>>
 
 \* The ended agent runs again as a new process while a stop of the old one is still to act.
 Resume ==
@@ -398,18 +446,19 @@ Resume ==
     /\ pc' = IF pc = "stopped" THEN "none" ELSE pc
     /\ old' = [old EXCEPT !.moved = (old.st = "under")]
     /\ UNCHANGED <<open, msgs, foldTurn, cut, report, starting, early, atStop, lost, quiet,
-                   of, wrong>>
+                   of, wrong, gives>>
 
 Next ==
     \/ Write \/ Send \/ Deliver \/ TurnEnds \/ Fold \/ Confirm \/ Take \/ Hand
     \/ Claim \/ StopStarting \/ Act \/ LostAct \/ SendQuiet \/ QuietEnded
     \/ FindsEnded \/ Cut \/ OldAct \/ Resume
+    \/ EndTakes \/ AnswerWritten \/ AnswerLost
 
 Fairness ==
     /\ WF_vars(Deliver) /\ WF_vars(TurnEnds) /\ WF_vars(Fold)
-    /\ WF_vars(Take) /\ WF_vars(Hand) /\ WF_vars(QuietEnded)
+    /\ WF_vars(Take) /\ SF_vars(Hand) /\ WF_vars(QuietEnded)
     /\ WF_vars(Claim) /\ WF_vars(Act) /\ WF_vars(StopStarting)
-    /\ WF_vars(FindsEnded)
+    /\ WF_vars(FindsEnded) /\ WF_vars(AnswerWritten \/ AnswerLost)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -435,14 +484,20 @@ StopChecks ==
 \* (none held or stuck), a readable one only if interactive, and no row open to it.
 UnreportedChecks ==
     (~Force /\ Unreported /\ atStop # <<>> /\ ~starting) =>
-        /\ atStop[1] \notin {"held", "stuck"}
+        /\ atStop[1] \notin {"held", "answering", "stuck"}
         /\ atStop[1] = "readable" => Kind = "interactive"
         /\ ~atStop[2]
+
+\* The report's text reached the parent once, or not and the report is still to be delivered
+\* (F-1076). A report in a stop's answer is in no other hand until that answer ends.
+GivenOnce ==
+    /\ given = (IF report = "delivered" THEN 1 ELSE 0)
+    /\ answer <=> report = "answering"
 
 \* No stop loses a report taken from the delegate: a held report stays held
 \* until it is delivered, and a delivered one stays delivered.
 ReportKept ==
-    [][/\ report = "held" => report' \in {"held", "delivered"}
+    [][/\ report \in {"held", "answering"} => report' \in {"held", "answering", "delivered"}
        /\ report = "delivered" => report' = "delivered"
        /\ report = "stuck" => report' = "stuck"]_vars
 

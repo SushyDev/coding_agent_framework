@@ -131,6 +131,9 @@ defmodule CodingAgentFramework.MCPTest do
       {:ok, %{id: 4, from: "app-unit-one", kind: "reply", text: "done"}}
     end
 
+    # No delegate here has a report due, so an `end` takes none (F-1076).
+    def take_report(_test, _to, _name), do: {:refused, :not_due}
+
     def told(test, id, written) do
       send(test, {:told, id, written})
       {:ok, if(written == :written, do: :delivered, else: :queued)}

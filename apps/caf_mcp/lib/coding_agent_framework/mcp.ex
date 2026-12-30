@@ -915,8 +915,8 @@ defmodule CodingAgentFramework.MCP do
           "its report: ok{stopped, report_taken}. One idle with no report it can still give " <>
           "ends unreported: ok{stopped, unreported}. One idle that gave its answer by a " <>
           "message or a reply ends too: an end is your word that no report is owed, unless " <>
-          "you send unreported: false. A report on its way or a message open to it still " <>
-          "refuses it. A refused report none names its cause and your next step: " <>
+          "you send unreported: false. A report still due to you comes in this answer as report, " <>
+          "once: read it here. A report on its way or a message open to it still refuses it. A refused report none names its cause and your next step: " <>
           "refused{report, none, {why, next}}, why open (rows names each message), turn, " <>
           "reply, session, moving or headless. Your own wake: false message queued to it " <>
           "never refuses it, and ends with it. unknown{busy, ms}: the framework served " <>
@@ -1721,8 +1721,11 @@ defmodule CodingAgentFramework.MCP do
               case later(mcp, ctx, agent, {id, seen}, tool, acted) do
                 # The worker wrote the row `later` before it handed this answer on (`Later.tla`).
                 {:early, fields} ->
+                  {wrote, fields} = Map.pop(fields, :wrote, & &1)
                   early = {:ok, Map.merge(fields, %{call: key || id, outcome: :message})}
-                  write.(said(key, :early, early))
+                  written = write.(said(key, :early, early))
+                  wrote.(written)
+                  written
 
                 outcome ->
                   {outcome, taken} = taken(outcome)
@@ -1755,7 +1758,10 @@ defmodule CodingAgentFramework.MCP do
     name = ctx.key || id
 
     Later.run(work, bound, %{
-      later: &ask(mcp, {:later, id, JSON.encode!(json(early(&1, ctx.key))), seen}),
+      later: fn fields ->
+        fields = Map.delete(fields, :wrote)
+        ask(mcp, {:later, id, JSON.encode!(json(early(fields, ctx.key))), seen})
+      end,
       tell: fn outcome ->
         encoded = JSON.encode!(json(outcome))
         text = Later.text(name, tool, encoded)
@@ -2130,8 +2136,10 @@ defmodule CodingAgentFramework.MCP do
         fix_act(ctx, caller, agent, "end", a)
 
       _ ->
-        work = fn early -> fix_act(ctx, caller, agent, "end", a, &early.(%{claim: &1})) end
-        {:later, work, ctx.tool_timeout - ctx.margin}
+        bound = ctx.tool_timeout - ctx.margin
+        asker = self()
+        claimed = fn early -> &end_claimed(ctx, {caller, agent, &1}, early, asker, bound) end
+        {:later, &fix_act(ctx, caller, agent, "end", a, claimed.(&1)), bound}
     end
   end
 
@@ -2882,6 +2890,32 @@ defmodule CodingAgentFramework.MCP do
   end
 
   defp interrupt_there(_ctx, _caller, _agent, _tool), do: :here
+
+  # F-1076 (`StopClaim.tla`'s EndTakes): a report that is due goes in the end's first answer. The
+  # stop reads the report once that answer was written, or was not: then the report is due again and
+  # refuses the stop. `asker` writes the answer, in a process of its own.
+  defp end_claimed(%{mailbox: {mod, server}} = ctx, {caller, agent, claim}, early, asker, bound) do
+    case mod.take_report(server, caller, agent) do
+      {:ok, %{id: id, text: text}} ->
+        seen = Process.monitor(asker)
+        me = self()
+        early.(%{claim: claim, report: text, wrote: &send(me, {seen, &1})})
+
+        written =
+          receive do
+            {^seen, written} -> written
+            {:DOWN, ^seen, :process, _pid, _reason} -> :asker_gone
+          after
+            bound -> :not_written
+          end
+
+        Process.demonitor(seen, [:flush])
+        settle(ctx, id, written)
+
+      _not_due ->
+        early.(%{claim: claim})
+    end
+  end
 
   # A main session's end is the operator's alone (Team.tla's MainEnds): no agent ends one.
   defp end_main(ctx, caller, name, a) do
