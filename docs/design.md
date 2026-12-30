@@ -1015,7 +1015,9 @@ agent, written once per fact by `Interventions` (one per host, in `caf_recoverie
   turn no `interrupt` act of the framework's was claimed in. A check reads only the transcripts
   that moved since a check that recorded looked at them, ended agents' too (F-870):
   `Transcripts.all_reached/1` says how far each was read, and `Transcripts` moves that before it
-  cues. A check whose write or read failed keeps no such place for what it missed.
+  cues. A check whose write or read failed keeps no such place for what it missed. A check
+  answers `{:ok, %{recorded: states, unread: [%{agent: name, reason: answer}]}}`, so "nothing
+  happened" and "not known" differ (F-1071); it logs each unread agent once per reason.
 
 - `attach` (F-199, from F-194's new-2): a viewer attached, written by `TmuxSampler`, which reads
   the server's clients (`list-clients`) at each sample: a client not there at the last sample

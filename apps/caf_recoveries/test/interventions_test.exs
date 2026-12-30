@@ -9,6 +9,7 @@ defmodule CodingAgentFramework.InterventionsTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
+  import CodingAgentFramework.TestLog
 
   alias CodingAgentFramework.{Acts, Intake, Interventions, Sessions, Transcripts}
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
@@ -95,11 +96,11 @@ defmodule CodingAgentFramework.InterventionsTest do
     id
   end
 
-  defp line(ctx, uuid, at, content, account \\ "work") do
+  defp line(ctx, uuid, at, content, account \\ "work", sid \\ "s1") do
     stamp = DateTime.from_unix!(at, :millisecond) |> DateTime.to_iso8601()
     entry = %{"type" => "user", "uuid" => uuid, "timestamp" => stamp, "message" => content}
     File.write!(ctx.path, JSON.encode!(entry) <> "\n", [:append])
-    {:ok, _} = Transcripts.read(ctx.transcripts, [{account, "s1", ctx.path}])
+    {:ok, _} = Transcripts.read(ctx.transcripts, [{account, sid, ctx.path}])
   end
 
   defp interrupt(text), do: %{"content" => [%{"type" => "text", "text" => text}]}
@@ -353,12 +354,12 @@ defmodule CodingAgentFramework.InterventionsTest do
       agent(ctx, "app-epic", status: "ended")
 
       {reply, sessions} = asked(ctx.transcripts, fn -> Interventions.check(ctx.reader) end)
-      assert reply == {:ok, %{recorded: ["interrupt:app-epic:i-1"]}}
+      assert reply == {:ok, %{recorded: ["interrupt:app-epic:i-1"], unread: []}}
       assert sessions == 1
 
       # Unmoved since a check that recorded: not asked for again. A line after the end is.
       {reply, sessions} = asked(ctx.transcripts, fn -> Interventions.check(ctx.reader) end)
-      assert {reply, sessions} == {{:ok, %{recorded: []}}, 0}
+      assert {reply, sessions} == {{:ok, %{recorded: [], unread: []}}, 0}
       stop_line(ctx, "i-2", 9_000)
       assert {:ok, %{recorded: ["interrupt:app-epic:i-2"]}} = Interventions.check(ctx.reader)
     end
@@ -425,7 +426,8 @@ defmodule CodingAgentFramework.InterventionsTest do
       :ok = stop_supervised(Transcripts)
 
       typed = "typed:test:#{prompt(ctx, "s1", "p1", "also look at the tests")}"
-      assert {:ok, %{recorded: [^typed]}} = Interventions.check(reader)
+      assert {:ok, %{recorded: [^typed], unread: unread}} = Interventions.check(reader)
+      assert unread == [%{agent: "app-epic", reason: {:refused, :no_transcripts}}]
       send(reader, :check)
       assert is_reference(state_of(reader).again)
 
@@ -441,7 +443,10 @@ defmodule CodingAgentFramework.InterventionsTest do
       stop_line(ctx, "i-1", 5_000)
       # The framework's own interrupts cannot be read, so the line cannot be judged.
       :ok = :sys.suspend(ctx.acts)
-      assert {:ok, %{recorded: []}} = Interventions.check(reader)
+
+      assert {:ok, %{recorded: [], unread: [%{agent: "app-epic", reason: {:unknown, _}}]}} =
+               Interventions.check(reader)
+
       assert state_of(reader).looked == %{}
       send(reader, :check)
       assert is_reference(:sys.get_state(reader, scaled(20_000)).again)
@@ -450,9 +455,67 @@ defmodule CodingAgentFramework.InterventionsTest do
     end
   end
 
+  describe "a check names what it could not read (F-1071)" do
+    setup ctx do
+      agent(ctx, "app-unit", role: "parent")
+      unit = %{ctx | path: Path.join(Path.dirname(ctx.path), "s2.jsonl")}
+      stop_line(unit, "u-1", 1_000, "work", "s2")
+      {:ok, %{recorded: [_], unread: []}} = Interventions.check(ctx.reader)
+      remove(unit)
+      %{unit: unit}
+    end
+
+    @tag capture_log: true
+    test "a gone transcript is named beside one that is read, until it is read again", ctx do
+      stop_line(ctx, "i-1", 5_000)
+      gone = [%{agent: "app-unit", reason: {:refused, :no_file}}]
+
+      assert Interventions.check(ctx.reader) ==
+               {:ok, %{recorded: ["interrupt:app-epic:i-1"], unread: gone}}
+
+      {reply, sessions} = asked(ctx.transcripts, fn -> Interventions.check(ctx.reader) end)
+      assert {reply, sessions} == {{:ok, %{recorded: [], unread: gone}}, 1}
+      # No timer: asking again cannot bring the file back.
+      send(ctx.reader, :check)
+      assert state_of(ctx.reader).again == nil
+
+      stop_line(ctx.unit, "u-2", 9_000, "work", "s2")
+
+      assert Interventions.check(ctx.reader) ==
+               {:ok, %{recorded: ["interrupt:app-unit:u-2"], unread: []}}
+    end
+
+    test "it is logged once, and again only after it was read between", ctx do
+      twice = fn -> for _ <- 1..2, do: {:ok, _} = Interventions.check(ctx.reader) end
+      warning = "transcript of app-unit was not read: {:refused, :no_file}"
+      count = fn log -> length(String.split(log, warning)) - 1 end
+      assert count.(capture_log(twice)) == 1
+
+      stop_line(ctx.unit, "u-2", 9_000, "work", "s2")
+      assert count.(capture_log(twice)) == 0
+      remove(ctx.unit)
+      assert count.(capture_log(twice)) == 1
+    end
+  end
+
+  test "a transcript not yet written is not named as unread", ctx do
+    agent(ctx, "app-unit", role: "parent")
+    path = Path.join(Path.dirname(ctx.path), "s2.jsonl")
+    {:ok, _} = Transcripts.read(ctx.transcripts, [{"work", "s2", path}])
+
+    assert Interventions.check(ctx.reader) == {:ok, %{recorded: [], unread: []}}
+  end
+
+  # The unit's transcript is deleted, and `Transcripts` sees that.
+  defp remove(unit) do
+    File.rm!(unit.path)
+    {:ok, _} = Transcripts.read(unit.transcripts, [{"work", "s2", unit.path}])
+  end
+
   # An interrupt line `after_ms` after the test's start, read by `Transcripts`.
-  defp stop_line(ctx, uuid, after_ms, account \\ "work"),
-    do: line(ctx, uuid, @t0 + after_ms, interrupt("[Request interrupted by user]"), account)
+  defp stop_line(ctx, uuid, after_ms, account \\ "work", sid \\ "s1") do
+    line(ctx, uuid, @t0 + after_ms, interrupt("[Request interrupted by user]"), account, sid)
+  end
 
   defp agent(ctx, name, fields) do
     {:ok, table} = Sessions.Table.open(ctx.opts[:intake_db])
