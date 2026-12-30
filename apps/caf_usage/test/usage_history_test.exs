@@ -34,8 +34,8 @@ defmodule CodingAgentFramework.Usage.HistoryTest do
     # Small steps add up against the last row, not the last reading.
     write(db, [source: "stream", used: 11.0], 4)
     write(db, [source: "stream", used: 11.0, five_used: 25.0], 5)
-    write(db, [source: "stream", used: 11.0, five_used: 25.0, resets_at: 901], 6)
-    last = [source: "stream", used: 11.0, five_used: 25.0, resets_at: 901]
+    write(db, [source: "stream", used: 11.0, five_used: 25.0, resets_at: 90_000], 6)
+    last = [source: "stream", used: 11.0, five_used: 25.0, resets_at: 90_000]
     write(db, last ++ [limited_until: 950, limit_window: "seven_day"], 7)
 
     assert Enum.map(rows(path), & &1.at) == [1, 4, 5, 6, 7]
@@ -47,6 +47,19 @@ defmodule CodingAgentFramework.Usage.HistoryTest do
     write(db, [source: "stream"], 2)
     write(db, [source: "statusline"], @hour)
     assert Enum.map(rows(path), &{&1.at, &1.source}) == [{0, "stream"}, {@hour, "statusline"}]
+  end
+
+  test "rounded resets write no row, and drift does not hide a new window",
+       %{db: db, path: path} do
+    write(db, [source: "stream"], 1)
+    write(db, [source: "statusline", resets_at: 901, five_resets_at: 801], 2)
+    write(db, [source: "stream"], 3)
+    for at <- 4..6, do: write(db, [source: "stream", resets_at: 900 + (at - 3) * 200], at)
+    assert Enum.map(rows(path), & &1.at) == [1]
+
+    write(db, [source: "stream", resets_at: 1501], 7)
+    write(db, [source: "stream", resets_at: 1501, five_resets_at: 18_800], 8)
+    assert Enum.map(rows(path), & &1.at) == [1, 7, 8]
   end
 
   test "reads by time and account, a page at a time", %{db: db, path: path} do

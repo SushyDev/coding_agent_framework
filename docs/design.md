@@ -10905,9 +10905,10 @@ person, nothing went on at the reset, and the app started more agents on the sam
 the same wall.
 
 **The history** (F-1059). A reading is written over, so what matters of it is also appended, in
-the same transaction, to `usage_history` in `Usage`'s file: the account's first reading, a new
-reset, a new or other limit, a weekly share moved by a point or more, or a five-hour share
-moved by five, each against the account's last row. A change of source alone writes at most one
+the same transaction, to `usage_history` in `Usage`'s file: the account's first reading, a
+reset or a limit's time of another window (times within 600 s are one window, F-455), another
+limit, a weekly share moved by a point or more, or a five-hour share moved by five, each
+against the account's last row. A change of source alone writes at most one
 row an hour, since two sources that both report take turns. A start that waits because every
 usable account is at its limit leaves one `limited` act for each time it begins to wait for:
 its project, model, delegate and that time. Neither is pruned. The app reads both from the

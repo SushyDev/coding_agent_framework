@@ -70,8 +70,6 @@ defmodule CodingAgentFramework.Usage do
     {:five_used, :five_resets_at, :five_seen_at, :five_source}
   ]
   @limit ~w(limited_until limit_window can_spend evidence model_limits)a
-  # Seconds within which two readings' resets are the same window (F-455).
-  @same_window 600
   # Seconds past a reading's time beyond which its reset is not believed: 7 days and 1 (F-455).
   @ahead 8 * 86_400
 
@@ -469,8 +467,7 @@ defmodule CodingAgentFramework.Usage do
     end)
   end
 
-  # Whether a window of `reading` replaces the row's. Resets within @same_window seconds of each
-  # other are one window, as sessions may round the reset differently; windows are hours apart.
+  # Whether a window of `reading` replaces the row's, by `Reading.same_window?/2`.
   # A later window is taken whatever its figure. In the row's own window, or an earlier one:
   # - `:news`, a session's new answer, is taken whether it rose or fell (F-797), as a window may
   #   be reset before its time; not one whose reset has passed, which is of the last window;
@@ -482,13 +479,13 @@ defmodule CodingAgentFramework.Usage do
   defp takes?(row, reading, {used, resets}, says, now) do
     case {row[resets], reading[resets]} do
       {held, new} when is_integer(held) and is_integer(new) ->
-        same = abs(new - held) <= @same_window and is_number(row[used])
+        same = Reading.same_window?(new, held) and is_number(row[used])
 
         cond do
           # The row's own reset past belief: any reading replaces it.
           held > now + @ahead -> true
           new > now + @ahead -> false
-          new > held + @same_window -> true
+          new > held and not Reading.same_window?(new, held) -> true
           says == :news -> new > now
           says == :confirmed -> same and not differs?(reading[used], row[used])
           says == :unknown -> same and not lower?(reading[used], row[used])
@@ -544,7 +541,7 @@ defmodule CodingAgentFramework.Usage do
          share when is_number(share) <- row[used],
          own when is_integer(own) <- row[resets],
          true <- own > now and share < 100 do
-      abs(own - at) > @same_window or newer?(row[seen], row[:evidence])
+      not Reading.same_window?(own, at) or newer?(row[seen], row[:evidence])
     else
       _ -> false
     end

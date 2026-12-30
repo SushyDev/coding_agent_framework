@@ -3,14 +3,15 @@ defmodule CodingAgentFramework.Usage.History do
   `usage_history`: what each account's reading was, over time, in `Usage`'s file. A row is
   appended in the write that changes the reading, and none is ever pruned.
 
-  A row is written for an account's first reading, a new reset, a new or other limit, a weekly
-  share that moved by a point or more, or a five-hour share that moved by five, each against
-  the account's last row. A change of source alone writes at most one row an hour, since two
+  A row is written for an account's first reading, a reset or a limit's time of another window
+  (`Reading.same_window?/2`), another limit, a weekly share that moved by a point or more, or a
+  five-hour share that moved by five, each against the account's last row. A change of source alone writes at most one row an hour, since two
   sources that both report would otherwise take turns at every reading.
   """
 
   alias CodingAgentFramework.Store
   alias CodingAgentFramework.Store.Page
+  alias CodingAgentFramework.Usage.Reading
 
   @columns ~w(account seen_at used resets_at five_used five_resets_at limited_until
               limit_window source)a
@@ -72,7 +73,11 @@ defmodule CodingAgentFramework.Usage.History do
   defp matters?(nil, _row, _at), do: true
 
   defp matters?(last, row, at) do
-    Enum.any?(~w(resets_at five_resets_at limited_until limit_window)a, &(last[&1] != row[&1])) or
+    Enum.any?(
+      ~w(resets_at five_resets_at limited_until)a,
+      &(not Reading.same_window?(last[&1], row[&1]))
+    ) or
+      last.limit_window != row.limit_window or
       moved?(last.used, row.used, @week_step) or
       moved?(last.five_used, row.five_used, @five_step) or
       (last.source != row.source and at - last.at >= @source_every)
