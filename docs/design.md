@@ -8123,7 +8123,8 @@ after a later one that names another head (F-642, `Reply.tla`'s OneCopy and
 StaleNeverDelivered). `Delegates` names on each the head the delegate's worktree has as it hands
 it over, through the app's `head:`. `Mailbox` stores it `carried` when a message or reply of the
 delegate's to the same agent already holds its text, whitespace aside, since the brief or the
-message it answers went in. A reply carries a headless delegate's report only when it answers a message
+message it answers went in. A headless delegate's reply is compared with its messages too (F-1072).
+A report or reply of a turn that ended with an error is not carried by a message: it wakes. A reply carries a headless delegate's report only when it answers a message
 of the report's own turn (F-950). The reply to a message of the framework's, such as a held wait's end,
 is carried by a report with its text that was stored after that message (F-983). A report or reply
 naming a head supersedes each earlier one of the

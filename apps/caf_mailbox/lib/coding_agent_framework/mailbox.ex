@@ -671,7 +671,7 @@ defmodule CodingAgentFramework.Mailbox do
   Option `:head`: the head the delegate's worktree has now, which a reply names (F-642,
   `Reply.tla`). A reply reaches `to` once: one whose text, whitespace aside, a message or reply
   of `from`'s to `to` stored since the brief already holds is stored `carried`, its
-  `replaced_by` that row, and is never delivered. A reply naming a head supersedes each earlier
+  `replaced_by` that row, and is never delivered, unless its turn ended with an error. A reply naming a head supersedes each earlier
   one of `from`'s to `to`, not yet delivered, that names another head: that one is
   `superseded`, its `replaced_by` the new one, and is never delivered. Either answers as stored.
   When the result has a `turn`, the uuids of the messages that its turn answered beside the brief
@@ -2398,7 +2398,7 @@ defmodule CodingAgentFramework.Mailbox do
 
     carrier =
       row.to != operator &&
-        Table.carrier(s.db, row.from, row.to, row.text, since, row[:turn])
+        (not failed?(row) && Table.carrier(s.db, row.from, row.to, row.text, since, row[:turn]))
 
     row =
       cond do
@@ -3654,13 +3654,27 @@ defmodule CodingAgentFramework.Mailbox do
 
   # `Reply.tla`'s OneCopy (F-950): a message a hook brought in shares its turn's reply with the
   # messages `mates`. When its sender has that reply already, as the report or for a message of
-  # its own, it is not sent again.
+  # its own, it is not sent again. Nor is one that it has as the delegate's own message of this
+  # turn (F-1072, F-642's rule, as for an interactive delegate).
   defp reply_row(s, m, to, outcome, mates \\ [], open? \\ false) do
     row = m |> answer_row(to, outcome) |> or_news(m, open?)
-    twin = row.kind == "reply" && Table.twin(s.db, mates, to, row.text)
+
+    twin =
+      row.kind == "reply" && (Table.twin(s.db, mates, to, row.text) || said_twin(s, m, row))
+
     row = if twin, do: Map.merge(row, %{status: "carried", replaced_by: twin}), else: row
     stored_quietly(s, put(s, row))
   end
+
+  # No turn is listed, so only a message counts, never a reply (F-950). Since `m` went in: an
+  # earlier message is another turn's. An error wakes.
+  defp said_twin(s, m, row) do
+    since = m.delivered_at || m.created_at
+    not failed?(row) && Table.carrier(s.db, row.from, row.to, row.text, since, [])
+  end
+
+  # A turn that ended with an error. An interactive turn's answer has neither field.
+  defp failed?(row), do: row[:is_error] == true or row[:subtype] not in [nil, "success"]
 
   # F-983: a report that waited for the framework's message, such as a held wait's end, is the reply
   # to it, and the parent gets both. The report may be stored first. One stored before the message
