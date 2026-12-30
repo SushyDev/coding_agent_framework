@@ -2820,7 +2820,12 @@ defmodule CodingAgentFramework do
              :ok
          end
 
-         {Link.Node, path: db, commit: c.commit, knows: Sessions.Orders.knows(), notify: told}
+         {Link.Node,
+          path: db,
+          commit: c.commit,
+          runs_with: c.runs_with,
+          knows: Sessions.Orders.knows(),
+          notify: told}
        end},
       # What the node asks the instance: `:intake`'s hooks look it up at each call.
       # What the instance asks it is read by the parts below, which it looks up at each question.
@@ -2883,6 +2888,7 @@ defmodule CodingAgentFramework do
            programs: w.programs,
            store: store,
            commit: c.commit,
+           runs_with: c.runs_with,
            orders: fn -> Link.Node.orders(pid.(:link), 0) end,
            behind: &Link.Node.behind/2,
            write: fn facts ->
@@ -4182,6 +4188,7 @@ defmodule CodingAgentFramework do
       HostSeats.Moves,
       path: w.db,
       commit: c.commit,
+      runs_with: c.runs_with || c.commit,
       every: 30_000,
       timeout: 300_000,
       watch: pid.(:watch),

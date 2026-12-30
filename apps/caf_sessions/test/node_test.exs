@@ -1211,6 +1211,15 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     assert Setups.all(ctx.db) == []
   end
 
+  test "a start that names what the node runs with is begun, and another one refused", ctx do
+    node = start_node(ctx, runs_with: "3-aa")
+    order(ctx, 1, "start", %{start(Stream.uuid()) | "commit" => "3-bb"})
+    facts = facts_until(ctx, node, &fact(&1, 1))
+    assert %{outcome: {1, "refused"}, body: %{"reason" => ~s(["commit","c1"])}} = fact(facts, 1)
+    order(ctx, 2, "start", %{start(Stream.uuid()) | "commit" => "3-aa"}, "d1", 2)
+    assert %{outcome: {2, "done"}} = fact(facts_until(ctx, node, &fact(&1, 2)), 2)
+  end
+
   # The setup of project `app`, one command of `sh`. A file is the mark of its worktree.
   describe "an own end (HostIdle)" do
     # The hello of an instance that names the connection. This process is the carrier.

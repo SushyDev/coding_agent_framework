@@ -28,6 +28,20 @@ defmodule CodingAgentFramework.LinkHelloTest do
     assert read(pair, :link, "SELECT era FROM link_nodes") == [[1]]
   end
 
+  test "a node tells what an instance must have the same, and one that was given none tells nothing" do
+    pair = start() |> connect() |> carry_all()
+    assert %{commit: "c1", runs_with: nil} = status(pair, :link)
+
+    pair = restart(put_in(pair.opts.node[:runs_with], "3-aa"), :node)
+    pair |> connect() |> carry_all()
+    assert %{state: :up, commit: "c1", runs_with: "3-aa"} = status(pair, :link)
+
+    # The next hello counts alone.
+    pair = restart(update_in(pair.opts.node, &Keyword.delete(&1, :runs_with)), :node)
+    pair |> connect() |> carry_all()
+    assert %{state: :up, runs_with: nil} = status(pair, :link)
+  end
+
   test "SenderKnows: a lost store settles each open order as unknown, in the new numbering's commit" do
     me = self()
 

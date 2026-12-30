@@ -4,6 +4,7 @@ defmodule CodingAgentFramework.Link.Wire do
   object each. A pure module.
 
   - `{:hello, map}`: who speaks. Its `"v"` is `version/0` and its `"commit"` the app's build.
+    A node's may have `"runs_with"`, what an instance must have the same to start an agent there.
   - `{:row, n, map}`: the sender's row number `n`, an order down or a fact up.
   - `{:got, n}`: every row up to `n` is on the reader's disk.
   - `:ask`: the instance heard nothing for a while. `:here`: the node's answer.

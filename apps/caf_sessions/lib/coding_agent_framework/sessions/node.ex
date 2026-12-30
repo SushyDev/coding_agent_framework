@@ -105,6 +105,8 @@ defmodule CodingAgentFramework.Sessions.Node do
 
   - `db:`, the node's store file, and `host:`, the host its rows name;
   - `store:`, the id of that store, and `commit:`, the node's build;
+  - optionally `runs_with:`, what the node's hello told as such. A start that names it is taken as well as one
+    that names the commit;
   - `orders:`, a function that answers `{:ok, orders}`, every order not gone yet, oldest first. An
     `answer` to an agent's tool call and a `decide` of its request have other owners, and never wait in the
     agent's line;
@@ -322,6 +324,7 @@ defmodule CodingAgentFramework.Sessions.Node do
         interrupt: Keyword.get(opts, :interrupt_within, @interrupt),
         open_bound: Keyword.get(opts, :open_bound, @open_bound),
         home: Keyword.get(opts, :home),
+        runs_with: Keyword.get(opts, :runs_with),
         waiting: Keyword.get(opts, :waiting),
         # By the number of an order that a hook took: that call, and how the hook ended.
         hooks: %{},
@@ -690,6 +693,7 @@ defmodule CodingAgentFramework.Sessions.Node do
       boot: s.boot,
       now: s.clock.(),
       commit: s.commit,
+      runs_with: s.runs_with,
       store: s.store,
       words: for({n, %{word: word}} when word != nil <- s.hooks, into: %{}, do: {n, word})
     }

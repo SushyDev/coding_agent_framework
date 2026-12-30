@@ -23,7 +23,16 @@ defmodule CodingAgentFramework.Sessions.OrdersTest do
     "first" => %{"uuid" => "u0", "text" => "Fix it."}
   }
 
-  @view %{row: nil, fold: nil, ran: false, boot: "boot1", now: 0, commit: "c0ffee", store: "3"}
+  @view %{
+    row: nil,
+    fold: nil,
+    ran: false,
+    boot: "boot1",
+    now: 0,
+    commit: "c0ffee",
+    runs_with: nil,
+    store: "3"
+  }
   @begun %{state: :begun, boot: "boot1", deadline: 100}
   @handed %{@begun | state: :handed}
 
@@ -93,6 +102,24 @@ defmodule CodingAgentFramework.Sessions.OrdersTest do
 
     test "for another build is refused before it begins" do
       assert Orders.next([start(%{"commit" => "dead"})], %{}, @view) ==
+               {:settle, 1, :refused, {:commit, "c0ffee"}}
+    end
+
+    test "goes on when it names what the node runs with, or the node's commit" do
+      view = %{@view | runs_with: "3-aa"}
+
+      # The second is of an instance that compares the commits, one of an older release for example.
+      for word <- ["3-aa", "c0ffee"],
+          do:
+            assert({:act, 1, {:start, _}} = Orders.next([start(%{"commit" => word})], %{}, view))
+
+      for word <- ["3-bb", "dead"] do
+        assert Orders.next([start(%{"commit" => word})], %{}, view) ==
+                 {:settle, 1, :refused, {:commit, "c0ffee"}}
+      end
+
+      # The node went back to a release that has no such word.
+      assert Orders.next([start(%{"commit" => "3-aa"})], %{}, @view) ==
                {:settle, 1, :refused, {:commit, "c0ffee"}}
     end
 

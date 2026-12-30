@@ -38,11 +38,13 @@ defmodule CodingAgentFramework.Sessions.Orders do
   - `ran`: whether the record of a process is newer than the row;
   - `boot` and `now`: this boot's id and the wall-clock time;
   - `commit` and `store`: the node's build, and the id of its store;
+  - `runs_with`: nil, or what its app says that an instance must have the same (`Link.Node`). A start's `commit`
+    names the one or the other, whichever its instance compared, so the node takes both;
   - optionally `words`: by number, how the hook that has an order ended. `:delivered` is written,
     `:back` surely not, and `:unknown` neither.
 
       iex> alias CodingAgentFramework.Sessions.Orders
-      iex> view = %{row: nil, fold: nil, ran: false, boot: "b", now: 0, commit: "c", store: "5f"}
+      iex> view = %{row: nil, fold: nil, ran: false, boot: "b", now: 0, commit: "c", runs_with: nil, store: "5f"}
       iex> Orders.next([%{n: 1, kind: "end", fence: 1, body: %{"how" => "now"}}], %{}, view)
       {:settle, 1, :refused, :no_session}
   """
@@ -70,6 +72,7 @@ defmodule CodingAgentFramework.Sessions.Orders do
           :now => integer,
           :commit => String.t(),
           :store => String.t(),
+          :runs_with => String.t() | nil,
           optional(:unreadable) => boolean,
           optional(:words) => %{pos_integer => :delivered | :back | :unknown}
         }
@@ -487,7 +490,8 @@ defmodule CodingAgentFramework.Sessions.Orders do
       %{start_order: ^key} = row ->
         started(row, first, act, view)
 
-      _ when act == nil and start.commit != view.commit ->
+      # The refusal stays `commit`, the only one after which an instance of any release lets the start wait again.
+      _ when act == nil and start.commit not in [view.commit, view.runs_with] ->
         {:refused, {:commit, view.commit}}
 
       # The run before it ended, and its log is not read to the end: its last report comes first.
@@ -648,7 +652,7 @@ defmodule CodingAgentFramework.Sessions.Orders do
   same act would get the same answer.
 
       iex> alias CodingAgentFramework.Sessions.Orders
-      iex> view = %{row: nil, fold: nil, ran: false, boot: "b", now: 0, commit: "c", store: "5f"}
+      iex> view = %{row: nil, fold: nil, ran: false, boot: "b", now: 0, commit: "c", runs_with: nil, store: "5f"}
       iex> act = %{state: :begun, boot: "b", deadline: nil}
       iex> Orders.answered({:take_back, "u1"}, {:ok, :back}, act, view)
       {:refused, :no_process}

@@ -146,6 +146,24 @@ defmodule CodingAgentFramework.HostSeatsTest do
     assert HostSeats.waits(db, id, :quiet) == {:refused, {:state, "ordered"}}
   end
 
+  test "a node that told what it runs with is compared by that, and not by its commit", %{db: db} do
+    id = asked(db, "a")
+    # The same commit does not count then.
+    assert {:refused, {:waits, why}} = order(db, id, Map.put(@at, :runs_with, {"3-aa", "3-bb"}))
+    assert {:ok, %{reason: ~s(["runs_with","3-aa","3-bb"])}} = HostSeats.waits(db, id, why)
+
+    at = Map.put(%{@at | node: "c0"}, :runs_with, {"3-bb", "3-bb"})
+    assert HostSeats.ready(db, id, at) == :ok
+    assert {:ok, [start]} = order(db, id, at)
+    assert start.body["commit"] == "3-bb"
+
+    # The node was switched meanwhile, to a release that tells none.
+    outcome(db, start, "refused", ~s(["commit","c0"]))
+    assert %{state: "waiting", seat: true} = read(db, id)
+    assert {:refused, {:waits, {:commit, "c0"}}} = order(db, id, %{@at | node: "c0"})
+    assert {:ok, [%{body: %{"commit" => "c1"}}]} = order(db, id)
+  end
+
   test "Stop: a start that waits is over; one that was ordered keeps its seat", %{db: db} do
     id = asked(db, "a")
     assert stop(db, id) == {:ok, []}

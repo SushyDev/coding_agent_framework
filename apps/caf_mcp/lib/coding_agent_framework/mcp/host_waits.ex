@@ -19,6 +19,8 @@ defmodule CodingAgentFramework.MCP.HostWaits do
       "The git of this host is too old for a node (git version 2.39.5). The start begins once it is newer."
       iex> HostWaits.text(["commit", nil])
       "The node of this host is not heard now. The start begins once it is."
+      iex> HostWaits.text({:runs_with, "3-aa", "3-bb"})
+      "The node of this host runs with 3-aa, and this instance with 3-bb. The start begins once the two are the same."
       iex> HostWaits.text(["fetch", "unknown", "timeout"])
       "The step fetch did not succeed: \"timeout\". It is tried again by itself."
   """
@@ -49,6 +51,10 @@ defmodule CodingAgentFramework.MCP.HostWaits do
   def text(["commit", commit]),
     do:
       "The node of this host runs another build (#{commit}). The start begins once it runs the instance's."
+
+  def text(["runs_with", node, own]),
+    do:
+      "The node of this host runs with #{node}, and this instance with #{own}. The start begins once the two are the same."
 
   def text(["cap", cap, agents]),
     do:

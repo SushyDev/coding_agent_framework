@@ -71,8 +71,9 @@ defmodule CodingAgentFramework.HostStarts do
           {project, %{local: parts.local, host: programs, dir: node.home, project: here}}
         end
 
-      commit = if status.state == :up, do: status.commit
-      {:ok, %{cap: node[:cap] || 0, node: commit, link: link, projects: projects}}
+      told = if status.state == :up, do: status, else: %{commit: nil, runs_with: nil}
+      at = %{cap: node[:cap] || 0, node: told.commit, runs_with: told.runs_with}
+      {:ok, Map.merge(at, %{link: link, projects: projects})}
     end
   end
 

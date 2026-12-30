@@ -679,12 +679,17 @@ defmodule CodingAgentFramework.Config do
         ...>   ports: %{intake: 1, mcp: 2}, workstation: "mac"]
         iex> CodingAgentFramework.Config.new(node)
         {:refused, {:bad, :commit}}
-        iex> {:ok, _} = CodingAgentFramework.Config.new(node ++ [commit: "abc"])
+        iex> {:ok, _} = CodingAgentFramework.Config.new(node ++ [commit: "abc", runs_with: "3-aa"])
         iex> CodingAgentFramework.Config.new(node ++ [commit: "abc", mains: %{}])
         {:refused, {:bad, :mains}}
 
   - `commit`: the app's build, as text, which the two ends of a link compare (`Link`). A node
     needs it, and so does an instance with a host that has a node.
+  - `runs_with`: what an instance and a node must have the same for a start or a resume on that node, a
+    text that the app makes and gives to both. Make it from the framework's version and a digest of
+    all that the node's release reads: its code, its tools and its settings. The framework only compares
+    it. Without it the commits are compared, so each deploy closes a node to starts until it is switched. An
+    empty one is `{:bad, :runs_with}`.
   - `lent`: a node's accounts whose login there is a copy its instance sends (F-891), none by
     default. Such a login waits when its copy ended, and is never a `login` prompt. A name not in
     `accounts`, or the key on an instance, is `{:bad, :lent}`.
@@ -832,6 +837,7 @@ defmodule CodingAgentFramework.Config do
     :projects,
     :role,
     :commit,
+    :runs_with,
     :lent,
     :home,
     :instance,
@@ -942,6 +948,7 @@ defmodule CodingAgentFramework.Config do
     agents: true,
     role: :instance,
     commit: nil,
+    runs_with: nil,
     lent: [],
     restart_wait: 5_000,
     sync_bound: %{usual: Runs.sync_timeout(), first: Runs.first_sync_timeout()},
@@ -1057,6 +1064,9 @@ defmodule CodingAgentFramework.Config do
 
       not commit?(fields, node?) ->
         {:refused, {:bad, :commit}}
+
+      Map.get(fields, :runs_with) != nil and not typed?(:name, fields.runs_with) ->
+        {:refused, {:bad, :runs_with}}
 
       not lent?(Map.get(fields, :lent, []), fields, node?) ->
         {:refused, {:bad, :lent}}

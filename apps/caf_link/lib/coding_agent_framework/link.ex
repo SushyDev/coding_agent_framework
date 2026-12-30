@@ -238,8 +238,9 @@ defmodule CodingAgentFramework.Link do
   def open_orders(link), do: Side.call(link, {:read, &unsettled_orders/1})
 
   @doc """
-  Its state, the node's id and commit, and the cursors. `hello` is a reference of the hello that the state
-  comes from, another for each, and nil with none. So a caller can tell a new hello from the one before.
+  Its state, the node's id and commit, the `runs_with` that its hello told or nil, and the cursors. `hello` is a
+  reference of the hello that the state comes from, another for each, and nil with none. So a caller can tell a new
+  hello from the one before.
   """
   @spec status(GenServer.server()) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def status(link), do: Side.call(link, :status)
