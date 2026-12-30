@@ -43,9 +43,15 @@ defmodule CodingAgentFramework.Interventions do
   place where a check looked at it holds nothing new. That place is kept, in memory, only by a
   check that recorded every fact, so a check whose write failed looks at the same transcripts
   again, and so does the first check after a start. It is kept per agent, account and session, so
-  a move, or a second agent with the session, is looked at anew. A transcript that could not be
-  read is not one with no interrupts: its place is not kept, and a cue's check that met one
-  checks again after `again_after:`. The check's answer does not name it.
+  a move, or a second agent with the session, is looked at anew.
+
+  **What a check could not read** (F-1071). A transcript that was not read is not one with no
+  interrupts. The answer names its agent in `unread`, with the answer of the read that failed,
+  and no place is kept for it, so the next check reads it again. The others are checked as usual.
+  A cue's check that met one checks again after `again_after:`. One warning is logged for each
+  agent and reason, not one at each check. A transcript not yet written is not unread. One that
+  held lines and is gone is `{:refused, :no_file}`. No timer is set for it: only a new read by
+  `Transcripts`, which cues, can change the answer.
 
   Who has which session is kept in memory too, and a check reads only the agent rows stamped
   since the last one (F-905, `Sessions.Agents.sessions_since/2`): the feed clock's version makes
@@ -99,11 +105,19 @@ defmodule CodingAgentFramework.Interventions do
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
   @doc """
-  Reads now. Answers `{:ok, %{recorded: states}}` (the states it wrote rows for), or `Acts`'
-  answer when a write did not go. Before the start has read its own rows from `Acts` it answers
-  `{:unknown, :store_busy}`: it cannot tell yet which facts are recorded (F-940).
+  Reads now. Answers `{:ok, %{recorded: states, unread: unread}}`: the states it wrote rows for,
+  and each interactive agent whose interrupts it could not check, as `%{agent: name, reason:
+  answer}`. It answers `Acts`' answer instead when a write did not go. Before the start has read
+  its own rows from `Acts` it answers `{:unknown, :store_busy}`: it cannot tell yet which facts
+  are recorded (F-940).
+
+      Interventions.check(reader)
+      #=> {:ok, %{recorded: [], unread: [%{agent: "app-unit", reason: {:refused, :no_file}}]}}
   """
-  @spec check(GenServer.server(), keyword) :: {:ok, map} | {:refused, term} | {:unknown, term}
+  @spec check(GenServer.server(), keyword) ::
+          {:ok, %{recorded: [String.t()], unread: [%{agent: String.t(), reason: term}]}}
+          | {:refused, term}
+          | {:unknown, term}
   def check(reader, opts \\ []) do
     timeout = Keyword.get(opts, :timeout, @timeout)
     GenServer.call(reader, :check, timeout)
@@ -175,6 +189,8 @@ defmodule CodingAgentFramework.Interventions do
         # F-870: by `{agent, account, session}`, how far `Transcripts` had read when the last
         # check that recorded looked at that transcript.
         looked: %{},
+        # F-1071: by agent, why the last check could not read it; only a change is logged.
+        unread: %{},
         # The place `Intake` last stored, or nil before it took one.
         stored: nil,
         place_every: Keyword.get(opts, :place_every, @place_every),
@@ -258,16 +274,19 @@ defmodule CodingAgentFramework.Interventions do
   # so that check reads again from there. F-870: a transcript that was not read brings one too.
   defp checked(s) do
     {reply, unread, s} = check_now(s)
-    again(s, if(unread, do: :unread, else: reply))
+    # A gone transcript stays gone however often it is asked for.
+    retry = Enum.any?(unread, &(&1.reason != {:refused, :no_file}))
+    again(s, if(retry, do: :unread, else: reply))
   end
 
   defp again(s, outcome), do: %{s | again: Queued.again(outcome, s.again, :check, s.again_after)}
 
-  # Answers the reply, whether a transcript could not be read, and the state.
+  # Answers the reply, the agents it could not read, and the state.
   defp check_now(s) do
     %{who: %{interactive: interactive, by_session: by_session}} = s = who(s)
     {typed, past} = typed(s, interactive, by_session)
     {interrupts, looked, unread} = moved(s, Map.values(interactive))
+    s = log_unread(s, unread)
     facts = typed ++ interrupts
 
     # A write that did not go keeps the place, so its prompt is read again, and what was looked
@@ -281,11 +300,23 @@ defmodule CodingAgentFramework.Interventions do
     end)
     |> case do
       {:ok, s, done} ->
-        {{:ok, %{recorded: done}}, unread, store(%{s | past: past, looked: looked})}
+        {{:ok, %{recorded: done, unread: unread}}, unread,
+         store(%{s | past: past, looked: looked})}
 
       {other, s} ->
         {other, unread, s}
     end
+  end
+
+  defp log_unread(s, unread) do
+    for %{agent: name, reason: reason} <- unread, s.unread[name] != reason do
+      Logger.warning(
+        "Interventions: the transcript of #{name} was not read: #{inspect(reason)}; its " <>
+          "interrupts are not known until a check reads it"
+      )
+    end
+
+    %{s | unread: Map.new(unread, &{&1.agent, &1.reason})}
   end
 
   # Reads the agent rows that changed since the last read, and keeps the others (F-905). A row is
@@ -399,13 +430,13 @@ defmodule CodingAgentFramework.Interventions do
   end
 
   # The interrupts of the transcripts that moved since a check that recorded looked at them, the
-  # places to keep once these are recorded, and whether a read failed (F-870). The places are
+  # places to keep once these are recorded, and the agents whose read failed (F-870). The places are
   # read before the transcripts, so a line written between the two moves its session again. A
   # session with no place was never read: it has no row.
   defp moved(s, rows) do
     case Transcripts.all_reached(s.transcripts) do
       {:ok, reached} ->
-        Enum.reduce(rows, {[], %{}, false}, fn row, {facts, looked, unread} ->
+        Enum.reduce(rows, {[], %{}, []}, fn row, {facts, looked, unread} ->
           key = {row.name, row.account, row.session_id}
           place = reached[{row.account, row.session_id}]
 
@@ -415,19 +446,20 @@ defmodule CodingAgentFramework.Interventions do
           else
             false when place == nil -> {facts, looked, unread}
             false -> {facts, Map.put(looked, key, place), unread}
-            _failed -> {facts, looked, true}
+            failed -> {facts, looked, unread ++ [%{agent: row.name, reason: failed}]}
           end
         end)
 
-      {:refused, _} ->
-        {[], s.looked, true}
+      {:refused, _} = refused ->
+        {[], s.looked, Enum.map(rows, &%{agent: &1.name, reason: refused})}
     end
   end
 
   # The interrupt lines of an interactive agent's transcript that no act of the framework's
   # explains, or the answer of the read that failed.
   defp interrupts(s, %{session_id: sid, account: account, name: name}) do
-    with {:ok, %{interrupts: lines}} <- Transcripts.session(s.transcripts, account, sid),
+    with {:ok, row} <- Transcripts.session(s.transcripts, account, sid),
+         {:ok, lines} <- interrupt_lines(row),
          new = Enum.reject(lines, &MapSet.member?(s.seen, interrupt_state(name, &1))),
          {:ok, own} <- own_interrupts(s, name, new) do
       facts =
@@ -449,6 +481,11 @@ defmodule CodingAgentFramework.Interventions do
       {:ok, facts}
     end
   end
+
+  # A file that held lines and is gone took any later line with it. With no rewrite counted it
+  # was never there: the agent has not written it yet.
+  defp interrupt_lines(%{problem: "no_file", rewrites: n}) when n > 0, do: {:refused, :no_file}
+  defp interrupt_lines(%{interrupts: lines}), do: {:ok, lines}
 
   # The framework's own interrupts of agent `name`, read only for a new line.
   defp own_interrupts(_s, _name, []), do: {:ok, []}
