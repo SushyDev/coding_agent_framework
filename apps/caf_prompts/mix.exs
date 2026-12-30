@@ -18,6 +18,7 @@ defmodule CafPrompts.MixProject do
   defp deps do
     [
       {:caf_acts, in_umbrella: true},
+      {:caf_usage, in_umbrella: true},
       {:caf_store, in_umbrella: true},
       {:caf_intake, in_umbrella: true},
       {:caf_mailbox, in_umbrella: true},
@@ -34,7 +35,6 @@ defmodule CafPrompts.MixProject do
       {:caf_mcp, in_umbrella: true, only: :test},
       {:caf_tmux, in_umbrella: true, only: :test},
       {:caf_transcripts, in_umbrella: true, only: :test},
-      {:caf_usage, in_umbrella: true, only: :test},
       {:caf_recoveries, in_umbrella: true, only: :test},
       {:caf_registry, in_umbrella: true, only: :test},
       {:caf_test, in_umbrella: true, only: :test},

@@ -92,7 +92,10 @@ defmodule CodingAgentFramework.Usage do
   `CodingAgentFramework.Logins.usable/3`: prepared and logged in), by default every account;
   `full_at:` and `model:` (the new work's model, whose own model limits count), as
   `Room.room/3`'s; `week_least:` (percent), for a move: an account with no more weekly room than
-  that comes after the others, as in `Room.standing/3`.
+  that comes after the others, as in `Room.standing/3`; `kept:`, the accounts kept for the main
+  sessions (F-1074), for a delegate's pick: each is left out, and when that leaves none to pick the
+  answer is `{:refused, {:kept_for_mains, retry_at}}`, `retry_at` (ms) the earliest one of the others
+  has room again, or nil when no time is known. A list with none of `among` changes nothing.
 
   Answers `{:ok, account}`; `{:refused, {:none_usable, reasons}}`, each account's answer, when
   none is usable; `{:unknown, {:none_usable, reasons}}` when none is usable and at least one
@@ -123,14 +126,52 @@ defmodule CodingAgentFramework.Usage do
       {:unknown, {:none_usable, %{"a" => {:refused, :x}, "c" => {:unknown, :store_busy}}}}
       iex> CodingAgentFramework.Usage.pick(readings, ["a", "c"], 100, usable: &if(&1 == "c", do: {:unknown, :store_busy}, else: :ok))
       {:ok, "a"}
+      iex> CodingAgentFramework.Usage.pick(readings, ["a", "c"], 100, kept: ["c"])
+      {:ok, "a"}
+      iex> CodingAgentFramework.Usage.pick(readings, ["a", "c"], 100, kept: ["a", "c"])
+      {:refused, {:kept_for_mains, nil}}
   """
   @spec pick(map, [term], integer, keyword) ::
           {:ok, term}
           | {:refused, {:allowance, integer} | {:none_usable, map} | :no_account}
+          | {:refused, {:kept_for_mains, integer | nil}}
           | {:unknown, {:none_usable, map}}
   def pick(readings, among, now \\ System.os_time(:second), opts \\ [])
 
   def pick(readings, among, now, opts) when is_map(readings) and is_list(among) do
+    {kept, opts} = Keyword.pop(opts, :kept, [])
+    others = Enum.reject(among, &(&1 in kept))
+
+    case picked(readings, others, now, opts) do
+      {:refused, why} when others != among -> {:refused, {:kept_for_mains, retry_at(why)}}
+      answer -> answer
+    end
+  end
+
+  def pick(_, _, _, _), do: {:refused, :no_account}
+
+  defp retry_at({:allowance, at}), do: at
+  defp retry_at(_none_usable), do: nil
+
+  @doc """
+  Why a delegate waits or does not go, when the accounts are kept for the main sessions
+  (`{:kept_for_mains, retry_at}`), in words.
+
+      iex> CodingAgentFramework.Usage.kept_words(1_797_078_600_000)
+      "the main sessions' accounts are kept for them, and no other account has room until 2026-12-12T12:30:00.000Z"
+      iex> CodingAgentFramework.Usage.kept_words(nil)
+      "the main sessions' accounts are kept for them, and no other account can take it; no time is known"
+  """
+  @spec kept_words(integer | nil) :: String.t()
+  def kept_words(retry_at) do
+    "the main sessions' accounts are kept for them, and no other account " <>
+      if retry_at,
+        do:
+          "has room until #{retry_at |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601()}",
+        else: "can take it; no time is known"
+  end
+
+  defp picked(readings, among, now, opts) do
     usable = Keyword.get(opts, :usable, fn _ -> :ok end)
     checked = for account <- Enum.uniq(among), do: {account, usable.(account)}
     ok = for {account, answer} <- checked, answer == :ok or match?({:ok, _}, answer), do: account
@@ -160,8 +201,6 @@ defmodule CodingAgentFramework.Usage do
         {:refused, :no_account}
     end
   end
-
-  def pick(_, _, _, _), do: {:refused, :no_account}
 
   @doc """
   Starts `Usage`. Options: `accounts:` (an `Accounts`), `host:` (this host's name, for the

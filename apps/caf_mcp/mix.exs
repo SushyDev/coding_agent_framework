@@ -18,6 +18,7 @@ defmodule CafMcp.MixProject do
   defp deps do
     [
       {:caf_acts, in_umbrella: true},
+      {:caf_usage, in_umbrella: true},
       {:caf_grants, in_umbrella: true},
       {:caf_screen, in_umbrella: true},
       {:caf_shell, in_umbrella: true},
@@ -34,7 +35,6 @@ defmodule CafMcp.MixProject do
       {:caf_tracker, in_umbrella: true, only: :test},
       {:caf_transcripts, in_umbrella: true, only: :test},
       {:caf_turn_costs, in_umbrella: true, only: :test},
-      {:caf_usage, in_umbrella: true, only: :test},
       {:caf_services, in_umbrella: true, only: :test},
       {:caf_test, in_umbrella: true, only: :test},
       {:bandit, "~> 1.14", only: :test},

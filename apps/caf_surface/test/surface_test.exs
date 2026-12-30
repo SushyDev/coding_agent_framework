@@ -28,6 +28,7 @@ defmodule CodingAgentFramework.SurfaceTest do
   alias CodingAgentFramework.Config
   alias CodingAgentFramework.Intake.OwedCalls
   alias CodingAgentFramework.Sessions.{Agents, Table}
+  alias CodingAgentFramework.Store
 
   test "the app reads the limits' history and the waits from the store's file" do
     home = test_dir()
@@ -1623,6 +1624,73 @@ defmodule CodingAgentFramework.SurfaceTest do
         do: {false, "flagged #{account}"},
         else: true
     end
+  end
+
+  # F-1074: the app's answer is a file, so a test changes it while the tree runs.
+  defmodule Keeps do
+    @behaviour CodingAgentFramework.Usable
+    @impl true
+    def usable?(_account, _opts, _part), do: true
+    @impl true
+    def share?(opts, _part), do: File.exists?(opts[:shared])
+  end
+
+  test "of two instances only the one whose app says so keeps its mains' accounts, as they move",
+       ctx do
+    shared = Path.join(ctx.dir, "shared")
+    fields = Keyword.merge(ctx.fields, accounts: ["work", "side"])
+    {:ok, keeps} = Config.new(fields ++ [usable: {Keeps, shared: shared}])
+    parts = start(keeps)
+
+    home = Path.join(ctx.dir, "second")
+    File.mkdir_p!(home)
+    ports = %{intake: free_port(), mcp: free_port()}
+    fields = Keyword.merge(fields, home: home, instance: instance_name("shares"), ports: ports)
+    {:ok, shares} = Config.new(fields)
+    {:ok, server} = CodingAgentFramework.server(shares)
+    on_exit(fn -> Tmux.kill_server(server) end)
+    second = start_supervised!(Supervisor.child_spec({CodingAgentFramework, shares}, id: :second))
+    second = CodingAgentFramework.parts(second)
+    {:ok, sessions} = Table.open(Path.join(home, "caf.db"))
+
+    # A main on another host, on its way from one account to the other: it has both.
+    main = [host: "far", name: "far-main", kind: "main", socket: "/none", status: "running"]
+    main = main ++ [account: "work", move: "draining", move_from: "work", move_to: "side"]
+    main = main ++ [started_at: 0, updated_at: 0]
+    [[row]] = Store.insert(ctx.sessions, "agents", main, "RETURNING id")
+    [[_]] = Store.insert(sessions, "agents", main, "RETURNING id")
+
+    begin = &MCP.call(&1.mcp, "app-main", "start_delegate", args(&2))
+    assert started!(begin.(second, "unit/one")) == "app-unit-one"
+
+    assert {:ok, %{delegate: "app-unit-one", waiting: nil, reason: reason}} =
+             begin.(parts, "unit/one")
+
+    assert reason =~ "the main sessions' accounts are kept for them"
+    assert Table.get(ctx.sessions, "ws", "app-unit-one") == nil
+
+    # The move settled on `side`: the start goes to the account the main left.
+    left = [account: "side", move: nil, move_from: nil, move_to: nil]
+    Store.update(ctx.sessions, "agents", row, left)
+    Delegates.cue(parts.delegates, %{topic: "usable", ids: []})
+
+    on = fn name ->
+      with %{account: a} when is_binary(a) <- Table.get(ctx.sessions, "ws", name), do: {:ok, a}
+    end
+
+    assert {:ok, "work"} = await(fn -> on.("app-unit-one") end, scaled(20_000))
+
+    # The setting true again needs no reload.
+    Store.update(ctx.sessions, "agents", row,
+      move: "draining",
+      move_from: "side",
+      move_to: "work"
+    )
+
+    assert {:ok, %{waiting: nil}} = begin.(parts, "unit/two")
+    File.write!(shared, "")
+    Delegates.cue(parts.delegates, %{topic: "usable", ids: []})
+    assert {:ok, _} = await(fn -> on.("app-unit-two") end, scaled(20_000))
   end
 
   test "the config's usable keeps a start off an account the app flags, in every part that picks",

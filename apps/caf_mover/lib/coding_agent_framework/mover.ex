@@ -314,6 +314,9 @@ defmodule CodingAgentFramework.Mover do
   (not logged in, say: F-189's new-3), or `Usage`'s or `Accounts`' refusal. A target that could
   not be checked fails it with reason `{:unknown, {:usable, why}}` (named) or `{:unknown,
   {:none_usable, reasons}}` (picked): nothing moved, and the move may be claimed again (F-932).
+  A delegate's pick leaves out the accounts that the option `kept:` answers, and with no other the
+  reason is `{:kept_for_mains, retry_at}` (F-1074). A `to:` that comes with an `act:`, a healer's
+  earlier pick, is checked so too; one a person names is not.
   The target account
   must have trusted the agent's folder (its row's `cwd`, `Accounts.trusted/2`, F-831); if not,
   or if that cannot be read, the act fails `{:trust, to, why}` before the stop, and the old
@@ -556,6 +559,7 @@ defmodule CodingAgentFramework.Mover do
           launches: Keyword.get(opts, :launches, @launches),
           queue: [],
           usable: Keyword.get(opts, :usable, &Accounts.ready(s.accounts, &1)),
+          kept: Keyword.get(opts, :kept, fn -> {:ok, []} end),
           account_check: Keyword.get(opts, :account_check),
           check_bound: Keyword.get(opts, :check_bound, @check_bound),
           clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
@@ -619,7 +623,8 @@ defmodule CodingAgentFramework.Mover do
          by = s.clock.() + s.timeout,
          {:ok, act} <- claim(s, actor, row, given, key, by) do
       wake(s, by)
-      s = async(s, row, :begin, fn -> begin(s, row, to, act, by) end)
+      pick = if given && to, do: {:healer, to}, else: to
+      s = async(s, row, :begin, fn -> begin(s, row, pick, act, by) end)
       {:reply, {:ok, %{act: act, from: row.account, to: to}}, s}
     else
       refused ->
@@ -838,17 +843,26 @@ defmodule CodingAgentFramework.Mover do
     end
   end
 
-  defp target(s, row, nil) do
-    case Usage.readings(s.usage, timeout: @step) do
-      {:ok, %{readings: readings}} ->
-        # F-181: among the usable others, by the pick's rule; F-564: for the row's model. F-1058:
-        # one with too little of its week left comes last (Share.tla's PickBelow).
-        Usage.pick(readings, s.accounts.names -- [row.account], System.os_time(:second),
-          usable: s.usable,
-          model: newest(s, Map.get(row, :model)),
-          week_least: @week_least
-        )
+  # F-1074: the account a limit's healer names was a pick of `room/2`, perhaps hours ago, so it is
+  # read again: a main session may have it by now. One a person names stays allowed.
+  defp target(s, row, {:healer, to}) do
+    with {:ok, kept} <- kept(s, row) do
+      if to in kept, do: {:refused, {:kept_for_mains, nil}}, else: target(s, row, to)
+    end
+  end
 
+  defp target(s, row, nil) do
+    with {:ok, kept} <- kept(s, row),
+         {:ok, %{readings: readings}} <- Usage.readings(s.usage, timeout: @step) do
+      # F-181: among the usable others, by the pick's rule; F-564: for the row's model. F-1058:
+      # one with too little of its week left comes last (Share.tla's PickBelow).
+      Usage.pick(readings, s.accounts.names -- [row.account], System.os_time(:second),
+        usable: s.usable,
+        model: newest(s, Map.get(row, :model)),
+        week_least: @week_least,
+        kept: kept
+      )
+    else
       :unread ->
         {:refused, {:usage, :unread}}
 
@@ -862,6 +876,13 @@ defmodule CodingAgentFramework.Mover do
   defp target(s, _row, to) do
     with {:ok, _} <- usable_now(s, to), do: {:ok, to}
   end
+
+  # The accounts a delegate's pick leaves out; a main session's leaves out none.
+  defp kept(s, %{kind: "delegate"}) do
+    with {:unknown, why} <- s.kept.(), do: {:unknown, {:usable, why}}
+  end
+
+  defp kept(_s, _main), do: {:ok, []}
 
   # A running agent, or one at a usage limit whose process is gone (F-191).
   defp movable?(row), do: Agents.running?(row) or limited_gone?(row)

@@ -986,6 +986,18 @@ defmodule CodingAgentFramework.LimitsTest do
     refute_received {:move, _, _, _, _}
   end
 
+  # F-1074: the accounts with room are the mains' own.
+  test "a delegate with only the mains' accounts to move to stays, and says why in words", ctx do
+    agent!(ctx, "app-d1", kind: "delegate")
+    turn!(ctx, "app-d1", true)
+    usage!(ctx, 1_000_000 + 3 * 3600)
+    Agent.update(ctx.world, &Map.put(&1, :room, {:refused, {:kept_for_mains, nil}}))
+    healer = healer!(ctx)
+
+    assert settle(healer, ctx, "app-d1") == "idle"
+    assert limit(ctx, "app-d1")["why"] =~ "no account to move to: the main sessions' accounts are"
+  end
+
   # AccountLimit.tla's Unmark (F-498c): an idle delegate draws no reading of its own, so its
   # account's mark follows the account's record. It stays while `Usage` is unread or holds that
   # limit, and clears with no word once `Usage` holds it no longer, the reset days away. A mark

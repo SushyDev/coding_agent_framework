@@ -24,8 +24,21 @@
 (* parent and the account's record do to it, and reads nothing else of     *)
 (* it.                                                                     *)
 (*                                                                         *)
+(* Accounts kept for the mains (F-1074): the app's `share?/2`, read at every*)
+(* pick for a delegate, says whether it may use an account that a main has.*)
+(* A main has one account, or two while it moves, and none before its start*)
+(* and after its end. While the app says no, a pick leaves those out       *)
+(* (`May`), whether it is a start's, a held start's, or a move's at a limit.*)
+(* So a start is held though such an account has room, and it starts once  *)
+(* another gains room, a main leaves one, or the app says yes. The cues of *)
+(* `usage` and `sessions` bring the first two, and the row's deadline, at  *)
+(* most `check_wait:` away, brings each of the three without a cue. A      *)
+(* delegate that runs on an account when a main comes to it stays there.   *)
+(* KeepMains is FALSE where no main and no setting is in play. A person's  *)
+(* move to a named account is not here: no rule leaves an account out of it.*)
+(*                                                                         *)
 (* Left abstract: time but for the order of bounds (a held row is shown    *)
-(* before the deliver bound expires it); accounts but for "one has room";  *)
+(* before the deliver bound expires it); an account but for its room;      *)
 (* the screen but for readable or not; who sends a message.                *)
 (*                                                                         *)
 (* Fairness: the framework's steps (a pick again, a delivery, a held row   *)
@@ -41,6 +54,8 @@ EXTENDS Integers, FiniteSets
 
 CONSTANTS
     Delegates,  \* the delegates of one parent, e.g. {"d1", "d2"}
+    Accounts,   \* the usable accounts, e.g. {"a", "b"}
+    KeepMains,  \* mains have accounts, and the app may keep them
     MaxMsgs,    \* messages a sender stores to each delegate in all
     Break       \* "none", or the behavior restored (see Breaks)
 
@@ -50,11 +65,13 @@ Breaks == {
     "NoRecheck",          \* a waiting start picks again only at its reset: fact 8
     "StopUnreadable",     \* `stop` of a delegate with report none needs a readable idle screen: fact 1
     "PromptOfEnded",      \* a menu kept on an ended agent's row stays a prompt: fact 5
+    "OnMains",            \* a pick takes a main's account whatever the app says (F-1074)
     "HeldHidden"          \* a held row shows nowhere until the deliver bound: facts 2, 3, 7
 }
 
 ASSUME Break \in Breaks
 ASSUME MaxMsgs \in Nat
+ASSUME KeepMains \in BOOLEAN
 
 Statuses == {"none", "waiting", "running", "finished", "refused", "ended"}
 Procs == {"none", "working", "idle", "unreadable"}
@@ -62,7 +79,10 @@ Procs == {"none", "working", "idle", "unreadable"}
 VARIABLES
     status,   \* the delegate's start row
     answered, \* its waiting start's limit prompt answered (wait) for this reset
-    room,     \* some usable account has room, by the accounts' records
+    roomy,    \* the usable accounts with room, by the accounts' records
+    mains,    \* the accounts that a main has
+    share,    \* the app lets delegates use those too
+    at,       \* the account of its last start or move, or "none"
     reset,    \* the reset a waiting start waits for, plus its margin, has passed
     proc,     \* its process as its screen or stream reads
     report,   \* "none" or "taken"
@@ -72,7 +92,15 @@ VARIABLES
     shown,    \* its held rows shown with their cause, and their senders told
     silent    \* ghost: delegates whose held row expired before it was shown
 
-vars == <<status, answered, room, reset, proc, report, menu, queued, sent, shown, silent>>
+env == <<roomy, mains, share>>
+vars == <<status, answered, roomy, mains, share, at, reset, proc, report, menu, queued, sent, shown,
+          silent>>
+
+-----------------------------------------------------------------------------
+(* What a pick may take: an account with room that is not kept for a main *)
+
+May(a) == a \in roomy /\ (share \/ a \notin mains \/ Break = "OnMains")
+room == \E a \in Accounts : May(a)
 
 -----------------------------------------------------------------------------
 (* What a stall is, and what a way out is *)
@@ -109,22 +137,42 @@ Stalled(d) ==
 -----------------------------------------------------------------------------
 (* The environment *)
 
-RoomChanges ==
-    /\ room' = ~room
-    /\ UNCHANGED <<status, answered, reset, proc, report, menu, queued, sent, shown, silent>>
+RoomChanges(a) ==
+    /\ roomy' = IF a \in roomy THEN roomy \ {a} ELSE roomy \cup {a}
+    /\ UNCHANGED <<mains, share>>
+    /\ UNCHANGED <<status, answered, at, reset, proc, report, menu, queued, sent, shown, silent>>
+
+\* A main starts on an account or ends. A move is both: it takes the new one, and leaves the old
+\* one once it is settled.
+MainsChange(a) ==
+    /\ KeepMains
+    /\ mains' = IF a \in mains THEN mains \ {a} ELSE mains \cup {a}
+    /\ UNCHANGED <<roomy, share>>
+    /\ UNCHANGED <<status, answered, at, reset, proc, report, menu, queued, sent, shown, silent>>
+
+ShareChanges ==
+    /\ KeepMains
+    /\ share' = ~share
+    /\ UNCHANGED <<roomy, mains>>
+    /\ UNCHANGED <<status, answered, at, reset, proc, report, menu, queued, sent, shown, silent>>
 
 ResetPasses ==
     /\ ~reset /\ \E d \in Delegates : status[d] = "waiting"
     /\ reset' = TRUE
-    /\ UNCHANGED <<status, answered, room, proc, report, menu, queued, sent, shown, silent>>
+    /\ UNCHANGED <<status, answered, env, at, proc, report, menu, queued, sent, shown, silent>>
+
+\* The pick, and the start on what it took.
+Placed(d) ==
+    /\ status' = [status EXCEPT ![d] = "running"] /\ proc' = [proc EXCEPT ![d] = "working"]
+    /\ \E a \in Accounts : May(a) /\ at' = [at EXCEPT ![d] = a]
 
 \* The parent asks for a start: every usable account limited makes it wait.
 Start(d) ==
     /\ status[d] = "none"
     /\ IF room
-       THEN status' = [status EXCEPT ![d] = "running"] /\ proc' = [proc EXCEPT ![d] = "working"]
-       ELSE status' = [status EXCEPT ![d] = "waiting"] /\ UNCHANGED proc
-    /\ UNCHANGED <<answered, room, reset, report, menu, queued, sent, shown, silent>>
+       THEN Placed(d)
+       ELSE status' = [status EXCEPT ![d] = "waiting"] /\ UNCHANGED <<proc, at>>
+    /\ UNCHANGED <<answered, env, reset, report, menu, queued, sent, shown, silent>>
 
 \* A turn ends, its reply the report or not (the report then never comes: fact 1).
 TurnEnds(d, r) ==
@@ -133,34 +181,34 @@ TurnEnds(d, r) ==
     /\ IF status[d] = "running" /\ r = "taken"
        THEN status' = [status EXCEPT ![d] = "finished"] /\ report' = [report EXCEPT ![d] = "taken"]
        ELSE UNCHANGED <<status, report>>
-    /\ UNCHANGED <<answered, room, reset, menu, queued, sent, shown, silent>>
+    /\ UNCHANGED <<answered, env, at, reset, menu, queued, sent, shown, silent>>
 
 \* A garbled redraw the screen reader cannot place, or a redraw that mends it.
 Garbles(d) ==
     /\ Live(d) /\ proc[d] \in {"working", "idle"}
     /\ proc' = [proc EXCEPT ![d] = "unreadable"]
-    /\ UNCHANGED <<status, answered, room, reset, report, menu, queued, sent, shown, silent>>
+    /\ UNCHANGED <<status, answered, env, at, reset, report, menu, queued, sent, shown, silent>>
 
 Mends(d) ==
     /\ Live(d) /\ proc[d] = "unreadable"
     /\ proc' = [proc EXCEPT ![d] = "idle"]
-    /\ UNCHANGED <<status, answered, room, reset, report, menu, queued, sent, shown, silent>>
+    /\ UNCHANGED <<status, answered, env, at, reset, report, menu, queued, sent, shown, silent>>
 
 MenuDrawn(d) ==
     /\ Live(d) /\ proc[d] = "working" /\ ~menu[d]
     /\ menu' = [menu EXCEPT ![d] = TRUE]
-    /\ UNCHANGED <<status, answered, room, reset, proc, report, queued, sent, shown, silent>>
+    /\ UNCHANGED <<status, answered, env, at, reset, proc, report, queued, sent, shown, silent>>
 
 \* A person answers the menu at the viewer or through the inbox.
 MenuAnswered(d) ==
     /\ MenuPrompt(d)
     /\ menu' = [menu EXCEPT ![d] = FALSE]
-    /\ UNCHANGED <<status, answered, room, reset, proc, report, queued, sent, shown, silent>>
+    /\ UNCHANGED <<status, answered, env, at, reset, proc, report, queued, sent, shown, silent>>
 
 Message(d) ==
     /\ Live(d) /\ sent[d] < MaxMsgs
     /\ queued' = [queued EXCEPT ![d] = @ + 1] /\ sent' = [sent EXCEPT ![d] = @ + 1]
-    /\ UNCHANGED <<status, answered, room, reset, proc, report, menu, shown, silent>>
+    /\ UNCHANGED <<status, answered, env, at, reset, proc, report, menu, shown, silent>>
 
 -----------------------------------------------------------------------------
 (* A person or a parent *)
@@ -168,12 +216,12 @@ Message(d) ==
 AnswerWait(d) ==
     /\ status[d] = "waiting" /\ ~answered[d]
     /\ answered' = [answered EXCEPT ![d] = TRUE]
-    /\ UNCHANGED <<status, room, reset, proc, report, menu, queued, sent, shown, silent>>
+    /\ UNCHANGED <<status, env, at, reset, proc, report, menu, queued, sent, shown, silent>>
 
 AnswerLeave(d) ==
     /\ status[d] = "waiting" /\ ~answered[d]
     /\ status' = [status EXCEPT ![d] = "refused"]
-    /\ UNCHANGED <<answered, room, reset, proc, report, menu, queued, sent, shown, silent>>
+    /\ UNCHANGED <<answered, env, at, reset, proc, report, menu, queued, sent, shown, silent>>
 
 \* The parent's stop: a waiting start is refused (stopped); a live delegate ends, its branch
 \* and worktree kept. Its agent row keeps its menu field.
@@ -181,12 +229,12 @@ Stop(d) ==
     /\ StopEnabled(d)
     /\ status' = [status EXCEPT ![d] = IF status[d] = "waiting" THEN "refused" ELSE "ended"]
     /\ proc' = [proc EXCEPT ![d] = "none"]
-    /\ UNCHANGED <<answered, room, reset, report, menu, queued, sent, shown, silent>>
+    /\ UNCHANGED <<answered, env, at, reset, report, menu, queued, sent, shown, silent>>
 
 Interrupt(d) ==
     /\ InterruptEnabled(d)
     /\ proc' = [proc EXCEPT ![d] = "idle"]
-    /\ UNCHANGED <<status, answered, room, reset, report, menu, queued, sent, shown, silent>>
+    /\ UNCHANGED <<status, answered, env, at, reset, report, menu, queued, sent, shown, silent>>
 
 -----------------------------------------------------------------------------
 (* The framework *)
@@ -195,37 +243,43 @@ Interrupt(d) ==
 Recheck(d) ==
     /\ Break # "NoRecheck"
     /\ status[d] = "waiting" /\ room
-    /\ status' = [status EXCEPT ![d] = "running"] /\ proc' = [proc EXCEPT ![d] = "working"]
-    /\ UNCHANGED <<answered, room, reset, report, menu, queued, sent, shown, silent>>
+    /\ Placed(d)
+    /\ UNCHANGED <<answered, env, reset, report, menu, queued, sent, shown, silent>>
+
+\* A move at a usage limit, by the same pick; with nothing to take, the delegate stays (Move.tla).
+MoveAtLimit(d) ==
+    /\ Live(d) /\ at[d] \notin roomy
+    /\ \E a \in Accounts : May(a) /\ at' = [at EXCEPT ![d] = a]
+    /\ UNCHANGED <<status, answered, env, reset, proc, report, menu, queued, sent, shown, silent>>
 
 \* Limit.tla's StartAtReset: at the reset it picks again, or waits for the next reset.
 AtReset(d) ==
     /\ status[d] = "waiting" /\ reset
     /\ reset' = FALSE
     /\ IF room
-       THEN status' = [status EXCEPT ![d] = "running"] /\ proc' = [proc EXCEPT ![d] = "working"]
-       ELSE UNCHANGED <<status, proc>>
+       THEN Placed(d)
+       ELSE UNCHANGED <<status, proc, at>>
     /\ answered' = [answered EXCEPT ![d] = FALSE]
-    /\ UNCHANGED <<room, report, menu, queued, sent, shown, silent>>
+    /\ UNCHANGED <<env, report, menu, queued, sent, shown, silent>>
 
 \* A row goes into an ended turn only.
 Deliver(d) ==
     /\ queued[d] > 0 /\ Live(d) /\ proc[d] = "idle"
     /\ queued' = [queued EXCEPT ![d] = @ - 1] /\ proc' = [proc EXCEPT ![d] = "working"]
     /\ shown' = [shown EXCEPT ![d] = FALSE]
-    /\ UNCHANGED <<status, answered, room, reset, report, menu, sent, silent>>
+    /\ UNCHANGED <<status, answered, env, at, reset, report, menu, sent, silent>>
 
 \* Past the short bound a held row shows its cause on the agent and tells its sender.
 ShowHeld(d) ==
     /\ Break # "HeldHidden"
     /\ Held(d) /\ ~shown[d]
     /\ shown' = [shown EXCEPT ![d] = TRUE]
-    /\ UNCHANGED <<status, answered, room, reset, proc, report, menu, queued, sent, silent>>
+    /\ UNCHANGED <<status, answered, env, at, reset, proc, report, menu, queued, sent, silent>>
 
 Unshow(d) ==
     /\ shown[d] /\ ~Held(d)
     /\ shown' = [shown EXCEPT ![d] = FALSE]
-    /\ UNCHANGED <<status, answered, room, reset, proc, report, menu, queued, sent, silent>>
+    /\ UNCHANGED <<status, answered, env, at, reset, proc, report, menu, queued, sent, silent>>
 
 \* F-440's deliver bound, far longer than the show's: a held row is shown before it.
 Expire(d) ==
@@ -233,20 +287,23 @@ Expire(d) ==
     /\ queued' = [queued EXCEPT ![d] = 0]
     /\ shown' = [shown EXCEPT ![d] = FALSE]
     /\ silent' = IF shown[d] THEN silent ELSE silent \cup {d}
-    /\ UNCHANGED <<status, answered, room, reset, proc, report, menu, sent>>
+    /\ UNCHANGED <<status, answered, env, at, reset, proc, report, menu, sent>>
 
 \* An agent that ended takes no row (Mailbox's EndedNotDelivered).
 Ended(d) ==
     /\ queued[d] > 0 /\ status[d] \in {"ended", "refused"}
     /\ queued' = [queued EXCEPT ![d] = 0]
-    /\ UNCHANGED <<status, answered, room, reset, proc, report, menu, sent, shown, silent>>
+    /\ UNCHANGED <<status, answered, env, at, reset, proc, report, menu, sent, shown, silent>>
 
 -----------------------------------------------------------------------------
 
 Init ==
     /\ status = [d \in Delegates |-> "none"]
     /\ answered = [d \in Delegates |-> FALSE]
-    /\ room \in BOOLEAN /\ reset = FALSE
+    /\ roomy \in SUBSET Accounts /\ reset = FALSE
+    /\ mains \in (IF KeepMains THEN SUBSET Accounts ELSE {{}})
+    /\ share \in (IF KeepMains THEN BOOLEAN ELSE {TRUE})
+    /\ at = [d \in Delegates |-> "none"]
     /\ proc = [d \in Delegates |-> "none"]
     /\ report = [d \in Delegates |-> "none"]
     /\ menu = [d \in Delegates |-> FALSE]
@@ -259,9 +316,12 @@ Framework(d) ==
 Outside(d) ==
     \/ Start(d) \/ TurnEnds(d, "taken") \/ TurnEnds(d, "none") \/ Garbles(d) \/ Mends(d)
     \/ MenuDrawn(d) \/ MenuAnswered(d) \/ Message(d)
-    \/ AnswerWait(d) \/ AnswerLeave(d) \/ Stop(d) \/ Interrupt(d)
+    \/ MoveAtLimit(d) \/ AnswerWait(d) \/ AnswerLeave(d) \/ Stop(d) \/ Interrupt(d)
 
-Next == RoomChanges \/ ResetPasses \/ \E d \in Delegates : Framework(d) \/ Outside(d)
+Next ==
+    \/ \E a \in Accounts : RoomChanges(a) \/ MainsChange(a)
+    \/ ShareChanges \/ ResetPasses
+    \/ \E d \in Delegates : Framework(d) \/ Outside(d)
 
 \* Strong where the environment may take a step's chance away and give it back for ever (a
 \* screen garbled and mended, room gained and lost): each part reads again at every cue.
@@ -277,7 +337,8 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 
 TypeOK ==
     /\ status \in [Delegates -> Statuses] /\ answered \in [Delegates -> BOOLEAN]
-    /\ room \in BOOLEAN /\ reset \in BOOLEAN
+    /\ roomy \subseteq Accounts /\ mains \subseteq Accounts /\ share \in BOOLEAN
+    /\ at \in [Delegates -> Accounts \cup {"none"}] /\ reset \in BOOLEAN
     /\ proc \in [Delegates -> Procs] /\ report \in [Delegates -> {"none", "taken"}]
     /\ menu \in [Delegates -> BOOLEAN] /\ queued \in [Delegates -> 0..MaxMsgs]
     /\ sent \in [Delegates -> 0..MaxMsgs] /\ shown \in [Delegates -> BOOLEAN]
@@ -292,7 +353,12 @@ NoSilentExpiry == silent = {}
 \* The whole tree: a stall with no way out ends by itself, or gains a way out.
 NoSilentStall == \A d \in Delegates : (Stalled(d) /\ ~WayOut(d)) ~> (~Stalled(d) \/ WayOut(d))
 
-\* A waiting start starts once an account has room, without its reset.
+\* No start, held start or move puts a delegate on a main's account while the app says no.
+KeptForMains ==
+    [][\A d \in Delegates : at'[d] # at[d] => share \/ at'[d] \notin mains]_vars
+
+\* A waiting start starts once an account that it may take has room, without its reset: another
+\* gained room, a main left one, or the app lets delegates share again.
 StartsOnRoom ==
     \A d \in Delegates : (status[d] = "waiting" /\ room) ~> (status[d] # "waiting" \/ ~room)
 

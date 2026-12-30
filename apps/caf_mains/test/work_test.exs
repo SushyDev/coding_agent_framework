@@ -55,6 +55,32 @@ defmodule CodingAgentFramework.MainsWorkTest do
     assert Work.states(ctx.work, Map.keys(expected)) == expected
   end
 
+  # F-1074: what a delegate's pick leaves out while the app keeps the mains' accounts for them.
+  test "the mains' accounts: from a start until the end, both in a move, on every host", ctx do
+    assert Work.accounts(ctx.work) == []
+
+    for {name, status, more} <- [
+          {"rests", "stopped", [account: "a"]},
+          {"moves", "running", [account: "b", move: "draining", move_from: "b", move_to: "c"]},
+          {"far", "running", [account: "d", host: "other"]},
+          {"over", "ended", [account: "x"]},
+          {"declared", "declared", [account: "x"]},
+          {"delegate", "running", [account: "x", kind: "delegate"]}
+        ] do
+      first = [host: "h", name: name, kind: "main", socket: "/none", status: status]
+      row = Keyword.merge(first ++ [started_at: 0, updated_at: 0], more)
+      Store.insert(ctx.agents, "agents", row)
+    end
+
+    assert Enum.sort(Work.accounts(ctx.work)) == ~w(a b c d)
+
+    # A start whose lease is not granted yet has its account, and a refused one has none.
+    row(ctx.db, "refused", "refused")
+    refute "work" in Work.accounts(ctx.work)
+    row(ctx.db, "starts", "starting")
+    assert "work" in Work.accounts(ctx.work)
+  end
+
   test "30 leases take the statements of one, each by an index", ctx do
     held =
       for n <- 1..30 do

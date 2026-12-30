@@ -747,6 +747,41 @@ defmodule CodingAgentFramework.MoverTest do
     assert Mover.room(mover(), "d1") == {:ok, "third"}
   end
 
+  # F-1074: an account kept for the mains is no pick for a delegate, and one for a main. A person
+  # may name it. The healer's act names a pick made earlier, so that one is read again.
+  test "a delegate's move picks no account kept for the mains, and a person may name one", ctx do
+    GenServer.stop(mover(), :shutdown)
+    kept = start_supervised!({Agent, fn -> {:ok, ["spare"]} end}, id: :kept)
+    usage = {Usage, accounts: ctx.accounts, host: "test", db: Path.join(ctx.dir, "usage.db")}
+    usage = start_supervised!(usage)
+    assert {:ok, _} = Usage.read(usage)
+    opts = [usage: usage, kept: fn -> Agent.get(kept, & &1) end]
+    MoverSetup.restart(%{ctx | mover_opts: Keyword.merge(ctx.mover_opts, opts)})
+    main(ctx)
+    {:ok, account} = Accounts.ready(ctx.accounts, "work")
+    assert {:ok, %{session_id: sid}} = headless(ctx, "d1", account)
+    write_transcript(ctx, "work", sid)
+    assert {:ok, _} = stream_when(ctx, sid, & &1.idle)
+
+    assert Mover.room(mover(), "d1") == {:refused, {:kept_for_mains, nil}}
+    assert Mover.room(mover(), "main") == {:ok, "spare"}
+
+    {:ok, %{act: act}} = Mover.move(mover(), "operator", "d1")
+    assert failed(ctx, act) == ~s(["kept_for_mains",null])
+
+    detail = %{from: "work", to: "spare"}
+    {:ok, healed} = Acts.claim(ctx.acts, "healer", "d1", "f-1074", "move", detail: detail)
+    assert {:ok, _} = Mover.move(mover(), "healer", "d1", to: "spare", act: healed)
+    assert failed(ctx, healed) == ~s(["kept_for_mains",null])
+
+    Agent.update(kept, fn _ -> {:unknown, :down} end)
+    assert Mover.room(mover(), "d1") == {:unknown, {:usable, :down}}
+    assert %{account: "work", move: nil} = row(ctx, "d1")
+
+    {:ok, %{act: _}} = begun(ctx, "d1", Mover.move(mover(), "operator", "d1", to: "spare"))
+    assert {:ok, _} = row_when(ctx, "d1", &moved?(&1, "spare"))
+  end
+
   # NoResumeOnRefused for a move (F-210), PickOnly: the app flags the target while the move waits
   # for the delegate's turn to end, so its resume reads `usable:` again and goes back to its own
   # account; with that one flagged too, it is left down with the app's reason.

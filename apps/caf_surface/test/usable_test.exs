@@ -34,6 +34,28 @@ defmodule CodingAgentFramework.UsableTest do
              {:refused, {:app, "same organization as side"}}
   end
 
+  # F-1074: `share?/2` is optional, and its answer `false` alone keeps the mains' accounts.
+  defmodule Sharing do
+    @behaviour CodingAgentFramework.Usable
+    @impl true
+    def usable?(_account, _opts, _part), do: true
+    @impl true
+    def share?(opts, _part), do: opts[:answer].()
+  end
+
+  test "what a delegate's pick leaves out: the mains' accounts while the app does not share them" do
+    mains = fn -> ["work"] end
+    kept = &Usable.kept({Sharing, answer: &1}, fn _ -> nil end, mains)
+
+    assert Usable.kept(nil, &no_part/1, mains) == {:ok, []}
+    assert Usable.kept(@entry, &no_part/1, mains) == {:ok, []}
+    assert kept.(fn -> true end) == {:ok, []}
+    assert kept.(fn -> false end) == {:ok, ["work"]}
+    assert kept.(fn -> nil end) == {:unknown, {:bad_answer, Sharing, nil}}
+    assert {:unknown, {:raised, Sharing, "down"}} = kept.(fn -> raise "down" end)
+    assert {:unknown, {:exit, Sharing, :gone}} = kept.(fn -> exit(:gone) end)
+  end
+
   test "the config holds no usable: every account is the framework's check alone" do
     assert Usable.check(nil, "flagged", &no_part/1) == :ok
   end

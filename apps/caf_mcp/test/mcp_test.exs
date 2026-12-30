@@ -66,6 +66,10 @@ defmodule CodingAgentFramework.MCPTest do
         branch == "unit/limited" ->
           {:ok, Map.put(answer, :waiting, 1_800_000_000)}
 
+        # F-1074: one that waits since the accounts are kept for the main sessions.
+        branch == "unit/kept" ->
+          {:ok, Map.merge(answer, %{waiting: nil, reason: {:kept_for_mains, nil}})}
+
         # F-943: no report comes of `unit/open`, whose work stays open.
         branch == "unit/open" ->
           {:ok, %{answer | brief_uuid: "open"}}
@@ -794,6 +798,14 @@ defmodule CodingAgentFramework.MCPTest do
 
     assert MCP.call(mcp, "app-main", "run_delegate", args) ==
              {:ok, %{delegate: "app-unit-limited", waiting: 1_800_000_000}}
+
+    # F-1074: and why, in words, when the accounts are kept for the main sessions.
+    args = %{args | "branch" => "unit/kept"}
+
+    assert {:ok, %{delegate: "app-unit-kept", waiting: nil, reason: reason}} =
+             MCP.call(mcp, "app-main", "run_delegate", args)
+
+    assert reason =~ "the main sessions' accounts are kept for them"
 
     refute_received {:await, _, _}
   end

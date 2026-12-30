@@ -827,6 +827,16 @@ defmodule CodingAgentFramework.Sessions.Table do
   end
 
   @doc """
+  Every host's main sessions that started and did not end, each its account and its move's two,
+  which are nil while it does not move (F-1074).
+  """
+  @spec mains(db) :: [row]
+  def mains(db) do
+    where = "kind = 'main' AND status NOT IN ('declared', 'ended') ORDER BY id"
+    Store.select(db, "agents", [:account, :move_from, :move_to], where, [])
+  end
+
+  @doc """
   The host's rows that `by` names, oldest first (F-265), filtered in the query:
   `{:session_id, id}`, the row whose current session is `id` (a resume that took a new id
   rewrote the column, so an earlier id finds nothing), or `{:meta, {key, value}}`, the rows

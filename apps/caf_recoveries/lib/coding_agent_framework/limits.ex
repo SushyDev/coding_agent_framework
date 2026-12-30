@@ -683,7 +683,8 @@ defmodule CodingAgentFramework.Limits do
         own_move(s, list, row, l, to)
 
       {outcome, why} when outcome in [:refused, :unknown] and row.kind == "delegate" ->
-        text = "no account to move to: #{inspect(why)}"
+        why = with {:kept_for_mains, at} <- why, do: CodingAgentFramework.Usage.kept_words(at)
+        text = "no account to move to: #{if is_binary(why), do: why, else: inspect(why)}"
         if l["why"] != text, do: put(s, row.name, l, %{"why" => text})
 
       _near_or_asked ->
@@ -740,7 +741,7 @@ defmodule CodingAgentFramework.Limits do
         nil
 
       {:ok, %{status: status} = act} when status in ["settled", "interrupted"] ->
-        why = unchecked(row, act) || "its move did not go: #{act.outcome || status} #{act.reason}"
+        why = unmoved(row, act) || "its move did not go: #{act.outcome || status} #{act.reason}"
         ask(s, row, l, why)
 
       _open_or_unread ->
@@ -762,8 +763,11 @@ defmodule CodingAgentFramework.Limits do
 
   # F-932: a move whose target account could not be checked moved nothing, and its claim is
   # free, so the prompt says so and that it may be asked again, not an outcome to guess at.
-  defp unchecked(row, %{outcome: "failed", reason: reason}) when is_binary(reason) do
+  defp unmoved(row, %{outcome: "failed", reason: reason}) when is_binary(reason) do
     case JSON.decode(reason) do
+      {:ok, ["kept_for_mains", at]} ->
+        "#{row.name} was not moved: #{CodingAgentFramework.Usage.kept_words(at)}."
+
       {:ok, ["unknown", [why, _]]} when why in ["usable", "none_usable"] ->
         "#{row.name} was not moved: its account could not be checked. Try again."
 
@@ -772,7 +776,7 @@ defmodule CodingAgentFramework.Limits do
     end
   end
 
-  defp unchecked(_row, _act), do: nil
+  defp unmoved(_row, _act), do: nil
 
   # The claim on the row first, then the word to go on stored, so the move's resume carries it
   # as its first row (F-191, `Move.tla`'s WordStored), then the `Mover`. A refusal or an unknown
