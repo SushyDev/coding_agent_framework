@@ -360,6 +360,8 @@ for {module, change} <- [{IdleControlTest, nil}, {IdleTurnedOffTest, false}] do
 
       result = await_compaction(ctx, 62 * 60_000)
       record(ctx, "idle", "posts: #{inspect(posts)}\ncompaction: #{inspect(result)}\n")
+      # The run may go to another host, whose records do not come back: its output does.
+      IO.puts("#{name} on #{release()}: compaction #{inspect(result)}, posts #{inspect(posts)}")
       record_screen!(ctx, ctx.main, "idle-screen", "after the idle hour")
       # Without the control's compaction the other session's quiet hour proves nothing.
       if @change == nil, do: assert({:ok, _} = result)
