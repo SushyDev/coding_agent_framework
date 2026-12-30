@@ -389,7 +389,8 @@ defmodule CodingAgentFramework.Runs do
     # project from its folder. F-894: it grants a light run by its name and its command.
     # F-891: a node's instance reads from the command what the run needs.
     set -- --data-urlencode "cmd=$cmd" --data-urlencode "cwd=$PWD"
-    [ -z "$tell" ] || set -- "$@" --data-urlencode "fetch=$fetch"
+    [ -z "$tell" ] || set -- "$@" --data-urlencode "fetch=$fetch" --data-urlencode "beside=$beside" \
+      --data-urlencode "data=$data"
   else
     set --
   fi
@@ -1823,12 +1824,13 @@ defmodule CodingAgentFramework.Runs do
   end
 
   # The caller's own text (F-888), which the framework never reads.
-  defp data(field) when field in [nil, ""], do: nil
+  @doc false
+  def data(field) when field in [nil, ""], do: nil
 
-  defp data(field) when is_binary(field) and byte_size(field) <= @data_max,
+  def data(field) when is_binary(field) and byte_size(field) <= @data_max,
     do: if(String.valid?(field) and not (field =~ ~r/[\r\n]/), do: field, else: :bad)
 
-  defp data(_field), do: :bad
+  def data(_field), do: :bad
 
   # The paths `--fetch` names, one a line, relative to the worktree (F-304): none absolute, none
   # that leaves it, so a bad one refuses the run before anything runs.

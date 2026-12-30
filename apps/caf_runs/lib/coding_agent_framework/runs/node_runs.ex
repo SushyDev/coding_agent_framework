@@ -16,6 +16,9 @@ defmodule CodingAgentFramework.Runs.NodeRuns do
   `tree` is nil until the instance is told of the run, which waits for the snapshot of the agent's worktree
   (`Runs.RunTree`). Then it is the snapshot's commit, or `none` for a run that stays on this host.
 
+  `keeps` is what the last order said of the run's options, their names (`Runs.HostRuns.keeps/1`) with spaces between.
+  It is empty when the order named none, and nil until one came.
+
   An order `run` has the process too. One for a run with no row makes it, as after a lost store. One that
   names another process than the row gives the row that process, since the instance has its lease.
 
@@ -41,9 +44,10 @@ defmodule CodingAgentFramework.Runs.NodeRuns do
       []
   """
 
+  alias CodingAgentFramework.Runs.HostRuns
   alias CodingAgentFramework.Store
 
-  @columns ~w(run agent fence pid start state line job on_host size gap tree)a
+  @columns ~w(run agent fence pid start state line job on_host size gap tree keeps)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS node_runs (run TEXT PRIMARY KEY, agent TEXT NOT NULL,
@@ -60,7 +64,8 @@ defmodule CodingAgentFramework.Runs.NodeRuns do
       "on_host TEXT",
       "size INTEGER",
       "gap TEXT",
-      "tree TEXT DEFAULT 'none'"
+      "tree TEXT DEFAULT 'none'",
+      "keeps TEXT"
     ]
   ]
 
@@ -76,7 +81,8 @@ defmodule CodingAgentFramework.Runs.NodeRuns do
           on_host: String.t() | nil,
           size: non_neg_integer | nil,
           gap: String.t() | nil,
-          tree: String.t() | nil
+          tree: String.t() | nil,
+          keeps: String.t() | nil
         }
 
   @doc "Opens the node's store with the tables."
@@ -94,7 +100,7 @@ defmodule CodingAgentFramework.Runs.NodeRuns do
   @doc """
   Answers the fact `run` (rule 1), once, with the `commit` of the run's snapshot. nil: the run stays on this host.
   `wait` is what is left of its wait, in ms. `fetch`, the paths to bring back, goes only with a commit: a run on
-  this host has its files here. `owner` says whether the agent's name is `"proven"` or `"typed"`. `[]` when it was told before, or is over.
+  this host has its files here. `timeout` and `data` go when the wrapper named them. `owner` says whether the agent's name is `"proven"` or `"typed"`. `[]` when it was told before, or is over.
   """
   @spec ready(Store.db(), map, String.t() | nil) :: [map]
   def ready(db, run, commit) do
@@ -117,7 +123,8 @@ defmodule CodingAgentFramework.Runs.NodeRuns do
 
         back = if commit, do: Map.get(run, :fetch, []), else: []
         body = if back == [], do: body, else: Map.put(body, "fetch", Enum.join(back, "\n"))
-        [%{agent: run.agent, kind: "run", fence: fence, body: body}]
+        options = for name <- HostRuns.keeps(run), do: {name, run[String.to_existing_atom(name)]}
+        [%{agent: run.agent, kind: "run", fence: fence, body: Enum.into(options, body)}]
     end
   end
 
@@ -138,17 +145,18 @@ defmodule CodingAgentFramework.Runs.NodeRuns do
   def take(db, %{n: n, agent: agent, fence: fence, body: body}) do
     row = [run: body["run"], agent: agent, fence: fence, pid: body["pid"], start: body["start"]]
     away = [job: body["job"], on_host: body["host"], size: body["size"], gap: body["gap"]]
+    keeps = Enum.join(body["keeps"] || [], " ")
     same = "node_runs.pid = excluded.pid AND node_runs.start = excluded.start"
 
     Store.insert(
       db,
       "node_runs",
-      row ++ away ++ [state: "open", line: body["line"], tree: "none"],
+      row ++ away ++ [state: "open", line: body["line"], tree: "none", keeps: keeps],
       """
       ON CONFLICT (run) DO UPDATE SET agent = excluded.agent, fence = excluded.fence,
         line = CASE WHEN #{same} THEN coalesce(excluded.line, node_runs.line) ELSE excluded.line END,
         job = CASE WHEN #{same} THEN coalesce(excluded.job, node_runs.job) ELSE excluded.job END,
-        on_host = excluded.on_host, size = excluded.size, gap = excluded.gap,
+        on_host = excluded.on_host, size = excluded.size, gap = excluded.gap, keeps = excluded.keeps,
         pid = excluded.pid, start = excluded.start, state = 'open', over_at = NULL
       WHERE node_runs.state = 'open' OR NOT (#{same})
       """

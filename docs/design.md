@@ -6817,7 +6817,12 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   it. The node looks at the process every 2 s, and tells `run_over` once it is gone. The end of the
   connection says nothing, as it ends when the command begins. With the link down the run waits, says so,
   and is refused `caller_gone` at its own wait's end. An agent runs only heavy commands there, on its own
-  host or where the pool sends them (below). `--host`, `--pool` and any other class are refused `not_on_this_host`, with the name.
+  host or where the pool sends them (below). `--host`, `--pool`, `--beside` and any other class are refused `not_on_this_host`, with the name.
+- **The options of such a command** (F-1075, rule 8 of `HostRun.tla`). `--timeout` and `--data` go in the fact `run`, under
+  the bounds of a run asked on the instance, and the job on the other host has them. Each order names in `keeps` the
+  options that the instance took. When it lacks one that the wrapper named, as from an instance of an older release, the
+  node refuses the wrapper `not_kept` and the option's name, so its run ends and no success is read. An option that a
+  node's run cannot honor is refused by its name before the node stores the run. A new option needs its name in `keeps`.
 - **The agent that such a command names is proven** (F-891, `RunOwner.tla`, `Runs.NodePlug`). The name on the wrapper's line was
   typed, so the node reads in which agent's scope the wrapper's process is, before it stores the run. An ask in the name of
   another agent is refused `not_your_name`, one in no agent's scope `no_owner`, and one that can't be read `owner_unread`,
