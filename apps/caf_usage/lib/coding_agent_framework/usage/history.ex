@@ -45,23 +45,16 @@ defmodule CodingAgentFramework.Usage.History do
   end
 
   @doc """
-  The rows in the file at `path`, oldest first (`Store.Page.read/3`'s `from:`, `until:`,
-  `limit:` and `next:`, and `account:`). Each has `at`, when it was written (ms), `seen_at`,
-  when the reading was seen (ms), `account`, `used` and `five_used` (percent), `resets_at`,
-  `five_resets_at` and `limited_until` (Unix seconds), `limit_window` and `source`.
+  The rows in the file at `path`, oldest first (`Store.Page.read/3`'s query, and `account:`).
+  `at` (written) and `seen_at` are ms; the resets and `limited_until` are Unix seconds.
 
       History.read(path, account: "a", from: since)
-      #=> {:ok, %{rows: [%{account: "a", used: 41.0, ...}], next: nil}}
   """
   @spec read(String.t(), keyword | map) :: {:ok, map} | {:refused, term}
   def read(path, query) do
-    with {:ok, page} <-
-           Page.read(path, query,
-             table: "usage_history",
-             time: :at,
-             columns: @columns,
-             filters: [:account]
-           ),
+    spec = [table: "usage_history", time: :at, columns: @columns, filters: [:account]]
+
+    with {:ok, page} <- Page.read(path, query, spec),
          do: {:ok, %{page | rows: Enum.map(page.rows, &Map.delete(&1, :id))}}
   end
 

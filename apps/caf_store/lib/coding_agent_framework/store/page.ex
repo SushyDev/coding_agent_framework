@@ -17,9 +17,7 @@ defmodule CodingAgentFramework.Store.Page do
   name in `filters`, a column that must equal its text. `spec` may give `where:`, a condition
   of its own. A file that has no such table yet has no rows.
 
-      Page.read(path, [from: 0, limit: 2], table: "usage_history", time: :at,
-        columns: [:account, :used], filters: [:account])
-      #=> {:ok, %{rows: [%{account: "a", used: 4.0, at: 1, id: 1}], next: nil}}
+      Page.read(path, [limit: 2], table: "usage_history", time: :at, columns: [:account])
   """
   @spec read(String.t(), keyword | map, keyword) ::
           {:ok, %{rows: [map], next: String.t() | nil}} | {:refused, term}
@@ -57,12 +55,9 @@ defmodule CodingAgentFramework.Store.Page do
   defp cursor(nil), do: {:ok, nil}
 
   defp cursor(text) do
-    with [at, id] <- String.split(text, "."),
-         {at, ""} <- Integer.parse(at),
-         {id, ""} <- Integer.parse(id) do
-      {:ok, {at, id}}
-    else
-      _ -> {:refused, {:bad, :next}}
+    case Regex.run(~r/\A(\d+)\.(\d+)\z/, text, capture: :all_but_first) do
+      [at, id] -> {:ok, {String.to_integer(at), String.to_integer(id)}}
+      nil -> {:refused, {:bad, :next}}
     end
   end
 
@@ -75,22 +70,13 @@ defmodule CodingAgentFramework.Store.Page do
         Enum.map(filters, &{"#{&1} = ?", [q[&1]]}) ++
         [{"(#{time}, id) > (?, ?)", Tuple.to_list(after_row || {nil, nil})}]
 
-    conditions = Enum.reject(conditions, fn {_, args} -> nil in args end)
-    where = Enum.map(conditions, &elem(&1, 0))
-    where = if spec[:where], do: [spec[:where] | where], else: where
+    {where, args} = conditions |> Enum.reject(fn {_, args} -> nil in args end) |> Enum.unzip()
+    where = Enum.join([spec[:where] || "1 = 1" | where], " AND ")
+    tail = " ORDER BY #{time}, id LIMIT #{limit + 1}"
     columns = [:id, time | spec[:columns]]
-
-    found =
-      Store.select(
-        db,
-        spec[:table],
-        columns,
-        Enum.join(["1 = 1" | where], " AND ") <> " ORDER BY #{time}, id LIMIT #{limit + 1}",
-        Enum.flat_map(conditions, &elem(&1, 1))
-      )
-
+    found = Store.select(db, spec[:table], columns, where <> tail, Enum.concat(args))
     {rows, more} = Enum.split(found, limit)
-    next = with [_ | _] <- more, %{id: id} = last <- List.last(rows), do: "#{last[time]}.#{id}"
-    %{rows: rows, next: if(is_binary(next), do: next)}
+    last = List.last(rows)
+    %{rows: rows, next: if(more != [], do: "#{last[time]}.#{last.id}")}
   end
 end

@@ -1407,22 +1407,18 @@ defmodule CodingAgentFramework do
   def costs(%Config{} = c, query), do: TurnCosts.read(Config.path(c, Places.caf_db()), query)
 
   @doc """
-  How each account's limits were used over time, oldest first, as `Usage.History.read/2`
-  answers them: `from:`, `until:` (ms), `account:`, `limit:` and `next:`. Read from the file,
-  with no process in between.
+  How each account's limits were used over time (`Usage.History.read/2`), from the file.
 
-      {:ok, %{rows: rows, next: nil}} =
-        CodingAgentFramework.usage_history(config, account: "second", from: since)
+      CodingAgentFramework.usage_history(config, account: "second", from: since)
   """
   @spec usage_history(Config.t(), keyword | map) :: {:ok, map} | {:refused, term}
   def usage_history(%Config{} = c, query),
     do: Usage.History.read(Config.path(c, Places.caf_db()), query)
 
   @doc """
-  The starts that waited because every usable account was at its limit, oldest first, as
-  `Acts.Waits.read/2` answers them: `from:`, `until:` (ms), `limit:` and `next:`.
+  The starts that waited for a usage limit (`Acts.Waits.read/2`), from the file.
 
-      {:ok, %{rows: waits, next: nil}} = CodingAgentFramework.limit_waits(config, from: since)
+      CodingAgentFramework.limit_waits(config, from: since)
   """
   @spec limit_waits(Config.t(), keyword | map) :: {:ok, map} | {:refused, term}
   def limit_waits(%Config{} = c, query),

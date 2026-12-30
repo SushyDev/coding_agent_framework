@@ -33,7 +33,6 @@ defmodule CodingAgentFramework.SurfaceTest do
     home = test_dir()
     path = Path.join(home, "caf.db")
     {:ok, _} = CodingAgentFramework.Usage.Table.open(path)
-    {:ok, _} = Acts.Table.open(path)
     config = struct(Config, home: home)
 
     assert CodingAgentFramework.usage_history(config, []) == {:ok, %{rows: [], next: nil}}

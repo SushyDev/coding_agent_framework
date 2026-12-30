@@ -7,35 +7,22 @@ defmodule CodingAgentFramework.Acts.Waits do
   alias CodingAgentFramework.Store.Page
 
   @doc """
-  The waits in the file at `path`, oldest first (`Store.Page.read/3`'s `from:`, `until:`,
-  `limit:` and `next:`). Each has `at`, when the start began to wait (ms), `project`, `model`,
-  `delegate` (its name), `until`, the time it waits for (ms), and `actor`.
+  The waits in the file at `path`, oldest first (`Store.Page.read/3`'s query). Each has `at`,
+  when it began (ms), `delegate`, `project`, `model` and `until`, what it waits for (ms).
 
       Waits.read(path, from: since)
-      #=> {:ok, %{rows: [%{delegate: "app-unit", until: 1800000000000, ...}], next: nil}}
   """
   @spec read(String.t(), keyword | map) :: {:ok, map} | {:refused, term}
   def read(path, query) do
-    with {:ok, page} <-
-           Page.read(path, query,
-             table: "acts",
-             time: :claimed_at,
-             where: "act = 'limited'",
-             columns: [:actor, :target, :detail]
-           ),
+    spec = [table: "acts", time: :claimed_at, where: "act = 'limited'"]
+
+    with {:ok, page} <- Page.read(path, query, spec ++ [columns: [:target, :detail]]),
          do: {:ok, %{page | rows: Enum.map(page.rows, &wait/1)}}
   end
 
   defp wait(row) do
     detail = JSON.decode!(row.detail)
-
-    %{
-      at: row.claimed_at,
-      actor: row.actor,
-      delegate: row.target,
-      project: detail["project"],
-      model: detail["model"],
-      until: detail["until"]
-    }
+    said = Map.new(~w(project model until)a, &{&1, detail[Atom.to_string(&1)]})
+    Map.merge(said, %{at: row.claimed_at, delegate: row.target})
   end
 end

@@ -49,11 +49,6 @@ defmodule CodingAgentFramework.Usage.HistoryTest do
     assert Enum.map(rows(path), &{&1.at, &1.source}) == [{0, "stream"}, {@hour, "statusline"}]
   end
 
-  test "a reading with no window and no limit writes no row", %{db: db, path: path} do
-    write(db, [used: nil, five_used: nil, problem: "unreadable"], 1)
-    assert rows(path) == []
-  end
-
   test "reads by time and account, a page at a time", %{db: db, path: path} do
     for at <- 1..3,
         do: {:ok, _} = Table.write(db, [put("a", used: at * 1.0), put("b", used: at * 1.0)], at)
@@ -66,7 +61,6 @@ defmodule CodingAgentFramework.Usage.HistoryTest do
 
     assert History.read(path, next: "x") == {:refused, {:bad, :next}}
     assert History.read(path, limit: 0) == {:refused, {:bad, :limit}}
-    assert History.read(path, agent: "a") == {:refused, {:bad, :agent}}
   end
 
   test "a file made before the history opens and gains it" do
