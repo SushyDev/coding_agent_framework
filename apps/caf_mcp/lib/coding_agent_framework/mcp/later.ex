@@ -35,6 +35,46 @@ defmodule CodingAgentFramework.MCP.Later do
   @type outcome :: {:ok, term} | {:refused, term} | {:unknown, term}
   @type hooks :: %{later: (map -> term), tell: (outcome -> term)}
 
+  # The fields of an ok start (`MCP`'s `started/1`). A later notice tells the rest of each.
+  @start_said [:delegate, :already, :again, :queued, :barred, :waiting, :reason, :host, :waits]
+
+  # What an ok end of a delegate on this host says it did that leaves its parent nothing to read.
+  @ended [:stopped, :already_stopped, :ending, {:stopped, :unreported}]
+
+  @doc """
+  The `wake:` of the message that carries `outcome` of a `tool` call (`Mailbox.notify/4`): `:news`
+  for an `end` or a `start_delegate` that went well and holds nothing its caller has not read, so
+  it starts no turn by itself. Every other tool wakes, since the caller of `records` works on the
+  lines. So does any shape not known here.
+
+      iex> alias CodingAgentFramework.MCP.Later
+      iex> ended = %{done: :stopped, claim: 4, settled: {:ok, :verified}}
+      iex> Later.wake("end", {:ok, ended})
+      :news
+      iex> Later.wake("end", {:ok, %{ended | done: {:stopped, :last_reply}}})
+      true
+      iex> Later.wake("start_delegate", {:ok, %{delegate: "app-fix", queued: true}})
+      :news
+      iex> Later.wake("start_delegate", {:refused, :no_seat})
+      true
+  """
+  @spec wake(String.t(), term) :: true | :news
+  def wake("end", {:ok, %{done: done, claim: _, settled: {:ok, :verified}} = said})
+      when map_size(said) == 3,
+      do: if(nothing_to_read?(done), do: :news, else: true)
+
+  def wake("start_delegate", {:ok, %{delegate: _} = said}),
+    do: if(Map.keys(said) -- @start_said == [], do: :news, else: true)
+
+  def wake(_tool, _outcome), do: true
+
+  # An end on another host answers a map (`HostSeats.Acts.stop/4`). `earlier` is why the end before
+  # this one did not end the agent, which the parent may not have read.
+  defp nothing_to_read?(%{end: how, earlier: nil, host: _} = done),
+    do: map_size(done) == 3 and how in [:ordered, :on_its_way, :over]
+
+  defp nothing_to_read?(done), do: done in @ended
+
   @doc "Runs `work` as the module's doc says; answers `{:early, fields}` or the work's outcome."
   @spec run(((map -> :ok) -> outcome), pos_integer, hooks) :: {:early, map} | outcome
   def run(work, bound, hooks) do

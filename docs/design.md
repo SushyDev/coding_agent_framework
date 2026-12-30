@@ -7713,6 +7713,8 @@ The sender of a notice says that it is news, by `Mailbox.notify/4` with `wake: :
   it, or it has stalled on a held permission request.
 - A message of the operator's sent with `wake: "news"` (`Operator.message/4`). An agent's
   `message` takes only a boolean.
+- The outcome of an `end` or a `start_delegate` that went well and holds nothing that the caller
+  has not read (F-1083, `MCP.Later.wake/2`). Every other outcome wakes, so does a cut call's.
 
 The notice that the operator allowed a refused call wakes, since it asks the agent to retry the call.
 

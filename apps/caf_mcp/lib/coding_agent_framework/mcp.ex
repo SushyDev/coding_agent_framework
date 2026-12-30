@@ -1845,7 +1845,8 @@ defmodule CodingAgentFramework.MCP do
         text = Later.text(name, tool, encoded)
 
         # `:now`: the caller's turn often still runs, and it acts on the outcome (F-859).
-        opts = [key: Later.key(name), mode: :now, timeout: ctx.step]
+        wake = Later.wake(tool, outcome)
+        opts = [key: Later.key(name), mode: :now, wake: wake, timeout: ctx.step]
 
         case mod.notify(server, agent, text, opts) do
           {:ok, _} ->

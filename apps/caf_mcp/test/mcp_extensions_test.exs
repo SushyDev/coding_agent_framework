@@ -40,6 +40,7 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
       :now = Keyword.fetch!(opts, :mode)
       :now = opts[:mode]
       send(test, {:notify, to, text, opts[:key]})
+      send(test, {:wake, opts[:key], Keyword.get(opts, :wake, true)})
       {:ok, {:queued, 1}}
     end
   end
@@ -414,6 +415,7 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
     key = "mcp-call:#{id}"
     assert_receive {:notify, "app-main", text, ^key}, scaled(5_000)
     assert text == ~s(Outcome of your board_land call #{id}: {"refused":"column_full"})
+    assert_received {:wake, ^key, true}
     assert_answered(mcp, id, %{"refused" => "column_full"})
 
     # A crash after the answer is its outcome, told once.
@@ -561,6 +563,7 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
     key = "mcp-call:#{id}"
     assert_receive {:notify, "app-main", text, ^key}, scaled(5_000)
     assert text == ~s(Outcome of your board_land call #{id}: {"unknown":"cut"})
+    assert_received {:wake, ^key, true}
     assert_answered(mcp, id, %{"unknown" => "cut"})
     refute_receive {:notify, _, _, _}, 200
 
