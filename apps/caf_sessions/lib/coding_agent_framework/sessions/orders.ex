@@ -92,7 +92,11 @@ defmodule CodingAgentFramework.Sessions.Orders do
 
   # What the instance may set in an agent's environment, each with its shape. No secret and no
   # path fits: a node has its own.
-  @variables %{"CAF_DB_PREFIX" => ~r/\A[a-z0-9_]{1,63}\z/}
+  @variables %{
+    "CAF_DB_PREFIX" => ~r/\A[a-z0-9_]{1,63}\z/,
+    # No `Artifact` tool, whose text costs about 10,000 tokens a call (F-1067).
+    "CLAUDE_CODE_DISABLE_ARTIFACT" => ~r/\A1\z/
+  }
 
   @free Table.free()
 

@@ -77,11 +77,18 @@ defmodule CodingAgentFramework.Sessions.OrdersTest do
     end
 
     test "only a known launch variable goes, and its value is no path" do
-      for given <- [%{"PATH" => "x"}, %{"CAF_DB_PREFIX" => "/etc/x"}, %{"CAF_DB_PREFIX" => "a\n"}] do
+      for given <-
+            [%{"PATH" => "x"}, %{"CAF_DB_PREFIX" => "/etc/x"}, %{"CAF_DB_PREFIX" => "a\n"}] ++
+              [
+                %{"CLAUDE_CODE_DISABLE_ARTIFACT" => "0"},
+                %{"CLAUDE_CODE_DISABLE_ARTIFACT" => "1\n"}
+              ] do
         assert Orders.read(start(%{"variables" => given})) == {:refused, {:bad, "variables"}}
       end
 
-      assert Orders.variables() == ["CAF_DB_PREFIX"]
+      both = %{"CAF_DB_PREFIX" => "caf_a_", "CLAUDE_CODE_DISABLE_ARTIFACT" => "1"}
+      assert {:ok, {:start, %{variables: ^both}}} = Orders.read(start(%{"variables" => both}))
+      assert Orders.variables() == Map.keys(both)
     end
   end
 
