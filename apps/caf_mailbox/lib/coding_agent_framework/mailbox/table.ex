@@ -71,6 +71,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
       nil
   """
 
+  alias CodingAgentFramework.Mailbox.Quoted
   alias CodingAgentFramework.Store
 
   require Logger
@@ -520,7 +521,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
   holds `text`, whitespace aside, and that went or may still go: a message or a reply, `queued`,
   `sending` or `delivered`. Nil for none (F-642). With `turn`, a list of messages' uuids, a reply
   counts only when it answers one of them (F-950). A quiet row counts once it is delivered: until
-  then it may wait for good, and what it carried would wake nobody (F-1033).
+  then it may wait for good, and what it carried would wake nobody (F-1033). A report that quotes
+  `text` whole holds it too (F-1070, `Quoted.holds?/2`).
   """
   @spec carrier(db, String.t(), String.t(), String.t(), integer, [String.t()] | nil) ::
           integer | nil
@@ -530,10 +532,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
         "IFNULL(kind, 'msg') IN ('msg', 'reply') AND " <>
         "(status = 'delivered' OR (status IN ('queued', 'sending') AND wake != 0)) ORDER BY id"
 
-    text = String.trim(text)
-
     Enum.find_value(select(db, where, [from, to, since]), fn m ->
-      if String.trim(m.text) == text and of_turn?(m, turn), do: m.id
+      if Quoted.holds?(m.text, text) and of_turn?(m, turn), do: m.id
     end)
   end
 
@@ -541,7 +541,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   defp of_turn?(_m, _turn), do: true
 
   @doc """
-  The id of a reply to one of the messages `uuids` that holds `text`, whitespace aside, and went to
+  The id of a reply to one of the messages `uuids` that holds `text`, as in `carrier/6`, and went to
   `to` or may still go. Nil for none (F-950).
   """
   @spec twin(db, [String.t()], String.t(), String.t()) :: integer | nil
@@ -549,7 +549,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
     Enum.find_value(uuids, fn uuid ->
       with %{kind: "reply", to_agent: ^to, status: status} = m <- answer(db, uuid),
            true <- status in ["queued", "sending", "delivered"],
-           true <- String.trim(m.text) == String.trim(text),
+           true <- Quoted.holds?(m.text, text),
            do: m.id,
            else: (_ -> nil)
     end)

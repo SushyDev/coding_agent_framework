@@ -496,6 +496,41 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     end
   end
 
+  # F-1070: as above, in the turn of the parent's own message. The report quotes that turn's reply,
+  # so the reply to the message does not wake the parent again.
+  test "work that ends in the turn of the parent's message wakes it once", ctx do
+    {id, name, u, path} = open_turn(ctx)
+    open_seen(ctx, id)
+    {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.dir, "caf.db"))
+    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", name, "Send your report now.")
+    # No waiter runs here: the test's lines are the message's turn.
+    now = System.os_time(:millisecond)
+    :ok = Mailbox.Table.update(mtable, m, status: "delivered", delivered_at: now)
+    %{uuid: mu} = Mailbox.Table.get(mtable, m)
+    queued = %{"type" => "queued_command", "prompt" => task_done("b-1", "tu-1")}
+
+    lines(path, [
+      user("Send your report now.\n\n[delivery #{mu}]"),
+      %{"type" => "attachment", "attachment" => queued},
+      reply("m2", "Green: all 12 tests pass."),
+      turn_end()
+    ])
+
+    assert {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
+
+    {:ok, reply} =
+      await(fn ->
+        settle(ctx)
+        with %{} = row <- Mailbox.Table.answer(mtable, mu), do: {:ok, row}
+      end)
+
+    report = Mailbox.Table.answer(mtable, u)
+    assert %{wake: 1, status: "queued"} = report
+    assert report.text =~ reply.text
+    assert %{status: "carried", text: "Green: all 12 tests pass."} = reply
+    assert reply.replaced_by == report.id
+  end
+
   # F-943: a row an earlier build settled at the bound, its transcript as above. It stays as it
   # is: no second report, and the turn that would now close its chain is told nowhere.
   test "a row settled before the closing turn counted gets no second report", ctx do

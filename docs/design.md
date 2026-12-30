@@ -7684,6 +7684,23 @@ with its full text when the row does not go in (F-965). The reply to the request
 carry it, since it does not say that the work ended. A quiet row on its way carries no report, reply
 or word, since it wakes nobody.
 
+**A reply that the report quotes wakes the parent once** (F-1070, `Carried.tla`'s Store and Report). When
+a delegate's work ends in the turn of another message, the report quotes two replies whole
+(`Mailbox.Quoted`): the last one to the brief, and that turn's. When that message is the parent's, its
+reply has the same text as the second part.
+
+- A reply stored after the report is `carried` by it (`Break_Carried_QuoteUnread`). When the report does
+  not go in, the reply is due with its text.
+- A report stored after the reply is news (`Break_Carried_QuoteWakes`), since the parent does not have
+  its first part (`Break_Carried_QuoteCarried`). It names a reply that was delivered in place of the text.
+  Before that it keeps the text, as the reply may never go in (`Break_Carried_NameQueued`).
+- A report with no reply to its brief tells nothing new, so the reply carries it.
+- The report wakes when either turn ended with an error, when the reply is of another turn than the one
+  it quotes, and when the reply is itself news still on its way (`Break_Carried_NewsOnNews`).
+
+A report that is news is still the answer to the brief. So it holds its delegate's end and seat until it
+is delivered, `news_bound:` after its store at the latest when its addressee takes rows.
+
 **Every row due rides one mark** (F-638, `Delivery.tla`'s `AllInOneTurn`;
 `Break_Delivery_OnePerTurn`). A waking row's mark carries every other row due to its addressee,
 waking or quiet, the same way a quiet row rides: so N rows due cost the agent one turn, not N.
