@@ -86,11 +86,16 @@ defmodule CodingAgentFramework.Jobs.PoolHoldsTest do
     await(fn ->
       signal(c, "a", "STOP")
 
-      with [_ | _] = open <- sessions(pid) do
-        signal(c, "a", "CONT")
-        {:not_yet, open}
-      else
-        [] -> {:ok, :quiet}
+      case stopped?(pid) && sessions(pid) do
+        false ->
+          {:not_yet, :running}
+
+        [] ->
+          {:ok, :quiet}
+
+        open ->
+          signal(c, "a", "CONT")
+          {:not_yet, open}
       end
     end)
 
@@ -126,6 +131,13 @@ defmodule CodingAgentFramework.Jobs.PoolHoldsTest do
     assert_receive {:answer, {:ok, %{exit: 0}}}, scaled(10_000)
     assert ran?(c, "wait-k1")
     assert {:ok, %{end_asked: nil}} = released(c, "wait-k1")
+  end
+
+  # `kill` answers before its signal took effect. Until then sshd may still take a connection, which
+  # a count of its sessions made too early misses (F-1085).
+  defp stopped?(pid) do
+    {stat, 0} = System.cmd(program!(:ps), ["-o", "stat=", "-p", pid])
+    String.starts_with?(stat, "T")
   end
 
   # The connections a stopped sshd had taken before its STOP: each is a process of its own, which

@@ -65,7 +65,8 @@ defmodule CodingAgentFramework.TestPipe do
         args: ["-c", ~s(printf %s "$2" > "$1"), "sh", path, data]
       ])
 
-    {:os_pid, os_pid} = Port.info(port, :os_pid)
+    # A program that ended already has no port to ask: its exit status is in the mailbox (F-1085).
+    os_pid = with {:os_pid, pid} <- Port.info(port, :os_pid), do: pid
     deadline = System.monotonic_time(:millisecond) + bound
 
     case collect(port, watch, deadline, "") do
@@ -98,7 +99,7 @@ defmodule CodingAgentFramework.TestPipe do
 
   # Ends the program, then waits for the port to report it, so none is left when the call ends.
   defp stop(port, os_pid) do
-    _ = System.cmd(TestHost.program!(:kill), ["-KILL", Integer.to_string(os_pid)])
+    if os_pid, do: System.cmd(TestHost.program!(:kill), ["-KILL", Integer.to_string(os_pid)])
 
     receive do
       {^port, {:exit_status, _}} -> :ok
