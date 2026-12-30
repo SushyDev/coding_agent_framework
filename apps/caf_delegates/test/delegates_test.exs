@@ -95,6 +95,28 @@ defmodule CodingAgentFramework.DelegatesTest.FrozenStream do
   def handle_call(request, _from, s), do: {:reply, GenServer.call(s.stream, request), s}
 end
 
+defmodule CodingAgentFramework.DelegatesTest.DeafStream do
+  @moduledoc false
+  # Plays, for `Mailbox` alone, a `Stream` that takes no write once told so (F-1077): a row that
+  # wakes stays `queued`. Every other call goes to the real `Stream`.
+  use GenServer
+
+  def start_link(stream), do: GenServer.start_link(__MODULE__, stream)
+
+  def deafen(standin), do: GenServer.call(standin, :deafen)
+
+  @impl true
+  def init(stream), do: {:ok, %{stream: stream, deaf: false}}
+
+  @impl true
+  def handle_call(:deafen, _from, s), do: {:reply, :ok, %{s | deaf: true}}
+
+  def handle_call({:write, _, _, _}, _from, %{deaf: true} = s),
+    do: {:reply, {:refused, :stand_in}, s}
+
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.stream, request), s}
+end
+
 defmodule CodingAgentFramework.DelegatesTest.LateReplays do
   @moduledoc false
   # Plays, for `Mailbox` alone, a `Stream` that has not read the last replays yet (F-919): between
@@ -250,7 +272,7 @@ defmodule CodingAgentFramework.DelegatesTest.HeldMailbox do
     {:reply, :ok, %{s | hold: again, held: nil}}
   end
 
-  def handle_call({:open_to, to, _status}, from, %{hold: true} = s) do
+  def handle_call({:open_to, to, :waking}, from, %{hold: true} = s) do
     send(s.test, {:holding_open, to, self()})
     {:noreply, %{s | hold: false, held: from}}
   end
@@ -668,6 +690,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   @subject_stall_bound 60_000
   @subject_idle_bound 60_000
+  @subject_far_idle_bound 600_000
   @subject_queue_wait 200
   @subject_seat_wait 300
   @subject_check_wait 500
@@ -769,9 +792,11 @@ defmodule CodingAgentFramework.DelegatesTest do
     {:ok, work} = Work.open(db, db, "test")
 
     mail_stream =
-      if ctx[:late_replays],
-        do: start_supervised!({__MODULE__.LateReplays, ctx.stream}),
-        else: ctx.stream
+      cond do
+        ctx[:late_replays] -> start_supervised!({__MODULE__.LateReplays, ctx.stream})
+        ctx[:deaf_stream] -> start_supervised!({__MODULE__.DeafStream, ctx.stream})
+        true -> ctx.stream
+      end
 
     mopts = [
       db: db,
@@ -1455,6 +1480,66 @@ defmodule CodingAgentFramework.DelegatesTest do
     cue(ctx, current(ctx))
     assert [%{to_agent: "main", text: text, wake: 2}] = notices(ctx)
     assert text =~ "it waits on 1 permission request(s)"
+  end
+
+  # F-1077: news waits up to `news_bound:` (15 minutes), far past the stall bound here. A test
+  # makes a row wake in Mailbox's table, as its pass does at that bound, and `DeafStream` keeps
+  # the row from going in.
+  test "news that is not due yet is no stall", ctx do
+    {id, name} = bare(ctx)
+    {:ok, {:queued, _}} = Mailbox.message(ctx.mailbox, "main", name, "News.", wake: :news)
+    assert {:idle, _} = stall_read(ctx, id)
+    assert notices(ctx) == []
+  end
+
+  @tag :deaf_stream
+  test "news past its bound is a row that waits to go in", ctx do
+    {id, name} = bare(ctx)
+    :ok = __MODULE__.DeafStream.deafen(ctx.mopts[:stream])
+    {:ok, {:queued, _}} = Mailbox.message(ctx.mailbox, "main", name, "News.", wake: :news)
+    :ok = Mailbox.Table.news_due(ctx.mtable, System.system_time(:millisecond))
+    assert {:stall, _} = stall_read(ctx, id)
+    assert [%{to_agent: "main", text: text}] = notices(ctx)
+    assert text =~ "1 row(s) to it wait to go in"
+  end
+
+  @tag :deaf_stream
+  # The news may ride the waking row, and is then going in too, so no count is asserted.
+  test "a waking row beside news is a stall", ctx do
+    {id, name} = bare(ctx)
+    :ok = __MODULE__.DeafStream.deafen(ctx.mopts[:stream])
+    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", name, "Word.", wake: :news)
+    {:ok, {:queued, _}} = Mailbox.message(ctx.mailbox, "main", name, "News.", wake: :news)
+    :ok = Mailbox.Table.update(ctx.mtable, m, wake: 1)
+    assert {:stall, _} = stall_read(ctx, id)
+    assert [%{to_agent: "main", text: text}] = notices(ctx)
+    assert text =~ "row(s) to it wait to go in"
+  end
+
+  test "a quiet row is no stall", ctx do
+    {id, name} = bare(ctx)
+    {:ok, {:queued, _}} = Mailbox.message(ctx.mailbox, "main", name, "Quiet.", wake: false)
+    assert {:idle, _} = stall_read(ctx, id)
+    assert notices(ctx) == []
+  end
+
+  # F-1077: the idle notice says nothing is due, which is false while news waits.
+  test "news that waits holds the idle notice", ctx do
+    id = idle_past_bound(ctx, wake: :news)
+    assert notices(ctx) == []
+    assert %{waits: true, told: false} = state_of(current(ctx)).idle[id]
+  end
+
+  test "with no news the idle notice is told", ctx do
+    idle_past_bound(ctx, nil)
+    assert [%{text: text}] = notices(ctx)
+    assert text =~ "is idle with no report"
+  end
+
+  test "a quiet row does not hold the idle notice", ctx do
+    idle_past_bound(ctx, wake: false)
+    assert [%{text: text}] = notices(ctx)
+    assert text =~ "is idle with no report"
   end
 
   # Watchdog.tla's Look, Retry and Act (F-893, F-877): the pass reads a due row twice. A retry
@@ -6875,6 +6960,52 @@ defmodule CodingAgentFramework.DelegatesTest do
       end)
 
     mark
+  end
+
+  # A delegate under a stall bound whose turn has ended with no report: its row's id and name.
+  # The idle bound is past every tick: it only has the idle state kept.
+  defp bare(ctx) do
+    restart(ctx, stall_bound: @subject_stall_bound, idle_bound: @subject_far_idle_bound)
+
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} =
+             Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "quiet")
+
+    stream_row(ctx, id, &(&1.idle and &1.messages[u].state == :delivered))
+    idle_seen(ctx, id)
+    {id, name}
+  end
+
+  # A delegate idle with no report, sent a message with `opts` (none when nil), read once its
+  # idle bound has passed: its row's id.
+  defp idle_past_bound(ctx, opts) do
+    restart(ctx, idle_bound: @subject_idle_bound)
+
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} =
+             Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "quiet")
+
+    stream_row(ctx, id, &(&1.idle and &1.messages[u].state == :delivered))
+    idle_seen(ctx, id)
+
+    if opts,
+      do: {:ok, {:queued, _}} = Mailbox.message(ctx.mailbox, "main", name, "Later.", opts)
+
+    tick(ctx, 60_000)
+    mailbox_cued(ctx)
+    cue(ctx, current(ctx))
+    id
+  end
+
+  # Delegates reads row `id`, the stall bound passes, and it reads it again: the state it keeps.
+  defp stall_read(ctx, id) do
+    read = fn ->
+      mailbox_cued(ctx)
+      state_of(current(ctx)).idle[id]
+    end
+
+    read.()
+    tick(ctx, 61_000)
+    %{key: key} = read.()
+    key
   end
 
   # Cues until Delegates has read row `id`'s idle state: its bound runs from that read.
