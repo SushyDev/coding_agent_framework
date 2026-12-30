@@ -1406,6 +1406,24 @@ defmodule CodingAgentFramework do
   @spec costs(Config.t(), keyword | map) :: {:ok, map} | {:refused, term}
   def costs(%Config{} = c, query), do: TurnCosts.read(Config.path(c, Places.caf_db()), query)
 
+  @doc """
+  How each account's limits were used over time (`Usage.History.read/2`), from the file.
+
+      CodingAgentFramework.usage_history(config, account: "second", from: since)
+  """
+  @spec usage_history(Config.t(), keyword | map) :: {:ok, map} | {:refused, term}
+  def usage_history(%Config{} = c, query),
+    do: Usage.History.read(Config.path(c, Places.caf_db()), query)
+
+  @doc """
+  The starts that waited for a usage limit (`Acts.Waits.read/2`), from the file.
+
+      CodingAgentFramework.limit_waits(config, from: since)
+  """
+  @spec limit_waits(Config.t(), keyword | map) :: {:ok, map} | {:refused, term}
+  def limit_waits(%Config{} = c, query),
+    do: Acts.Waits.read(Config.path(c, Places.caf_db()), query)
+
   # Who a caller is in the tree: the operator, a main session (no parent), or a delegate. A
   # records move (F-430) and a repo act (F-492) read it.
   defp role(grants) do

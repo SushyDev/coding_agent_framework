@@ -131,6 +131,20 @@ defmodule CodingAgentFramework.Usage.Reading do
   def status(_, _), do: :unknown
 
   @doc """
+  Whether two resets (Unix seconds) are of one window (F-455): within 600 s of each other, as
+  sessions round a reset differently, and windows are hours apart. No time is like no other.
+
+      iex> alias CodingAgentFramework.Usage.Reading
+      iex> {Reading.same_window?(900, 1500), Reading.same_window?(900, 1501)}
+      {true, false}
+      iex> {Reading.same_window?(nil, 900), Reading.same_window?(nil, nil)}
+      {false, true}
+  """
+  @spec same_window?(integer | nil, integer | nil) :: boolean
+  def same_window?(a, b) when is_integer(a) and is_integer(b), do: abs(a - b) <= 600
+  def same_window?(a, b), do: a == b
+
+  @doc """
   `reading` as it stands at `now` (Unix seconds): a five-hour window whose reset has passed is
   unread, its share, reset, time and source nil, as the status line itself drops it then. Its
   room is whole all the same (`CodingAgentFramework.Usage.Room`). Anything else is kept as it is.

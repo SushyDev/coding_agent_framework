@@ -3526,6 +3526,24 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert notice.text =~ "has started"
   end
 
+  test "each time a start begins to wait for a limit is recorded once", ctx do
+    ctx = %{ctx | dopts: Keyword.put(ctx.dopts, :acts, acts(ctx).pid)}
+    restart(ctx)
+    until = limit(ctx, 3_600)
+    assert {:ok, %{id: id, waiting: ^until}} = start(ctx, "app", "unit/one")
+    later = limit(ctx, 7_200)
+    Agent.update(ctx.clock, fn _ -> until + 120_000 end)
+    cue(ctx, current(ctx))
+    assert %{status: "waiting", until: ^later} = get(ctx, id)
+    cue(ctx, current(ctx))
+
+    assert {:ok, %{rows: [first, second]}} =
+             CodingAgentFramework.Acts.Waits.read(Path.join(ctx.dir, "acts.db"), [])
+
+    assert %{delegate: "app-unit-one", project: "app", model: "opus", until: ^until} = first
+    assert %{until: ^later} = second
+  end
+
   # F-1054: the app replaced the model while the start waited. The stored start goes on, on the new
   # id, which both rows then keep; a start that names the old one now is refused.
   test "a waiting start on a model replaced since starts on the new one", ctx do

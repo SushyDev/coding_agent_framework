@@ -57,6 +57,7 @@ defmodule CodingAgentFramework.Acts.Table do
   CREATE INDEX IF NOT EXISTS acts_answer ON acts (#{@prompt}) WHERE act = 'answer';
   CREATE INDEX IF NOT EXISTS acts_grant_end ON acts (#{@prompt}) WHERE act = 'grant_end';
   CREATE INDEX IF NOT EXISTS acts_allow_once ON acts (claimed_at) WHERE act = 'allow_once';
+  CREATE INDEX IF NOT EXISTS acts_limited ON acts (claimed_at) WHERE act = 'limited';
   CREATE INDEX IF NOT EXISTS acts_answer_open ON acts (id)
     WHERE act = 'answer' AND #{@unsettled};
   """
