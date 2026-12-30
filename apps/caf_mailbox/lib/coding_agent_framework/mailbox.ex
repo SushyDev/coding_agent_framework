@@ -3355,8 +3355,9 @@ defmodule CodingAgentFramework.Mailbox do
   # never also undelivered. Each sender is told once per pass, of all its rows.
   defp expire(s) do
     {handing, now} = {handing(s), now()}
-    # Before the pass picks a row: news past its bound is picked as any waking row (F-1033).
-    :ok = Table.news_due(s.db, now - s.news_bound)
+    # Before the pass picks a row: news past its bound is picked as any waking row (F-1033). No
+    # write of a row tells of it, so it is cued: a free seat is asked for then (F-1081).
+    for id <- Table.news_due(s.db, now - s.news_bound), do: announce(s, id)
 
     expired =
       for %{status: "queued"} = m <- Table.open_rows(s.db),

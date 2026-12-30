@@ -277,7 +277,8 @@ Breaks == {
     "StartQueues",           \* a start's call waits behind a whole settle (F-636)
     "SeatQueues",            \* a free seat is asked for only at its own row's step (F-638)
     "SeatNoFullPass",        \* a restart's seat pass starts at Mailbox's last row, not every name (F-654)
-    "SeatMarkAtEnd"          \* a seat pass moves its mark at its end, past rows stored meanwhile (F-654)
+    "SeatMarkAtEnd",         \* a seat pass moves its mark at its end, past rows stored meanwhile (F-654)
+    "SeatNewsUnsaid"         \* Mailbox cues nothing when news comes due, so no one asks (F-1081)
 }
 
 Agents == UNION Projects
@@ -381,6 +382,7 @@ VARIABLES
     \* F-654: the seat pass. Mailbox's rows stored to finished delegates, and their seats
     srows,     \* table: Mailbox's rows by id, each one's addressee
     sopen,     \* table: the ids of the rows still open (queued or sending)
+    snews,     \* table: the open ids that are news not yet due (F-1081)
     seat,      \* table: d -> "free" or "held", the seat of d's latest row
     askedFor,  \* table: d -> the newest open row id its last ask was for
     \* and Delegates' memory of it
@@ -395,7 +397,7 @@ svcVars == <<svc, owner, keep, restartCall, exited>>
 dvars == <<row, hand, claimed, wire, waiter, dcall, tx, fold, rmem, last, unsure, dlost, dwrong>>
 qvars == <<qst, qclaims>>
 settleVars == <<walk, asking>>
-seatVars == <<srows, sopen, seat, askedFor, mark, dirty, scued, seen>>
+seatVars == <<srows, sopen, snews, seat, askedFor, mark, dirty, scued, seen>>
 teamVars == <<up, restarts, agentVars, claimVars, svcVars, wrong, ending, forcedEnd, dvars, qvars>>
 vars == <<teamVars, settleVars, seatVars>>
 
@@ -486,7 +488,7 @@ Init ==
     /\ unsure = {} /\ dlost = {} /\ dwrong = {}
     /\ qst = [i \in Ids |-> "none"] /\ qclaims = {}
     /\ walk = {} /\ asking = [c \in Callers |-> -1]
-    /\ srows = <<>> /\ sopen = {} /\ seat = [d \in Delegates |-> "free"]
+    /\ srows = <<>> /\ sopen = {} /\ snews = {} /\ seat = [d \in Delegates |-> "free"]
     /\ askedFor = [d \in Delegates |-> 0]
     /\ mark = -1 /\ dirty = {} /\ scued = TRUE /\ seen = 0
 
@@ -950,12 +952,21 @@ SettleSteps ==
 (* the next pass. SeatNoFullPass starts a new process at Mailbox's last    *)
 (* row; SeatMarkAtEnd moves the mark when the pass ends, past the rows     *)
 (* stored meanwhile. Both lose an ask (NoLostAsk).                         *)
+(*                                                                         *)
+(* A row may be news (F-1081): it cannot go in before its bound, so it asks *)
+(* nothing until then (Due). At its bound no row is stored, so the pass'   *)
+(* mark never sees it. Mailbox cues (NewsDue), and the settle that cue     *)
+(* brings steps the row's name. SeatNewsUnsaid cues nothing (NoLostAsk).   *)
 
 Newest(d) == LET ids == {i \in sopen : srows[i] = d} IN
              IF ids = {} THEN 0 ELSE CHOOSE i \in ids : \A j \in ids : j <= i
 
-\* d's seat is free and a row open to it is newer than its last ask: it is owed an ask.
-Owed(d) == seat[d] = "free" /\ Newest(d) > askedFor[d]
+\* The newest row to d that can go in now, or 0.
+Due(d) == LET ids == {i \in sopen \ snews : srows[i] = d} IN
+          IF ids = {} THEN 0 ELSE CHOOSE i \in ids : \A j \in ids : j <= i
+
+\* d's seat is free and a due row to it is newer than its last ask: it is owed an ask.
+Owed(d) == seat[d] = "free" /\ Due(d) > askedFor[d]
 
 \* The addressees of the rows above the mark.
 Above == {srows[i] : i \in (mark + 1)..Len(srows)}
@@ -964,19 +975,28 @@ Above == {srows[i] : i \in (mark + 1)..Len(srows)}
 SeatStored(d) ==
     /\ SeatRows > 0 /\ up /\ Len(srows) < SeatRows
     /\ srows' = Append(srows, d) /\ sopen' = sopen \cup {Len(srows) + 1} /\ scued' = TRUE
+    /\ snews' \in {snews, snews \cup {Len(srows) + 1}}
     /\ UNCHANGED <<seat, askedFor, mark, dirty, seen>>
 
-\* A held seat's rows go in.
+\* Mailbox's timer: news reaches its bound.
+NewsDue(i) ==
+    /\ up /\ i \in snews
+    /\ snews' = snews \ {i}
+    /\ dirty' = IF Break = "SeatNewsUnsaid" THEN dirty ELSE dirty \cup {srows[i]}
+    /\ UNCHANGED <<srows, sopen, seat, askedFor, mark, scued, seen>>
+
+\* A held seat's rows go in, news with them.
 SeatRowsIn(d) ==
-    /\ seat[d] = "held" /\ Newest(d) > 0
+    /\ seat[d] = "held" /\ Due(d) > 0
     /\ sopen' = {i \in sopen : srows[i] # d}
+    /\ snews' = {i \in snews : srows[i] # d}
     /\ UNCHANGED <<srows, seat, askedFor, mark, dirty, scued, seen>>
 
 \* SeatCloses, SeatFrees: quiet, with no row to it open.
 SeatFrees(d) ==
     /\ seat[d] = "held" /\ Newest(d) = 0
     /\ seat' = [seat EXCEPT ![d] = "free"]
-    /\ UNCHANGED <<srows, sopen, askedFor, mark, dirty, scued, seen>>
+    /\ UNCHANGED <<srows, sopen, snews, askedFor, mark, dirty, scued, seen>>
 
 \* A new process: its memory starts empty, and its start casts it one pass, of every name.
 SeatStart ==
@@ -985,7 +1005,7 @@ SeatStart ==
     /\ IF Break = "SeatNoFullPass"
          THEN mark' = Len(srows) /\ scued' = FALSE
          ELSE mark' = -1 /\ scued' = TRUE
-    /\ UNCHANGED <<srows, sopen, seat, askedFor>>
+    /\ UNCHANGED <<srows, sopen, snews, seat, askedFor>>
 
 \* A pass begins: queued cues are one pass. It reads the names above the mark (every name
 \* with no mark), and the mark moves to the last row it read.
@@ -994,22 +1014,23 @@ SeatRead ==
     /\ scued' = FALSE
     /\ dirty' = IF mark = -1 THEN Delegates ELSE Above
     /\ mark' = IF Break = "SeatMarkAtEnd" THEN mark ELSE Len(srows)
-    /\ UNCHANGED <<srows, sopen, seat, askedFor, seen>>
+    /\ UNCHANGED <<srows, sopen, snews, seat, askedFor, seen>>
 
 \* One name's step: SeatAsked, granted (held) or refused (free, for that row).
 SeatStep(d) ==
     /\ up /\ seen = restarts /\ d \in dirty
     /\ dirty' = dirty \ {d}
     /\ IF Owed(d)
-         THEN /\ askedFor' = [askedFor EXCEPT ![d] = Newest(d)]
+         THEN /\ askedFor' = [askedFor EXCEPT ![d] = Due(d)]
               /\ \E s \in {"held", "free"} : seat' = [seat EXCEPT ![d] = s]
          ELSE UNCHANGED <<askedFor, seat>>
     /\ mark' = IF Break = "SeatMarkAtEnd" /\ dirty' = {} THEN Len(srows) ELSE mark
-    /\ UNCHANGED <<srows, sopen, scued, seen>>
+    /\ UNCHANGED <<srows, sopen, snews, scued, seen>>
 
 SeatSteps ==
     \/ SeatStart \/ SeatRead
     \/ \E d \in Delegates : SeatStored(d) \/ SeatRowsIn(d) \/ SeatFrees(d) \/ SeatStep(d)
+    \/ \E i \in 1..SeatRows : NewsDue(i)
 
 -----------------------------------------------------------------------------
 TeamNext ==
@@ -1062,6 +1083,7 @@ Fairness ==
     \* It takes up each cue, and steps each name it read.
     /\ WF_vars(InSeat(SeatStart)) /\ WF_vars(InSeat(SeatRead))
     /\ \A d \in Delegates : WF_vars(InSeat(SeatStep(d)))
+    /\ \A i \in 1..SeatRows : WF_vars(InSeat(NewsDue(i)))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -1085,6 +1107,7 @@ TypeOK ==
     /\ walk \subseteq Delegates
     /\ asking \in [Callers -> -1..Cardinality(Delegates)]
     /\ srows \in Seq(Delegates) /\ Len(srows) <= SeatRows /\ sopen \subseteq 1..Len(srows)
+    /\ snews \subseteq sopen
     /\ seat \in [Delegates -> {"free", "held"}] /\ askedFor \in [Delegates -> 0..SeatRows]
     /\ mark \in -1..SeatRows /\ dirty \subseteq Delegates /\ scued \in BOOLEAN
     /\ seen \in 0..MaxRestarts

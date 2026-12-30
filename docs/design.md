@@ -7758,9 +7758,15 @@ answer is the report, and it answers no other row.
 
 A delegate that finished and freed its seat gets its seat back as soon as a row comes, not at
 its row's step in `Delegates`' walk (F-638, `Team.tla`'s `seat` caller;
-`Break_Team_SeatQueues`). `Delegates` asks for each free seat with a row open to it at every
+`Break_Team_SeatQueues`). `Delegates` asks for each free seat with a row due to it at every
 `mailbox` cue, and between two rows of a walk as it serves a start. Before F-638 four messages
 to finished delegates waited about 107 s for their seats, asked one per walk step.
+
+**News asks for no seat before its bound** (F-1081, `Team.tla`'s NewsDue;
+`Break_Team_SeatNewsUnsaid`). A row is due when it can go in now: a waking row, news past
+`news_bound:`, or news that rides a waking row. So news alone leaves a free seat to other
+starts. At its bound no row is stored, so the pass below does not see it. `Mailbox` cues each
+news row that comes due, and the walk that cue brings asks at the row's step.
 
 **A seat pass reads only what is new** (F-654, `Team.tla`'s SeatRead, SeatStep and NoLostAsk;
 `Break_Team_SeatMarkAtEnd`, `Break_Team_SeatNoFullPass`). Only a row stored after a seat's last

@@ -279,12 +279,14 @@ defmodule CodingAgentFramework.Mailbox.Table do
   @doc """
   Each `queued` news row stored at or before `at` (wall-clock ms) is a waking row from now on
   (F-1033, `Delivery.tla`'s `NewsDue`). One that rides is on its way: it is read again once it is due.
+  Answers the ids of the rows it changed.
   """
-  @spec news_due(db, integer) :: :ok
+  @spec news_due(db, integer) :: [integer]
   def news_due(db, at) do
-    sql = "UPDATE messages SET wake = 1 WHERE status = 'queued' AND wake = 2 AND created_at <= ?1"
-    Store.query(db, sql, [at])
-    :ok
+    sql =
+      "UPDATE messages SET wake = 1 WHERE status = 'queued' AND wake = 2 AND created_at <= ?1 RETURNING id"
+
+    for [id] <- Store.query(db, sql, [at]), do: id
   end
 
   # Row `id` stands for a row whose `wake` is given: news that stands for a waking one wakes.
