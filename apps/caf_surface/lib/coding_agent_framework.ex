@@ -3462,12 +3462,41 @@ defmodule CodingAgentFramework do
              nice: %{main: Config.nice(c, :main), delegate: Config.nice(c, :delegate)},
              acts: pid.(:acts),
              size: c.viewer,
-             on_hosts: on_hosts(w, notify)
+             on_hosts: on_hosts(w, notify),
+             ran_on: &ran_on(c, db, pid.(:acts), &1, &2)
            ]
 
            {Sessions, own ++ instance_sessions(w, hosts, pid)}
          end}
       ]
+  end
+
+  # F-1066: the accounts that conversation `id` of agent `name` was on, by what the tree stored
+  # before `Sessions` kept them: its transcripts' rows, else the copies made of it.
+  defp ran_on(c, db, acts, name, id) do
+    rows = fn db, tables ->
+      if "transcripts_sessions" in tables,
+        do: Transcripts.Table.accounts(db, c.workstation, id),
+        else: []
+    end
+
+    with {:ok, read} when length(read) < 2 <- Store.snapshot(db, rows),
+         {:ok, copies} <- Acts.rows(acts, target: "agent:" <> name, act: "copy") do
+      copied =
+        for %{outcome: "verified", detail: detail} when is_binary(detail) <- copies,
+            {:ok, %{"session_id" => ^id, "from" => from, "to" => to}} <- [JSON.decode(detail)],
+            account <- [from, to],
+            do: account
+
+      Enum.uniq(copied ++ read)
+    else
+      {:ok, accounts} ->
+        accounts
+
+      other ->
+        Logger.warning("caf: the accounts #{name} ran on were not read: #{inspect(other)}")
+        []
+    end
   end
 
   defp on_hosts(%{host_seats: db}, notify) when db != nil do

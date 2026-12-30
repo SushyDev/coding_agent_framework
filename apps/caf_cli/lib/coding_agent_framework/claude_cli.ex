@@ -449,6 +449,9 @@ defmodule CodingAgentFramework.ClaudeCLI do
   # has a reader: a claim waits for it (`Stream.tla`, PipeOpens). With no mark no line would ever go
   # in, so a mark that can't be made ends the wrapper.
   #
+  # Each start writes its line in `stderr.log`, so what an earlier process of the session said
+  # there is not read as this one's (F-1066).
+  #
   # The keeper (F-363): once no process holds the pty, dtach's master reads EIO and waits in
   # wait() for the program, and accepts no connection until it exits, so after 128 checks
   # (`Holder.state`, its socket's queue) every check waits out its shell. The program's own
@@ -464,6 +467,7 @@ defmodule CodingAgentFramework.ClaudeCLI do
   @wrapper ~S"""
   d=$1 f=$2 p=$3 s=$4; shift 4
   exec 3<>"$f" && : > "$f.open" || exit
+  printf -- '-- start %s\n' "$$" >> "$d/stderr.log"
   ( while t=$("$p" -o stat= -p $$); do case $t in *Z*) exit;; esac; "$s" 1; done ) </dev/null 3<&- &
   exec "$@" <&3 3<&- >>"$d/events.jsonl" 2>>"$d/stderr.log"
   """

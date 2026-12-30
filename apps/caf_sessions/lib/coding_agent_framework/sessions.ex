@@ -340,7 +340,9 @@ defmodule CodingAgentFramework.Sessions do
   most}`: the ms before a start or a stop past its deadline is read again when a read of it got no
   answer, doubled up to `most`, default `{5_000, 60_000}`, F-964), `launch_env:` (`fn name, project ->
   [{variable, value}] end`: the variables an agent's start or resume adds to its environment
-  after the launch's own, `project` the agent row's or nil; none by default, F-705), and,
+  after the launch's own, `project` the agent row's or nil; none by default, F-705), `ran_on:`
+  (`fn name, session_id -> [account] end`: the accounts a conversation was on by what the app
+  stored, asked at the start for each live row that kept none, F-1066), and,
   where the app runs `Mailbox` and `Intake`:
 
   - `open_to:`, `fn name, :open | :sending -> {:ok, ids} end`, the ids of the `Mailbox` rows to
@@ -1349,6 +1351,7 @@ defmodule CodingAgentFramework.Sessions do
         # F-311: what uses a worktree besides its agent, and the sweeps asked and under way.
         uses: Keyword.get(opts, :uses),
         launch_env: Keyword.get(opts, :launch_env),
+        ran_on: Keyword.get(opts, :ran_on),
         on_hosts:
           Keyword.get(opts, :on_hosts) || %{here: fn _, _ -> :ok end, tell: fn _ -> :ok end},
         # F-323: the copies of a swept tree on the hosts.
@@ -1413,7 +1416,22 @@ defmodule CodingAgentFramework.Sessions do
           uncut(state, other)
       end
 
-    {:noreply, state |> owing(:adopt, &adopted/1) |> owing(:unmarked, &unmarked/1)}
+    state = state |> owing(:adopt, &adopted/1) |> owing(:unmarked, &unmarked/1)
+    {:noreply, owing(state, :ran_on, &fill_ran_on/1)}
+  end
+
+  # F-1066: a row of an earlier build kept no accounts, and a conversation moved before then must
+  # not stop at Claude Code's question. A row that no store names another account for stays NULL.
+  defp fill_ran_on(%{ran_on: nil} = state), do: state
+
+  defp fill_ran_on(state) do
+    for %{ran_on: nil, session_id: id, account: account} = row when is_binary(id) <-
+          Table.live(state.db, state.host.name),
+        is_binary(account),
+        [_ | _] = others <- [state.ran_on.(row.name, id) -- [account]],
+        do: write(state, row, ran_on: JSON.encode!(others ++ [account]))
+
+    state
   end
 
   # A start this process's last life claimed and never answered: its call ended with it. An
@@ -1521,6 +1539,8 @@ defmodule CodingAgentFramework.Sessions do
          {:ok, agent} <- agent(state, name, role, launch, place, resume),
          {:ok, trust} <- trust(state, name, launch, place, agent),
          {:ok, launch} <- launch_env(state, name, agent.project, launch),
+         ran_on = ran_on(state, name, resume, account),
+         launch = other_account(launch, ran_on, account),
          {:ok, size} <- size(Keyword.get(launch, :size, state.size)),
          {:ok, way} <- way(state, role, account, name, place.cwd, resume, launch),
          :ok <- memory(state, account, place.cwd),
@@ -1529,7 +1549,7 @@ defmodule CodingAgentFramework.Sessions do
          deadline = state.clock.() + timeout + budget(place.tree),
          row = new_row(state, name, account, role, place, resume, way, deadline, launch),
          row = Map.merge(row, agent),
-         row = Map.put(row, :trust, trust),
+         row = Map.merge(row, %{trust: trust, ran_on: JSON.encode!(ran_on)}),
          release = release(state, role, launch),
          row = Map.put(row, :release, release_of(release)),
          # The program's path, so a release not read is read again after the call (F-424).
@@ -3137,9 +3157,43 @@ defmodule CodingAgentFramework.Sessions do
         {:unknown, {:screen, why}}
 
       _ ->
-        why = unconfirmed(row)
-        write(state, row, status: "unknown", reason: why)
-        {:unknown, why}
+        # The process is gone, so this is ReRead in the same step (`Start.tla`): stopped.
+        if stopped_for_account?(state, row) do
+          Logger.warning(
+            "sessions: #{row.name} failed to start: #{StartCheck.text(:other_account)}"
+          )
+
+          write(state, row, status: "stopped", reason: "other_account")
+          {:refused, :other_account}
+        else
+          why = unconfirmed(row)
+          write(state, row, status: "unknown", reason: why)
+          {:unknown, why}
+        end
+    end
+  end
+
+  # F-1066: a headless process that is gone with no init, and said that another account began its
+  # conversation. Claude Code's docs do not say on which stream, so both are read.
+  defp stopped_for_account?(state, %{role: "delegate"} = row) do
+    with {:dead, _} <- confirm(state, row, true),
+         {:ok, fold} <- followed(state, row, false) do
+      dir = Stream.dir(state.home, row.session_id)
+      fold.other_account or StartCheck.other_account?(last_bytes(Path.join(dir, "stderr.log")))
+    else
+      _ -> false
+    end
+  end
+
+  defp stopped_for_account?(_state, _row), do: false
+
+  defp last_bytes(path) do
+    with {:ok, %{size: size}} <- File.stat(path),
+         from = max(size - 8_192, 0),
+         {:ok, {:ok, bytes}} <- File.open(path, [:read, :binary], &:file.pread(&1, from, 8_192)) do
+      bytes
+    else
+      _ -> ""
     end
   end
 
@@ -4207,7 +4261,8 @@ defmodule CodingAgentFramework.Sessions do
 
       # Its tree is kept, as at any end (F-640): only its main's release lets the sweep take it.
       {:dead, _} when past? ->
-        write(state, row, status: "refused", reason: "interrupted", worktree: kept(row))
+        why = if stopped_for_account?(state, row), do: "other_account", else: "interrupted"
+        write(state, row, status: "refused", reason: why, worktree: kept(row))
 
       _unknown_or_early ->
         waits(state, row, :unread)
@@ -4758,6 +4813,35 @@ defmodule CodingAgentFramework.Sessions do
 
       {vars, _env} ->
         {:refused, {:bad, {:launch_env, vars}}}
+    end
+  end
+
+  # F-1066: the accounts the conversation was launched on, this launch's included. Read before
+  # the row is written over.
+  defp ran_on(_state, _name, nil, account), do: [account.name]
+
+  defp ran_on(state, name, resume, account) do
+    row = Table.get(state.db, state.host.name, name)
+    Enum.uniq(Table.ran_on(row, resume) ++ [account.name])
+  end
+
+  # F-1066: Claude Code asks before it goes on with a conversation that another account began,
+  # and `-p` stops. The operator's rule: off where the framework moved the conversation, and
+  # nowhere else. So it is a variable of this launch alone, in no settings file.
+  @no_question {"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG", "1"}
+
+  defp other_account(launch, ran_on, account) do
+    case {ran_on -- [account.name], launch[:env]} do
+      {[_ | _], %{} = env} ->
+        Keyword.put(
+          launch,
+          :env,
+          Map.update(env, :tools, [@no_question], &(&1 ++ [@no_question]))
+        )
+
+      # A launch with no environment is refused by `ClaudeCLI`.
+      _ ->
+        launch
     end
   end
 

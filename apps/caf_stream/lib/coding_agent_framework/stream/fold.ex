@@ -60,7 +60,9 @@ defmodule CodingAgentFramework.Stream.Fold do
   an older build stored after its init stays nil. A later line does not count, since a compaction
   runs those hooks again. `first_init` is what that init says of the process: `release`, its
   Claude Code version, and `servers`, the name of every MCP server it lists, whatever its status,
-  or names in an error. It is nil when `start_hook` is, by an older build's fold too. The fold is
+  or names in an error. It is nil when `start_hook` is, by an older build's fold too.
+  `other_account` is whether the process, before its init, said that another account began the
+  conversation (`other_account?/1`). The fold is
   total: a line that is not a JSON object is counted as a problem.
 
       iex> alias CodingAgentFramework.Stream.Fold
@@ -109,6 +111,7 @@ defmodule CodingAgentFramework.Stream.Fold do
           first_init: %{release: String.t() | nil, servers: [String.t()]} | nil,
           rate_limit: map | nil,
           events: non_neg_integer,
+          other_account: boolean,
           problems: non_neg_integer
         }
 
@@ -144,6 +147,7 @@ defmodule CodingAgentFramework.Stream.Fold do
       start_errors: [],
       start_hook: nil,
       first_init: nil,
+      other_account: false,
       rate_limit: nil,
       events: 0,
       problems: 0
@@ -170,7 +174,16 @@ defmodule CodingAgentFramework.Stream.Fold do
     end
   end
 
-  defp line(text, fold) do
+  # What a process says before its init, once it is gone, is why it stopped (F-1066).
+  defp line(text, %{session_id: nil, other_account: false} = fold) do
+    if other_account?(text),
+      do: read_line(text, %{fold | other_account: true}),
+      else: read_line(text, fold)
+  end
+
+  defp line(text, fold), do: read_line(text, fold)
+
+  defp read_line(text, fold) do
     case JSON.decode(text) do
       {:ok, %{"type" => "system", "subtype" => "api_retry"} = event} ->
         bytes = fold.retry_bytes + byte_size(text) + 1
@@ -183,6 +196,16 @@ defmodule CodingAgentFramework.Stream.Fold do
         %{fold | problems: fold.problems + 1}
     end
   end
+
+  @doc """
+  Whether `text` has the words with which `claude -p` stops before it goes on with a conversation
+  that another account began (Claude Code 2.1.341, F-1066).
+
+      iex> CodingAgentFramework.Stream.Fold.other_account?("This session was started with x")
+      true
+  """
+  @spec other_account?(binary) :: boolean
+  def other_account?(text), do: :binary.match(text, "This session was started with") != :nomatch
 
   @doc "`Handle`: what one event writes."
   @spec event(t, map) :: t
@@ -817,7 +840,7 @@ defmodule CodingAgentFramework.Stream.Fold do
         tasks: %{}
     }
     |> Map.merge(%{waking: nil, retrying: nil, compacting: nil, start_errors: []})
-    |> Map.merge(%{start_hook: nil, first_init: nil})
+    |> Map.merge(%{start_hook: nil, first_init: nil, other_account: false})
     |> no_background()
   end
 
@@ -1029,6 +1052,7 @@ defmodule CodingAgentFramework.Stream.Fold do
     |> Map.put_new(:start_errors, [])
     |> Map.put_new(:start_hook, nil)
     |> Map.put_new(:first_init, nil)
+    |> Map.put_new(:other_account, false)
   end
 
   def upgrade(fold), do: fold

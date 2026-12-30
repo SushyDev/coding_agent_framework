@@ -115,6 +115,11 @@ defmodule CodingAgentFramework.Sessions.Table do
   the order that the row's start or resume carries out, on a host whose agents another host
   starts (`Sessions.start/5`'s `order:`). NULL for a start that no order asked for.
 
+  **The accounts of the conversation** (F-1066): `ran_on` is the JSON list of the accounts that the
+  row's conversation was launched on, its first one first. A start writes its own account, and a
+  resume adds the one it launches on (`ran_on/2`). NULL on a row an earlier build wrote: the
+  row's own account then, unless `Sessions`' `ran_on:` names others at a start of the app.
+
   **Indexes.** Nothing is pruned (an ended delegate keeps its row), so each hot read has one:
   by name (the unique key), by status (each settle), by cwd (a start's check that no other
   process holds it), by parent (a parent's delegates), by move (the moves under way) and by
@@ -142,13 +147,14 @@ defmodule CodingAgentFramework.Sessions.Table do
               dialog answers end_asked ended_at meta usage_limit menu title trust effort
               effort_source model_id claude session_name name_source unreadable logged_out
               released_at move_waits mcp move_program launch_settings expects compacting
-              start_order)a
+              start_order ran_on)a
 
   # What a feed of agents sends (F-755), so a write that changes none of it stamps nothing. Left
   # out: `id`, the key; `updated_at`, the last write's time; `proc_start`, which only tells one
   # process of a pid from another and moves with `pid`; `launch_settings`, evidence that only
-  # the framework reads; `start_order`, a key that only a node reads.
-  @fed @columns -- [:id, :updated_at, :proc_start, :launch_settings, :start_order]
+  # the framework reads; `start_order`, a key that only a node reads; `ran_on`, which only a
+  # launch reads.
+  @fed @columns -- [:id, :updated_at, :proc_start, :launch_settings, :start_order, :ran_on]
 
   @schema """
   CREATE TABLE IF NOT EXISTS agents (
@@ -162,7 +168,7 @@ defmodule CodingAgentFramework.Sessions.Table do
     menu TEXT, title TEXT, trust TEXT, effort TEXT, effort_source TEXT, model_id TEXT,
     claude TEXT, session_name TEXT, name_source TEXT, unreadable TEXT, logged_out TEXT,
     released_at INTEGER, move_waits TEXT, mcp TEXT, move_program TEXT,
-    launch_settings TEXT, expects TEXT, compacting TEXT, start_order TEXT,
+    launch_settings TEXT, expects TEXT, compacting TEXT, start_order TEXT, ran_on TEXT,
     version INTEGER NOT NULL DEFAULT 0, UNIQUE (host, name));
   CREATE INDEX IF NOT EXISTS agents_status ON agents (host, status);
   CREATE INDEX IF NOT EXISTS agents_cwd ON agents (host, cwd);
@@ -191,7 +197,8 @@ defmodule CodingAgentFramework.Sessions.Table do
   # its screen's logged-out line (F-563), and when its main released its worktree (F-640), and
   # the MCP config files its launch named (F-781c), a refresh's programs (F-788), the live settings
   # a start's own file held (F-895), what a headless start's init should show (F-893), a compaction
-  # that runs (F-884), the order a start carries out (F-891), and the feed clock's version (F-755): 0 on a row an earlier build wrote,
+  # that runs (F-884), the order a start carries out (F-891), the accounts a
+  # conversation ran on (F-1066), and the feed clock's version (F-755): 0 on a row an earlier build wrote,
   # before any stamped change.
   @added [
     agents: [
@@ -227,6 +234,7 @@ defmodule CodingAgentFramework.Sessions.Table do
       "expects TEXT",
       "compacting TEXT",
       "start_order TEXT",
+      "ran_on TEXT",
       "version INTEGER NOT NULL DEFAULT 0"
     ]
   ]
@@ -359,7 +367,8 @@ defmodule CodingAgentFramework.Sessions.Table do
                :launch_settings,
                :expects,
                :compacting,
-               :start_order
+               :start_order,
+               :ran_on
              ])
 
       Store.transaction(db, fn ->
@@ -424,7 +433,7 @@ defmodule CodingAgentFramework.Sessions.Table do
     keys =
       ~w(host name kind parent project socket account role cwd resume session_id deadline repo
          branch options model model_id effort effort_source release claude meta title trust mcp
-         launch_settings expects start_order)a
+         launch_settings expects start_order ran_on)a
 
     fields =
       Enum.map(keys, &{&1, start[&1]}) ++ [status: "starting", started_at: now, updated_at: now]
@@ -456,6 +465,33 @@ defmodule CodingAgentFramework.Sessions.Table do
       end
     end)
   end
+
+  @doc """
+  The accounts that conversation `resume` was launched on before, by its row, first one first:
+  the row's list, or its account alone when it kept none or its session began in this row after
+  the list (a `/clear`). `[]` when the row does not name the conversation.
+
+      iex> alias CodingAgentFramework.Sessions.Table
+      iex> row = %{account: "b", resume: "s1", session_id: "s1", ran_on: ~s(["a","b"])}
+      iex> Table.ran_on(row, "s1")
+      ["a", "b"]
+      iex> Table.ran_on(%{row | session_id: "s2"}, "s2")
+      ["b"]
+      iex> Table.ran_on(%{row | ran_on: nil}, "s1")
+      ["b"]
+      iex> Table.ran_on(row, "s3")
+      []
+  """
+  @spec ran_on(row | nil, String.t()) :: [String.t()]
+  def ran_on(%{resume: resume, ran_on: text} = row, id)
+      when is_binary(text) and (resume == id or (resume == nil and row.session_id == id)),
+      do: JSON.decode!(text)
+
+  def ran_on(%{account: account} = row, id)
+      when is_binary(account) and (row.session_id == id or row.resume == id),
+      do: [account]
+
+  def ran_on(_row, _id), do: []
 
   @end_keys ~w(host name kind parent session_id branch status reason started_at ended_at)a
 
