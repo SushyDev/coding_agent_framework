@@ -193,13 +193,28 @@ defmodule CodingAgentFramework.Refusals do
 
       Refusals.allow_action(refusals, "operator", "app-unit", "refusal:work:s1:toolu_1")
       #=> {:ok, %{rule_id: 3, rule: "Bash(mix test --only unit)"}}
+
+  With `once: true` it writes no rule: it allows the call once again, after an allow once whose
+  grant ended `"expired_unused"` (F-1078, `AllowOnce.tla`'s Again). This is a new grant: its act's
+  state is `allow:<refusal_id>:2`, its end's `grant:<refusal_id>:2` and its message's key
+  `once:<refusal_id>:2`, then `:3` and so on. The last one's end stays, also on the closed prompt.
+  Answers as `decide_held/6`'s `:allow_once`. Refused `:not_allowed_once` for a call never allowed
+  once, `{:already_claimed, by}` for one decided otherwise, `:grant_open` while its last grant has
+  no end, `{:grant_ended, end}` when that one ended `"ran"` or `"unknown"` (the call may have
+  run), and `:ended` once the agent's session ended or was replaced.
+
+      Refusals.allow_action(refusals, "operator", "app-unit", "refusal:work:s1:t1", once: true)
+      #=> {:ok, :allowed_once}
   """
   @spec allow_action(GenServer.server(), String.t(), String.t(), String.t(), keyword) ::
-          {:ok, map} | {:refused, term} | {:unknown, term}
+          {:ok, map | :allowed_once} | {:refused, term} | {:unknown, term}
   def allow_action(refusals, by, agent, refusal_id, opts \\ []) do
     with {:ok, wait} <- wait(opts),
-         true <- (is_binary(agent) and is_binary(refusal_id)) or {:refused, {:bad, :args}},
-         do: call(refusals, {:allow, by, agent, refusal_id, wait}, timeout: wait + @timeout)
+         true <- (is_binary(agent) and is_binary(refusal_id)) or {:refused, {:bad, :args}} do
+      again = {:again, by, agent, refusal_id}
+      ask = if opts[:once], do: again, else: {:allow, by, agent, refusal_id, wait}
+      call(refusals, ask, timeout: wait + @timeout)
+    end
   end
 
   @doc """
@@ -236,8 +251,10 @@ defmodule CodingAgentFramework.Refusals do
     up, ends it. The message goes in at the agent's next tool call (`mode: :now`), and is taken back
     before the grant ends (`Mailbox.take_back/4`, F-1060). One that a transport has just then keeps
     the grant until it went in or is due again. Its end is a fact in `Acts`, act `grant_end`, keyed `grant:<refusal_id>`, its
-    detail's `end` `"ran"`, `"expired_unused"` or `"unknown"`, with `why` `"not_delivered"` beside an
-    `"expired_unused"` whose message never went in, and a line in the log, with the ms since the delivery (F-1001). `"unknown"`, when nobody can tell whether the call ran, also
+    detail's `end` `"ran"`, `"expired_unused"` or `"unknown"`, with `why` beside an
+    `"expired_unused"`: `"session_ended"` once the agent's session ended or was replaced,
+    `"mailbox_silent"` when `Mailbox` gave no answer up to the grant's deadline (F-1078),
+    `"not_delivered"` when the message never went in; and a line in the log, with the ms since the delivery (F-1001). `"unknown"`, when nobody can tell whether the call ran, also
     asks the main session above the agent to push that to the person, once, key
     `once_unknown:<refusal_id>` (F-1020). Answers `{:ok, :allowed_once}`,
     or `{:unknown, {:notice, reason}}` when the message was not stored.
@@ -456,7 +473,7 @@ defmodule CodingAgentFramework.Refusals do
         waits: %{},
         grant_wait: Keyword.get(opts, :grant_wait, @grant_wait),
         # F-691: a held denial's id -> its allow once's grant this process watches, %{agent,
-        # refusal_id, tool, row (the message's Mailbox id, nil when it is not known), armed, ref}.
+        # refusal_id, name (of this grant, `nth/2`), tool, row (the message's Mailbox id, nil when it is not known), armed, ref}.
         grants: %{}
       }
 
@@ -513,7 +530,8 @@ defmodule CodingAgentFramework.Refusals do
         {:noreply, Skip.tick(__MODULE__, s, &grants(&1, {:delivered, ids})) |> repaid()}
 
       ["sessions", host] when host == s.host ->
-        {:noreply, Skip.tick(__MODULE__, s, &ended(&1, ids)) |> repaid()}
+        step = &(&1 |> ended(ids) |> sessions_over())
+        {:noreply, Skip.tick(__MODULE__, s, step) |> repaid()}
 
       _ ->
         {:noreply, s}
@@ -555,6 +573,22 @@ defmodule CodingAgentFramework.Refusals do
     end
   end
 
+  # AllowOnce.tla's Again: every refusal first, with nothing written; then as the first press.
+  defp handle_request({:again, by, agent, refusal_id}, _from, s) do
+    with :ok <- parts(s),
+         true <- s.intake != nil or {:refused, :no_intake},
+         {:ok, name, hold} <- unused(s, agent, refusal_id, 1, nil),
+         [row] <- Intake.Table.rows_by_id(s.idb, [hold]),
+         {:ok, call} <- call_of(s, row),
+         %{} = agent_row <- Agents.get(s.agents, agent),
+         false <- session_over?(agent_row, call.session_id) && {:refused, :ended} do
+      once(s, by, agent, call, agent_row, hold, name)
+    else
+      {word, _} = other when word in [:refused, :unknown] -> {:reply, other, s}
+      _ -> {:reply, {:refused, :not_found}, s}
+    end
+  end
+
   # BlockedCall.tla's Decide for a denial: the hold is read first, and only a held one of the
   # agent's running session is decided.
   defp handle_request({:held, by, agent, hold, decision, wait, denier}, from, s) do
@@ -566,7 +600,7 @@ defmodule CodingAgentFramework.Refusals do
          {:ok, row} <- live(s, agent, call) do
       case decision do
         :allow -> write(s, by, agent, call, row, hold, wait, from)
-        :allow_once -> once_held(s, by, agent, call, row, hold)
+        :allow_once -> once(s, by, agent, call, row, hold, call.refusal_id)
         {:deny, message} -> {:reply, deny_held(s, by, agent, call, hold, {denier, message}), s}
       end
     else
@@ -826,23 +860,30 @@ defmodule CodingAgentFramework.Refusals do
   # told not to retry a denial. So the agent also gets a message that names the call and says to
   # repeat it now. The grant's window starts when that message is delivered (`Arm`), since the
   # agent may read it mid-turn, and its end is written for the closed prompt (`Close`).
-  defp once_held(s, by, agent, call, row, hold) do
+  # `name` is the refusal's id, or `nth/2`'s for a grant given again: `Intake` then gives it with
+  # no held call to answer.
+  defp once(s, by, agent, call, row, hold, name) do
     detail = %{refusal_id: call.refusal_id, hold: hold, tool: call.tool_name}
 
     with :ok <- Rule.once(call),
          false <- Agents.headless?(row) && {:refused, :headless},
          {:ok, act} <-
-           Acts.claim(s.acts, by, agent, "allow:" <> call.refusal_id, "allow_once",
-             detail: detail
-           ) do
-      decision = {:retry_once, s.grant_wait}
-      grant = %{agent: agent, refusal_id: call.refusal_id, tool: call.tool_name}
+           Acts.claim(s.acts, by, agent, "allow:" <> name, "allow_once", detail: detail) do
+      grant = %{agent: agent, refusal_id: call.refusal_id, name: name, tool: call.tool_name}
 
-      case Intake.answer(s.intake, hold, decision, by: by, act: act, timeout: @timeout) do
-        {:ok, :sent} ->
+      given =
+        if first?(grant) do
+          decision = {:retry_once, s.grant_wait}
+          Intake.answer(s.intake, hold, decision, by: by, act: act, timeout: @timeout)
+        else
+          Intake.grant(s.intake, hold, {:again, act, s.grant_wait}, timeout: @timeout)
+        end
+
+      case given do
+        {:ok, _} ->
           # `now` (F-1060): a `next_turn` message waits for the turn's end, past the grant's.
           {answer, msg} =
-            case notify(s, agent, Words.once(call), once_key(call.refusal_id), :now) do
+            case notify(s, agent, Words.once(call), "once:" <> name, :now) do
               {:ok, {:queued, id}} -> {{:ok, :allowed_once}, id}
               {_, reason} -> {{:unknown, {:notice, reason}}, nil}
             end
@@ -865,6 +906,56 @@ defmodule CodingAgentFramework.Refusals do
     end
   end
 
+  # The name of the call's `n`th grant, in the keys of its act, its end and its messages.
+  defp nth(refusal_id, 1), do: refusal_id
+  defp nth(refusal_id, n), do: "#{refusal_id}:#{n}"
+
+  defp first?(grant), do: grant.name == grant.refusal_id
+
+  # The name of the call's next grant and its hold, once each grant before it ended unused.
+  defp unused(s, agent, refusal_id, n, hold) do
+    name = nth(refusal_id, n)
+    filter = [target: agent, state: ["allow:" <> name, "grant:" <> name]]
+
+    with {:ok, rows} <- Acts.rows(s.acts, filter, timeout: @timeout) do
+      act = Enum.find(rows, &(&1.state == "allow:" <> name))
+      ended = Enum.find(rows, &(&1.state == "grant:" <> name))
+
+      case {act, ended && JSON.decode!(ended.detail)["end"]} do
+        {nil, _} when n == 1 -> {:refused, :not_allowed_once}
+        {nil, _} -> {:ok, name, hold}
+        {%{act: "allow_once"}, nil} -> {:refused, :grant_open}
+        {%{act: "allow_once"}, "expired_unused"} -> unused(s, agent, refusal_id, n + 1, hold(act))
+        {%{act: "allow_once"}, word} -> {:refused, {:grant_ended, word}}
+        {%{actor: by}, _} -> {:refused, {:already_claimed, by}}
+      end
+    end
+  end
+
+  defp hold(act), do: JSON.decode!(act.detail)["hold"]
+
+  # AllowOnce.tla's SessionEnds: no call of another session can use the grant. A row that names no
+  # session yet ends nothing, and the account may change (`Moves`).
+  defp session_over?(row, session) do
+    row == nil or Agents.ended?(row) or
+      (is_binary(row.session_id) and row.session_id != session)
+  end
+
+  defp sessions_over(s), do: Enum.reduce(Map.keys(s.grants), s, &session_over(&2, &1))
+
+  # A grant that is `over` waits for its message alone already, and a cut press is watched first.
+  defp session_over(s, hold) do
+    with %{} = grant when not is_map_key(grant, :over) and not is_map_key(grant, :cut) <-
+           s.grants[hold],
+         [%{session_id: session}] <- Intake.Table.rows_by_id(s.idb, [hold]),
+         true <- session_over?(Agents.get(s.agents, grant.agent), session) do
+      grant = Map.merge(grant, %{over: true, why: "session_ended"})
+      end_grant(put_in(s.grants[hold], grant), hold)
+    else
+      _ -> s
+    end
+  end
+
   # AllowOnce.tla's RefusalsRestarts (F-1020): the watch is in memory, so a start takes each allow
   # once whose end is not written. Each is a message of its own, so a call is answered between two.
   defp unended(s) when s.acts == nil or s.intake == nil or s.mailbox == nil, do: :ok
@@ -883,7 +974,9 @@ defmodule CodingAgentFramework.Refusals do
     case JSON.decode(detail || "") do
       {:ok, %{"hold" => hold, "refusal_id" => refusal} = kept}
       when is_integer(hold) and is_binary(refusal) ->
-        grant = %{agent: agent, refusal_id: refusal, tool: kept["tool"], row: nil, armed: true}
+        "allow:" <> name = row.state
+        grant = %{agent: agent, refusal_id: refusal, name: name, tool: kept["tool"]}
+        grant = Map.merge(grant, %{row: nil, armed: true})
 
         # A row with no outcome is a press that was cut.
         if row.outcome,
@@ -902,7 +995,7 @@ defmodule CodingAgentFramework.Refusals do
     case Intake.grant(s.intake, hold, :read, timeout: @timeout) do
       {:ok, %{deadline: deadline, until: until}} ->
         grant = Map.merge(grant, %{deadline: deadline, until: until})
-        spent(watch_grant(s, hold, grant, deadline - now()), hold)
+        s |> watch_grant(hold, grant, deadline - now()) |> spent(hold) |> session_over(hold)
 
       {:refused, :no_grant} ->
         end_grant(put_in(s.grants[hold], grant), hold)
@@ -914,13 +1007,16 @@ defmodule CodingAgentFramework.Refusals do
 
   # AllowOnce.tla's Look (F-1020): the press was cut, or its answer not heard. Intake says what
   # became of it, and takes that answer no more, so the key may be freed. With no word of Intake it
-  # stays claimed, and an intake cue or the timer asks again.
+  # stays claimed, and an intake cue or the timer asks again. The hold of a second grant was
+  # answered by the first press, so only a grant that is there says that this act gave it.
   defp cut_press(s, hold) do
     %{cut: act} = grant = s.grants[hold]
 
     case Intake.void(s.intake, hold, act, timeout: @timeout) do
       {:ok, :given} ->
-        Acts.answered(s.acts, act, {:ok, :allowed_once})
+        sure = first?(grant) or times(s, hold) != %{}
+        answer = if sure, do: {:ok, :allowed_once}, else: {:unknown, {:cut, :no_grant}}
+        Acts.answered(s.acts, act, answer)
         watch_given(s, hold, Map.delete(grant, :cut))
 
       {:ok, none} ->
@@ -1026,37 +1122,45 @@ defmodule CodingAgentFramework.Refusals do
 
   # AllowOnce.tla's TakeBack, before Close (F-1060): the message says "repeat it now", so it is
   # taken back before the grant ends, and a stop between the two leaves no message without a
-  # grant. One that went in meanwhile arms its grant. One that a transport has, or that Mailbox says
-  # nothing of, moves an unspent grant's deadline on, and is looked at again before it comes. A
+  # grant. One that went in meanwhile arms its grant. One that a transport has
+  # moves an unspent grant's deadline on, and is looked at again before it comes. A
   # grant that is spent or lost is `over`: it only waits for that message, which may be due again,
-  # to its deadline at most. Each mailbox cue looks again.
+  # to its deadline at most. Each mailbox cue looks again. So does one whose session ended. A Mailbox
+  # that says nothing moves no deadline on: the grant ends at the one it has (F-1078, `Mute`).
   defp end_grant(s, hold, last \\ false) do
     grant = s.grants[hold]
+    over = is_map_key(grant, :over)
 
     case take_back(s, grant) do
       :taken_back ->
-        close_grant(put_in(s.grants[hold], Map.put(grant, :taken_back, true)), hold, last)
+        close_grant(put_in(s.grants[hold], Map.put_new(grant, :why, "not_delivered")), hold, last)
 
-      :may_be_in when grant.armed ->
+      :may_be_in when grant.armed or over ->
         close_grant(s, hold, last)
 
       how ->
-        answer = Intake.grant(s.intake, hold, :arm, timeout: @timeout)
+        moves = how != :silent and not over
+        answer = Intake.grant(s.intake, hold, if(moves, do: :arm, else: :read), timeout: @timeout)
         times = with {:ok, times} <- answer, do: Map.take(times, [:deadline, :until])
         grant = if is_map(times), do: Map.merge(grant, times), else: grant
         left = Map.get(grant, :deadline, 0) - now()
 
         case answer do
-          {:ok, %{spent: false, deadline: deadline, until: until}} ->
+          {:ok, %{spent: false, deadline: deadline, until: until}} when moves ->
             still = if how == :may_be_in, do: 0, else: div(until - deadline, 2)
             grant = if how == :may_be_in, do: %{grant | armed: true}, else: grant
             watch_grant(s, hold, grant, left - still)
 
-          _spent_or_lost when how == :on_its_way and left > 0 and not last ->
+          {:ok, %{spent: false}} when not over and left > 0 ->
+            watch_grant(s, hold, grant, left)
+
+          _spent_or_over when how != :may_be_in and left > 0 and not last ->
             watch_grant(s, hold, Map.put(grant, :over, true), left)
 
-          _spent_or_lost ->
-            close_grant(s, hold, last)
+          _ ->
+            silent = how == :silent and not grant.armed
+            grant = if silent, do: Map.put_new(grant, :why, "mailbox_silent"), else: grant
+            close_grant(put_in(s.grants[hold], grant), hold, last)
         end
     end
   end
@@ -1064,17 +1168,15 @@ defmodule CodingAgentFramework.Refusals do
   # By its key, which a restart of this process knows too.
   defp take_back(s, grant) do
     {mod, server} = s.mailbox
-    key = once_key(grant.refusal_id)
 
-    case mod.take_back(server, key, "its allow once ended", timeout: @timeout) do
+    case mod.take_back(server, "once:" <> grant.name, "its allow once ended", timeout: @timeout) do
       {:ok, :taken_back} -> :taken_back
       {:refused, :no_message} -> :taken_back
       {:refused, why} when why in [:delivered, :unknown] -> :may_be_in
-      _on_its_way_or_no_answer -> :on_its_way
+      {:refused, :on_its_way} -> :on_its_way
+      _no_answer -> :silent
     end
   end
-
-  defp once_key(refusal_id), do: "once:" <> refusal_id
 
   # AllowOnce.tla's Close: the grant is ended in Intake. One whose `allow` is on its way is not yet
   # (F-1020): Intake's cue of that answer's end, or the grant's deadline, comes back here. A grant
@@ -1110,23 +1212,24 @@ defmodule CodingAgentFramework.Refusals do
       else: watch_grant(s, hold, Map.put(grant, :last, true), grant.until - @timeout - now)
   end
 
-  # AllowOnce.tla's Write. The end is a fact in Acts, keyed `grant:<refusal_id>` so it is written
-  # once, and naming the prompt it closes.
+  # AllowOnce.tla's Write. The end is a fact in Acts, keyed by the grant's name so it is written
+  # once. Only the first names the prompt it closes, which goes on saying how that one ended.
   defp write_end(s, hold, outcome, word) do
     grant = s.grants[hold]
-    detail = %{prompt: "denied:#{hold}", refusal_id: grant.refusal_id, hold: hold, end: word}
+    detail = %{refusal_id: grant.refusal_id, hold: hold, end: word}
+    detail = if first?(grant), do: Map.put(detail, :prompt, "denied:#{hold}"), else: detail
 
     # Beside the word, so a reader that knows only the words still reads one (F-1060).
     detail =
-      if word == "expired_unused" and grant[:taken_back],
-        do: Map.put(detail, :why, "not_delivered"),
+      if word == "expired_unused" and grant[:why],
+        do: Map.put(detail, :why, grant.why),
         else: detail
 
     Acts.record(s.acts, @self, grant.agent, :grant_end, outcome, [detail: detail],
-      state: "grant:" <> grant.refusal_id
+      state: "grant:" <> grant.name
     )
 
-    Logger.info("Refusals: the allow once of #{grant.refusal_id} ended #{word}, #{since(grant)}")
+    Logger.info("Refusals: the allow once of #{grant.name} ended #{word}, #{since(grant)}")
     %{s | grants: Map.delete(s.grants, hold)}
   end
 
@@ -1142,7 +1245,7 @@ defmodule CodingAgentFramework.Refusals do
         {mod, server} = s.mailbox
 
         mod.notify(server, main, Words.may_not_have_run(grant.agent, grant.tool),
-          key: "once_unknown:" <> grant.refusal_id,
+          key: "once_unknown:" <> grant.name,
           kind: :notify,
           mode: :now,
           timeout: @timeout
@@ -1164,8 +1267,15 @@ defmodule CodingAgentFramework.Refusals do
 
   # A held `PermissionDenied` row of this host, as the call it holds.
   defp held(s, id) do
-    with [%{event: "PermissionDenied", hold: "held"} = row] <-
-           Intake.Table.rows_by_id(s.idb, [id]),
+    case Intake.Table.rows_by_id(s.idb, [id]) do
+      [%{hold: "held"} = row] -> call_of(s, row)
+      _ -> {:refused, :not_held}
+    end
+  end
+
+  # The call of a `PermissionDenied` row of this host, held or over.
+  defp call_of(s, row) do
+    with %{event: "PermissionDenied"} <- row,
          true <- row.host == s.host,
          {:ok, %{"tool_use_id" => tool_use_id} = event} when is_binary(tool_use_id) <-
            JSON.decode(row.data || "") do

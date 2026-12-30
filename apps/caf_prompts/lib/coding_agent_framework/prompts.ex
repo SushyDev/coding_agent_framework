@@ -445,7 +445,10 @@ defmodule CodingAgentFramework.Prompts do
   delivered), or `"unknown"` when nobody can tell whether it ran: an answer under it may not have
   been read, or `Intake` lost it (F-1020). Every other closed prompt's `grant` is nil.
   `grant_why` is `"not_delivered"` beside an `"expired_unused"` whose message was taken back before
-  the agent read it (F-1060): the agent did not leave the allow unused. Else it is nil.
+  the agent read it (F-1060): the agent did not leave the allow unused. It is `"session_ended"` when
+  the agent's session ended or was replaced first, and `"mailbox_silent"` when `Mailbox` gave no
+  answer up to the grant's deadline (F-1078). Else it is nil. A grant given again
+  (`Refusals.allow_action/5`'s `once: true`) changes neither: they are the first one's.
 
   It pages by when each prompt opened, since that is a fact for every prompt. Answers `{:ok,
   %{prompts: closed, next: cursor}}`, `next` nil for a page shorter than its limit (the last);

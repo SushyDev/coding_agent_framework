@@ -1160,10 +1160,15 @@ defmodule CodingAgentFramework.MCP do
       description:
         "The operator's: writes the narrowest rule for exactly one refused call into the " <>
           "agent's local settings, waits for its session to read it back, then tells the " <>
-          "agent once to retry the call.",
+          "agent once to retry the call. With once: true it writes no rule: it allows the call " <>
+          "once again, after an allow once that ended unused.",
       inputSchema: %{
         type: "object",
-        properties: %{agent: @str, refusal_id: %{type: "string", description: "a refusal's id"}},
+        properties: %{
+          agent: @str,
+          refusal_id: %{type: "string", description: "a refusal's id"},
+          once: %{type: "boolean"}
+        },
         required: ["agent", "refusal_id"]
       }
     },
@@ -2952,9 +2957,10 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
-  defp allow(mod, server, caller, "allow_action", %{"agent" => a, "refusal_id" => r})
-       when is_binary(a) and is_binary(r),
-       do: mod.allow_action(server, caller, a, r, [])
+  defp allow(mod, server, caller, "allow_action", %{"agent" => a, "refusal_id" => r} = args)
+       when is_binary(a) and is_binary(r) and
+              (not is_map_key(args, "once") or is_boolean(:erlang.map_get("once", args))),
+       do: mod.allow_action(server, caller, a, r, if(args["once"], do: [once: true], else: []))
 
   defp allow(mod, server, caller, "remove_allowed", %{"rule_id" => id}) when is_integer(id),
     do: mod.remove_allowed(server, caller, id, [])

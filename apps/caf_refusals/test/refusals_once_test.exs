@@ -32,13 +32,19 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
       {:ok, {:queued, 7}}
     end
 
-    def status({_test, status}, 7, _opts), do: {:ok, %{status: Agent.get(status, & &1)}}
+    def status({_test, status}, 7, _opts) do
+      case Agent.get(status, & &1) do
+        "silent" -> {:unknown, {:timeout, 1}}
+        status -> {:ok, %{status: status}}
+      end
+    end
 
     def take_back({test, status}, key, _reason, _opts) do
       was = Agent.get_and_update(status, &{&1, if(&1 == "queued", do: "undelivered", else: &1)})
       send(test, {:take_back, key, was})
 
       case was do
+        "silent" -> {:unknown, {:timeout, 1}}
         "sending" -> {:refused, :on_its_way}
         "delivered" -> {:refused, :delivered}
         _ -> {:ok, :taken_back}
@@ -76,6 +82,7 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
       end
     end
 
+    defp name({:grant, _hold, {:again, _act, _wait}}), do: :again
     defp name({:grant, _hold, action}), do: action
     defp name(message) when is_tuple(message), do: elem(message, 0)
     defp name(message), do: message
@@ -197,7 +204,7 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
       )
 
     Task.async(fn ->
-      Plug.Test.conn(:post, "/hooks/work", body)
+      Plug.Test.conn(:post, "/hooks/#{c[:account] || "work"}", body)
       |> Plug.Conn.put_req_header("x-caf-secret", @secret)
       |> Intake.Plug.call(Intake.Plug.init(intake: c.intake, secret: @secret))
     end)
@@ -826,6 +833,195 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
       assert grant_end(c) == "unknown"
       assert state_of(c.via).losses == [end: :after]
     end
+  end
+
+  # F-1078, `AllowOnce.tla`'s Again.
+  describe "a call allowed once again" do
+    test "after its grant ended unused runs once, on a new grant with its own message", c do
+      hold = unused(c)
+      assert {:ok, :allowed_once} = again(c)
+      assert_receive {:notice, "app-unit", text, "once:refusal:work:s1:toolu_1:2"}
+      assert text =~ "allowed once: repeat the exact call now"
+      # Given twice, it is one grant.
+      assert {:refused, :grant_open} = again(c)
+      deliver(c)
+      repeat(c)
+      assert ["expired_unused", "ran"] = words(c, 2)
+      assert output(post(c, "PreToolUse", "toolu_4", @star)) == ""
+      assert {:refused, {:grant_ended, "ran"}} = again(c)
+
+      # The first grant's end, which the closed prompt shows, is as it was.
+      assert [%{detail: first, state: "grant:refusal:work:s1:toolu_1"}, %{detail: second}] =
+               ends(c)
+
+      assert %{"end" => "expired_unused", "prompt" => "denied:" <> _} = JSON.decode!(first)
+      refute Map.has_key?(JSON.decode!(second), "prompt")
+      assert {:refused, :no_grant} = Intake.grant(c.intake, hold, :read)
+    end
+
+    # The old call was asked under the first grant, and its menu is still up.
+    test "is not run by the old call's request until a call is asked under the new grant", c do
+      {task, hold} = deny(c, "toolu_1", @star)
+      assert {:ok, :allowed_once} = allow_once(c, hold)
+      assert output(task)["retry"] == true
+      deliver(c)
+      assert %{"permissionDecision" => "ask"} = output(post(c, "PreToolUse", "toolu_8", @star))
+      due(c, hold)
+      assert grant_end(c) == "expired_unused"
+      assert {:ok, :allowed_once} = again(c)
+
+      old = post(c, "PermissionRequest", "toolu_8", @star)
+      held = held(c, "toolu_8")
+      assert {:ok, %{spent: false}} = Intake.grant(c.intake, hold, :read)
+      assert {:ok, :sent} = Intake.answer(c.intake, held, {:deny, "No."})
+      assert %{"decision" => %{"behavior" => "deny"}} = output(old)
+      repeat(c)
+      assert ["expired_unused", "ran"] = words(c, 2)
+    end
+
+    test "is refused while its grant is open, when it ran, and with no allow once before", c do
+      assert {:refused, :not_allowed_once} = again(c)
+      {_task, hold} = deny(c, "toolu_1", @star)
+      assert {:ok, :allowed_once} = allow_once(c, hold)
+      assert {:refused, :grant_open} = again(c)
+      repeat(c)
+      assert grant_end(c) == "ran"
+      assert {:refused, {:grant_ended, "ran"}} = again(c)
+      assert {:refused, :not_allowed_once} = again(c, "app-other")
+    end
+
+    test "is refused in a new session, and for a call that was denied", c do
+      unused(c)
+      Sessions.Table.update(c.sdb, c.row, session_id: "s2")
+      assert {:refused, :ended} = again(c)
+      Sessions.Table.update(c.sdb, c.row, session_id: "s1")
+      {_task, hold} = deny(c, "toolu_5", @star)
+      deny = {:deny, "No."}
+      assert {:ok, :denied} = Refusals.decide_held(c.refusals, "op", "app-unit", hold, deny)
+      assert {:refused, {:already_claimed, "op"}} = again(c, "app-unit", "toolu_5")
+      assert {:refused, :no_call} = Intake.grant(c.intake, hold, {:again, 99, 1_000})
+    end
+
+    @tag tree: ~w(app-unit)
+    test "after a restart of both is given, and one more restart watches it", c do
+      hold = unused(c)
+      :ok = stop_supervised(Refusals)
+      :ok = stop_supervised(Intake)
+      c = start_again(%{c | intake: start_supervised!({Intake, c.iopts})})
+      assert {:ok, :allowed_once} = again(c)
+      c = restart(c)
+      watched(c, hold)
+      repeat(c)
+      assert ["expired_unused", "ran"] = words(c, 2)
+      assert {:refused, {:grant_ended, "ran"}} = again(c)
+    end
+
+    # `AllowOnce.tla`'s AgainUnderWay: the press comes to Intake after its grant was given up.
+    @tag tree: ~w(app-unit), lost: [again: :late]
+    test "whose press was lost gives nothing when it arrives, and can be pressed again", c do
+      hold = unused(c)
+      assert {:unknown, {:retry, :lost}} = again(c)
+      assert ["expired_unused", "expired_unused"] = words(c, 2)
+      assert settled(c) == "unknown"
+      assert {:refused, {:void, _act}} = GenServer.call(c.via, :arrive)
+      assert {:refused, :no_grant} = Intake.grant(c.intake, hold, :read)
+      assert {:ok, :allowed_once} = again(c)
+      repeat(c)
+      assert ["expired_unused", "expired_unused", "ran"] = words(c, 3)
+    end
+
+    # `AllowOnce.tla`'s AgainReasks: the grant was given, and only its answer was lost.
+    @tag tree: ~w(app-unit), lost: [again: :after]
+    test "whose answer was lost is watched, and runs once", c do
+      hold = unused(c)
+      assert {:unknown, {:retry, :lost}} = again(c)
+      watched(c, hold)
+      assert settled(c) == "verified"
+      repeat(c)
+      assert ["expired_unused", "ran"] = words(c, 2)
+    end
+  end
+
+  # F-1078, `AllowOnce.tla`'s SessionEnds and Moves.
+  describe "a grant and its session" do
+    for {how, fields} <- [replaced: [session_id: "s2"], ended: [status: "ended"]] do
+      test "ends with it once it is #{how}, its message taken back", c do
+        {_task, hold} = deny(c, "toolu_1", @star)
+        assert {:ok, :allowed_once} = allow_once(c, hold)
+        Sessions.Table.update(c.sdb, c.row, unquote(fields))
+        Refusals.cue(c.refusals, %{topic: "sessions:h", ids: [c.row]})
+        assert grant_end(c) == "expired_unused"
+        assert [%{detail: detail}] = ends(c)
+        assert %{"why" => "session_ended"} = JSON.decode!(detail)
+        assert_received {:take_back, _, "queued"}
+        assert output(post(c, "PreToolUse", "toolu_2", @star)) == ""
+      end
+    end
+
+    test "goes on over a resume and a move to another account, and runs the call there", c do
+      {_task, hold} = deny(c, "toolu_1", @star)
+      assert {:ok, :allowed_once} = allow_once(c, hold)
+
+      for fields <- [[status: "stopped"], [account: "spare"], [status: "running"]] do
+        Sessions.Table.update(c.sdb, c.row, fields)
+        Refusals.cue(c.refusals, %{topic: "sessions:h", ids: [c.row]})
+      end
+
+      assert %{armed: false} = grant = state_of(c.refusals).grants[hold]
+      refute Map.has_key?(grant, :over)
+      repeat(Map.put(c, :account, "spare"))
+      assert grant_end(c) == "ran"
+    end
+
+    @tag tree: ~w(app-unit)
+    test "that was replaced while Refusals was down ends at its start", c do
+      {_task, hold} = deny(c, "toolu_1", @star)
+      assert {:ok, :allowed_once} = allow_once(c, hold)
+      :ok = stop_supervised(Refusals)
+      Sessions.Table.update(c.sdb, c.row, session_id: "s2")
+      c = start_again(c)
+      assert grant_end(c) == "expired_unused"
+      assert [%{detail: detail}] = ends(c)
+      assert %{"why" => "session_ended"} = JSON.decode!(detail)
+    end
+  end
+
+  # F-1078, `AllowOnce.tla`'s Mute.
+  test "a grant whose Mailbox never answers keeps its deadline, and ends there by name", c do
+    {_task, hold} = deny(c, "toolu_1", @star)
+    assert {:ok, :allowed_once} = allow_once(c, hold)
+    Agent.update(c.status, fn _ -> "silent" end)
+    {:ok, before} = Intake.grant(c.intake, hold, :read)
+    due(c, hold)
+    assert %{armed: false} = state_of(c.refusals).grants[hold]
+    assert {:ok, ^before} = Intake.grant(c.intake, hold, :read)
+
+    :sys.replace_state(c.intake, &put_in(&1.grants[hold].deadline, 0), scaled(5_000))
+    due(c, hold)
+    assert grant_end(c) == "expired_unused"
+    assert [%{detail: detail}] = ends(c)
+    assert %{"why" => "mailbox_silent"} = JSON.decode!(detail)
+    assert output(post(c, "PreToolUse", "toolu_2", @star)) == ""
+  end
+
+  # An allow once of `toolu_1` that nobody used, and that ended.
+  defp unused(c) do
+    {task, hold} = deny(c, "toolu_1", @star)
+    assert {:ok, :allowed_once} = allow_once(c, hold)
+    assert output(task)["retry"] == true
+    due(c, hold)
+    assert grant_end(c) == "expired_unused"
+    hold
+  end
+
+  defp again(c, agent \\ "app-unit", call \\ "toolu_1"),
+    do: Refusals.allow_action(c.refusals, "op", agent, "refusal:work:s1:" <> call, once: true)
+
+  # How each grant ended, once `n` have.
+  defp words(c, n) do
+    ended = fn -> if length(ends(c)) >= n, do: {:ok, ends(c)} end
+    assert {:ok, ends} = await(ended, scaled(10_000))
+    for %{detail: detail} <- ends, do: JSON.decode!(detail)["end"]
   end
 
   # An act that `Refusals` claimed and ended before it sent the answer, then its restart.
