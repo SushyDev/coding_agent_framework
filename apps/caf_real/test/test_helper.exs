@@ -26,11 +26,3 @@ ExUnit.start(
   exclude: [:real, :cli, :known_gap],
   assert_receive_timeout: CodingAgentFramework.TestHost.scaled(5_000)
 )
-
-# A trial of a release (`bin/try-claude`), which may have no reading of its own yet.
-if release = System.get_env("CAF_TRY_RELEASE") do
-  case CodingAgentFramework.TryRelease.read!(release) do
-    :own -> IO.puts("try-claude: #{release} has a reading of its own")
-    {:older, from} -> IO.puts("try-claude: #{release} has no reading, so #{from}'s is used")
-  end
-end

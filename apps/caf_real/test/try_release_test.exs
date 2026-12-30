@@ -13,7 +13,8 @@ defmodule CodingAgentFramework.TryReleaseTest do
     assert Screen.reading(release) == :no_reading
     newest = TryRelease.newest_older(TryRelease.readings(), release)
     assert TryRelease.read!(release) == {:older, newest}
-    assert Screen.reading(release) == Screen.reading(newest)
+    # Each read makes its patterns anew, so the two are compared as text.
+    assert as_text(release) == as_text(newest)
     assert Screen.reading("2.1.9997") == :no_reading
   end
 
@@ -40,9 +41,15 @@ defmodule CodingAgentFramework.TryReleaseTest do
       1) test a menu (its box) reads (Some.MenuTest)
          apps/caf_real/test/cli_menu_test.exs:12
          the menu, not in 5000 ms: :unrecognized
-         code: await!(ctx)
+         code:  assert {:ok, _} = read(ctx)
+         right: {:ok, :idle}
+         stacktrace:
 
-    Result: 1 failed, 25 passed
+      2) test a wait (Some.WaitTest)
+         apps/caf_real/test/cli_wait_test.exs:7
+         ** (EXIT from #PID<0.1.0>) killed
+
+    Result: 24/26 passed
     """
 
     assert {out, 0} = try!(dir, "Result: 26 passed\n", 0, ["2.1.9996", "--program", claude])
@@ -52,9 +59,11 @@ defmodule CodingAgentFramework.TryReleaseTest do
 
     assert out =~
              "differs: apps/caf_real/test/cli_menu_test.exs:12: a menu (its box) reads: " <>
-               "the menu, not in 5000 ms: :unrecognized\n"
+               "the menu, not in 5000 ms: :unrecognized; code:  assert {:ok, _} = read(ctx); " <>
+               "right: {:ok, :idle}\n"
 
-    assert out =~ "fail: Claude Code 2.1.9996, 1 differ\n"
+    assert out =~ "cli_wait_test.exs:7: a wait: ** (EXIT from #PID<0.1.0>) killed\n"
+    assert out =~ "fail: Claude Code 2.1.9996, 2 differ\n"
 
     assert {out, 2} = try!(dir, "** (CompileError)\n", 1, ["2.1.9996", "--program", claude])
     assert out =~ "no answer: the run ended with exit 1"
@@ -62,6 +71,8 @@ defmodule CodingAgentFramework.TryReleaseTest do
     assert out =~ "is not 2.1.9995, it says: 2.1.9996 (Claude Code)"
     assert {_usage, 2} = try!(dir, "", 0, ["latest"])
   end
+
+  defp as_text(release), do: inspect(Screen.reading(release), limit: :infinity)
 
   defp try!(dir, output, status, args) do
     File.write!(Path.join(dir, "output"), output)

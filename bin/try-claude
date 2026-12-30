@@ -13,7 +13,7 @@
 # The last line is the answer, and the exit code says the same:
 #
 #   0  pass: every test of the tier passed
-#   1  fail: a "differs" line above it names each test that failed, with the first line of why
+#   1  fail: a "differs" line above it names each test that failed, with why
 #   2  no answer: the release could not be had, or the run ended with no failed test to name
 #
 # The whole output of the run is in the log it names. A loaded host can fail a test too: try the
@@ -65,20 +65,34 @@ status=0
 CAF_CLAUDE="$program" CAF_TRY_RELEASE="$version" \
   mix test --only cli:true apps/caf_real/test </dev/null >"$log" 2>&1 || status=$?
 
-# ExUnit prints a failed test as "  1) test <name> (<module>)", its file and line, then why.
-differs=0 name="" at=""
+# ExUnit prints a failed test as "  1) test <name> (<module>)", its file and line, then why, the
+# assertion's code and what it got (right), and last its stacktrace.
+differs=0 name="" at="" why=""
+say_failed() {
+  [[ -z "$name" ]] || echo "differs: $at: $name: $why"
+  name=""
+}
 while IFS= read -r line; do
+  text="${line#"${line%%[! ]*}"}"
   if [[ "$line" =~ ^\ +[0-9]+\)\ test\ (.*)\ \(.*\)$ ]]; then
-    name="${BASH_REMATCH[1]}" at=""
+    found="${BASH_REMATCH[1]}"
+    say_failed
+    name="$found" at="" why=""
+    differs=$((differs + 1))
   elif [[ -n "$name" && -z "$at" ]]; then
-    at="${line#"${line%%[! ]*}"}"
-  elif [[ -n "$name" && "$line" == *[!\ ]* ]]; then
-    echo "differs: $at: $name: ${line#"${line%%[! ]*}"}"
-    differs=$((differs + 1)) name=""
+    at="$text"
+  elif [[ -n "$name" && -z "$why" ]]; then
+    why="$text"
+  elif [[ -n "$name" && ("$text" == code:* || "$text" == right:*) ]]; then
+    why+="; $text"
+  elif [[ "$text" == stacktrace:* ]]; then
+    say_failed
   elif [[ "$line" == "try-claude: "* || "$line" == "Result: "* ]]; then
+    say_failed
     echo "${line#try-claude: }"
   fi
 done <"$log"
+say_failed
 
 if ((status == 0)); then
   echo "pass: Claude Code $version"
