@@ -50,6 +50,12 @@
 (* the report, whose own turn came after (`Early`): the parent heard that *)
 (* turn as the report, so it is no word either.                           *)
 (*                                                                         *)
+(* The parent may end the delegate while a word is still queued to it, the *)
+(* word having been stored at rest, before the end. When the parent holds  *)
+(* the reply the word names, the end carries the word, in one write        *)
+(* (F-1084): it is `had`, and wakes nobody. A word that holds the reply    *)
+(* itself stays as it is, so nothing that was asked for is lost.           *)
+(*                                                                         *)
 (* What the parent is told is `now`, which wakes it, or `news` (F-1033),   *)
 (* which waits for the next row that wakes it, or for its bound            *)
 (* (Delivery.tla's NewsDue). Two rows are news. A reply whose turn ended   *)
@@ -109,6 +115,8 @@
 (*   WordWaits    a word is news to a parent that heard nothing since it  *)
 (*                asked: SilentEndWakes                                   *)
 (*   NameDue      a word names a row that has not gone in: NamedIsHeld    *)
+(*   EndCarries   the end carries a word whose reply the parent has not  *)
+(*                got: CarriedIsHeld                                     *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -129,7 +137,7 @@ ASSUME Break \in {"none", "AnswerWaits", "OverTurn", "OverWork", "OverRun", "Ove
                   "LastQuiet", "PersonWakes", "DebtStays", "KeepOlder", "SendBoth", "MemoryDebt",
                   "ClearLater", "ExitSilent", "NoBound", "OverUntold", "MuteOwes", "EndWakes",
                   "WakeTwice", "JoinedQuiet", "JoinUnread", "ReportAgain", "ReportCloses",
-                  "FailureWaits", "ReplyWaits", "WordWaits", "NameDue"}
+                  "FailureWaits", "ReplyWaits", "WordWaits", "NameDue", "EndCarries"}
 ASSUME Early \in BOOLEAN /\ (Early => 1 \in Msgs \ Mutes)
 ASSUME Says \subseteq {"no", "same", "other", "held", "due"} /\ Says # {} /\ Mutes \subseteq Msgs
 
@@ -235,11 +243,16 @@ TurnEnds ==
     /\ UNCHANGED <<alive, ended, work, run, sent, due, others, starts, rows, owed, memory, restarts,
                    history>>
 
+\* What the parent's end makes of a row to it: a word that names a reply it holds is carried.
+Had(r) ==
+    IF r.k = "named" \/ (Break = "EndCarries" /\ r.k = "word") THEN [r EXCEPT !.k = "had"] ELSE r
+
 \* The parent ends the delegate, whatever work is open: only between turns, with no message to it.
 End ==
     /\ alive /\ ~Running /\ Last > 0 /\ due \subseteq Mutes /\ others.due = 0
     /\ alive' = FALSE /\ ended' = TRUE /\ due' = {}
-    /\ UNCHANGED <<log, work, run, sent, others, starts, rows, owed, memory, restarts, history>>
+    /\ rows' = {Had(r) : r \in rows}
+    /\ UNCHANGED <<log, work, run, sent, others, starts, owed, memory, restarts, history>>
 
 \* The process ends at any moment. A message not yet in is settled with its sender told, by
 \* Mailbox's own rule (F-556), so none is due.
@@ -284,7 +297,8 @@ Answer(m) ==
     /\ paid' = 0
     /\ UNCHANGED <<delegate, past, restarts, words, closed>>
 
-ToldOf(i) == {r \in rows : r.i = i /\ r.k \in {"quiet", "word", "named", "hushed", "notice", "carried"}}
+ToldOf(i) ==
+    {r \in rows : r.i = i /\ r.k \in {"quiet", "word", "named", "hushed", "notice", "carried", "had"}}
 
 \* Nothing came after what the parent heard for m: the last turn answered it, or is the report.
 Done(m) ==
@@ -421,7 +435,7 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 -----------------------------------------------------------------------------
 (* What must hold *)
 
-Kinds == {"reply", "gone", "quiet", "word", "named", "hushed", "notice", "carried", "report"}
+Kinds == {"reply", "gone", "quiet", "word", "named", "hushed", "notice", "carried", "had", "report"}
 TypeOK ==
     /\ \A r \in rows : r.k \in Kinds /\ r.m \in Msgs \cup {0} /\ r.i \in 0..Last
                         /\ r.w \in {"now", "news"}
@@ -458,7 +472,7 @@ JoinedToldOnce == \A r \in rows : r.k = "quiet" => log[r.i].ms = {}
 
 \* A word is not the answer the parent has already, nor the report. The notice in the word's place
 \* names what came last, whatever that was.
-WordKinds == {"word", "named", "hushed", "carried"}
+WordKinds == {"word", "named", "hushed", "carried", "had"}
 WordIsNews == \A r \in rows : r.k \in WordKinds => r.m \notin log[r.i].ms
 ReportToldOnce == \A r \in rows : r.k \in WordKinds \cup {"quiet"} => ~Reported(r.i)
 
@@ -473,6 +487,9 @@ OneCopy == \A r \in rows : r.k \in {"word", "hushed"} => log[r.i].said \notin {"
 
 \* A word names only a row that has gone in, so its text is never lost (F-1033).
 NamedIsHeld == \A r \in rows : r.k = "named" => log[r.i].said = "held"
+
+\* The end carries a word only when the parent holds its reply (F-1084).
+CarriedIsHeld == \A r \in rows : r.k = "had" => log[r.i].said = "held"
 
 \* The last turn's own message woke the parent: the word does not wake it again.
 OneWake == \A r \in rows : r.k = "word" => log[r.i].said # "other"

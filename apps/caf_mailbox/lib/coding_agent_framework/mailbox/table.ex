@@ -302,6 +302,17 @@ defmodule CodingAgentFramework.Mailbox.Table do
     Store.update(db, "messages", id, fields)
   end
 
+  @doc "Row `id`, when it is still `queued`, is `carried` by row `by`, in one write (F-1084)."
+  @spec carry_queued(db, integer, integer) :: :ok
+  def carry_queued(db, id, by) do
+    sql =
+      "UPDATE messages SET status = 'carried', replaced_by = ?2, updated_at = ?3 " <>
+        "WHERE id = ?1 AND status = 'queued'"
+
+    Store.query(db, sql, [id, by, System.os_time(:millisecond)])
+    :ok
+  end
+
   @doc """
   A row's `from_byte` after a home move rewrote its session's transcript (F-815): 0 for a row
   not settled (`queued`, `sending`, `unknown`) that has one, so its settle reads the file from
