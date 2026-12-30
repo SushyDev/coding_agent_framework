@@ -139,7 +139,8 @@ defmodule CodingAgentFramework.Sessions do
   **A stop** (`docs/design.md`, "Ending a session"; `Start.tla`'s `StopAsked`) of an interactive
   session reads the account's `Registry` and sends SIGTERM to the process the row names, by its
   pid and start time (`Holder.Process.signal/4`), only once the session file of that process
-  says `status: "idle"`; any other status is refused as `{:not_idle, status}`. Claude Code then
+  says `status: "idle"`; any other status is refused as `{:not_idle, status}`, a move's before its
+  row says `stopping` (F-1086). Claude Code then
   keeps its transcript, fires `SessionEnd` with reason `other`, and exits 143 (F-114). A process
   already gone is sent nothing. Then the stop waits until that process is gone, judged by
   `{pid, procStart}` (`Holder.Process.liveness/3`), never by name, and its socket is dead, so a
@@ -2153,13 +2154,19 @@ defmodule CodingAgentFramework.Sessions do
         # to the session, so a row it marked before is the only one the idle read waits for.
         # A main session's end is kept on the row (F-143's new-4), so the settle ends it after
         # a stop that answered unknown.
-        ending = if how == :end_main, do: [end_asked: state.clock.()], else: []
-        write(state, row, [status: "stopping", reason: nil, deadline: deadline] ++ ending)
-        pending = %{kind: :ask, from: from, row: row, deadline: deadline, how: how}
-        # The first read has a message of its own, so a busy store that it meets is owed, not
-        # answered `store_busy` with the row written `stopping` (F-953).
-        send(self(), {:check, name})
-        {:noreply, put_in(state.pending[name], Map.put(pending, :force, force))}
+        case held_move(state, row, how) do
+          {:not_idle, _} = busy ->
+            {:reply, {:refused, busy}, state}
+
+          _ask ->
+            ending = if how == :end_main, do: [end_asked: state.clock.()], else: []
+            write(state, row, [status: "stopping", reason: nil, deadline: deadline] ++ ending)
+            pending = %{kind: :ask, from: from, row: row, deadline: deadline, how: how}
+            # The first read has a message of its own, so a busy store that it meets is owed, not
+            # answered `store_busy` with the row written `stopping` (F-953).
+            send(self(), {:check, name})
+            {:noreply, put_in(state.pending[name], Map.put(pending, :force, force))}
+        end
 
       # Dialog.tla's AskEnd and EndPress (F-231): a row on a dialog has no session file to read
       # idle from. Its dialog's exit option is pressed, as a person's answer, checked; a dialog
@@ -2417,6 +2424,20 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   defp limited_reading(_state, _row, _how, reading), do: reading
+
+  # F-1086 (`Move.tla`'s StopAskedAgain): `Mover` asks a held move's stop at each reader's cue, any
+  # agent's. One that reads a turn, a dialog or a command still running is refused before its row
+  # says `stopping`, so the row is written only for a stop that may go on. Any doubt asks the stop.
+  defp held_move(state, %{role: "delegate"} = row, :move) do
+    with {:ok, fold} <- read_now(state, row),
+         turn when is_atom(turn) and turn not in [:ended, :gone] <- Turn.stream(fold),
+         do: {:not_idle, turn}
+  end
+
+  defp held_move(state, row, :move),
+    do: limited_reading(state, row, :move, end_reading(state, row))
+
+  defp held_move(_state, _row, _how), do: nil
 
   # The input box, read on the screen through the `Inlet`: a draft, or a screen that is not an
   # ended turn, refuses a refresh's stop; a screen not read refuses it too.
