@@ -440,6 +440,13 @@ defmodule CodingAgentFramework.Config do
         Config.new(..., extensions: [{App.Board, board: fn -> "web" end}])
         #=> {:refused, {:bad, :extensions, {:not_data, App.Board}}}
 
+  - `loaded`: `%{main: [name], delegate: [name]}`, the MCP tools an agent has loaded from its
+    start, the framework's or the extensions' (F-1082; `CodingAgentFramework.MCP.start_link/1`,
+    `:loaded`). Name the few tools that nearly every turn uses: each schema is in the cached
+    start of every call. A changed list costs one cache write in each running session at its
+    next reload. Checked here with `MCP.loaded/2`: a name no tool has, a renamed one, a list
+    that is not of strings or an unknown key is `{:refused, {:bad, :loaded, reason}}`. No tool
+    by default;
   - `widget_rules`: the app's widget rules as data, `{module, opts}` (F-478,
     `CodingAgentFramework.WidgetRules`), called at read time for every call whose result a
     read holds (`Transcripts.Shows`). The module's `rules(pair, context, opts)` takes `pair`,
@@ -706,7 +713,7 @@ defmodule CodingAgentFramework.Config do
     needs only what that tree reads (F-201): `home`, `instance`, `programs` and `env` with its
     `path`, which `Jobs` reads (`{:bad, :env}` without it). `accounts`, `ports`, `claude` and
     `user`, which only the agents' parts read, may be left out there, on macOS too. A key only
-    an agent's part reads, `usable`, `tool_hooks`, `extensions` or `dialogs`, is refused there
+    an agent's part reads, `usable`, `tool_hooks`, `extensions`, `loaded` or `dialogs`, is refused there
     if it is given at all, empty or not, `{:bad, key}` (F-209): no part would read it, and an app
     that sets `usable` would believe a start is guarded;
 
@@ -815,6 +822,7 @@ defmodule CodingAgentFramework.Config do
     :account_check,
     :tool_hooks,
     :extensions,
+    :loaded,
     :merge_check,
     :wait_kinds,
     :cuts,
@@ -846,6 +854,7 @@ defmodule CodingAgentFramework.Config do
     :programs,
     :env,
     :extensions,
+    :loaded,
     :margin,
     :user,
     :accounts,
@@ -932,6 +941,7 @@ defmodule CodingAgentFramework.Config do
     cuts: nil,
     heavy: [],
     extensions: [],
+    loaded: %{},
     dialogs: %{},
     widget_rules: nil,
     repo_acts: %{},
@@ -999,8 +1009,8 @@ defmodule CodingAgentFramework.Config do
   A config from a keyword list or map, checked whole: answers `{:ok, config}`, or
   `{:refused, {:bad, key}}` for the first key out of shape (a key it does not know included),
   `{:refused, {:bad, :home, {:longer_than, 69}}}` (93 for a tree with `agents: false`),
-  `{:refused, {:bad, :usable, reason}}` or `{:refused, {:bad, :extensions, reason}}` with the
-  extensions' own refusal.
+  `{:refused, {:bad, :usable, reason}}`, `{:refused, {:bad, :extensions, reason}}` with the
+  extensions' own refusal, or `{:refused, {:bad, :loaded, reason}}`.
 
       iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
       ...>   accounts: [], ports: %{intake: 1, mcp: 2}, claude: "/bin/claude", user: "me",
@@ -1280,7 +1290,8 @@ defmodule CodingAgentFramework.Config do
         c = if c.user && is_map(c.env), do: %{c | env: Map.put(c.env, :user, c.user)}, else: c
         c = %{c | secret_file: c.secret_file || path(c, "intake.secret")}
 
-        with {:ok, _} <- extensions(c, fn _key -> nil end) do
+        with {:ok, bundles} <- extensions(c, fn _key -> nil end),
+             :ok <- loaded(c, bundles) do
           # A node keeps no checkout that a project names.
           filled = if node?, do: %{}, else: c.projects
           projects = Map.new(filled, fn {n, p} -> {n, Mains.project(c.home, n, p)} end)
@@ -1370,6 +1381,16 @@ defmodule CodingAgentFramework.Config do
       {:ok, bundles}
     else
       {:refused, why} -> {:refused, {:bad, :extensions, why}}
+    end
+  end
+
+  # The bundles passed `MCP.extensions/3` already, which gives their tools' names (F-1082).
+  defp loaded(c, bundles) do
+    {:ok, tools} = MCP.extensions(bundles, c.tool_timeout, c.margin)
+
+    case MCP.loaded(c.loaded, tools) do
+      {:ok, _} -> :ok
+      {:refused, why} -> {:refused, {:bad, :loaded, why}}
     end
   end
 

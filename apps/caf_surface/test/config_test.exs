@@ -1216,6 +1216,23 @@ defmodule CodingAgentFramework.ConfigTest do
         do: assert(new(restarts: bad) == {:refused, {:bad, :restarts}})
   end
 
+  test "loaded: the framework's and the extensions' tool names, checked whole (F-1082)" do
+    loaded = %{main: ["message", "board_cards"]}
+    assert {:ok, c} = new(extensions: [{Board, board: "web"}], loaded: loaded)
+    assert c.loaded == loaded
+    assert {:ok, %Config{loaded: none}} = new([])
+    assert none == %{}
+
+    for {bad, why} <- [
+          {%{main: ["board_cards"]}, {:loaded, "board_cards", :no_tool}},
+          {%{delegate: ["end_main"]}, {:loaded, "end_main", {:renamed, "end"}}},
+          {%{main: [1]}, {:loaded, :main, :not_names}},
+          {%{mains: []}, {:loaded, :mains, :unknown_key}},
+          {nil, {:loaded, nil, :not_a_map}}
+        ],
+        do: assert(new(loaded: bad) == {:refused, {:bad, :loaded, why}})
+  end
+
   test "extensions: a module and its options as data, made into its bundle" do
     assert {:ok, c} = new(extensions: [{Board, board: "web"}])
     assert c.extensions == [{Board, [board: "web"]}]

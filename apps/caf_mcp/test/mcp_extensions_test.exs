@@ -258,6 +258,57 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
            ]
   end
 
+  # The names that a list marks, in the list's order.
+  defp marked(tools) do
+    for %{"name" => name, "_meta" => meta} <- tools do
+      assert meta == %{"anthropic/alwaysLoad" => true}
+      name
+    end
+  end
+
+  test "`loaded:` marks a main's and a delegate's own tools, and none for the operator", ctx do
+    loaded = %{
+      main: ~w(board_cards message kb_find answer_startup),
+      delegate: ~w(board_slow ask merge)
+    }
+
+    opts = Keyword.merge(ctx.opts, dir: test_dir(), loaded: loaded)
+    mcp = start_supervised!(Supervisor.child_spec({MCP, opts}, id: :loaded))
+
+    for {agent, names} <- [
+          {"app-main", ~w(message board_cards)},
+          {"app-fix", ~w(ask board_slow)}
+        ] do
+      listed = post(mcp, token(mcp, agent), "tools/list", %{})["tools"]
+      plain = post(ctx.mcp, ctx.tokens[agent], "tools/list", %{})["tools"]
+
+      assert marked(listed) == names
+      assert marked(plain) == []
+      # Nothing else differs: the same tools in the same order, and `kb_find` is not added.
+      assert Enum.map(listed, &Map.delete(&1, "_meta")) == plain
+      assert for(%{_meta: _, name: n} <- MCP.tools(mcp, agent), do: n) == names
+    end
+
+    assert MCP.tools(mcp, "op") == MCP.tools(ctx.mcp, "op")
+  end
+
+  test "`loaded:` with a name no tool has, or out of shape, stops the start by name", ctx do
+    Process.flag(:trap_exit, true)
+
+    for {bad, why} <- [
+          {%{main: ["board_none"]}, {:loaded, "board_none", :no_tool}},
+          {%{delegate: ["message", "stop"]}, {:loaded, "stop", {:renamed, "end"}}},
+          {%{main: ["reload"]}, {:loaded, "reload", {:renamed, "reload_tools"}}},
+          {%{main: [:message]}, {:loaded, :main, :not_names}},
+          {%{delegate: "message"}, {:loaded, :delegate, :not_names}},
+          {%{operator: []}, {:loaded, :operator, :unknown_key}},
+          {["message"], {:loaded, ["message"], :not_a_map}}
+        ] do
+      opts = Keyword.merge(ctx.opts, dir: test_dir(), loaded: bad)
+      assert MCP.start_link(opts) == {:error, why}
+    end
+  end
+
   test "an extension that clashes with the framework's tools, or is not well formed, is refused",
        %{tree: tree} do
     Process.flag(:trap_exit, true)
