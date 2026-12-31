@@ -4949,10 +4949,15 @@ defmodule CodingAgentFramework.Delegates do
     drops = report_keys(s, turn)
 
     acted(s, agent, how, fn s ->
-      s = finish(s, row, "finished", {:reply, Turn.chain_reply(turn), %{}}, "turn_end", drops)
+      report = {:reply, Turn.chain_reply(turn), quoted_of(turn)}
+      s = finish(s, row, "finished", report, "turn_end", drops)
       %{s | open_work: Map.delete(s.open_work, row.id)}
     end)
   end
+
+  # F-1088: the messages of the turn the report quotes, for `Mailbox.report/6`, so that a reply
+  # of theirs which the parent has does not wake it again in the report.
+  defp quoted_of(turn), do: %{outside_of: turn[:outside_of]}
 
   # The report's turn may be one of its own after a turn that took a notice: it is not told twice.
   defp report_keys(s, %{progress: progress, uuid: uuid}),
@@ -4979,7 +4984,9 @@ defmodule CodingAgentFramework.Delegates do
   defp settle_gone(s, row, agent, uuid, {brief, turn}) do
     with {:ok, turn, s} <- gone_chain(s, row, agent, uuid, turn) do
       {reply, open} =
-        with {:ok, turn} <- turn, do: {Turn.chain_reply(turn), turn.open}, else: (_ -> {nil, []})
+        with {:ok, turn} <- turn,
+             do: {{Turn.chain_reply(turn), quoted_of(turn)}, turn.open},
+             else: (_ -> {{nil, %{}}, []})
 
       drops = progress_keys(s, turn)
       acted(s, agent, :unmoved, &gone(&1, row, agent, brief, reply, open, drops))
@@ -5032,7 +5039,7 @@ defmodule CodingAgentFramework.Delegates do
   defp taken?(_row, _turn), do: false
 
   # What an interactive delegate whose process is gone left.
-  defp gone(s, row, agent, brief, reply, open, drops) do
+  defp gone(s, row, agent, brief, {reply, of}, open, drops) do
     cond do
       # F-543: background work open, and no turn will close the chain.
       open != [] ->
@@ -5040,7 +5047,7 @@ defmodule CodingAgentFramework.Delegates do
         finish(s, row, "finished", notice, "open_work", drops)
 
       reply ->
-        finish(s, row, "finished", {:reply, reply, %{}}, "transcript", drops)
+        finish(s, row, "finished", {:reply, reply, of}, "transcript", drops)
 
       kill_seen(s, row) != :ok ->
         unheard(s)

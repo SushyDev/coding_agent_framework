@@ -11,12 +11,14 @@ defmodule CodingAgentFramework.DelegatesInteractivePartsTest do
 
   @subject_idle_bound 60_000
   @subject_end_bound 60_000
+  @press 60_000
 
   alias CodingAgentFramework.DelegatesInteractiveSetup
   alias CodingAgentFramework.{Accounts, Delegates, Mailbox}
   alias CodingAgentFramework.{ScreenStandIn, WaiterStandIn}
   alias CodingAgentFramework.{SessionsSetup, Transcripts}
   alias CodingAgentFramework.Delegates.Table
+  alias CodingAgentFramework.Sessions
   alias CodingAgentFramework.Sessions.Agents
 
   setup {SessionsSetup, :sessions}
@@ -56,6 +58,50 @@ defmodule CodingAgentFramework.DelegatesInteractivePartsTest do
     work(w, %{open: []})
     Agent.update(ctx.clock, &(&1 + 60_000))
     assert %{taken_by: "turn_end", text: "It runs; I'll report."} = reported(ctx, w)
+  end
+
+  # F-1088: as F-1070's reply-first case, but a second wait holds the report, so the parent has had
+  # the reply to its message long before the report quotes it. The report is news, with no copy.
+  # It comes after that wait's end, or after the delegate's process has gone.
+  for late <- [:wait, :gone] do
+    test "a report late by a #{late} does not wake with a reply its parent has", ctx do
+      report_after(ctx, unquote(late))
+    end
+  end
+
+  defp report_after(ctx, late) do
+    {ctx, w} = framework_turn(ctx, %{ends: ["wait:7", "wait:8"]})
+    held(ctx, w, ["wait 7", "wait 8"])
+    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", w.name, "Status?")
+    Mailbox.cue(ctx.mailbox, %{topic: "transcripts:test:work", ids: []})
+    assert_receive {:waiter, asked}, scaled(10_000)
+    taken_in(ctx, w, %{id: m, text: asked}, :idle, [])
+    e = told(ctx, w, "wait:test:7", "Wait 7 on main landed", :msg)
+    work(w, %{ends: ["wait:8"]})
+    taken_in(ctx, w, e, :busy, [reply("m2", "Green: it landed."), turn_end()])
+    {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.dir, "caf.db"))
+    %{uuid: mu} = Mailbox.Table.get(mtable, m)
+
+    {:ok, answer} =
+      await(fn ->
+        cue_read(ctx)
+        with %{} = row <- Mailbox.Table.answer(mtable, mu), do: {:ok, row}
+      end)
+
+    held(ctx, w, ["wait 8"])
+    :ok = Mailbox.Table.update(mtable, answer.id, status: "delivered")
+
+    case late do
+      :wait -> work(w, %{ends: []})
+      :gone -> assert {:ok, _} = Sessions.stop(ctx.dopts[:sessions], w.name, press: @press)
+    end
+
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    reported(ctx, w)
+    report = Mailbox.Table.answer(mtable, w.brief)
+    refute report.text =~ answer.text
+    assert report.text =~ "delivery #{answer.uuid}"
+    assert %{wake: 2} = report
   end
 
   # `Delegate.tla`'s RerunCloses: the notice of a rerun begins a turn, and the run goes on.

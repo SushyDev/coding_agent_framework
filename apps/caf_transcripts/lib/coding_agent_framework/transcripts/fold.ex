@@ -377,7 +377,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   @doc """
   The reply to the first prompt holding `mark`, in `bytes` (whole lines of a transcript): an
   interactive delegate's report, the reply to its brief (F-137). Answers `:absent` while no
-  prompt holds `mark`, else `{:ok, %{reply, closed, ended, open, at, progress, outside}}`.
+  prompt holds `mark`, else
+  `{:ok, %{reply, closed, ended, open, at, progress, outside, outside_of}}`.
 
   The report is the reply of the first turn of its chain that ended with no background work
   open (F-543). The chain is the turn `mark` began, then each turn a `<task-notification>`
@@ -404,6 +405,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     chain left open ended in that turn, by its notification queued into it (F-622), so no turn
     of the chain wakes for it, and that turn's end is the chain's (F-943). `reply` is then the
     chain's own last reply. A turn with no text that closes the chain has its last one too;
+  - `outside_of`: the delivery marks in that turn's lines, so `Mailbox` knows which messages'
+    replies `outside` is (F-1070), or nil with no `outside`;
   - `due`: of `ends`, those whose mark no line had (F-960), `[]` with none;
   - `uuid`: the last reply's line uuid in the turn read last, which is the report's turn once
     `at` is set.
@@ -446,6 +449,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
                at: non_neg_integer | nil,
                progress: [%{uuid: String.t() | nil, text: String.t()}],
                outside: String.t() | nil,
+               outside_of: [String.t()] | nil,
                due: [[String.t()]],
                uuid: String.t() | nil
              }}
@@ -475,10 +479,11 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
               if c.done,
                 do: {:halt, c},
-                else: {:cont, next_turn(c, l)}
+                else: {:cont, Map.put(next_turn(c, l), :of, line_marks(l))}
             else
               due = c.due -- taken(c.due, l)
-              {:cont, %{c | fold: line(c.fold, l), ended: turn_end(l, c.ended), due: due}}
+              c = %{c | fold: line(c.fold, l), ended: turn_end(l, c.ended), due: due}
+              {:cont, Map.update(c, :of, line_marks(l), &(&1 ++ line_marks(l)))}
             end
           end)
 
@@ -499,6 +504,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     turn = %{
       reply: said(c, nil),
       outside: text,
+      outside_of: text && Map.get(c, :of),
       closed: closed,
       ended: c.ended,
       open: [],
@@ -519,7 +525,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     open = open_work(c.fold)
     said = said(c, text)
     ended = c.ended and said != nil
-    turn = %{reply: said, outside: nil, closed: closed, ended: ended, open: open, at: nil}
+    turn = %{reply: said, outside: nil, outside_of: nil, closed: closed, ended: ended}
+    turn = Map.merge(turn, %{open: open, at: nil})
 
     cond do
       not (closed or ended) ->
@@ -562,7 +569,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   defp taken([], _line), do: []
 
   defp taken(ends, line) do
-    marks = line |> line_texts() |> Enum.flat_map(&marks/1)
+    marks = line_marks(line)
     Enum.filter(ends, &Enum.any?(&1, fn uuid -> uuid in marks end))
   end
 
@@ -575,6 +582,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   # A framework row's mark, read as `Transport.Waiter.marks/1` reads it for `turns/2`.
   defp delivery?(text) when is_binary(text), do: marks(text) != []
   defp delivery?(_), do: false
+
+  defp line_marks(line), do: line |> line_texts() |> Enum.flat_map(&marks/1)
 
   # Its last turn is over already: closing it here too would name its progress twice.
   defp chain_answer(c), do: Map.put(c.done || c.last, :progress, c.progress)

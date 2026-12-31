@@ -2408,6 +2408,32 @@ defmodule CodingAgentFramework.DelegatesTest do
     end
   end
 
+  # F-1088: as above, reply first, with a second wait that holds the report past a restart. The turn
+  # the report quotes is read from `Stream`'s stored fold, so it is still known.
+  test "a late headless report does not wake with a reply its parent has", ctx do
+    w = framework_work(ctx, %{ends: ["wait:7"]})
+    held(ctx, w, ["wait 7"])
+    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", w.name, "ask me now")
+    {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+    stream_row(ctx, w.id, &Map.has_key?(&1.requests, "req-" <> mu))
+    ended_by_hook(ctx, w)
+    work(w, %{ends: ["wait:8"]})
+    sid = session_row(ctx, w.name).session_id
+    {:ok, _} = Stream.write(ctx.stream, sid, {:answer, "req-" <> mu, :allow})
+    answer = fn key -> Enum.find(rows(ctx), &(&1.reply_to == key)) end
+    {:ok, _} = await(fn -> cue(ctx, current(ctx)) && if(answer.(mu), do: {:ok, 1}) end)
+    held(ctx, w, ["wait 8"])
+    :ok = Mailbox.Table.update(ctx.mtable, answer.(mu).id, status: "delivered")
+    restart(ctx, w.opts)
+    work(w, %{ends: []})
+    tick(ctx, 60_000)
+    {:ok, _} = cue_until(ctx, w.id, &(&1.report == "taken"))
+    reply = answer.(mu)
+    assert %{wake: 2} = report = answer.(w.brief)
+    refute report.text =~ reply.text
+    assert report.text =~ "delivery #{reply.uuid}"
+  end
+
   test "a held wait holds a headless report to the bound, which names it", ctx do
     w = framework_work(ctx, %{ends: ["wait:7"]})
     held(ctx, w, ["wait 7"])
