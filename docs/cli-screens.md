@@ -358,7 +358,17 @@ a `permission` prompt, and the `answer` tool answers it.
 - **Shows**: "Tool use", the server and tool ("f506 — Echo Tool: (MCP)"), its arguments, and
   "Do you want to proceed?". Under S-10 the options are unnumbered, "❯ No" then "Yes", with a
   line saying auto mode could not check this one.
-- **Reads**: unrecognized. **Acts**: the permission hold. *Captured* (the auto mode form only).
+- **On 2.1.358** the dialog says what the tool does: "About the … Tool:", then its description, cut
+  with "…" and "(ctrl+o to expand description)". A tool whose `_meta` holds
+  `anthropic/requiresUserInteraction` asks before each call, also in auto mode. Its dialog has Yes and No
+  alone, and gives no reason. An ask rule or a `PreToolUse` hook that answers `ask` adds "Yes, and don't
+  ask again for …" and a line with the reason. In auto mode `destructiveHint` alone did not ask.
+- **The hint** "ctrl+x r to report unwanted prompt" may stand in the last line on 2.1.358, before "esc to
+  cancel". By its text its keys report the prompt and answer nothing, so it is no option. No capture of
+  ours shows it: the text is from a live 2.1.358 screen, passed on as text.
+- **Reads**: a permission menu, by the release's reading; with any other unknown hint, unrecognized. **Acts**: the
+  menu's card. The `PermissionRequest` is posted with no `tool_use_id`, so it opens no card of its own.
+  *Captured* on 2.1.358 in panes 180 and 60 columns wide, with a short and a long input.
 - **Test**: the `mcp` answer with S-8's server approved.
 
 ### S-47. Read outside the folder

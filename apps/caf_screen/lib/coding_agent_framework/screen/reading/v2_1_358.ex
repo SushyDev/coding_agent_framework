@@ -1,7 +1,7 @@
 defmodule CodingAgentFramework.Screen.Reading.V2_1_358 do
   @moduledoc """
   The reading of Claude Code 2.1.358, checked on its own captures
-  (`apps/caf_screen/test/fixtures/2.1.358/`). It is 2.1.354's map (`Reading.V2_1_354`): the same
+  (`apps/caf_screen/test/fixtures/2.1.358/`). It is 2.1.354's map (`Reading.V2_1_354`) and one hint of a permission menu (F-1091): the same
   scenarios, captured on both releases with one script, drew the same screens. They differ only
   in the version, the clock, the server's port and the spinner's verb.
 
@@ -19,6 +19,19 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_358 do
 
   alias CodingAgentFramework.Screen.Reading.V2_1_354
 
+  # In the last line of a live MCP tool's menu (F-1091), though no capture shows it. By its text its keys
+  # report the prompt and answer nothing, so the reading knows the hint and names no option.
+  @report "ctrl+x r to report unwanted prompt"
+
   @impl true
-  def reading, do: V2_1_354.reading()
+  def reading do
+    old = V2_1_354.reading()
+    hints = Map.update!(old.menu.hints, :known, &[@report | &1])
+
+    dialogs =
+      for dialog <- old.dialogs,
+          do: if(dialog.kind == :permission, do: %{dialog | hints: hints}, else: dialog)
+
+    %{old | menu: %{old.menu | hints: hints}, dialogs: dialogs}
+  end
 end

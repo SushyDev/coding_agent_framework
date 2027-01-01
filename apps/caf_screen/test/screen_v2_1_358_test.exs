@@ -131,4 +131,36 @@ defmodule CodingAgentFramework.Screen.V2_1_358Test do
       assert List.last(menu.rows) == last
     end
   end
+
+  # F-1091: the menu of an MCP tool that asks before each call. No capture has the hint that reports an
+  # unwanted prompt: a live 2.1.358 screen had it, so the tests put it into the captures' last line.
+  @amend "tab to amend · "
+  @report "ctrl+x r to report unwanted prompt"
+  @mcp ~w(wide narrow long narrow-long)
+
+  defp reported(screen, hint \\ @report),
+    do: String.replace(screen, @amend, @amend <> hint <> " · ")
+
+  test "an MCP tool's menu reads alike with that hint and without, in each pane and input" do
+    for what <- @mcp, ext <- ~w(txt ansi), file = "permission-mcp-#{what}.#{ext}" do
+      menu = read!(file)
+      assert %{kind: :menu, title: "Tool use", options: [@yes, "No"], selected: @yes} = menu
+      assert ["shelf — Read this page Tool: (MCP)", "limit: 3", "slug:" <> _ | _] = menu.detail
+      assert List.last(menu.detail) == "Do you want to proceed?"
+      refute Map.has_key?(menu, :withheld)
+      if what =~ "long", do: assert(Enum.join(menu.detail, " ") =~ ~r{words\s+end\b})
+      assert fixture(file) =~ @amend
+      assert Screen.read(reported(fixture(file)), @release) == {:ok, menu}
+    end
+  end
+
+  test "that hint is this release's alone, and no other hint is read in its place" do
+    screen = fixture("permission-mcp-wide.txt")
+    assert {:ok, _} = Screen.read(reported(screen), @release)
+    assert {:unknown, {:unrecognized, @before}} = Screen.read(reported(screen), @before)
+
+    for other <- ["ctrl+x r to allow this prompt", @report <> " now", @report <> " · " <> @report],
+        do:
+          assert({:unknown, {:unrecognized, _}} = Screen.read(reported(screen, other), @release))
+  end
 end
