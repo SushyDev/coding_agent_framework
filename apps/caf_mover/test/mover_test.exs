@@ -2466,6 +2466,109 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:refused, {:not_draining, nil}} = Mover.cancel(mover(), "operator", "main")
   end
 
+  # F-1090: on a busy host a cue waits at each step's end, so the steps follow with no gap.
+  @tag :linux_proc
+  test "a cancel during a step is taken as it ends, before the step a cue asked for", ctx do
+    {act, step} = held_step(ctx)
+    mover = mover()
+    cancel = Task.async(fn -> Mover.cancel(mover, "operator", "main") end)
+    cancel_asked(cancel)
+    Mover.cue(mover(), %{topic: "registry:test"})
+    send(step, :go_on)
+
+    assert {:ok, :canceled} = Task.await(cancel, scaled(20_000))
+    assert %{move: nil, status: "running", account: "work"} = row(ctx, "main")
+    assert failed(ctx, act) =~ "canceled"
+    assert state_of(mover()).calls == %{}
+  end
+
+  @tag :linux_proc
+  test "a cancel whose step does not end in time is refused, and the move goes on", ctx do
+    {_act, step} = held_step(ctx)
+    by = System.monotonic_time(:millisecond) + 50
+    request = {{:cancel, "operator", "main"}, by}
+    assert {:refused, {:step, :running}} = GenServer.call(mover(), request, scaled(10_000))
+    send(step, :go_on)
+    # The step has ended, and the refused cancel was not taken then.
+    assert {:ok, :ended} =
+             await(fn -> if state_of(mover()).calls == %{}, do: {:ok, :ended} end)
+
+    assert %{move: "stopping"} = row(ctx, "main")
+  end
+
+  # The process has ended, so a cancel would leave the session down.
+  test "a cancel that waited while the stop ended the process is refused", ctx do
+    main(ctx)
+    test = self()
+
+    check = fn _request ->
+      if row(ctx, "main").move == "stopping" do
+        send(test, {:step_held, self()})
+        receive do: (:go_on -> :ok)
+      end
+
+      :ok
+    end
+
+    GenServer.stop(mover(), :shutdown)
+    opts = Keyword.merge(ctx.mover_opts, account_check: check, check_bound: scaled(60_000))
+    MoverSetup.restart(%{ctx | mover_opts: opts})
+    assert {:ok, %{act: act}} = move(ctx, "main")
+    assert_receive {:step_held, step}, scaled(10_000)
+    mover = mover()
+    cancel = Task.async(fn -> Mover.cancel(mover, "operator", "main") end)
+    cancel_asked(cancel)
+    send(step, :go_on)
+
+    assert {:refused, {:not_draining, "stopping"}} = Task.await(cancel, scaled(20_000))
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+    assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
+  end
+
+  # A move in `stopping`, held by a command, with its next step held open by the test: answers
+  # the move's act and that step's process, which goes on at `:go_on`.
+  defp held_step(ctx) do
+    test = self()
+    hold = start_supervised!(Supervisor.child_spec({Agent, fn -> false end}, id: :hold))
+
+    d =
+      drain_mover(ctx, fn child ->
+        commands = fn "main" ->
+          # One read is held: a step may read the commands more than once.
+          if Agent.get_and_update(hold, &{&1, false}) do
+            send(test, {:step_held, self()})
+            receive do: (:go_on -> :ok)
+          end
+
+          {:ok, [command(child.pid, started_at: child.started_at)]}
+        end
+
+        [commands: commands]
+      end)
+
+    main(ctx)
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "shell")
+    assert {:ok, _} = file_says(ctx, "work", "shell")
+    assert {:ok, %{act: act}} = move(ctx, "main")
+    held? = &(&1.move == "stopping" and names_child?(&1, d.child))
+    assert {:ok, _} = row_when(ctx, "main", held?)
+    Agent.update(hold, fn _ -> true end)
+    Mover.cue(mover(), %{topic: "registry:test"})
+    assert_receive {:step_held, step}, scaled(10_000)
+    {act, step}
+  end
+
+  # Once the `Mover` has the cancel, or has answered it.
+  defp cancel_asked(task) do
+    mover = mover()
+
+    {:ok, _} =
+      await(fn ->
+        waiting = Map.get(state_of(mover), :cancels, %{})
+        if waiting != %{} or not Process.alive?(task.pid), do: {:ok, :asked}
+      end)
+  end
+
   defp move(ctx, name),
     do: begun(ctx, name, Mover.move(mover(), "operator", name, to: other(ctx, name)))
 
