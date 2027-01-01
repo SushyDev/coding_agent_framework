@@ -86,14 +86,14 @@
 (* in place of a prompt of its own), each ticked to move. Its answer is    *)
 (* the set of mains to move (AnswerAccount): each ticked one moves once,   *)
 (* as by its own "move", and the others wait as by "go on"; "wait" is the  *)
-(* empty set. No main moves without it or its deadline (below).            *)
+(* empty set. No main moves without it, however long it waits (F-1089).    *)
 (*                                                                         *)
 (* A limit prompt no one answers has a deadline (F-441, decided by the     *)
-(* operator: a main limited for days sat at its unanswered prompt). The    *)
-(* account's prompt, past `main_move_after`, moves each main it lists      *)
-(* while another account has room (AccountDeadline); with none, it waits.  *)
-(* At the reset plus the margin, a prompt no one answered goes on by       *)
-(* itself, the word as GoOn's (PromptDeadline): once per limit (`noted`),  *)
+(* operator: a main limited for days sat at its unanswered prompt): the    *)
+(* reset plus the margin, where a prompt no one answered goes on by        *)
+(* itself, the word as GoOn's (PromptDeadline; AccountDeadline for a main  *)
+(* its account's prompt lists), on its own account. No deadline moves a    *)
+(* main (F-1089, decided by the operator). It goes once per limit (`noted`), *)
 (* never past Bound go-ons in a row, and never into a screen only a person *)
 (* may change (the menu after a press whose outcome is unknown, Claude     *)
 (* Code's own wait). An answer before the deadline wins.                   *)
@@ -251,7 +251,7 @@ Breaks == {
     "AskTwice",        \* a main joins its account's prompt again for a limit it was asked for
     "TwoPrompts",      \* a main past the bound gets its own prompt besides the account's
     "NoDeadline",      \* a limit prompt no one answers waits for good (the design before F-441)
-    "EarlyMove",       \* the account's prompt moves a main before its deadline came
+    "DeadlineMoves",   \* the account's prompt's deadline moves a main (the design before F-1089)
     "BlindGoesOn",     \* a screen the reader could not place goes on at its deadline by the witness
     "NoWakeAgain",     \* a prompt past its deadline is not read again: a screen placed later waits
     "KeepForeign",     \* a limit stays the row's whatever conversation or account it runs as now
@@ -349,11 +349,8 @@ VARIABLES
     limConv,    \* Sessions: a -> the conversation its limit was read from (F-498)
     limWhere,   \* Sessions: a -> the account its limit was read on (F-498)
     listed,     \* Prompts: the mains the account's one prompt lists, open while any (F-416c)
-    asked,      \* a -> a person's answer, or its prompt's deadline, chose to move a, not yet
-                \* acted on (a ghost)
+    asked,      \* a -> a person's answer chose to move a, not yet acted on (a ghost)
     amoves,     \* a -> k -> the account prompt's answers that moved a at limit k (a ghost)
-    due_dl,     \* a -> the account prompt's deadline for a came while a was listed (a ghost)
-    dlMove,     \* a -> a's move to act on is its prompt's deadline's (a ghost)
     reported,   \* Delegates: a -> its report was taken (a headless delegate's)
     sr,         \* Delegates or Mains: the start's row (StartRows)
     sAt,        \* ... the limit whose reset its row waits for (0: none)
@@ -376,7 +373,7 @@ ccVars == <<cc, screen, live, autos, stale, hits, hitLim, menus>>
 rowVars == <<seen, lim, step, label, byPerson, cp, pp, goes, noted>>
 moveVars == <<far, room, where, mv, mvBy, held>>
 ghosts == <<stored, ownGone, pressedOn, streak, grants, moves, wrong>>
-poolVars == <<listed, asked, amoves, due_dl, dlMove>>
+poolVars == <<listed, asked, amoves>>
 startVars == <<sr, sAt, sp, sb, st>>
 sessVars == <<conv, limConv, limWhere>>
 vars == <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts, ghosts,
@@ -672,8 +669,7 @@ LookBound(a) ==
        IN  /\ mv' = IF offer THEN [mv EXCEPT ![a] = lim[a]] ELSE mv
            /\ pp' = [pp EXCEPT ![a] = ~joins \/ Break = "TwoPrompts"]
            /\ listed' = IF joins THEN listed \cup {a} ELSE listed
-           /\ due_dl' = IF joins THEN [due_dl EXCEPT ![a] = FALSE] ELSE due_dl
-    /\ UNCHANGED <<asked, amoves, dlMove>>
+    /\ UNCHANGED <<asked, amoves>>
     /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, goes, noted,
                    due, wkey, req, pend, restarts, ghosts, far, room, where, mvBy, held>>
 
@@ -856,7 +852,7 @@ Continued(a) ==
     /\ pp' = [pp EXCEPT ![a] = FALSE]
     /\ listed' = listed \ {a}
     /\ asked' = [asked EXCEPT ![a] = FALSE]
-    /\ UNCHANGED <<amoves, due_dl, dlMove>>
+    /\ UNCHANGED amoves
     /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, label, byPerson, goes, noted, due,
                    wkey, req, pend, restarts, ghosts, moveVars>>
 
@@ -926,37 +922,23 @@ PromptDeadline(a) ==
                    due, wkey, req, pend, restarts, stored, ownGone, pressedOn, grants, wrong,
                    moveVars, moves>>
 
-\* Time reaches the account's prompt's deadline for a main it lists (`main_move_after` after
-\* it joined). Only a ghost: AccountDeadline's move waits for it.
-Tick(a) ==
-    /\ a \in listed /\ ~due_dl[a]
-    /\ due_dl' = [due_dl EXCEPT ![a] = TRUE]
-    /\ UNCHANGED <<listed, asked, amoves, dlMove>>
-    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
-                   ghosts, moveVars>>
-
-\* The account's prompt at its deadline, for one main it lists (F-441): past `main_move_after`,
-\* while another account has room and the reset is ahead, the main moves as if ticked by an
-\* answer (`asked`, `amoves`); with no room, it waits, and at the reset plus the margin goes on
-\* as PromptDeadline does. Either way it leaves the prompt. The move waits for the deadline
-\* (`due_dl`, Tick); under EarlyMove it does not. In the code the move is the framework's
-\* remedy `move` of kind `limit_far`, on its allow-list and within its cap; off or capped, the
-\* main waits and goes on, which this step's choice of branch leaves open.
+\* The account's prompt no one answered, for one main it lists (F-441): at the reset plus the margin
+\* the main leaves the prompt and goes on where it is, as PromptDeadline does. Nothing moves it
+\* before that (F-1089). Under DeadlineMoves, the design before, a deadline moves it while another
+\* account has room and the reset is ahead, as if an answer had ticked it.
 AccountDeadline(a) ==
     /\ Break # "NoDeadline"
     /\ a \in listed /\ step[a] = "prompt"
-    /\ \/ /\ Others /\ room /\ ~Passed(lim[a]) /\ Current(a)
-          /\ due_dl[a] \/ Break = "EarlyMove"
+    /\ \/ /\ Break = "DeadlineMoves"
+          /\ Others /\ room /\ ~Passed(lim[a]) /\ Current(a)
           /\ step' = [step EXCEPT ![a] = "move"]
           /\ mvBy' = [mvBy EXCEPT ![a] = TRUE]
-          /\ asked' = [asked EXCEPT ![a] = TRUE]
           /\ amoves' = [amoves EXCEPT ![a][lim[a]] = @ + 1]
-          /\ dlMove' = [dlMove EXCEPT ![a] = TRUE]
        \/ /\ GoesOnAt(a)
           /\ step' = [step EXCEPT ![a] = "idle"]
-          /\ UNCHANGED <<mvBy, asked, amoves, dlMove>>
+          /\ UNCHANGED <<mvBy, amoves>>
     /\ listed' = listed \ {a}
-    /\ UNCHANGED due_dl
+    /\ UNCHANGED asked
     /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, pp, goes,
                    noted, due, wkey, req, pend, restarts, ghosts, far, room, where, mv, held>>
 
@@ -1000,12 +982,11 @@ Away(a) ==
        THEN /\ step' = [step EXCEPT ![a] = "prompt"]
             /\ pp' = [pp EXCEPT ![a] = a \notin Pooled]
             /\ listed' = IF a \in Pooled THEN listed \cup {a} ELSE listed
-            /\ due_dl' = IF a \in Pooled THEN [due_dl EXCEPT ![a] = FALSE] ELSE due_dl
             /\ UNCHANGED mvBy
        ELSE /\ step' = [step EXCEPT ![a] = "move"]
             /\ mvBy' = [mvBy EXCEPT ![a] = FALSE]
-            /\ UNCHANGED <<pp, listed, due_dl>>
-    /\ UNCHANGED <<asked, amoves, dlMove>>
+            /\ UNCHANGED <<pp, listed>>
+    /\ UNCHANGED <<asked, amoves>>
     /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, goes, noted,
                    due, wkey, req, pend, restarts, ghosts, far, room, where, held>>
 
@@ -1017,7 +998,7 @@ AnswerMove(a) ==
     /\ step' = [step EXCEPT ![a] = "move"]
     /\ mvBy' = [mvBy EXCEPT ![a] = TRUE]
     /\ asked' = IF a \in Pooled THEN [asked EXCEPT ![a] = TRUE] ELSE asked
-    /\ UNCHANGED <<listed, amoves, due_dl, dlMove>>
+    /\ UNCHANGED <<listed, amoves>>
     /\ goes' = [goes EXCEPT ![a] = 0]
     /\ streak' = [streak EXCEPT ![a] = 0]
     /\ UNCHANGED <<n, win, wm, near, ccVars, rec, seen, lim, label, byPerson, cp, noted, due, wkey, req,
@@ -1026,8 +1007,7 @@ AnswerMove(a) ==
 
 \* A person answers the account's one prompt (F-416c) with the mains to move, `moving`, a set of
 \* those it lists; "wait" is the empty set. Each main ticked moves as by its own "move" answer,
-\* once; each other one waits as by "go on". The prompt closes with the answer, and has no
-\* deadline. Under MoveListed every main it lists moves, ticked or not.
+\* once; each other one waits as by "go on". The prompt closes with the answer. Under MoveListed every main it lists moves, ticked or not.
 AnswerAccount(moving) ==
     /\ Outside
     /\ Others /\ listed # {} /\ moving \subseteq listed
@@ -1041,7 +1021,6 @@ AnswerAccount(moving) ==
     /\ goes' = [a \in Agents |-> IF a \in listed THEN 0 ELSE goes[a]]
     /\ streak' = [a \in Agents |-> IF a \in listed THEN 0 ELSE streak[a]]
     /\ listed' = {}
-    /\ UNCHANGED <<due_dl, dlMove>>
     /\ UNCHANGED <<n, win, wm, near, ccVars, rec, seen, lim, label, byPerson, cp, pp, noted, due, wkey,
                    req, pend, restarts, stored, ownGone, pressedOn, grants, wrong, far, room, where,
                    mv, moves, held>>
@@ -1082,11 +1061,8 @@ MoveAct(a) ==
     /\ wrong' =
            wrong \cup (IF a \in Mains /\ ~(mvBy[a] /\ (asked[a] \/ a \notin Pooled))
                         THEN {"moved a main unasked"} ELSE {})
-                 \cup (IF a \in Mains /\ dlMove[a] /\ ~due_dl[a]
-                        THEN {"moved a main early"} ELSE {})
     /\ asked' = [asked EXCEPT ![a] = FALSE]
-    /\ dlMove' = [dlMove EXCEPT ![a] = FALSE]
-    /\ UNCHANGED <<listed, amoves, due_dl>>
+    /\ UNCHANGED <<listed, amoves>>
     /\ \/ /\ room /\ cc[a] # "working" /\ Moved(a)
           /\ step' = [step EXCEPT ![a] = IF acct[a] THEN "none" ELSE "moved"]
           /\ lim' = [lim EXCEPT ![a] = IF acct[a] THEN 0 ELSE @]
@@ -1164,7 +1140,7 @@ Foreign(a) ==
     /\ acct' = [acct EXCEPT ![a] = FALSE]
     /\ listed' = listed \ {a}
     /\ asked' = [asked EXCEPT ![a] = FALSE]
-    /\ UNCHANGED <<amoves, due_dl, dlMove>>
+    /\ UNCHANGED amoves
     /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, label, byPerson, goes, noted, due,
                    wkey, req, pend, restarts, ghosts, moveVars, limConv, limWhere>>
 
@@ -1308,7 +1284,6 @@ Init ==
     /\ held = [a \in Agents |-> 0]
     /\ acct = [a \in Agents |-> FALSE]
     /\ listed = {} /\ asked = [a \in Agents |-> FALSE]
-    /\ due_dl = [a \in Agents |-> FALSE] /\ dlMove = [a \in Agents |-> FALSE]
     /\ amoves = [a \in Agents |-> [k \in Limits |-> 0]]
     /\ moves =[a \in Agents |-> [k \in Limits |-> 0]]
     /\ cc = [a \in Agents |-> "working"]
@@ -1354,7 +1329,7 @@ Framework(a) ==
 
 \* The steps that write the account's prompt (`listed`) or the ghosts of its answer.
 PoolSteps(a) ==
-    Continued(a) \/ Away(a) \/ LookBound(a) \/ AnswerMove(a) \/ AccountDeadline(a) \/ Tick(a)
+    Continued(a) \/ Away(a) \/ LookBound(a) \/ AnswerMove(a) \/ AccountDeadline(a)
 
 \* The framework's steps that write `acct`.
 RowFramework(a) == Read(a) \/ Mark(a) \/ AcctEnds(a)
@@ -1399,7 +1374,6 @@ Fairness ==
           /\ IF Break = "NoWakeAgain"
              THEN WF_vars(Kept(PromptDeadline(a))) /\ WF_vars(KeptPool(AccountDeadline(a)))
              ELSE SF_vars(Kept(PromptDeadline(a))) /\ SF_vars(KeptPool(AccountDeadline(a)))
-          /\ WF_vars(KeptPool(Tick(a)))
           \* A swept delegate's move is claimed at a check that finds room, however often the other
           \* account's room comes and goes: its look waits for that move, not the screen.
           /\ a \in Swept => SF_vars(KeptPool(Away(a)))
@@ -1432,7 +1406,6 @@ TypeOK ==
     /\ conv \in [Agents -> Nat] /\ limConv \in [Agents -> Nat]
     /\ limWhere \in [Agents -> {"here", "there"}]
     /\ listed \subseteq Pooled /\ asked \in [Agents -> BOOLEAN]
-    /\ due_dl \in [Agents -> BOOLEAN] /\ dlMove \in [Agents -> BOOLEAN]
     /\ reported \in [Agents -> BOOLEAN]
     /\ sr \in StartRows /\ sAt \in Limits /\ sp \in BOOLEAN /\ sb \in BOOLEAN /\ st \in BOOLEAN
 
@@ -1480,8 +1453,8 @@ MenuPressedOnce == {"pressed twice", "pressed off the menu"} \cap wrong = {}
 BoundedRetries == \A a \in Agents : streak[a] <= Bound
 
 \* A main session is moved only by a person's answer of its limit prompt, or of its account's
-\* prompt that ticked it (F-416c), or by that prompt's deadline once it came (F-441).
-NeverMovesMain == {"moved a main unasked", "moved a main early"} \cap wrong = {}
+\* prompt that ticked it (F-416c). No deadline moves one (F-1089).
+NeverMovesMain == "moved a main unasked" \notin wrong
 
 \* An account is marked limited only by a record written on it, never by one a move copied
 \* there (F-498).
@@ -1521,7 +1494,7 @@ BlindForGood(a) == [](live[a] /\ blind[a] /\ step[a] = "prompt")
 
 \* Liveness: every agent marked limited is limited no more (it went on, or moved), or a person
 \* took it ("leave"), or only a person may end it. An open prompt is no escape (F-441): one no
-\* one answers moves or goes on by itself, unless its screen stays unplaced (F-441c).
+\* one answers goes on by itself, unless its screen stays unplaced (F-441c).
 NoAgentLeftLimited ==
     \A a \in Agents :
         lim[a] > 0 ~> (lim[a] = 0 \/ step[a] = "left" \/ PersonsOnly(a) \/ BlindForGood(a))

@@ -26,6 +26,7 @@ defmodule CodingAgentFramework.Prompts do
   | `limit` | `Sessions`' agent row at a usage limit the healer left to a person (F-186) | its step is `prompt` |
   | `unreadable` | `Sessions`' running row whose screen still read unrecognized after a typed write's one redraw (F-503c, `Sessions.unreadable/3`) | the row's `unreadable` field is this start's |
   | `limit` | the `Sessions` rows of an account's mains whose move to another account is asked, one prompt per account and limit (F-416c) | a row of its `pool` is at step `prompt` |
+  | `limit` | the `Sessions` row of a main whose account reached its weekly share, asked whether it may move (F-1089, `Sessions.Share`) | the main runs on that account with no usage limit and no move under way, and its entry's step is `ask` |
   | `usage_credits` | `Sessions`' agent row on the usage limit menu, the account able to spend | its step is `credits` |
   | `limit` | `Delegates`' or `Mains`' start row refused at a usage limit (F-196) | the row is `waiting`, not answered for this reset |
   | `restarts` | `Watch`'s `host_down` symptom: a host's processes ended for good (F-958, `HostDown.tla`) | the row is `open`: nobody started the host since |
@@ -45,7 +46,7 @@ defmodule CodingAgentFramework.Prompts do
   the wall-clock ms of the check that refused it, so an account refused again after a login
   is a new prompt, F-205), `"login:<host>:<account>:<refused_at>"` (another host's, F-891: the
   workstation's own keeps the form without a host), `"limit:<agent>:<until>"`, `"limit:account:<account>:<until>"`,
-  `"usage_credits:<agent>:<until>"`, `"limit:start:delegate:<row>"`, `"limit:start:main:<row>"`
+  `"limit:share:<agent>:<account>:<until>"`, `"usage_credits:<agent>:<until>"`, `"limit:start:delegate:<row>"`, `"limit:start:main:<row>"`
   `"unreadable:<agent>:<at>"`, `at` the wall-clock ms it opened, and `"restarts:<host>:<at>"`, `at`
   the one end it is for, so each end is a new prompt);
   `status` is `open`, `answering` (an answer is on its way to the owner; for a remedy answered
@@ -65,8 +66,9 @@ defmodule CodingAgentFramework.Prompts do
   goes on by itself where its screen reads as an ended turn or its process is gone (a screen
   the healer could not place stays a person's, F-441c), or none where only a person may end
   it (the menu after a press whose outcome is unknown, Claude Code's own wait, the go-ons'
-  bound). An account's has the earliest of its mains': past it the healer moves each main to
-  an account with room. A `limit` prompt closes as `{:framework, :default}` only where the
+  bound). An account's has the earliest of its mains': past it each main left on it goes on
+  where it is, and none moves. A share prompt (`limit:share:`, options `move` and `stay`) has
+  none: unanswered, the main stays (F-1089). A `limit` prompt closes as `{:framework, :default}` only where the
   healer acted at its deadline. A
   start's has its row's: the reset plus the margin, at which its owner takes the default, the
   wait, and picks its account again.
@@ -236,7 +238,7 @@ defmodule CodingAgentFramework.Prompts do
   alias CodingAgentFramework.{Sessions, Stream}
   alias CodingAgentFramework.{Store, Usage, Watch}
   alias CodingAgentFramework.Watch.Words
-  alias CodingAgentFramework.Sessions.{Agents, Dialog, Limit, Menu}
+  alias CodingAgentFramework.Sessions.{Agents, Dialog, Limit, Menu, Share}
 
   require Logger
 
@@ -1507,6 +1509,9 @@ defmodule CodingAgentFramework.Prompts do
   # A start's wait: at its deadline its owner takes the wait, the kind's default.
   defp owned(s, %{kind: "limit", id: "limit:start:" <> _} = p), do: due_or(s, p, :passed)
 
+  # A main's share prompt has no default: nothing but a person's answer acts on it (F-1089).
+  defp owned(s, %{kind: "limit", id: "limit:share:" <> _} = p), do: ended_or(s, p, :passed)
+
   # An agent's or an account's `limit` prompt (F-441): the default only where the healer acted
   # at its deadline: its row marked `deadline_went` with this limit, written by the same write
   # that took the row out of `prompt` (`Limits`). A turn that cleared the limit, a person's
@@ -1541,7 +1546,7 @@ defmodule CodingAgentFramework.Prompts do
   end
 
   # The row of this prompt's agent, or of a main its account's prompt ticked, marked by the
-  # healer as gone on or moved at this prompt's deadline: `deadline_went` is the limit's `until`,
+  # healer as gone on at this prompt's deadline: `deadline_went` is the limit's `until`,
   # the last part of the prompt's id. The mark is read from the row as stored, so a close found
   # after the limit cleared still reads it (`Sessions.Limit.cleared/1` keeps it).
   defp deadline_acted?(s, p) do
@@ -2349,7 +2354,7 @@ defmodule CodingAgentFramework.Prompts do
   end
 
   # The usage limit's prompts, by the row's step (`Sessions.Limit.prompt/1`); the mains of one
-  # account's pool in one prompt (F-416c).
+  # account's pool in one prompt (F-416c), and the mains at their account's weekly share (F-1089).
   defp limits(rows) do
     own =
       for row <- rows, l = Agents.limit(row), kind = Limit.prompt(l), l["pool"] == nil do
@@ -2367,13 +2372,33 @@ defmodule CodingAgentFramework.Prompts do
         Map.merge(of(row), fields)
       end
 
-    own ++ pools(rows)
+    own ++ pools(rows) ++ shares(rows)
+  end
+
+  # `Share.tla`'s Shown: one prompt per main and crossing, which only an answer acts on.
+  defp shares(rows) do
+    for row <- rows, entry = Share.shown(row) do
+      Map.merge(of(row), %{
+        id: "limit:share:#{row.name}:#{row.account}:#{entry["until"]}",
+        kind: "limit",
+        status: "open",
+        subagent: nil,
+        text:
+          "move #{row.name} from account #{row.account} to account #{entry["to"]}? " <>
+            "#{row.account} has used #{trunc(entry["used"])} % of its weekly allowance, which " <>
+            "resets at #{DateTime.from_unix!(entry["until"])}; move starts the move, stay " <>
+            "leaves it on #{row.account} and asks no more before that reset; unanswered, it stays",
+        options: Share.options(),
+        opened_at: entry["opened_at"],
+        deadline: nil
+      })
+    end
   end
 
   # One prompt per account and limit (F-416c, `Limit.tla`'s AnswerAccount): every main whose
   # move to another account is asked, by its row's `pool`, each ticked to move. Its answer is
   # the mains to move, a list of `options`, or "wait", which moves none. Its deadline is the
-  # earliest of its mains': past it the healer moves each where an account has room (F-441).
+  # earliest of its mains': past it each goes on where it is (F-441), and none moves (F-1089).
   defp pools(rows) do
     pooled =
       for row <- rows,
@@ -2391,9 +2416,8 @@ defmodule CodingAgentFramework.Prompts do
       text =
         "usage limit (#{first["window"] || "window"}) of account #{account} until " <>
           "#{first["until"]}: move each main ticked (#{to}), or wait for the reset; " <>
-          "unanswered by the deadline, each moves where an account has room if the " <>
-          "framework's move (limit_far) is allowed, else waits, and at the reset goes on if " <>
-          "its screen reads as an ended turn or its process is gone, else it waits for you; " <>
+          "unanswered, none moves: each goes on at the deadline if its screen reads as an " <>
+          "ended turn or its process is gone, else it waits for you; " <>
           "the deadline shown is the earliest of its mains', each main's own on its row"
 
       Map.merge(of(nil), %{
@@ -2480,6 +2504,9 @@ defmodule CodingAgentFramework.Prompts do
 
       ["limit", "start", "main", n] when s.mdb != nil ->
         settled_if(Mains.Starts.get(s.mdb, int(n)) != nil)
+
+      ["limit", "share", agent, _account, _until] ->
+        settled_if(Agents.get(s.agents, agent) != nil)
 
       ["limit", "account", account, _until] ->
         settled_if(Agents.on_account?(s.agents, account))
@@ -2706,6 +2733,11 @@ defmodule CodingAgentFramework.Prompts do
       end
 
     {:ok, %{moving: moving, answers: answers}}
+  end
+
+  defp hand(owners, %{id: "limit:share:" <> crossing, agent: agent}, choice, who) do
+    [_agent, account, until] = String.split(crossing, ":")
+    Sessions.answer_share(owners.sessions, agent, {account, int(until)}, choice, who)
   end
 
   defp hand(owners, %{kind: kind, agent: agent}, choice, who)

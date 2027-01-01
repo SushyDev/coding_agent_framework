@@ -59,16 +59,13 @@ defmodule CodingAgentFramework.Limits do
     or `word:`), then `move:`, the `Mover`'s one move, which takes the claim as its own. A
     main's is its account's one `limit` prompt (F-416c: the row's `pool`, `<account>:<until>`,
     which `Prompts` lists as `limit:account:<account>:<until>` with every main of it ticked;
-    a main past `look_after:` with its move offered joins it too); only that answer, or its
-    deadline (`prompt` below), moves it, a claim of its own. The move's row in `Acts`, read
+    a main past `look_after:` with its move offered joins it too); only that answer
+    moves it, a claim of its own, however long the prompt waits (F-1089). The move's row in `Acts`, read
     once the row no longer moves, makes the step `moved`; refused, failed, unknown or cut by a
     restart, it is the `limit` prompt, never a second move; the word then goes at the reset.
   - `prompt` (F-441, `Limit.tla`'s PromptDeadline and AccountDeadline): a `limit` prompt no one
-    answered has a deadline. The account's prompt, `main_move_after:` after it opened, moves
-    each main it lists while `room:` finds an account with room, as the framework's remedy
-    `move` of kind `limit_far` (its list and cap); with none, off the list or capped, it waits,
-    and looks again every `look_after:` until the reset. At the reset plus the margin an
-    agent's own prompt goes on by itself: the row is `idle`, so the word goes. The process gone,
+    answered has a deadline, the reset plus the margin, and never moves its agent (F-1089). Then
+    the prompt, an agent's own or a main of its account's, goes on by itself: the row is `idle`, so the word goes. The process gone,
     or a screen read as an ended turn, goes on; the menu, Claude Code's own wait and a screen it
     could not place stay a person's (F-441c: the transcript says no turn ran yet, never that
     none will), and a prompt past its deadline reads the screen again every `look_after:`.
@@ -76,13 +73,20 @@ defmodule CodingAgentFramework.Limits do
     goes again as one more go-on. Past `bound:` go-ons in a row the
     prompt is a person's, with the symptom `stuck_limit`. An answer before then wins.
   - the account's weekly share (`share:`, F-686, `Share.tla`): an account whose weekly window
-    reads at or over `share:` of its allowance moves each agent on it, before any limit holds
+    reads at or over `share:` of its allowance moves each delegate on it, before any limit holds
     it, to the account the `room:` pick names, while that account is below the share and has
     more room (`Usage.Room.room/3`) than the source. Each agent moves once per crossing, the
     state `share_move:<agent>:<account>:<resets_at>` claimed in `Acts` (remedy `move`, on the
     list and within its cap), then handed to `move:`, as a limit's move is. An agent moving,
     limited, or with a dialog on its screen (or a screen not read) is left alone, and at most
     `share_cap:` such moves are open at once;
+  - a main at that share (F-1089) is asked first, in place of the move: one prompt per main and
+    crossing, kept on its row (`Sessions.Share`), listed by `Prompts` as
+    `limit:share:<agent>:<account>:<resets_at>`. Unanswered, or answered "stay", the main stays
+    for that window. "move" moves it once, as the person's, under the same claim, to the account
+    the prompt named and no other: with no room there by then, or refused by the `Mover`, it
+    stays, the claim settles failed, and the symptom `share_stays`, shown only, says why. The
+    prompt goes at the window's reset, and is not shown while a limit holds the main;
   - the account's record (`usage:`, F-416b, `Limit.tla`'s Mark): `Usage`'s `limited_until` of
     an account, from any agent's evidence, marks each running delegate on it with no limit of
     its own `limited` until that reset (`account`, no line), its step `idle`; a model family's
@@ -111,10 +115,10 @@ defmodule CodingAgentFramework.Limits do
 
   require Logger
 
-  alias CodingAgentFramework.{Acts, Sessions, Watch}
-  alias CodingAgentFramework.Sessions.{Agents, Limit}
+  alias CodingAgentFramework.{Acts, Sessions, Usage, Watch}
+  alias CodingAgentFramework.Sessions.{Agents, Limit, Share}
   alias CodingAgentFramework.Usage.Limit, as: Record
-  alias CodingAgentFramework.Usage.Room
+  alias CodingAgentFramework.Usage.{Reading, Room}
   alias CodingAgentFramework.Recoveries.Cut
   alias CodingAgentFramework.Store.Queued
 
@@ -123,9 +127,6 @@ defmodule CodingAgentFramework.Limits do
   @bound 3
   @move_after 7_200_000
   @look_after 300_000
-  # Long enough for a person at the desk to answer; short against a reset `move_after` or more
-  # away, so a main the deadline moves loses at most this much of its work time (F-441).
-  @main_move_after 1_800_000
   @share 0.9
   @share_cap 3
   # A weekly window is 7 days; a claim older than that names a crossing already reset.
@@ -163,10 +164,9 @@ defmodule CodingAgentFramework.Limits do
   after it, F-181), `credits:` (the `usage_credits` prompt's deadline, ms, default 10 min),
   `bound:` (go-ons in a row, default 3), `move_after:` (ms: a reset further away than this is
   moved from, default 2 h), `look_after:` (ms: how long a screen the reading cannot place keeps
-  a row at `look` before its `limit` prompt opens, default 5 min), `main_move_after:` (ms: how
-  long the account's prompt waits for an answer before it moves each main it lists to an
-  account with room, default 30 min), `share:` (the share of an account's weekly
-  allowance, above 0 and at most 1, at which its agents move, default 0.9: the design's 90 %),
+  a row at `look` before its `limit` prompt opens, default 5 min), `share:` (the share of an account's weekly
+  allowance, above 0 and at most 1, at which its delegates move and its mains are
+  asked, default 0.9: the design's 90 %),
   `share_cap:` (share moves open at once, default 3), `again_after:` (ms after a check that could
   not read, the `Watch` or the restart's cut not answering, before the next one, default 5 s)
   and `clock:` (ms).
@@ -284,7 +284,6 @@ defmodule CodingAgentFramework.Limits do
       usage: Keyword.get(opts, :usage, fn -> :unread end),
       move_after: Keyword.get(opts, :move_after, @move_after),
       look_after: Keyword.get(opts, :look_after, @look_after),
-      main_move_after: Keyword.get(opts, :main_move_after, @main_move_after),
       share: Keyword.get(opts, :share, @share),
       share_cap: Keyword.get(opts, :share_cap, @share_cap),
       actor: "limits:#{Keyword.fetch!(opts, :host)}",
@@ -665,7 +664,7 @@ defmodule CodingAgentFramework.Limits do
 
   defp step(s, list, row, %{"step" => "send"} = l), do: send_word(s, list, row, l)
   defp step(s, _list, row, %{"step" => "move"} = l), do: move(s, row, l)
-  defp step(s, list, row, %{"step" => "prompt"} = l), do: deadline(s, list, row, l)
+  defp step(s, _list, row, %{"step" => "prompt"} = l), do: deadline(s, row, l)
   defp step(_s, _list, _row, _waits), do: nil
 
   # Limit.tla's Away, before the reset: a reset more than `move_after:` away and another
@@ -703,7 +702,7 @@ defmodule CodingAgentFramework.Limits do
     end
   end
 
-  defp own_move(s, list, row, l, to, by \\ nil) do
+  defp own_move(s, list, row, l, to) do
     state = key("limit_far", row, l)
 
     # The healer's own, or a person's `act` on a state asked for its bound (F-190), as in
@@ -720,7 +719,7 @@ defmodule CodingAgentFramework.Limits do
              [detail: %{to: to, symptom: state}] ++ healer(s, actor)
            ) do
       l = Map.merge(l, %{"away" => l["until"], "move_to" => to})
-      claimed_move(s, id, row, l, by || if(actor == s.actor, do: "framework", else: actor))
+      claimed_move(s, id, row, l, if(actor == s.actor, do: "framework", else: actor))
     else
       _shown_asked_or_claimed -> nil
     end
@@ -783,8 +782,6 @@ defmodule CodingAgentFramework.Limits do
   # answer is the `limit` prompt, never a second move.
   defp claimed_move(s, id, row, l, by) do
     l = Map.merge(l, %{"step" => "move", "act" => id})
-    # The deadline's move is marked in the same write, so `Prompts` closes it as the default.
-    l = if by == "deadline", do: Map.put(l, "deadline_went", l["until"]), else: l
 
     with {:ok, _} <-
            Sessions.put_limit(s.sessions, row.name, l, from: Limit.step(Agents.limit(row))),
@@ -1086,29 +1083,23 @@ defmodule CodingAgentFramework.Limits do
     :asked
   end
 
-  # Limit.tla's AccountDeadline and PromptDeadline (F-441): a `limit` prompt no one answered.
-  # The account's prompt past its deadline moves the main where an account has room, as the
-  # framework's remedy `move` of kind `limit_far`, on its list and within its cap (`by`
-  # `deadline`); refused or capped, the main waits. At the reset plus the margin, and at its own
-  # deadline, a prompt goes on by itself where `goes_on?/3` lets it: from `idle`, or, after a
-  # word of this limit failed, its word sent again as one more go-on (`retry`). A prompt written
-  # before prompts had deadlines gets one, once, from when its row was last written. A check
-  # that acted checks again, so the next phase goes at once.
-  defp deadline(s, list, row, l) do
+  # Limit.tla's AccountDeadline and PromptDeadline (F-441): a `limit` prompt no one answered, the
+  # account's or the agent's own, moves nothing (F-1089). At the reset plus the margin, and at its
+  # own deadline, it goes on by itself where `goes_on?/3` lets it: from `idle`, or, after a word of
+  # this limit failed, its word sent again as one more go-on (`retry`). A prompt written before
+  # prompts had deadlines gets one, once, from when its row was last written; one of the account's
+  # prompt written when its deadline moved a main gets the reset's. A check that acted checks
+  # again, so the next phase goes at once.
+  defp deadline(s, row, l) do
     past? = is_integer(l["deadline"]) and now(s) >= l["deadline"]
 
     cond do
-      not Map.has_key?(l, "deadline") ->
-        put(s, row.name, l, %{
-          "deadline" => deadline_for(s, l, Map.get(row, :updated_at) || now(s))
-        })
-
+      not Map.has_key?(l, "deadline") or early?(s, l) ->
+        at = deadline_for(s, l, Map.get(row, :updated_at) || now(s))
+        put(s, row.name, l, Map.put(Map.take(l, ["pool"]), "deadline", at))
         send(self(), :check)
 
-      pooled?(l) and not due?(s, l) ->
-        if past?, do: deadline_move(s, list, row, l)
-
-      due?(s, l) and (past? or pooled?(l)) ->
+      due?(s, l) and past? ->
         case goes_on(s, row, l) do
           nil -> nil
           fields -> put(s, row.name, l, fields)
@@ -1121,15 +1112,9 @@ defmodule CodingAgentFramework.Limits do
     nil
   end
 
-  defp deadline_move(s, list, row, l) do
-    case s.room.(row) do
-      {:ok, to} ->
-        l = Map.drop(l, ["pool", "act"])
-        if own_move(s, list, row, l, to, "deadline"), do: send(self(), :check)
-
-      _no_room ->
-        nil
-    end
+  defp early?(s, l) do
+    pooled?(l) and l["noted"] != l["until"] and is_integer(l["deadline"]) and
+      l["deadline"] < l["until"] * 1000 + s.margin
   end
 
   defp pooled?(l), do: is_binary(l["pool"]) and is_binary(l["move_to"])
@@ -1194,12 +1179,10 @@ defmodule CodingAgentFramework.Limits do
     put(s, row.name, l, fields)
   end
 
-  # A prompt's deadline, asked at `from` (ms): the account's prompt `main_move_after:` later;
-  # none past the go-ons' bound or for a row limited by the account's record alone; after a
+  # A prompt's deadline, asked at `from` (ms): none past the go-ons' bound or for a row limited by the account's record alone; after a
   # word of this limit failed, the next `look_after:`; else the reset plus the margin.
   defp deadline_for(s, l, from) do
     cond do
-      pooled?(l) -> from + s.main_move_after
       l["account"] == true or (l["goes"] || 0) >= s.bound -> nil
       l["noted"] == l["until"] -> from + s.look_after
       true -> l["until"] * 1000 + s.margin
@@ -1225,10 +1208,11 @@ defmodule CodingAgentFramework.Limits do
     end
   end
 
-  # Share.tla's Claim and Hand (F-686): each agent on an account at or over the share, by
-  # `Usage`'s weekly reading, moves before a limit holds it. The claim of its crossing is
-  # `Acts`' once-only claim, so a restart, a refusal or a failed move never moves it again from
-  # that window; a reset is a new window and a new state. At most `share_cap:` are open at once.
+  # Share.tla's Claim and Hand (F-686): each delegate on an account at or over the share, by
+  # `Usage`'s weekly reading, moves before a limit holds it; a main is asked first
+  # (`share_main/6`). The claim of its crossing is `Acts`' once-only claim, so a restart, a
+  # refusal or a failed move never moves it again from that window; a reset is a new window and a
+  # new state. At most `share_cap:` are open at once.
   defp share(s, list) do
     readings = readings(s)
     now = now(s)
@@ -1238,8 +1222,14 @@ defmodule CodingAgentFramework.Limits do
       claimed = MapSet.new(mine, & &1.state)
       open = Enum.count(mine, &(&1.status in ["claimed", "acted"]))
 
+      {mains, delegates} =
+        s.agents
+        |> Agents.with_status(["running"])
+        |> Enum.filter(&(&1.kind in ["main", "delegate"] and &1.move == nil))
+        |> Enum.split_with(&(&1.kind == "main"))
+
       due =
-        for row <- Agents.with_status(s.agents, ["running"]),
+        for row <- delegates,
             state = share_state(s, row, readings[row.account], now),
             do: {row, state}
 
@@ -1248,16 +1238,152 @@ defmodule CodingAgentFramework.Limits do
         states: Enum.map(due, fn {_, state} -> state end)
       })
 
-      due
-      |> Enum.reject(fn {_, state} -> MapSet.member?(claimed, state) end)
-      |> Enum.reduce_while([], fn {row, state}, acted ->
-        if open + length(acted) >= s.share_cap,
-          do: {:halt, acted},
-          else: {:cont, acted ++ List.wrap(share_move(s, list, row, state, readings, now))}
+      asked = Enum.map(mains, &tidied(s, &1, readings, now))
+      share_stays(s, asked)
+
+      crossed =
+        for row <- asked,
+            state = share_state(s, row, readings[row.account], now),
+            do: {row, state}
+
+      Enum.reduce(due ++ crossed, [], fn {row, state}, acted ->
+        claimed? = state in claimed
+        room? = open + length(acted) < s.share_cap
+
+        id =
+          cond do
+            row.kind == "main" -> share_main(s, row, claimed?, room?, readings, now)
+            room? and not claimed? -> share_move(s, list, row, state, readings, now)
+            true -> nil
+          end
+
+        acted ++ List.wrap(id)
       end)
     else
       _unread -> []
     end
+  end
+
+  # Share.tla's Outdated and Unsaid (F-1089), on each account the main was asked about: an entry
+  # whose window reset goes, and a yes not yet acted on is a question again once a limit holds the
+  # main, whose own prompt may ask now, or a person moved it. Answers the row as it is then.
+  defp tidied(s, row, readings, now) do
+    Enum.reduce(Share.of(row), row, fn {account, entry}, row ->
+      at = (readings[account] || %{})[:resets_at]
+
+      cond do
+        entry["until"] * 1000 <= now or
+            (is_integer(at) and at * 1000 > now and not Reading.same_window?(at, entry["until"])) ->
+          put_share(s, row, account, nil)
+
+        entry["step"] == "yes" and (account != row.account or Agents.limit(row) != nil) ->
+          put_share(s, row, account, %{entry | "step" => "ask"})
+
+        true ->
+          row
+      end
+    end)
+  end
+
+  # A write from the entry this check read: a person's answer taken meanwhile wins.
+  defp put_share(s, row, account, entry) do
+    case Sessions.put_share(s.sessions, row.name, account, entry, Share.of(row)[account]) do
+      {:ok, row} -> row
+      _not_written -> row
+    end
+  end
+
+  # A main at its crossing (F-1089, Share.tla's Offer and Yes): never asked, its prompt opens,
+  # naming the account the pick gives now; answered "move", it moves, within `share_cap:`. Nothing
+  # else moves it. The allow-list is for what the framework does alone, so it holds neither back.
+  defp share_main(s, row, claimed?, room?, readings, now) do
+    case Share.entry(row) do
+      nil when not claimed? -> share_ask(s, row, readings, now)
+      %{"step" => "yes"} = entry when room? -> share_yes(s, row, entry, readings, now)
+      _asked_or_settled -> nil
+    end
+  end
+
+  defp share_ask(s, row, readings, now) do
+    from = readings[row.account]
+
+    with {:ok, to} when to != row.account <- s.room.(row),
+         true <- roomier?(s, readings[to], from, now) do
+      put_share(s, row, row.account, %{
+        "until" => from.resets_at,
+        "to" => to,
+        "used" => from.used,
+        "opened_at" => now,
+        "step" => "ask"
+      })
+    end
+
+    nil
+  end
+
+  # The yes, taken once by the crossing's claim. The account agreed to is read again by the rule
+  # that named it; with no room there, or refused by the `Mover`, the main stays, and the symptom
+  # `share_stays` says why: no other account was agreed to.
+  defp share_yes(s, row, %{"to" => to, "by" => by} = entry, readings, now) do
+    from = row.account
+    state = "share_move:#{row.name}:#{from}:#{entry["until"]}"
+    detail = %{to: to, by: by, symptom: state, used: readings[from].used}
+
+    with :clear <- share_screen(s, row),
+         {:ok, id} <- Acts.claim(s.acts, s.actor, row.name, state, :move, detail: detail) do
+      row = put_share(s, row, from, %{entry | "step" => "done"})
+
+      answer =
+        with {:ok, ^to} <-
+               Usage.pick(readings, [to], div(now, 1000), model: Map.get(row, :model)),
+             true <- roomier?(s, readings[to], readings[from], now) do
+          s.move.(by, row.name, to, id)
+        else
+          _no_room ->
+            Acts.settle(s.acts, id, :failed, reason: {:refused, {:no_room, to}})
+            {:refused, {:no_room, to}}
+        end
+
+      case answer do
+        {:ok, _} ->
+          nil
+
+        {_refused_or_unknown, why} ->
+          stays = %{"step" => "stays", "why" => inspect(why)}
+          put_share(s, row, from, Map.merge(entry, stays))
+      end
+
+      id
+    else
+      {:refused, _claimed} ->
+        put_share(s, row, from, %{entry | "step" => "done"})
+        nil
+
+      _dialog_unread_or_unknown ->
+        nil
+    end
+  end
+
+  # The symptom `share_stays`, shown only, while the main is on the account it could not leave.
+  defp share_stays(s, mains) do
+    shown =
+      for row <- mains, %{"step" => "stays"} = e <- [Share.entry(row)] do
+        state = "share_stays:#{row.name}:#{row.account}:#{e["until"]}"
+
+        Watch.record(s.watch, %{
+          kind: "share_stays",
+          target: row.name,
+          state: state,
+          source: s.actor,
+          since: now(s),
+          evidence: %{account: row.account, to: e["to"], why: e["why"], until: e["until"]}
+        })
+
+        {row.name, state}
+      end
+
+    {targets, states} = Enum.unzip(shown)
+    Watch.pass(s.watch, {s.actor, "share_stays"}, %{targets: targets, states: states})
   end
 
   # The crossing an agent is due to move from, or nil: an agent running, not moving and not
@@ -1324,6 +1450,10 @@ defmodule CodingAgentFramework.Limits do
     limited = for row <- rows, l = Agents.limit(row), do: {row, l}
 
     for kind <- ~w(limited limit_menu limit_reset limit_far stuck_limit) do
+      # A main never moves for `limit_far` but by its own prompt (F-1089), so one asked in the
+      # `Watch` by an earlier build passes.
+      limited = for {row, _} = pair <- limited, kind != "limit_far" or delegate?(row), do: pair
+
       present = %{
         targets: Enum.map(limited, fn {row, _} -> row.name end),
         states: Enum.map(limited, fn {row, l} -> key(kind, row, l) end)
@@ -1345,6 +1475,15 @@ defmodule CodingAgentFramework.Limits do
           is_integer(at) and at > now,
           do: at
 
+    # A main's share prompt ends at its window's reset; a yes that waits on a dialog looks again.
+    times =
+      times ++
+        for row <- rows,
+            {_account, e} <- Share.of(row),
+            at <- [e["until"] * 1000, if(e["step"] == "yes", do: now + s.look_after)],
+            is_integer(at) and at > now,
+            do: at
+
     timer = if times != [], do: Process.send_after(self(), :check, Enum.min(times) - now)
     %{s | timer: timer}
   end
@@ -1353,9 +1492,8 @@ defmodule CodingAgentFramework.Limits do
   defp at(_s, %{"step" => "credits"} = l), do: l["deadline"]
   defp at(s, %{"step" => "look", "look_at" => at}) when is_integer(at), do: at + s.look_after
   # A prompt wakes at its deadline and at the reset plus the margin. One past its deadline that
-  # is still a prompt (no room for its move, the move off the list or capped, a screen read as
-  # the menu, an own wait or not at all) looks again every `look_after:`, so room that frees up
-  # is used and a screen read later as an ended turn goes on (F-441, F-441c).
+  # is still a prompt (a screen read as the menu, an own wait or not at all) looks again every
+  # `look_after:`, so a screen read later as an ended turn goes on (F-441c).
   defp at(s, %{"step" => "prompt"} = l) do
     past? = is_integer(l["deadline"]) and now(s) >= l["deadline"]
     [l["deadline"], l["until"] * 1000 + s.margin, if(past?, do: now(s) + s.look_after)]

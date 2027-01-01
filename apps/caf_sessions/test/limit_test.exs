@@ -12,13 +12,14 @@ defmodule CodingAgentFramework.Sessions.LimitTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.Sessions
-  alias CodingAgentFramework.Sessions.{Agents, Limit, Table}
+  alias CodingAgentFramework.Sessions.{Agents, Limit, Share, Table}
   alias CodingAgentFramework.Tmux.Fake
 
   # The press bound a press's caller holds (F-828); the tree gives each caller the Inlet's.
   @press 60_000
 
   doctest Limit
+  doctest Share
 
   @stop "Stop and wait for limit to reset"
 
@@ -69,6 +70,30 @@ defmodule CodingAgentFramework.Sessions.LimitTest do
     assert Agents.limit(row) == nil
     assert Limit.of(row) == %{"goes" => 2}
     assert {:refused, {:bad, :limit}} = Sessions.put_limit(ctx.sessions, "app-epic", goes: 2)
+  end
+
+  # F-1089: the healer's write is from the entry it read, so an answer taken meanwhile wins.
+  test "a main's share prompt is answered once, and a late write of the healer is refused", ctx do
+    entry = %{"until" => 9, "to" => "spare", "used" => 91.0, "opened_at" => 5, "step" => "ask"}
+    assert {:ok, _} = Sessions.put_share(ctx.sessions, "app-epic", "work", entry, nil)
+    crossing = {"work", 9}
+
+    assert {:refused, {:bad, :by}} =
+             Sessions.answer_share(ctx.sessions, "app-epic", crossing, "stay", "")
+
+    assert {:refused, :no_session} =
+             Sessions.answer_share(ctx.sessions, "app-none", crossing, "stay", "sam")
+
+    assert {:ok, _} = Sessions.answer_share(ctx.sessions, "app-epic", crossing, "stay", "sam")
+
+    assert {:refused, :settled} =
+             Sessions.answer_share(ctx.sessions, "app-epic", crossing, "move", "sam")
+
+    assert {:refused, :moved} = Sessions.put_share(ctx.sessions, "app-epic", "work", nil, entry)
+    row = Agents.get(ctx.agents, "app-epic")
+    assert %{"step" => "stay", "by" => "sam"} = said = Share.entry(row)
+    assert {:ok, row} = Sessions.put_share(ctx.sessions, "app-epic", "work", nil, said)
+    assert row.share_ask == nil
   end
 
   test "the menu is pressed only from the step press, by an option the row read", ctx do

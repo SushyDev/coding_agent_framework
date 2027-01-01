@@ -93,10 +93,12 @@ defmodule CodingAgentFramework.Watch do
   (the reset passed, no own wait went on) by `go_on`, each 20 per bound, since one limit holds
   every agent of an account at once; and `limited`, each agent's limit with its window, shown
   only. And `limit_far` (F-191: a delegate's reset more than `move_after` away, another account
-  with room) by `move`, 20 per bound, once per limit. And `share_move` (F-686: an
-  account at or over its weekly share, another below it with more room) by `move`, 20 per
+  with room) by `move`, 20 per bound, once per limit. And `share_move` (F-686: a
+  delegate's account at or over its weekly share, another below it with more room) by `move`, 20 per
   bound, once per agent and weekly window. And `stuck_limit` (F-441's new-1), shown
   only: an agent past the go-ons' bound, its limit a person's prompt that does not go on by itself.
+  And `share_stays` (F-1089), shown only: a main a person agreed to move at its weekly share, that
+  could not move to the account they agreed to.
   """
   @spec default_remedies() :: %{String.t() => entry}
   def default_remedies do
@@ -112,6 +114,7 @@ defmodule CodingAgentFramework.Watch do
       "limit_far" => %{remedy: "move", cap: 20},
       "share_move" => %{remedy: "move", cap: 20},
       "stuck_limit" => %{remedy: nil, cap: 0},
+      "share_stays" => %{remedy: nil, cap: 0},
       "drain_blocked" => %{remedy: nil, cap: 0},
       "stuck_link" => %{remedy: nil, cap: 0},
       "host_down" => %{remedy: nil, cap: 0},

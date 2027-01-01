@@ -234,7 +234,18 @@ defmodule CodingAgentFramework.Sessions do
   alias CodingAgentFramework.{ClaudeCLI, Holder, Programs, Registry, Shell, Stream, Tmux}
   alias CodingAgentFramework.{Accounts, Acts, ClaudeCLI.Options, Inlet, Intake, Store}
   alias CodingAgentFramework.Transcripts
-  alias CodingAgentFramework.Sessions.{Agents, Calls, Dialog, Limit, Memory, Menu, StartCheck}
+
+  alias CodingAgentFramework.Sessions.{
+    Agents,
+    Calls,
+    Dialog,
+    Limit,
+    Memory,
+    Menu,
+    Share,
+    StartCheck
+  }
+
   alias CodingAgentFramework.Sessions.Table
   alias CodingAgentFramework.Sessions.{Compaction, Tree, Turn, Worktree}
 
@@ -1009,6 +1020,43 @@ defmodule CodingAgentFramework.Sessions do
   def answer_limit(sessions, name, kind, choice, by, opts \\ []),
     do:
       call(sessions, {:answer_limit, name, kind, choice, by}, Keyword.get(opts, :timeout, @read))
+
+  @doc """
+  Writes main session `name`'s share prompt for `account` (`Sessions.Share`, F-1089): `entry`, or
+  nil to remove it, in place of `from`, the entry its healer (`CodingAgentFramework.Limits`) read.
+  A person's answer taken meanwhile wins: the write is then refused `:moved`. Answers `{:ok, row}`,
+  or refused `:no_session`.
+  """
+  @spec put_share(GenServer.server(), String.t(), String.t(), map | nil, map | nil, keyword) ::
+          outcome(map)
+  def put_share(sessions, name, account, entry, from, opts \\ []),
+    do:
+      call(sessions, {:put_share, name, account, entry, from}, Keyword.get(opts, :timeout, @read))
+
+  @doc """
+  A person's answer, as `by`, of main session `name`'s share prompt for the crossing `{account,
+  until}` (`Share.tla`'s AnswerMove and AnswerStay): `"move"` or `"stay"`, checked and written in
+  one step of this process, so one answer gets in. Answers `{:ok, row}`; refused `:no_session`,
+  `:settled` (the row shows no such prompt now), or `{:bad, :choice}`.
+
+      Sessions.answer_share(sessions, "app-main", {"work", 1_800_000_000}, "stay", "sam")
+      #=> {:ok, %{name: "app-main", ...}}
+  """
+  @spec answer_share(
+          GenServer.server(),
+          String.t(),
+          {String.t(), integer},
+          term,
+          String.t(),
+          keyword
+        ) :: outcome(map)
+  def answer_share(sessions, name, crossing, choice, by, opts \\ []),
+    do:
+      call(
+        sessions,
+        {:answer_share, name, crossing, choice, by},
+        Keyword.get(opts, :timeout, @read)
+      )
 
   @doc """
   Presses the option `label` of the usage limit menu agent `name`'s screen shows: the `Inlet`'s
@@ -1906,6 +1954,25 @@ defmodule CodingAgentFramework.Sessions do
         announce(state, row)
         {:ok, Table.get(state.db, state.host.name, name)}
       end
+
+    {:reply, reply, state}
+  end
+
+  defp handle_request({:put_share, name, account, entry, from}, _from, state) do
+    reply =
+      with %{} = row <- Table.get(state.db, state.host.name, name) || {:refused, :no_session},
+           true <- Share.of(row)[account] == from || {:refused, :moved},
+           do: write_share(state, row, account, entry)
+
+    {:reply, reply, state}
+  end
+
+  defp handle_request({:answer_share, name, {account, _} = crossing, choice, by}, _from, state) do
+    reply =
+      with true <- (is_binary(by) and by != "") or {:refused, {:bad, :by}},
+           %{} = row <- Table.get(state.db, state.host.name, name) || {:refused, :no_session},
+           {:ok, entry} <- Share.answer(row, crossing, choice, by),
+           do: write_share(state, row, account, entry)
 
     {:reply, reply, state}
   end
@@ -4224,6 +4291,12 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   defp delegate?(row), do: row.role == "delegate"
+
+  defp write_share(state, row, account, entry) do
+    Table.update(state.db, row.id, share_ask: Share.put(row, account, entry))
+    announce(state, row)
+    {:ok, Table.get(state.db, state.host.name, row.name)}
+  end
 
   defp limit_text(nil), do: {:ok, nil}
 
