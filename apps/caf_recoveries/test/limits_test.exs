@@ -13,7 +13,7 @@ defmodule CodingAgentFramework.LimitsTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Acts, Limits, Sessions, Watch}
-  alias CodingAgentFramework.Sessions.Agents
+  alias CodingAgentFramework.Sessions.{Agents, Share}
   alias CodingAgentFramework.Tmux.Fake
 
   doctest Limits
@@ -1069,9 +1069,10 @@ defmodule CodingAgentFramework.LimitsTest do
     assert %{"by" => "sam", "symptom" => ^state} = JSON.decode!(detail)
   end
 
-  # F-441: a `limit` prompt no one answers has a deadline (Limit.tla's AccountDeadline and
-  # PromptDeadline). A main far from its reset is asked in its account's prompt, a deadline
-  # `main_move_after:` from then; and every prompt goes on by itself at the reset plus the margin.
+  # F-441: a `limit` prompt no one answers has a deadline, the reset plus the margin, at which it
+  # goes on by itself (Limit.tla's AccountDeadline and PromptDeadline). A main far from its reset
+  # is asked in its account's prompt. The healer is given `main_move_after:`, as an app that set
+  # it still does: it does nothing (F-1089).
   defp far_main!(ctx, extra \\ []) do
     far = 1_000_000 + 3 * 3600
     agent!(ctx, "app-epic")
@@ -1081,34 +1082,47 @@ defmodule CodingAgentFramework.LimitsTest do
     healer = healer!(ctx, Keyword.merge([main_move_after: 600_000], extra))
 
     assert settle(healer, ctx, "app-epic") == "prompt"
-    assert %{"pool" => _, "deadline" => 1_000_600_000} = limit(ctx, "app-epic")
+    assert %{"pool" => _, "move_to" => "spare"} = limit(ctx, "app-epic")
     {healer, far}
   end
 
-  # NeverMovesMain (F-441): a main moves by an answer or by its prompt's deadline, and by nothing
-  # before it. Past it, with another account that has room, it moves once, its word held first,
-  # as the framework's remedy `move` of kind `limit_far`.
-  test "a main far from its reset that no one answers moves at its prompt's deadline", ctx do
+  # NeverMovesMain (F-1089): a main moves by an answer alone. Unanswered, with an account that has
+  # room all the while, it waits, a restart included, and goes on at the reset where it is.
+  test "a main far from its reset that no one answers stays, and goes on at the reset", ctx do
     {healer, far} = far_main!(ctx)
-    assert {:ok, left} = Limits.next_check(healer)
-    assert is_integer(left)
-    assert left > 590_000 and left <= 600_000
-
-    :counters.put(ctx.time, 1, 1_000_600_000 - 1)
-    assert settle(healer, ctx, "app-epic") == "prompt"
-    refute_received {:move, _, _, _, _}
 
     :counters.put(ctx.time, 1, 1_000_600_000)
-    assert settle(healer, ctx, "app-epic") == "move"
+    assert settle(healer, ctx, "app-epic") == "prompt"
+
+    :ok = GenServer.stop(healer)
+    healer = healer!(ctx, main_move_after: 600_000)
+    :counters.put(ctx.time, 1, far * 1000 + @margin - 1)
+    assert settle(healer, ctx, "app-epic") == "prompt"
+    assert is_binary(limit(ctx, "app-epic")["pool"])
+
+    :counters.put(ctx.time, 1, far * 1000 + @margin)
+    assert settle(healer, ctx, "app-epic") == "word"
     key = "limit:app-epic:#{far}"
-    assert %{"deadline_went" => ^far} = limit(ctx, "app-epic")
     assert_received {:word, "app-epic", _, ^key}
-    assert_received {:move, "deadline", "app-epic", "spare", id}
     refute_received {:move, _, _, _, _}
-    assert {:ok, %{act: "move", actor: "limits:test", detail: detail}} = Acts.get(ctx.acts, id)
-    symptom = "limit_far:app-epic:#{far}"
-    assert %{"symptom" => ^symptom, "to" => "spare"} = JSON.decode!(detail)
-    refute Map.has_key?(limit(ctx, "app-epic"), "pool")
+    assert {:ok, []} = Acts.rows(ctx.acts, act: "move")
+  end
+
+  # F-1089: a prompt an earlier build opened holds the deadline at which it moved the main. This
+  # one moves nothing at it, keeps the main in its account's prompt, and names the reset's.
+  test "an open prompt stored with the old deadline moves no main", ctx do
+    {healer, far} = far_main!(ctx)
+    :ok = GenServer.stop(healer)
+    old = Map.put(limit(ctx, "app-epic"), "deadline", 1_000_600_000)
+    assert {:ok, _} = Sessions.put_limit(ctx.sessions, "app-epic", old, from: "prompt")
+
+    :counters.put(ctx.time, 1, 1_000_600_000)
+    healer = healer!(ctx)
+    assert settle(healer, ctx, "app-epic") == "prompt"
+    refute_received {:move, _, _, _, _}
+    pool = "work:#{far}"
+    deadline = far * 1000 + @margin
+    assert %{"pool" => ^pool, "deadline" => ^deadline} = limit(ctx, "app-epic")
   end
 
   # NoAgentLeftLimited (F-441): with no account that has room at the deadline the main waits,
@@ -1246,48 +1260,6 @@ defmodule CodingAgentFramework.LimitsTest do
     refute_received {:go_on, _, _, _}
   end
 
-  # The deadline's move is the framework's remedy `move` of kind `limit_far` (F-441's review):
-  # off the allow-list, the main waits and goes on at the reset, never moved. The prompt looks
-  # again every `look_after:`, and each look finds the one ask it opened, not a new one.
-  test "a deadline's move off the allow-list waits and goes on at the reset", ctx do
-    {:ok, _} = Watch.remedies(ctx.watch, {:revoke, "limit_far", "sam"})
-    {healer, far} = far_main!(ctx, look_after: 60_000)
-
-    for at <- [1_000_600_000, 1_000_660_000, 1_000_720_000] do
-      :counters.put(ctx.time, 1, at)
-      assert settle(healer, ctx, "app-epic") == "prompt"
-      assert {:ok, left} = Limits.next_check(healer)
-      assert is_integer(left)
-      assert left > 0 and left <= 60_000
-    end
-
-    refute_received {:move, _, _, _, _}
-    state = "limit_far:app-epic:#{far}"
-    assert {:ok, [%{status: "asked", state: ^state}]} = Watch.read(ctx.watch, kind: "limit_far")
-
-    :counters.put(ctx.time, 1, far * 1000 + @margin)
-    assert settle(healer, ctx, "app-epic") == "word"
-    refute_received {:move, _, _, _, _}
-  end
-
-  # Past the deadline with no account to move to, the healer looks again every `look_after:`
-  # until the reset, so an account that frees up is used (F-441's review).
-  test "past the deadline with no room, the healer looks again for room", ctx do
-    {healer, _far} = far_main!(ctx, look_after: 60_000)
-    Agent.update(ctx.world, &Map.put(&1, :room, {:refused, {:none_usable, []}}))
-
-    :counters.put(ctx.time, 1, 1_000_600_000)
-    assert settle(healer, ctx, "app-epic") == "prompt"
-    assert {:ok, left} = Limits.next_check(healer)
-    assert is_integer(left)
-    assert left > 0 and left <= 60_000
-
-    Agent.update(ctx.world, &Map.put(&1, :room, {:ok, "spare"}))
-    :counters.put(ctx.time, 1, 1_000_660_000)
-    assert settle(healer, ctx, "app-epic") == "move"
-    assert_received {:move, "deadline", "app-epic", "spare", _}
-  end
-
   # Claim 3 (F-441's review): the account's prompt answered "wait" (the main's own answer
   # `go_on`) waits for the reset past the deadline; answered "move", the person's move is the one.
   test "the account's prompt answered wait is not moved at the deadline", ctx do
@@ -1314,35 +1286,35 @@ defmodule CodingAgentFramework.LimitsTest do
   end
 
   # An answer that lands while the deadline's check runs wins: the healer's write is from the
-  # step it read, which the answer moved, so its claim is settled failed and nothing moves.
+  # step it read, which the answer moved.
   test "an answer landing while the deadline's check runs wins", ctx do
-    sessions = ctx.sessions
-    time = ctx.time
+    {sessions, time} = {ctx.sessions, ctx.time}
+    due = (1_000_000 + 3 * 3600) * 1000 + @margin
 
-    room = fn _row ->
-      if :counters.get(time, 1) >= 1_000_600_000,
-        do: {:ok, _} = Sessions.answer_limit(sessions, "app-epic", "limit", "go_on", "sam")
+    look = fn _row ->
+      if :counters.get(time, 1) >= due,
+        do: Sessions.answer_limit(sessions, "app-epic", "limit", "leave", "sam")
 
-      {:ok, "spare"}
+      {:ok, %{state: :idle, box: :empty}}
     end
 
-    {healer, _far} = far_main!(ctx, room: room)
-    :counters.put(ctx.time, 1, 1_000_600_000)
-    assert settle(healer, ctx, "app-epic") == "idle"
-    refute_received {:move, _, _, _, _}
+    {healer, _far} = far_main!(ctx, look: look)
+    :counters.put(time, 1, due)
+    assert settle(healer, ctx, "app-epic") == "left"
+    refute_received {:word, _, _, _}
   end
 
-  # A prompt written before prompts had deadlines gets one, once, from when its row was last
-  # written (F-441's review).
-  test "a prompt with no deadline gets one from its row's last write", ctx do
-    {healer, _far} = far_main!(ctx)
+  # A prompt written before prompts had deadlines gets one, once (F-441's review), and stays in
+  # its account's prompt.
+  test "a prompt with no deadline gets the reset's", ctx do
+    {healer, far} = far_main!(ctx)
     l = Map.delete(limit(ctx, "app-epic"), "deadline")
     assert {:ok, _} = Sessions.put_limit(ctx.sessions, "app-epic", l, from: "prompt")
     refute Map.has_key?(limit(ctx, "app-epic"), "deadline")
-    written = Sessions.Agents.get(ctx.agents, "app-epic").updated_at
 
     assert {:ok, _} = Limits.check(healer)
-    assert limit(ctx, "app-epic")["deadline"] == written + 600_000
+    assert limit(ctx, "app-epic")["deadline"] == far * 1000 + @margin
+    assert is_binary(limit(ctx, "app-epic")["pool"])
   end
 
   describe "the move at a share of the weekly allowance (F-686, Share.tla)" do
@@ -1375,8 +1347,8 @@ defmodule CodingAgentFramework.LimitsTest do
 
     defp state(name, resets_at \\ @week_end), do: "share_move:#{name}:work:#{resets_at}"
 
-    test "an account at the share moves each agent on it once, by the framework", ctx do
-      agent!(ctx, "app-a")
+    test "an account at the share moves each delegate on it once, by the framework", ctx do
+      agent!(ctx, "app-a", kind: "delegate")
       agent!(ctx, "app-d", kind: "delegate")
       healer = started!(ctx)
       shares!(ctx, 91.0, 20.0)
@@ -1395,7 +1367,7 @@ defmodule CodingAgentFramework.LimitsTest do
     end
 
     test "below the share, or with no account that has more room, nothing moves", ctx do
-      agent!(ctx, "app-a")
+      agent!(ctx, "app-a", kind: "delegate")
       healer = started!(ctx)
 
       shares!(ctx, 89.0, 0.0)
@@ -1418,7 +1390,7 @@ defmodule CodingAgentFramework.LimitsTest do
 
     test "a dialog on the screen, an unread screen or a move under way leaves the agent alone",
          ctx do
-      agent!(ctx, "app-a")
+      agent!(ctx, "app-a", kind: "delegate")
       healer = started!(ctx)
       shares!(ctx, 93.0, 10.0)
 
@@ -1438,8 +1410,8 @@ defmodule CodingAgentFramework.LimitsTest do
     end
 
     test "share_cap bounds the moves open at once", ctx do
-      agent!(ctx, "app-a")
-      agent!(ctx, "app-b")
+      agent!(ctx, "app-a", kind: "delegate")
+      agent!(ctx, "app-b", kind: "delegate")
       healer = started!(ctx, share_cap: 1)
       shares!(ctx, 90.0, 10.0)
 
@@ -1456,7 +1428,7 @@ defmodule CodingAgentFramework.LimitsTest do
     end
 
     test "a new weekly window is a new crossing; the share is an option", ctx do
-      agent!(ctx, "app-a")
+      agent!(ctx, "app-a", kind: "delegate")
       healer = started!(ctx, share: 0.75)
       shares!(ctx, 80.0, 10.0)
 
@@ -1472,13 +1444,195 @@ defmodule CodingAgentFramework.LimitsTest do
     end
 
     test "a limited agent is the limit's remedies', not the share's", ctx do
-      agent!(ctx, "app-a")
+      agent!(ctx, "app-a", kind: "delegate")
       hit!(ctx, "app-a", "a1")
       shares!(ctx, 100.0, 10.0)
       healer = healer!(ctx)
 
       assert {:ok, _} = Limits.check(healer)
       refute_received {:move, _, "app-a", _, _}
+    end
+  end
+
+  describe "a main at the share is asked first (F-1089, Share.tla)" do
+    # A main on "work" at 91 % with "spare" at 20 %, and its prompt open.
+    defp asked!(ctx, extra \\ []) do
+      agent!(ctx, "app-a")
+      healer = started!(ctx, extra)
+      shares!(ctx, 91.0, 20.0)
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+      refute_received {:move, _, _, _, _}
+
+      assert %{"until" => @week_end, "to" => "spare", "used" => 91.0, "step" => "ask"} =
+               Share.shown(Agents.get(ctx.agents, "app-a"))
+
+      healer
+    end
+
+    defp entry(ctx), do: Share.entry(Agents.get(ctx.agents, "app-a"))
+    defp shown(ctx), do: Share.shown(Agents.get(ctx.agents, "app-a"))
+
+    defp say(ctx, choice, until \\ @week_end),
+      do: Sessions.answer_share(ctx.sessions, "app-a", {"work", until}, choice, "sam")
+
+    defp restart!(ctx, healer) do
+      :ok = GenServer.stop(healer)
+      healer!(ctx)
+    end
+
+    # MainsMoveOnYes, and AskedOnce over a restart.
+    test "with no answer it stays, for the whole window and over a restart", ctx do
+      healer = asked!(ctx)
+      open = shown(ctx)
+      healer = restart!(ctx, healer)
+
+      for at <- [1_000_600_000, @week_end * 1000 - 1] do
+        :counters.put(ctx.time, 1, at)
+        assert {:ok, %{acted: []}} = Limits.check(healer)
+      end
+
+      assert shown(ctx) == open
+      refute_received {:move, _, _, _, _}
+      assert {:ok, []} = Acts.rows(ctx.acts, act: "move")
+    end
+
+    test "its yes moves it once, as the person's, under the crossing's claim", ctx do
+      healer = asked!(ctx)
+      assert {:refused, {:bad, :choice}} = say(ctx, "spare")
+      assert {:ok, _} = say(ctx, "move")
+      assert {:refused, :settled} = say(ctx, "stay")
+
+      assert {:ok, %{acted: [id]}} = Limits.check(healer)
+      assert_received {:move, "sam", "app-a", "spare", ^id}
+      state = state("app-a")
+      assert {:ok, %{act: "move", state: ^state, detail: detail}} = Acts.get(ctx.acts, id)
+      assert %{"by" => "sam", "to" => "spare"} = JSON.decode!(detail)
+
+      # The move failed on its way: the crossing is claimed, so it neither moves nor asks again.
+      assert {:ok, _} = Acts.settle(ctx.acts, id, :failed, reason: :test)
+      assert {:ok, %{acted: []}} = Limits.check(restart!(ctx, healer))
+      refute_received {:move, _, _, _, _}
+      assert %{"step" => "done"} = entry(ctx)
+    end
+
+    test "a stay holds for the window, its reset rounded another way too; the next asks", ctx do
+      healer = asked!(ctx)
+      assert {:ok, _} = say(ctx, "stay")
+      shares!(ctx, 97.0, 10.0, resets_at: @week_end + 60)
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+      assert {:ok, %{acted: []}} = Limits.check(restart!(ctx, healer))
+      assert %{"step" => "stay"} = entry(ctx)
+
+      later = @week_end + 7 * 86_400
+      shares!(ctx, 92.0, 10.0, resets_at: later)
+      healer = healer!(ctx)
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+      assert %{"until" => ^later} = shown(ctx)
+      refute_received {:move, _, _, _, _}
+    end
+
+    # MovesAsSaid: another account with room is not the one agreed to.
+    test "with no room left at the yes it stays, and the symptom says why", ctx do
+      healer = asked!(ctx)
+      assert {:ok, _} = say(ctx, "move")
+      shares!(ctx, 91.0, 95.0)
+      Agent.update(ctx.world, &Map.put(&1, :room, {:ok, "third"}))
+
+      assert {:ok, %{acted: [id]}} = Limits.check(healer)
+      refute_received {:move, _, _, _, _}
+      assert {:ok, %{status: "settled", outcome: "failed"} = act} = Acts.get(ctx.acts, id)
+      assert act.reason =~ "no_room"
+
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+      assert %{"step" => "stays"} = entry(ctx)
+
+      assert {:ok, [%{status: "open", target: "app-a"}]} =
+               Watch.read(ctx.watch, kind: "share_stays")
+    end
+
+    test "a yes the Mover refuses leaves it, and the symptom says why", ctx do
+      healer = asked!(ctx)
+      refused = {:refused, {:none_usable, :logged_out}}
+      Agent.update(ctx.world, &Map.put(&1, {:move, "app-a"}, refused))
+      assert {:ok, _} = say(ctx, "move")
+      assert {:ok, %{acted: [_]}} = Limits.check(healer)
+      assert_received {:move, "sam", "app-a", "spare", _}
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+      assert %{"step" => "stays", "why" => "{:none_usable, :logged_out}"} = entry(ctx)
+      assert {:ok, [%{status: "open"}]} = Watch.read(ctx.watch, kind: "share_stays")
+    end
+
+    test "the window's reset closes the prompt, and takes back a yes not begun", ctx do
+      healer = asked!(ctx)
+      :counters.put(ctx.time, 1, @week_end * 1000)
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+      assert entry(ctx) == nil
+      assert {:refused, :settled} = say(ctx, "move")
+
+      # A reset the account was given early reads as another window.
+      later = @week_end + 7 * 86_400
+      shares!(ctx, 91.0, 20.0, resets_at: later)
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+      assert {:ok, _} = say(ctx, "move", later)
+      shares!(ctx, 1.0, 20.0, resets_at: later + 86_400)
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+      assert entry(ctx) == nil
+      refute_received {:move, _, _, _, _}
+    end
+
+    test "a main that ended or is on another account shows no prompt", ctx do
+      healer = asked!(ctx)
+      id = Agents.get(ctx.agents, "app-a").id
+      assert {:ok, _} = say(ctx, "move")
+      Sessions.Table.update(ctx.table, id, account: "spare")
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+      refute_received {:move, _, _, _, _}
+      assert shown(ctx) == nil
+
+      # Back on the account in the same window, the yes it did not use is a question again.
+      Sessions.Table.update(ctx.table, id, account: "work")
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+      assert %{"step" => "ask"} = shown(ctx)
+      Sessions.Table.update(ctx.table, id, status: "ended")
+      assert shown(ctx) == nil
+      assert {:refused, :settled} = say(ctx, "move")
+      refute_received {:move, _, _, _, _}
+    end
+
+    # OnePrompt: the limit's prompt may offer a move, so the share's is not shown beside it, and a
+    # yes the limit overtook moves nothing.
+    test "a limit that takes hold hides the prompt, and takes back a yes not begun", ctx do
+      healer = asked!(ctx)
+      assert {:ok, _} = say(ctx, "move")
+      hit!(ctx, "app-a", "a1", until: 1_000_000 + 3 * 3600)
+      assert settle(healer, ctx, "app-a") == "prompt"
+      assert %{"pool" => _, "move_to" => "spare"} = limit(ctx, "app-a")
+      assert shown(ctx) == nil
+      assert %{"step" => "ask"} = entry(ctx)
+      refute_received {:move, _, _, _, _}
+
+      hit!(ctx, "app-a", "a1", until: 1_000_000 + 3 * 3600, followed: true)
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+      assert %{"step" => "ask"} = shown(ctx)
+      refute_received {:move, _, _, _, _}
+    end
+
+    test "a yes waits for a dialog on the screen and for share_cap", ctx do
+      healer = asked!(ctx, share_cap: 1)
+      agent!(ctx, "app-d", kind: "delegate")
+      assert {:ok, %{acted: [first]}} = Limits.check(healer)
+      assert_received {:move, "framework", "app-d", "spare", ^first}
+      assert {:ok, _} = say(ctx, "move")
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+
+      assert {:ok, _} = Acts.settle(ctx.acts, first, :failed, reason: :test)
+      screen!(ctx, {:ok, %{state: :dialog, kind: :permission}})
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+      refute_received {:move, _, _, _, _}
+
+      screen!(ctx, {:ok, %{state: :idle, box: :empty}})
+      assert {:ok, %{acted: [_]}} = Limits.check(healer)
+      assert_received {:move, "sam", "app-a", "spare", _}
     end
   end
 end

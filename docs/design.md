@@ -1886,7 +1886,7 @@ by label, a default, a deadline, its owner and its status (`open`, `answering`, 
 | `startup` | `Sessions`, from a dialog read on the pane: trust, imports, a new account's onboarding screens (`theme`, `security_notes`, F-499, which the operator's rule presses), and a numbered menu no rule names before the session file, an onboarding menu say (`start_menu`, F-203, its options, no default); and any numbered menu no rule names on a running interactive session's screen (F-198), its options and `esc`, with no default and no deadline | `Sessions`' checked press; a menu's read back, the marker on the label before Enter |
 | `plan` | `Sessions`, from a held call of Claude Code's plan exit | `Intake`'s hold |
 | `elicitation` | `Sessions`, from an MCP server's request for input, held by its hook | `Intake`'s hold |
-| `limit` | the start's owner (`Delegates`, `Mains`), for a start or resume every usable account refuses at a usage limit: its row `waiting` for the soonest reset, `wait` (its default at its deadline, the reset plus a margin) or `leave` (F-196); `Sessions`, with no deadline, for a `limited` agent past its bound of go-ons, a menu still shown after a press whose outcome is unknown, or a wait still shown past its reset ("Usage limits"); for a main session limited past `move_after` with another account that has room, offering "move to <account>" beside "wait" (F-181), one prompt per account and limit for all its mains (`limit:account:<account>:<until>`, each main ticked; F-416c) | the owner's row: it waits and picks its account again at its deadline, or is refused `left`; `Sessions`: go on now (the press cleared, the bound started again), move (a main's, only by this answer), or leave it; the account's: the mains to move, each once, or `wait` (none), with no deadline |
+| `limit` | the start's owner (`Delegates`, `Mains`), for a start or resume every usable account refuses at a usage limit: its row `waiting` for the soonest reset, `wait` (its default at its deadline, the reset plus a margin) or `leave` (F-196); `Sessions`, with no deadline, for a `limited` agent past its bound of go-ons, a menu still shown after a press whose outcome is unknown, or a wait still shown past its reset ("Usage limits"); for a main session limited past `move_after` with another account that has room, offering "move to <account>" beside "wait" (F-181), one prompt per account and limit for all its mains (`limit:account:<account>:<until>`, each main ticked; F-416c); for a main session whose account reached its weekly share, `limit:share:<agent>:<account>:<resets_at>`, offering `move` beside `stay` (F-1089) | the owner's row: it waits and picks its account again at its deadline, or is refused `left`; `Sessions`: go on now (the press cleared, the bound started again), move (a main's, only by this answer), or leave it; the account's: the mains to move, each once, or `wait` (none), with no deadline; the share's: one move to the account it named, or none in that weekly window, with no deadline |
 | `usage_credits` | `Sessions`, at Claude Code's limit menu, only where the account's record allows credits | `Sessions`' checked press of the label answered: "stop and wait" (its default at the deadline) or the credits |
 | `login` | `Logins`, from an account whose `claude auth status`, read before a start or a resume, says it is not logged in (F-181), or whose session's screen, or headless delegate's result (F-570), ended a turn on "Login expired" or "Not logged in" (F-563, `Login.tla`), or whose session's `StopFailure` names `authentication_failed` (F-857, `LoginEvents`); its text then says the plan may have lapsed, which draws the same line | a person, at `bin/caf-login` or from the panel (`login_start`, F-482), then `check`: the login is checked again, and the prompt closes once a check finds it logged in, and rows held to a session that shows the line then go in (F-582); it closes too at a later `Stop` of a session that failed under it, and at a check a person's `/login` in such a session's pane runs (F-857) |
 | `exit` | `Sessions`, from Claude Code's own exit prompt read on the pane | `Sessions`' checked press |
@@ -5360,14 +5360,26 @@ A main session holds, and a view shows:
 - the statuses of its delegates and their subagents, its open questions and its stack's checks;
 - the command that attaches to its tmux session, and Open in Ghostty.
 
-**Moving it** starts on its own when the account reaches 90 % of its weekly allowance, or with
-one press at any level. It goes to the account `Usage.pick/4` names among the others. The share step
-of `Limits` starts it (F-686, `Share.tla`): the share is its `share:` option (0.9), and each agent
+**Moving it** starts with a person's yes, or with one press at any level; a delegate's starts on
+its own when the account reaches 90 % of its weekly allowance. It goes to the account `Usage.pick/4` names among the others. The share step
+of `Limits` starts it (F-686, `Share.tla`): the share is its `share:` option (0.9), and each delegate
 on the account moves once per weekly window, through the `Mover`, while the picked account is
 below the share and has more room. So the `Mover` gives the pick `week_least: 10`: an account
 with 10 % of its week left or less comes last, however soon it resets, and never hides one the
 healer would take (F-1058, `Share.tla`'s `PickBelow`). An agent moving, limited or showing a dialog is left alone,
-and at most `share_cap:` (3) such moves are open at once. The move goes:
+and at most `share_cap:` (3) such moves are open at once.
+
+A main session is asked first, in place of that move (F-1089, decided by the operator;
+`MainsMoveOnYes`): one `limit` prompt per main and crossing, which names the main, both accounts,
+the share used and its reset. Only "move" moves it, once, under the crossing's claim, to the
+account the prompt named. With no room there by then it stays, and the symptom `share_stays` says
+why (`MovesAsSaid`, `BelowShare`). Unanswered, it stays; "stay" holds until the weekly reset
+(`AskedOnce`), which closes the prompt. The prompt is kept on the agent's row (`Sessions.Share`),
+so a restart keeps it, and a main that ended or is on another account shows none. It is not
+shown while a usage limit holds the main, whose own prompt may offer a move (`OnePrompt`); a yes
+not yet begun is then a question again.
+
+The move goes:
 1. Drain: no new delegates, background commands or tool calls start. The drain stops what the
    framework starts (decided, F-142's new-2): `Mailbox` and `Delegates` start nothing, and while
    the agent row has a move phase the framework's `PreToolUse` callback (`Mover.pre_tool_use/2`,
@@ -11123,13 +11135,12 @@ limited on its own account, waiting, with a `limit` prompt; one whose outcome is
 whose claim a restart cut, is that prompt too, never a second move. An account able to spend
 credits is never counted as having room by its credits. A main session never moves on its
 own: its account's one `limit` prompt (F-416c, decided by the operator) lists every main
-whose move is due, each ticked to move to the account with room, and only its answer or its
-deadline moves one (`NeverMovesMain`). A main joins it at `idle` or `own`, or at `look` past
+whose move is due, each ticked to move to the account with room, and only its answer
+moves one (`NeverMovesMain`). A main joins it at `idle` or `own`, or at `look` past
 its bound (F-416a), never with a prompt of its own beside it (`OnePrompt`). The answer is the set
 of mains to move: each moves once through the `Mover` (`AccountMoveOnce`), and the others wait
-as by "go on"; `wait` moves none. Unanswered `main_move_after` (30 minutes) after a main joined
-it, each such main moves while another account has room; with none, it waits and goes on at
-the reset (F-441). The move is a remedy on the healer's allow-list (`move`), as `press_stop` and
+as by "go on"; `wait` moves none. Unanswered, each waits and goes on at the reset where it is
+(F-1089). A delegate's move is a remedy on the healer's allow-list (`move`), as `press_stop` and
 `go_on` are.
 
 Every delegate moves, not only one whose own turn hit the limit (F-416b, decided by the
@@ -11345,14 +11356,12 @@ Built in F-441 (decided by the operator after a main sat four days at its accoun
 prompt, its reset days away and another account with room): a `limit` prompt no one answers
 has a deadline, the row's `deadline`, which `Prompts` shows.
 
-- The account's prompt moves each main it lists `main_move_after` after it joined (the
-  config's `limits` option, 30 minutes by default: long enough for a person at the desk to
-  answer, short beside a reset `move_after` or more away), where `Mover.room/2` finds an
-  account with room. The move is the framework's remedy `move` of kind `limit_far`, on the
-  allow-list and within its cap, as the framework's other moves are; never before the
-  deadline (`NeverMovesMain`, `Break_Limit_EarlyMove`). Off the list, capped or with no room,
-  the main waits, and the healer looks for room again every `look_after` until the reset.
-- At the reset plus the margin, an agent's own prompt no one answered goes on by itself. What
+- The account's prompt moves no main at a deadline (F-1089, decided by the operator, who wants a
+  yes before each move; `NeverMovesMain`, `Break_Limit_DeadlineMoves`). F-441 moved each main it
+  lists 30 minutes after it joined. A prompt stored with such a deadline gets the reset's in its
+  place.
+- At the reset plus the margin, a prompt no one answered, an agent's own or a main of its
+  account's, goes on by itself. What
   the healer read decides it: the process gone or headless, or the screen an ended turn, goes
   on; the menu and Claude Code's own wait stay a person's, as a word there could go into a
   turn that runs. So does a screen it could not place (F-441c, decided by framework-main): its
@@ -11370,7 +11379,7 @@ has a deadline, the row's `deadline`, which `Prompts` shows.
   deadline goes on at most once: going on leaves the prompt.
 - A prompt written before prompts had deadlines gets one, once, from its row's last write.
 - A prompt closes as `{:framework, :default}` only where the healer acted at its deadline. The
-  write that takes the row out of `prompt` at the deadline, a go-on or a move, also marks it
+  write that takes the row out of `prompt` at the deadline, a go-on, also marks it
   `deadline_went`, the limit's `until`. A new prompt clears the mark, and a cleared limit keeps
   it, so `Prompts` reads it on the row even when it finds the close late. A row that left with
   no mark, or with another limit's, closes as `passed`: a turn that cleared the limit, or a
@@ -11378,8 +11387,7 @@ has a deadline, the row's `deadline`, which `Prompts` shows.
 - `Limits.next_check/1` answers the ms left on the healer's own timer, so a test reads the wait
   a deadline or a reset needs without reaching into the process.
 
-`Limit.tla` gains AccountDeadline, PromptDeadline, Tick (the deadline's time, a ghost),
-WordFails, Witness and GoesOnAt. A blind row's prompt is no person's for good: it ends
+`Limit.tla` gains AccountDeadline, PromptDeadline, WordFails, Witness and GoesOnAt. A blind row's prompt is no person's for good: it ends
 `NoAgentLeftLimited` only as `BlindForGood`, a live, unplaced screen at its prompt for ever.
 `PromptDeadline` and `AccountDeadline` are strongly fair, as the healer reads a prompt past its
 deadline again every `look_after`, so a screen placed again later goes on.

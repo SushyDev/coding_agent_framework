@@ -1249,8 +1249,7 @@ defmodule CodingAgentFramework.PromptsTest do
 
     assert %{options: ~w(alpha beta wait), ticked: ~w(alpha beta), agent: nil} = prompt
     assert prompt.text =~ "alpha to spare, beta to spare"
-    assert prompt.text =~ "unanswered by the deadline, each moves where an account has room"
-    assert prompt.text =~ "is allowed, else waits, and at the reset goes on if its screen reads"
+    assert prompt.text =~ "unanswered, none moves: each goes on at the deadline if its screen"
     assert prompt.text =~ "the deadline shown is the earliest of its mains'"
     assert {:refused, {:bad, :choice}} = Prompts.answer(ctx.prompts, id, ["gamma"], "sam")
 
@@ -1283,6 +1282,49 @@ defmodule CodingAgentFramework.PromptsTest do
           do: Sessions.Limit.of(Sessions.Table.get(table, "test", name))["step"]
 
     assert steps == ["look", "look"]
+  end
+
+  # F-1089 (`Share.tla`'s Shown): a main at its account's weekly share is one `limit` prompt with
+  # no deadline, answered through `Sessions`; a limit that takes hold shows its own in its place.
+  test "a main's share prompt is a limit prompt with move and stay", ctx do
+    {:ok, table} = Sessions.Table.open(Path.join(ctx.dir, "caf.db"))
+    row = %{host: "test", name: "alpha", socket: "alpha", account: "work", cwd: ctx.dir}
+    row_id = Sessions.Table.starting(table, Map.merge(row, %{role: "parent", resume: nil}))
+    Sessions.Table.update(table, row_id, status: "running")
+    until = 1_800_000_000
+    entry = %{"until" => until, "to" => "spare", "used" => 91.4, "opened_at" => 5}
+    entry = Map.put(entry, "step", "ask")
+    assert {:ok, _} = Sessions.put_share(ctx.sessions, "alpha", "work", entry, nil)
+    Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
+
+    id = "limit:share:alpha:work:#{until}"
+    assert {:ok, [%{id: ^id} = prompt]} = Prompts.read(ctx.prompts, kind: "limit")
+
+    assert %{agent: "alpha", options: ~w(move stay), status: "open", deadline: nil} = prompt
+    assert prompt.opened_at == 5
+
+    assert prompt.text ==
+             "move alpha from account work to account spare? work has used 91 % of its weekly " <>
+               "allowance, which resets at 2027-01-15 08:00:00Z; move starts the move, stay " <>
+               "leaves it on work and asks no more before that reset; unanswered, it stays"
+
+    # OnePrompt.
+    far = %{"until" => 9, "step" => "prompt", "why" => "far", "move_to" => "spare"}
+    far = Map.merge(far, %{"pool" => "work:9", "deadline" => nil})
+    assert {:ok, _} = Sessions.put_limit(ctx.sessions, "alpha", far)
+    Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
+    assert {:ok, [%{id: "limit:account:work:9"}]} = Prompts.read(ctx.prompts, kind: "limit")
+    assert {:refused, :settled} = Prompts.answer(ctx.prompts, id, "move", "sam")
+
+    assert {:ok, _} = Sessions.put_limit(ctx.sessions, "alpha", nil)
+    Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
+    assert {:ok, [%{id: ^id}]} = Prompts.read(ctx.prompts, kind: "limit")
+    assert {:refused, {:bad, :choice}} = Prompts.answer(ctx.prompts, id, "go_on", "sam")
+    assert {:ok, _} = Prompts.answer(ctx.prompts, id, "stay", "sam")
+    assert {:refused, :settled} = Prompts.answer(ctx.prompts, id, "move", "sam")
+    assert {:ok, []} = Prompts.read(ctx.prompts, kind: "limit")
+    share = Sessions.Share.entry(Sessions.Table.get(table, "test", "alpha"))
+    assert %{"step" => "stay", "by" => "sam"} = share
   end
 
   # F-441's new-5 and F-441c: a `limit` prompt closes as `{:framework, :default}` only where the
