@@ -560,6 +560,14 @@ defmodule CodingAgentFramework.Sessions do
   reads idle whatever row to it is `sending`, and a delegate gets `end_session` whatever row
   to it is open, so a session that never settles its row can still be ended. Its caller then
   settles each row left `sending` (`Mailbox.ended_while_sending/3`).
+  Forced, an interactive session whose file says `waiting` is ended too (F-1092, `StopClaim.tla`'s
+  DialogIsForced): it stands at a dialog, which a person may never answer, and which the framework
+  may not read. No key is pressed and the dialog gets no answer. It cuts the open turn, and any
+  tool, subagent or background command beside the dialog: the file says `waiting` with one and
+  without, so it is never claimed that none ran. The answer is `{:ok, {:stopped, %{session_file:
+  "waiting", waiting_for: what, cut: text}}}`, `waiting_for` the file's own word (`"permission
+  prompt"`, `"dialog open"`) or nil. It says what the file said when it was read, just before the
+  SIGTERM: a turn that an answer let go on in between is cut. `busy` and `shell` are refused.
   A stop that meets a busy store at its first write answers `{:unknown, :store_busy}`, with
   nothing written. One whose deadline comes while a write is owed answers `{:unknown,
   :deadline}`: its row was written `stopping`, or a key was pressed or a signal sent, and the
@@ -605,7 +613,7 @@ defmodule CodingAgentFramework.Sessions do
       #=> {:ok, :stopped}
       #=> {:refused, {:not_idle, "busy"}}
   """
-  @spec stop(GenServer.server(), String.t(), keyword) :: outcome(:stopped)
+  @spec stop(GenServer.server(), String.t(), keyword) :: outcome(:stopped | {:stopped, map})
   def stop(sessions, name, opts \\ []),
     do:
       stop_request(
@@ -630,13 +638,14 @@ defmodule CodingAgentFramework.Sessions do
   status}`, or a stop's refusal; or the stop's unknown, which leaves the row `stopping` as
   `stop/3` does: a later call ends it once it is free. Options: `press:` (required, as
   `stop/3` takes it), `:timeout`, and `force: true`, whose stop does not wait for the rows to it
-  (`stop/3`, F-170).
+  (`stop/3`, F-170), and ends a session at a dialog too, answered `{:ok, {:ended, at}}` with
+  `stop/3`'s map (F-1092).
 
       Sessions.end_main(sessions, "app-epic", press: 71_040)
       #=> {:ok, :ended}
       #=> {:refused, {:delegates, ["app-epic-api"]}}
   """
-  @spec end_main(GenServer.server(), String.t(), keyword) :: outcome(:ended)
+  @spec end_main(GenServer.server(), String.t(), keyword) :: outcome(:ended | {:ended, map})
   def end_main(sessions, name, opts \\ []),
     do: stop_request(sessions, {:end_main, name, force(opts)}, opts)
 
@@ -2401,11 +2410,28 @@ defmodule CodingAgentFramework.Sessions do
         write(state, row, status: "running", end_asked: nil)
         done(state, name, pending, refused)
 
-      # An unknown end may have gone out: the exit is waited for, and never sent again.
+      {:at_dialog, waiting_for, sent} ->
+        sent(state, name, Map.put(pending, :dialog, at_dialog(waiting_for)), sent)
+
       sent ->
-        send(self(), {:check, name})
-        put_in(state.pending[name], Map.merge(pending, %{kind: :stop, sent: sent}))
+        sent(state, name, pending, sent)
     end
+  end
+
+  # An unknown end may have gone out: the exit is waited for, and never sent again.
+  defp sent(state, name, pending, sent) do
+    send(self(), {:check, name})
+    put_in(state.pending[name], Map.merge(pending, %{kind: :stop, sent: sent}))
+  end
+
+  # What a forced end at a dialog says (F-1092): only what the file said when it was read. It
+  # does not tell whether anything ran beside the dialog, nor does any later read.
+  defp at_dialog(waiting_for) do
+    %{
+      session_file: "waiting",
+      waiting_for: waiting_for,
+      cut: "the open turn, and any tool, subagent or background command beside the dialog"
+    }
   end
 
   # A delegate's `end_session` line through Stream, once no row to it is open in `Mailbox`:
@@ -2455,12 +2481,21 @@ defmodule CodingAgentFramework.Sessions do
 
   # StopAsked: SIGTERM by the row's pid and start time, once the session file of that process
   # reads idle and, in the same step, no `Mailbox` row to it is `sending`. A refusal sends
-  # nothing; a process already gone is sent nothing and settles.
+  # nothing; a process already gone is sent nothing and settles. The operator's forced end takes
+  # `waiting` too (F-1092, `StopClaim.tla`'s DialogIsForced): no answer may ever come there.
   defp ask_end(state, row, how, force) do
-    case limited_reading(state, row, how, end_reading(state, row)) do
+    at_dialog? = force and how in [:end, :end_main]
+
+    case limited_reading(state, row, how, end_reading(state, row, at_dialog?)) do
       {:idle, record} ->
         with :ok <- unless_forced(force, fn -> open(state, row.name, :sending) end),
              do: Holder.Process.signal(state.procs, record, "TERM")
+
+      {:at_dialog, waiting_for, record} ->
+        case Holder.Process.signal(state.procs, record, "TERM") do
+          {:ok, :gone} -> {:ok, :gone}
+          sent -> {:at_dialog, waiting_for, sent}
+        end
 
       :gone ->
         {:ok, :gone}
@@ -2597,16 +2632,25 @@ defmodule CodingAgentFramework.Sessions do
     match?({:idle, _}, end_reading(state, row)) and open(state, row.name, :sending) == :ok
   end
 
-  defp end_reading(state, row) do
+  # With `at_dialog?`, a file that says `waiting` is read as that, with its `waitingFor`.
+  defp end_reading(state, row, at_dialog? \\ false) do
     record = %{pid: row.pid, start: row.proc_start}
 
     with {:ok, registry} <- registry(state),
          {:ok, _} <- Registry.read(registry),
          {:ok, %{rows: files}} <- Registry.rows(registry, row.account) do
       case Turn.file(row, files) do
-        %{alive: :live, status: "idle"} -> {:idle, record}
-        %{alive: :live, status: status} -> {:not_idle, status}
-        _ -> gone_or_not_idle(state, row)
+        %{alive: :live, status: "idle"} ->
+          {:idle, record}
+
+        %{alive: :live, status: "waiting", extra: extra} when at_dialog? ->
+          {:at_dialog, extra["waitingFor"], record}
+
+        %{alive: :live, status: status} ->
+          {:not_idle, status}
+
+        _ ->
+          gone_or_not_idle(state, row)
       end
     else
       :error -> {:unread, :no_registry}
@@ -3196,7 +3240,7 @@ defmodule CodingAgentFramework.Sessions do
 
   defp over(state, name, %{how: :end_main, row: row} = pending) do
     write(state, row, status: "ended", reason: nil, end_asked: nil)
-    done(state, name, pending, {:ok, :ended})
+    done(state, name, pending, {:ok, over_said(:ended, pending)})
   end
 
   # A delegate's start never confirmed: refused, as its own call would have answered.
@@ -3207,8 +3251,11 @@ defmodule CodingAgentFramework.Sessions do
 
   defp over(state, name, %{row: row} = pending) do
     write(state, row, status: "stopped")
-    done(state, name, pending, {:ok, :stopped})
+    done(state, name, pending, {:ok, over_said(:stopped, pending)})
   end
+
+  defp over_said(word, %{dialog: dialog}), do: {word, dialog}
+  defp over_said(word, _pending), do: word
 
   # A stop with no call under way is done: `ended` when it was a person's end.
   defp stop_over(state, %{end_asked: nil, reason: "left"} = row),

@@ -1637,9 +1637,10 @@ Term(a) ==
 \* new process is idle until it takes its first row: a session that is not
 \* logged in never takes it), its process ends by SIGTERM and the session
 \* ends for good, in one step. The rows still sending to it settle unknown
-\* (ForceSettled).
+\* (ForceSettled). A turn not ended is one that stands at a dialog (F-1092):
+\* StopClaim.tla holds that no other is ended so.
 ForcedEnd(a) ==
-    /\ up /\ a \notin Headless /\ stopping[a] /\ pr[a] # 0 /\ idle[a] /\ ~shell[a]
+    /\ up /\ a \notin Headless /\ stopping[a] /\ pr[a] # 0 /\ (idle[a] => ~shell[a])
     /\ over' =[over EXCEPT ![a] = TRUE] /\ forced' = forced \cup {a}
     /\ fcall' = fcall \cup {a}
     /\ ProcEnds(a, FALSE)

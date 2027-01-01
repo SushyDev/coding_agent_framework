@@ -14,8 +14,8 @@
 (* log's offset and nothing else of what the claim holds.                  *)
 (*                                                                         *)
 (* A stop must never end a turn that runs (NoCutTurn), forced or not: a    *)
-(* forced stop still ends a session only once it reads idle (F-170). What  *)
-(* tells a turn that runs differs by kind:                                 *)
+(* forced stop still ends a session only once it does not read busy        *)
+(* (F-170). What tells a turn that runs differs by kind:                   *)
 (*   headless     `Stream`'s fold of the log, which may be one interval   *)
 (*                old. The act reads the log again and compares offsets: *)
 (*                equal offsets say the fold's turn is the turn now, and  *)
@@ -25,6 +25,17 @@
 (*                hook row, and it says nothing that read does not.       *)
 (* So a headless stop compares the offset, and an interactive stop leaves *)
 (* it out (InteractiveStops).                                              *)
+(*                                                                         *)
+(* An interactive turn may stand at a dialog (F-1092): its session file    *)
+(* says `waiting` until a person answers, which may be never. Every stop   *)
+(* is refused there but the operator's forced one, which ends the session  *)
+(* (DialogIsForced, ForcedStops): a person has no other way out. The file  *)
+(* does not say whether a tool, a subagent or a background command runs    *)
+(* beside the dialog, so that stop may cut one, and its answer says so. An *)
+(* answer to the dialog between the file's read and the SIGTERM is left    *)
+(* abstract, as the prompt in that gap is (Delivery.tla's Term): no read   *)
+(* closes it, and the stop's answer claims only what the file said. A      *)
+(* headless turn at a permission request stays `running` here.             *)
 (*                                                                         *)
 (* The report, as the act reads it (`report`, the row's own or Mailbox's):*)
 (*   none        no reply: the brief's turn ended with none (F-454)        *)
@@ -112,8 +123,9 @@
 (* the row's `unreported` write comes just before it in the code, so a cue*)
 (* after the process ends does not resume it (F-454).                      *)
 (*                                                                         *)
-(* Fairness: the framework's steps and a turn's end happen while they stay *)
-(* possible, and the stop is asked again after each refusal. A held report *)
+(* Fairness: the framework's steps happen while they stay possible, a      *)
+(* turn's end though dialogs come between (SF), and the stop is asked      *)
+(* again after each refusal. A dialog's answer is not fair. A held report  *)
 (* is handed on though stops take it and lose their answers (SF). A write is *)
 (* not fair and can come forever, between any claim and its act. The take *)
 (* of a readable report is fair only when TakeComes.                       *)
@@ -146,7 +158,10 @@ Breaks == {
     "QuietBlocks",        \* a quiet row queued to the delegate refuses its stop (F-738)
     "KeepsCut",           \* a cut stop keeps its state from the next (F-952)
     "TakeIsDelivered",    \* a report that a stop's answer takes is delivered at the take (F-1076)
-    "EndsByName"          \* a stop acts on whatever process runs under the agent's name
+    "EndsByName",         \* a stop acts on whatever process runs under the agent's name
+    "ForceCutsBusy",      \* the forced stop ends a session whose file says busy (F-1092)
+    "ForceWaitsAtDialog", \* the forced stop is refused at a dialog (the bug F-1092 fixed)
+    "ParentCutsDialog"    \* a parent's stop ends a session at a dialog too
 }
 
 AllReports == {"none", "readable", "held", "delivered", "stuck", "unreported"}
@@ -157,7 +172,7 @@ ASSUME /\ Kind \in {"interactive", "headless"} /\ MaxMsgs \in Nat /\ Break \in B
        /\ TakeComes \in BOOLEAN /\ Unreported \in BOOLEAN
 
 VARIABLES
-    turn,      \* "idle" or "running": the delegate's turn
+    turn,      \* "idle", "running" or "waiting" (at a dialog): the delegate's turn
     open,      \* a Mailbox row to it is queued or sending
     msgs,      \* the messages sent so far
     behind,    \* a line came since Stream last folded the log
@@ -169,7 +184,7 @@ VARIABLES
     report,    \* the report (see above)
     starting,  \* the row is still starting: its start not confirmed
     early,     \* the stop claimed the row while it was starting
-    atStop,    \* ghost: <<report, open>> when the stop acted, or <<>>
+    atStop,    \* ghost: <<report, open, turn>> when the stop acted, or <<>>
     spent,     \* the claim that holds the state's key: "none", "end", "other" or "cut"
     lost,      \* a stop's act answered unknown with the process still up
     quiet,     \* the parent's quiet row (`wake: false`) is queued to the delegate (F-738)
@@ -193,7 +208,13 @@ OffsetCompared ==
     IF Kind = "interactive" THEN Break = "OffsetInStopClaim" ELSE Break # "NoOffsetHeadless"
 
 \* What the act reads as idle: the session file now, or Stream's fold.
-ReadIdle == IF Kind = "interactive" THEN turn = "idle" ELSE foldTurn = "idle"
+\* The operator's forced stop takes an interactive session's dialog too (F-1092).
+ReadIdle ==
+    IF Kind = "headless" THEN foldTurn = "idle"
+    ELSE \/ turn = "idle"
+         \/ turn = "waiting" /\ Force /\ Break # "ForceWaitsAtDialog"
+         \/ turn = "waiting" /\ Break = "ParentCutsDialog"
+         \/ Force /\ Break = "ForceCutsBusy"
 
 \* The report checks of `fix_check/2` and the act: delivered, unreported, or an
 \* interactive delegate's none (F-454; its act already reads it idle).
@@ -214,12 +235,13 @@ Written ==
 Skips == (Force /\ Break # "ForceChecksReport") \/ Break = "StopSkipsReport"
 
 TypeOK ==
-    /\ turn \in {"idle", "running"} /\ open \in BOOLEAN /\ msgs \in 0..MaxMsgs
-    /\ behind \in BOOLEAN /\ foldTurn \in {"idle", "running"}
+    /\ turn \in {"idle", "running"} \cup (IF Kind = "interactive" THEN {"waiting"} ELSE {})
+    /\ open \in BOOLEAN /\ msgs \in 0..MaxMsgs
+    /\ behind \in BOOLEAN /\ foldTurn \in {"idle", "running", "waiting"}
     /\ pc \in {"none", "claimed", "stopped"}
     /\ moved \in BOOLEAN /\ ended \in BOOLEAN /\ cut \in BOOLEAN
     /\ report \in States /\ starting \in BOOLEAN /\ early \in BOOLEAN
-    /\ atStop \in {<<>>} \cup (States \X BOOLEAN)
+    /\ atStop \in {<<>>} \cup (States \X BOOLEAN \X {"idle", "running", "waiting"})
     /\ spent \in {"none", "end", "other", "cut"} /\ lost \in BOOLEAN /\ quiet \in BOOLEAN
     /\ proc \in 0..1 /\ of \in 0..1 /\ wrong \in BOOLEAN
     /\ answer \in BOOLEAN /\ given \in 0..2
@@ -281,6 +303,17 @@ QuietEnded ==
 TurnEnds ==
     /\ ~ended /\ turn = "running"
     /\ turn' = "idle" /\ Line
+    /\ UNCHANGED <<open, msgs, foldTurn, pc, ended, cut>> /\ Kept
+
+\* F-1092: the turn comes to a dialog, and a person answers it, or never does.
+Asks ==
+    /\ Kind = "interactive" /\ ~ended /\ turn = "running"
+    /\ turn' = "waiting" /\ Line
+    /\ UNCHANGED <<open, msgs, foldTurn, pc, ended, cut>> /\ Kept
+
+Answered ==
+    /\ ~ended /\ turn = "waiting"
+    /\ turn' = "running" /\ Line
     /\ UNCHANGED <<open, msgs, foldTurn, pc, ended, cut>> /\ Kept
 
 Fold ==
@@ -361,7 +394,7 @@ StopStarting ==
     /\ pc = "claimed" /\ ~answer /\ starting /\ ~ended
     /\ IF Break = "StartingRefused" /\ ~Force
          THEN pc' = "none" /\ UNCHANGED <<ended, atStop>>
-         ELSE pc' = "stopped" /\ ended' = TRUE /\ atStop' = <<report, open>>
+         ELSE pc' = "stopped" /\ ended' = TRUE /\ atStop' = <<report, open, turn>>
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, cut, report, starting, early,
                    spent, lost, quiet, stops>>
 
@@ -390,7 +423,7 @@ Act ==
               /\ cut' = (cut \/ turn = "running")
               /\ wrong' = (wrong \/ of # proc)
               /\ report' = Written
-              /\ atStop' = <<report, open>>
+              /\ atStop' = <<report, open, turn>>
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, starting, early, spent, lost, quiet,
                    proc, of, old, gives>>
 
@@ -433,7 +466,7 @@ OldAct ==
               /\ cut' = (cut \/ turn = "running")
               /\ wrong' = (wrong \/ old.of # proc)
               /\ report' = IF starting THEN report ELSE Written
-              /\ atStop' = <<report, open>>
+              /\ atStop' = <<report, open, turn>>
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, starting, early, spent, lost,
                    quiet, proc, of, gives>>
 
@@ -451,11 +484,11 @@ Resume ==
 Next ==
     \/ Write \/ Send \/ Deliver \/ TurnEnds \/ Fold \/ Confirm \/ Take \/ Hand
     \/ Claim \/ StopStarting \/ Act \/ LostAct \/ SendQuiet \/ QuietEnded
-    \/ FindsEnded \/ Cut \/ OldAct \/ Resume
+    \/ FindsEnded \/ Cut \/ OldAct \/ Resume \/ Asks \/ Answered
     \/ EndTakes \/ AnswerWritten \/ AnswerLost
 
 Fairness ==
-    /\ WF_vars(Deliver) /\ WF_vars(TurnEnds) /\ WF_vars(Fold)
+    /\ WF_vars(Deliver) /\ SF_vars(TurnEnds) /\ WF_vars(Fold)
     /\ WF_vars(Take) /\ SF_vars(Hand) /\ WF_vars(QuietEnded)
     /\ WF_vars(Claim) /\ WF_vars(Act) /\ WF_vars(StopStarting)
     /\ WF_vars(FindsEnded) /\ WF_vars(AnswerWritten \/ AnswerLost)
@@ -468,6 +501,9 @@ WayOut == (~ended /\ pc = "none") => ENABLED Claim
 
 \* A stop never ends a turn that runs, forced or not.
 NoCutTurn == ~cut
+
+\* Only the operator's forced stop ends a turn that stands at a dialog (F-1092).
+DialogIsForced == (atStop # <<>> /\ atStop[3] = "waiting") => Force
 
 \* A stop, late or cut, ends only the process it was claimed for (F-952).
 EndsItsOwn == ~wrong
@@ -505,17 +541,22 @@ ReportKept ==
 HeldDelivered == (report = "held") ~> (report = "delivered")
 
 \* A finished interactive delegate whose report was delivered is stopped,
-\* though its log may grow between every claim and its act.
-InteractiveStops == Kind = "interactive" => <>(pc = "stopped")
+\* though its log may grow between every claim and its act, unless it stands at
+\* a dialog for good.
+InteractiveStops ==
+    Kind = "interactive" => ([]<>(turn # "waiting") => <>(pc = "stopped"))
 
 \* The operator's forced stop ends an interactive delegate whatever its report:
-\* one that will never report (none, a reply never taken, stuck) included.
+\* one that will never report (none, a reply never taken, stuck) included, and
+\* one at a dialog nobody answers (F-1092).
 ForcedStops == (Force /\ Kind = "interactive") => <>(pc = "stopped")
 
 \* A parent's unreported stop ends an interactive delegate whose report never comes,
-\* unless its report is stuck: that one is not the parent's to drop.
+\* unless its report is stuck: that one is not the parent's to drop. Nor does it end
+\* one that stands at a dialog for good (F-1092).
 UnreportedStops ==
-    (Unreported /\ Kind = "interactive") => ([](report # "stuck") => <>(pc = "stopped"))
+    (Unreported /\ Kind = "interactive") =>
+        (([](report # "stuck") /\ []<>(turn # "waiting")) => <>(pc = "stopped"))
 
 \* F-738: a quiet row the delegate's end strands is ended, never left queued for good.
 QuietEndsWithIt == (ended /\ quiet) ~> ~quiet

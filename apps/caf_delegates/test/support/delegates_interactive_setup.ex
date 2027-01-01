@@ -845,9 +845,10 @@ defmodule CodingAgentFramework.DelegatesInteractiveSetup do
   @doc """
   Session `sid`'s file, once its first turn reads idle, says `shell` from now on, as 2.1.322's
   does while a background command of an ended turn runs. Renamed into place, as Claude Code
-  writes it.
+  writes it. `status` says another state in its place, `more` other fields with it, and `from`
+  the state it reads first.
   """
-  def shell!(ctx, sid, status \\ "shell") do
+  def shell!(ctx, sid, status \\ "shell", more \\ %{}, from \\ "idle") do
     {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
     sessions = Path.join(dir, "sessions")
 
@@ -859,7 +860,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveSetup do
 
             with true <- String.ends_with?(name, ".json"),
                  {:ok, bytes} <- File.read(file),
-                 {:ok, %{"sessionId" => ^sid, "status" => "idle"} = json} <- JSON.decode(bytes),
+                 {:ok, %{"sessionId" => ^sid, "status" => ^from} = json} <- JSON.decode(bytes),
                  do: {:ok, {file, json}},
                  else: (_ -> nil)
           end)
@@ -867,7 +868,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveSetup do
       end)
 
     tmp = file <> ".shell.tmp"
-    File.write!(tmp, JSON.encode!(%{json | "status" => status}))
+    File.write!(tmp, JSON.encode!(Map.merge(%{json | "status" => status}, more)))
     File.rename!(tmp, file)
   end
 

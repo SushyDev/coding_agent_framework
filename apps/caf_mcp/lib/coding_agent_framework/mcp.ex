@@ -485,7 +485,8 @@ defmodule CodingAgentFramework.MCP do
     type: "boolean",
     description:
       "the operator's: end it without waiting for a message in flight to it, which then " <>
-        "settles unknown"
+        "settles unknown, and also while it waits at a dialog, which gets no answer: the open " <>
+        "turn, and any tool, subagent or background command beside the dialog, are cut"
   }
   @unreported %{
     type: "boolean",
@@ -928,8 +929,12 @@ defmodule CodingAgentFramework.MCP do
           "ok{stopped, row_unreadable}, and a notice tells the parent that its last reply was " <>
           "not read. A forced end whose delegate's report still waited " <>
           "sends the parent its last reply in a notice: ok{stopped, last_reply}, or " <>
-          "ok{stopped, reply_unread} when it could not be read. Only the operator ends a main " <>
-          "session.",
+          "ok{stopped, reply_unread} when it could not be read. A forced end of an agent that " <>
+          "waits at a dialog presses no key and answers nothing there. It cuts the open turn, and " <>
+          "any tool, subagent or background command beside the dialog: ok{stopped or ended, " <>
+          "{session_file: waiting, waiting_for, cut}}, as its session file read just before. A " <>
+          "turn that runs still refuses it: refused{not_idle, busy}. Only the operator ends a " <>
+          "main session.",
       inputSchema: %{
         type: "object",
         properties: %{agent: @str, force: @force, unreported: @unreported},
