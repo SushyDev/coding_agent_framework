@@ -444,11 +444,12 @@ defmodule CodingAgentFramework.Mover do
   Cancels the move of agent `name` while it drains (`draining` or `stopping`), for `by`, the
   operator: its act settles `failed` with reason `{:canceled, by}`, its `drain_blocked` symptom
   passes, and the session runs on on its own account (F-690, `Move.tla`'s Canceled). It ends no
-  process. Refused, with nothing changed: `:no_session`, `{:not_draining, phase}` (no move, or
-  one past its drain), `:refresh` (a refresh, which has no drain to cancel), or
-  `{:step, :running}` while a step of that move runs (ask again), or `{:step, :cutting}` while that
-  step ends the background commands that only wait. A cut answers within a minute, and is not
-  taken back: ask again then.
+  process. While a step of that move runs, the cancel waits, and is taken as the step ends, before
+  the next one begins (F-1090). Refused, with nothing changed: `:no_session`, `{:not_draining,
+  phase}` (no move, or one past its drain: its process has ended or is being ended), `:refresh` (a
+  refresh, which has no drain to cancel), `{:step, :running}` when the step did not end in 10 s
+  (ask again), or at once `{:step, :cutting}` while the step ends the background commands that only
+  wait. A cut answers within a minute, and is not taken back: ask again then.
 
       Mover.cancel(mover, "operator", "app-main")
       #=> {:ok, :canceled}
@@ -566,6 +567,7 @@ defmodule CodingAgentFramework.Mover do
           mover: self(),
           calls: %{},
           pending: %{},
+          cancels: %{},
           asks: %{}
         })
 
@@ -596,9 +598,44 @@ defmodule CodingAgentFramework.Mover do
   # runs in a task, so a busy step never holds a caller (F-573).
   @impl true
   def handle_call({request, by}, from, s) do
-    if System.monotonic_time(:millisecond) > by,
-      do: late(s, request),
-      else: request(request, from, s)
+    cond do
+      System.monotonic_time(:millisecond) > by -> late(s, request)
+      match?({:cancel, _, _}, request) -> cancel_or_wait(s, request, from, by)
+      true -> request(request, from, s)
+    end
+  end
+
+  # F-1090: a cue that came during a step begins the next step as that one ends, so on a busy host
+  # a cancel never finds the move between two steps. It waits here for the step's end, until `by`.
+  defp cancel_or_wait(s, {:cancel, _, name} = request, from, by) do
+    case request(request, from, s) do
+      {:reply, {:refused, {:step, :running}}, s} ->
+        left = max(by - System.monotonic_time(:millisecond), 0)
+        timer = Process.send_after(self(), {:cancel_late, name, from}, left)
+        waiting = Map.get(s.cancels, name, []) ++ [{request, from, by, timer}]
+        {:noreply, put_in(s.cancels[name], waiting)}
+
+      answered ->
+        answered
+    end
+  end
+
+  # The step of `name`'s move has ended: each cancel that waited is answered, in order. One whose
+  # time is over cancels nothing, as its caller may have stopped waiting.
+  defp cancels(s, name) do
+    {waiting, cancels} = Map.pop(s.cancels, name, [])
+
+    Enum.reduce(waiting, %{s | cancels: cancels}, fn {request, from, by, timer}, s ->
+      Process.cancel_timer(timer)
+
+      {:reply, answer, s} =
+        if System.monotonic_time(:millisecond) > by,
+          do: late(s, request),
+          else: request(request, from, s)
+
+      GenServer.reply(from, answer)
+      s
+    end)
   end
 
   defp late(s, request) do
@@ -647,7 +684,9 @@ defmodule CodingAgentFramework.Mover do
       row.move_program != nil ->
         {:reply, {:refused, :refresh}, s}
 
-      row.move not in ~w(draining stopping) ->
+      # A process that ended, or is being ended, is past the drain: cleared now, the move would
+      # leave the session down (F-1090).
+      row.move not in ~w(draining stopping) or not Agents.running?(row) ->
         {:reply, {:refused, {:not_draining, row.move}}, s}
 
       Map.has_key?(s.calls, name) ->
@@ -724,7 +763,7 @@ defmodule CodingAgentFramework.Mover do
 
       {name, call} ->
         {why, pending} = Map.pop(s.pending, name)
-        s = %{s | calls: Map.delete(s.calls, name), pending: pending}
+        s = cancels(%{s | calls: Map.delete(s.calls, name), pending: pending}, name)
 
         s =
           case answer do
@@ -749,6 +788,15 @@ defmodule CodingAgentFramework.Mover do
   def handle_info(:deadline, s) do
     Task.start(fn -> sweep(s, :wake) end)
     {:noreply, steps(s, :evidence)}
+  end
+
+  # The step a cancel waits for did not end in time: nothing is canceled, and the caller knows.
+  def handle_info({:cancel_late, name, from}, s) do
+    {late, waiting} =
+      Enum.split_with(Map.get(s.cancels, name, []), fn {_, asker, _, _} -> asker == from end)
+
+    for _ <- late, do: GenServer.reply(from, {:refused, {:step, :running}})
+    {:noreply, put_in(s.cancels[name], waiting)}
   end
 
   # A resume whose `usable:` answered unknown asks again (F-211).
