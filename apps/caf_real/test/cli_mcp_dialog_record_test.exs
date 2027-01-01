@@ -20,7 +20,9 @@ defmodule CodingAgentFramework.Cli.McpDialogRecordTest do
   @long %{"slug" => String.duplicate("a long line of words ", 40) <> "end", "limit" => 3}
 
   # name, mode, tool, input, columns, rows, the keys that answer, and what else asks: `:rule` is an ask
-  # rule, `:hook` a `PreToolUse` hook that answers `ask`.
+  # rule, `:hook` a `PreToolUse` hook that answers `ask`, `:blocked` auto mode itself, at the third Bash
+  # call in a row that its check blocks. `:moved` keeps the screen after Up marked the last option,
+  # and is not answered: an Enter right after that key is lost (F-1091's new-4).
   @cases [
     {"auto-user", "auto", "user", @short, 180, 50, ["Enter"], []},
     {"auto-user-no", "auto", "user", @short, 180, 50, ["Down", "Enter"], []},
@@ -33,14 +35,23 @@ defmodule CodingAgentFramework.Cli.McpDialogRecordTest do
     {"auto-rule", "auto", "plain", @short, 180, 50, ["Enter"], [:rule]},
     {"auto-hook", "auto", "plain", @short, 180, 50, ["Enter"], [:hook]},
     {"default-user", "default", "user", @short, 180, 50, ["Enter"], []},
-    {"default-plain", "default", "plain", @short, 180, 50, ["Enter"], []}
+    {"default-plain", "default", "plain", @short, 180, 50, ["Enter"], []},
+    {"confirm", "auto", "plain", @short, 180, 50, ["Enter"], [:blocked]},
+    {"confirm-narrow", "auto", "plain", @short, 60, 50, ["Enter"], [:blocked]},
+    {"confirm-moved", "auto", "plain", @short, 180, 50, [], [:blocked, :moved]}
   ]
 
   @tag cli: :record
   test "the dialog of an MCP tool that asks, by its mark, mode, pane and input" do
     script =
-      for {name, _, tool, input, _, _, _, _} <- @cases, into: %{} do
-        {name, [{:judged, :not_flagged, {:tool, McpTools.call(tool), input}}, {:text, "Done."}]}
+      for {name, _, tool, input, _, _, _, how} <- @cases, into: %{} do
+        calls =
+          if :blocked in how,
+            do:
+              for(n <- 1..3, do: {:judged, :flagged, {:tool, "Bash", %{command: "touch #{n}"}}}),
+            else: [{:judged, :not_flagged, {:tool, McpTools.call(tool), input}}]
+
+        {name, calls ++ [{:text, "Done."}]}
       end
 
     ctx =
@@ -78,10 +89,18 @@ defmodule CodingAgentFramework.Cli.McpDialogRecordTest do
           TestHost.scaled(30_000)
         )
 
+    if :moved in how do
+      {_, 0} = tmux(ctx, ["send-keys", "-t", "=#{name}:", "Up"])
+      moved = fn -> if capture(ctx, name) =~ "❯ 3. No", do: {:ok, 1}, else: {:not_yet, 0} end
+      await!(ctx, "#{name} moved", moved, 30_000, name)
+    end
+
     drawn = capture(ctx, name)
     packed = ctx |> capture(name, true) |> :zlib.gzip() |> Base.encode64()
     for key <- keys, asked?, do: press!(ctx, name, key)
-    if asked?, do: await!(ctx, "#{name} ended", fn -> ended(ctx, name) end, 120_000, name)
+
+    if asked? and keys != [],
+      do: await!(ctx, "#{name} ended", fn -> ended(ctx, name) end, 120_000, name)
 
     """
 

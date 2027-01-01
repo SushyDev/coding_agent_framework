@@ -476,6 +476,31 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
     end
   end
 
+  # F-1091: auto mode's confirm after three blocked calls, with that hint. It closes itself at the end of
+  # its countdown.
+  test "auto mode's confirm takes a yes in a narrow pane, and after it closed itself no key",
+       ctx do
+    hint = "tab to amend · ctrl+x r to report unwanted prompt · "
+
+    screen =
+      "auto-confirm-narrow.txt" |> fixture("2.1.358") |> String.replace("tab to amend · ", hint)
+
+    later = String.replace(screen, ~r/\b\d:\d\d, to avoid/, "0:07, to avoid")
+    idle = fixture("idle-empty.txt", "2.1.358")
+    menu = menu(screen, "2.1.358")
+    press = press(ctx.inlet, "2.1.358")
+
+    # The clock the press reads is not the one the card was read with.
+    Agent.update(ctx.state, &%{&1 | screens: {later}, idle: idle, width: 60})
+    assert {:ok, :sent} = Inlet.choose(ctx.inlet, "alpha", menu, "Yes", press)
+    assert_received {:write, {:keys, ["Enter"]}}
+
+    assert {:refused, {:screen, %{state: :idle}}} =
+             Inlet.choose(ctx.inlet, "alpha", menu, "Yes", press)
+
+    refute_received {:write, _}
+  end
+
   # F-1025: 2.1.354's menu takes no key while the box under it holds a person's text.
   describe "a menu while the box holds a person's text" do
     setup ctx do

@@ -23,6 +23,9 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_358 do
   # report the prompt and answer nothing, so the reading knows the hint and names no option.
   @report "ctrl+x r to report unwanted prompt"
 
+  # Auto mode's confirm, captured (F-1091). A narrow pane may start a line with the clock.
+  @countdown ~r/(\bthis request in |\A(?:in )?(?=[^,]+, to avoid))(\d+:\d{2}|about \d+ (?:minute|second)s?)/u
+
   @impl true
   def reading do
     old = V2_1_354.reading()
@@ -32,6 +35,10 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_358 do
       for dialog <- old.dialogs,
           do: if(dialog.kind == :permission, do: %{dialog | hints: hints}, else: dialog)
 
-    %{old | menu: %{old.menu | hints: hints}, dialogs: dialogs}
+    Map.merge(old, %{
+      menu: %{old.menu | hints: hints},
+      dialogs: dialogs,
+      countdown: @countdown
+    })
   end
 end
