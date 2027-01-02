@@ -233,6 +233,59 @@ defmodule CodingAgentFramework.Transcripts.FoldPlaceTest do
     end
   end
 
+  # F-1096: a reading that goes on with the bytes written since, each read cut at any byte, answers
+  # after each what the whole text does, whichever ends are asked, and holds the seam it is read on by.
+  property "a reading that grows answers what the whole text does, after every read" do
+    ends = member_of([[], [["m-1"]], [["m-2"], ["m-3", "x"]], [["b-1"], ["m-1"], ["gone"]]])
+
+    check all before <- list_of(line_gen(), max_length: 4),
+              lines <- list_of(line_gen(), max_length: 24),
+              cuts <- list_of(integer(0..4_000), max_length: 8),
+              ends <- ends,
+              max_runs: 500 do
+      whole = IO.iodata_to_binary(before ++ [brief() | lines])
+      cuts = for(c <- cuts, c < byte_size(whole), do: c) ++ [byte_size(whole)]
+
+      Enum.reduce(Enum.sort(cuts), Fold.reading(@mark), fn cut, reading ->
+        reading = Fold.read_on(reading, binary_part(whole, reading.to, cut - reading.to))
+        text = binary_part(whole, 0, cut)
+
+        assert Fold.reply(reading, ends) == Fold.reply_to(text, @mark, ends)
+        assert reading.at == Fold.marked_at(text, @mark)
+
+        if at = reading.at do
+          from_mark = binary_part(text, at, cut - at)
+          assert Fold.turns(reading) == Fold.turns(from_mark, &marks/1)
+        end
+
+        size = min(reading.to, 64)
+        assert reading.seam == binary_part(text, reading.to - size, size)
+        reading
+      end)
+    end
+  end
+
+  # What a reading keeps would else refer to the megabytes it was decoded from.
+  test "a reading refers to none of the bytes it read" do
+    reply = assistant("m1", "r1", "end_turn", [text(String.duplicate("Done. ", 100))])
+    large = result("tu1", %{content: String.duplicate("y", 1_000_000)})
+
+    open =
+      assistant("m2", "r2", nil, [call("tu2", "Bash", %{command: String.duplicate("x", 99)})])
+
+    bytes = IO.iodata_to_binary([brief(), reply, large, user("go on"), reply, large, open])
+    reading = Fold.read_on(Fold.reading(@mark), bytes)
+
+    assert %{at: 0, closed: [_]} = reading
+    assert Enum.all?(binaries(reading), &(:binary.referenced_byte_size(&1) < 10_000))
+  end
+
+  defp binaries(term) when is_binary(term), do: [term]
+  defp binaries(term) when is_map(term), do: term |> Map.to_list() |> binaries()
+  defp binaries(term) when is_tuple(term), do: term |> Tuple.to_list() |> binaries()
+  defp binaries(term) when is_list(term), do: Enum.flat_map(term, &binaries/1)
+  defp binaries(_term), do: []
+
   # F-887: found by the property with `--seed 664048`, and cut to its fewest lines.
   test "a turn after the report is told, though its reply repeats a progress turn's line" do
     bg = assistant("m1", "r1", nil, [call("tu1", "Bash", %{run_in_background: true})])
