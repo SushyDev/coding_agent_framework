@@ -77,77 +77,9 @@ defmodule CodingAgentFramework.SettleMeasureTest do
   setup {SessionsSetup, :sessions}
 
   test "one settle at 1,280 delegates", ctx do
-    # The agent rows are made, so no `Sessions` may settle them.
-    :ok = stop_supervised(Sessions)
-    db = Path.join(ctx.dir, "caf.db")
-    {:ok, accounts} = Accounts.new(Path.join(ctx.dir, "home"), ["work"])
-    {:ok, dir} = Accounts.config_dir(accounts, "work")
-
-    transcripts =
-      start_supervised!(
-        {Transcripts, programs: programs(), accounts: ["work"], db: db, interval: 3_600_000}
-      )
-
-    intake = start_supervised!({Intake, db: db, host: "test", prune_every: @day})
-    {:ok, agents} = Agents.open(db, "test")
-    tree = fn -> [%{name: "main", project: "app", parent: nil} | Agents.read_tree(agents)] end
-
-    mailbox =
-      start_supervised!(
-        {Mailbox,
-         db: db,
-         grants: Grants.new(tree),
-         stream: ctx.stream,
-         sessions_db: db,
-         host: "test",
-         intake: intake,
-         transcripts: transcripts,
-         accounts: accounts}
-      )
-
-    scheduler =
-      start_supervised!(
-        {Scheduler,
-         db: Path.join(ctx.dir, "leases.db"),
-         host: "test",
-         resources: %{"seat" => @live},
-         holders: %{"delegate" => each_key(fn _ -> :unknown end)}}
-      )
-
-    {:ok, table} = Table.open(db)
-    paths = Map.new(1..@live, &{&1, live(ctx, table, dir, &1)})
-
-    # The agents first: a transaction on one connection holds the other table's off.
-    ended = for n <- 1..@ended, do: "e-#{n}"
-    Store.transaction(ctx.table, fn -> for n <- ended, do: agent(ctx, n, "ended", []) end)
-    for n <- ended, do: delegate(table, n, "ended")
-
-    slow = fn id, server -> start_supervised!(Supervisor.child_spec({Slow, server}, id: id)) end
-    registry = slow.(:slow_registry, ctx.registry)
-    waits = slow.(:slow_scheduler, scheduler)
-
-    delegates =
-      {Delegates,
-       host: "test",
-       db: db,
-       sessions_db: db,
-       sessions: ctx.sessions,
-       stream: ctx.stream,
-       usage: start_supervised!({Usage, accounts: accounts, host: "test", db: db}),
-       accounts: accounts,
-       transcripts: transcripts,
-       registry: registry,
-       scheduler: waits,
-       mailbox: mailbox,
-       launch: [],
-       projects: %{},
-       intake: intake,
-       intake_db: db,
-       idle_bound: @day,
-       stall_bound: @day}
-
-    names = %{registry => "Registry", waits => "Scheduler", transcripts => "Transcripts"}
-    names = Map.merge(names, %{mailbox => "Mailbox", ctx.stream => "Stream"})
+    bodies = fn _n -> Enum.map(1..@tools, &line(tool(&1))) end
+    %{transcripts: transcripts, table: table, paths: paths} = parts = parts(ctx, @live, bodies)
+    %{registry: registry, scheduler: waits, child: delegates, names: names} = parts
 
     # The start's own settle, which reads every transcript for the first time, and one more, so
     # every turn is kept.
@@ -196,6 +128,52 @@ defmodule CodingAgentFramework.SettleMeasureTest do
 
     # Nothing in these settles may have moved a row: the walk alone is measured.
     assert running == for(r <- Table.latest(table, "test"), r.status == "running", do: r.id)
+  end
+
+  # F-1096: what a settle costs when long transcripts grow. 35 running rows of about 5 MB each:
+  # calls with results of 2.5 KB, one result of 100 KB in 50, a reply that ends a turn with its
+  # work still open in 200, and in every fifth row one line of 2 MB. Bytes and reductions count
+  # the work whatever the host's load.
+  @growing 35
+  test "the settles of 35 delegates with long transcripts", ctx do
+    %{transcripts: transcripts, table: table, paths: paths} =
+      parts = parts(ctx, @growing, &long_body/1)
+
+    size = paths |> Map.values() |> Enum.map(&File.stat!(&1).size) |> Enum.sum()
+    %{load: load, cores: cores} = read_load!()
+    IO.puts("\nF-1096: #{@growing} running rows, #{mb(size)} MB, load #{load} on #{cores} cores")
+
+    {delegates, first} = started(parts.child, parts.names)
+    report("the first settle", [first])
+
+    grown = fn rows, line ->
+      settle(delegates, parts.names, "transcripts:test:work", fn ->
+        for n <- rows, do: File.write!(paths[n], line, [:append])
+        {:ok, _} = Transcripts.read(transcripts)
+      end)
+    end
+
+    calls = fn n -> [line(tool(1_000_000 + n)), line(result(1_000_000 + n))] end
+    report("one row grew by 5 KB", for(n <- 1..@rounds, do: grown.([n], calls.(n))))
+    report("all rows grew by 5 KB", [grown.(1..@growing, calls.(9))])
+    report("one row grew by a line of 2 MB", [grown.([1], line(result(2_000_000, 2_000_000)))])
+
+    {:memory, memory} = Process.info(delegates, :memory)
+    {:binary, refs} = Process.info(delegates, :binary)
+    held = refs |> Enum.uniq_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1)) |> Enum.sum()
+    IO.puts("  kept after them: #{mb(memory)} MB of heap, #{mb(held)} MB of binaries")
+
+    assert length(for r <- Table.latest(table, "test"), r.status == "running", do: r.id) ==
+             @growing
+  end
+
+  defp long_body(n) do
+    for i <- 1..1_000 do
+      size = if rem(i, 50) == 0, do: 100_000, else: 2_500
+      size = if i == 500 and rem(n, 5) == 0, do: 2_000_000, else: size
+      turn = if rem(i, 200) == 0, do: [line(open_call(i)), line(said(i)), line(wake())], else: []
+      [line(tool(i)), line(result(i, size)) | turn]
+    end
   end
 
   # Every name's latest row, ended ones too (`Table.latest/2`), as each settle once read it
@@ -254,13 +232,93 @@ defmodule CodingAgentFramework.SettleMeasureTest do
     end
   end
 
+  # The parts one `Delegates` asks, `live` running rows each with its transcript's `bodies` after
+  # its brief, @ended ended ones, and the child spec of a `Delegates` not yet started.
+  defp parts(ctx, live, bodies) do
+    # The agent rows are made, so no `Sessions` may settle them.
+    :ok = stop_supervised(Sessions)
+    db = Path.join(ctx.dir, "caf.db")
+    {:ok, accounts} = Accounts.new(Path.join(ctx.dir, "home"), ["work"])
+    {:ok, dir} = Accounts.config_dir(accounts, "work")
+
+    transcripts =
+      start_supervised!(
+        {Transcripts, programs: programs(), accounts: ["work"], db: db, interval: 3_600_000}
+      )
+
+    intake = start_supervised!({Intake, db: db, host: "test", prune_every: @day})
+    {:ok, agents} = Agents.open(db, "test")
+    tree = fn -> [%{name: "main", project: "app", parent: nil} | Agents.read_tree(agents)] end
+
+    mailbox =
+      start_supervised!(
+        {Mailbox,
+         db: db,
+         grants: Grants.new(tree),
+         stream: ctx.stream,
+         sessions_db: db,
+         host: "test",
+         intake: intake,
+         transcripts: transcripts,
+         accounts: accounts}
+      )
+
+    scheduler =
+      start_supervised!(
+        {Scheduler,
+         db: Path.join(ctx.dir, "leases.db"),
+         host: "test",
+         resources: %{"seat" => live},
+         holders: %{"delegate" => each_key(fn _ -> :unknown end)}}
+      )
+
+    {:ok, table} = Table.open(db)
+    paths = Map.new(1..live, &{&1, live(ctx, table, dir, &1, bodies.(&1))})
+
+    # The agents first: a transaction on one connection holds the other table's off.
+    ended = for n <- 1..@ended, do: "e-#{n}"
+    Store.transaction(ctx.table, fn -> for n <- ended, do: agent(ctx, n, "ended", []) end)
+    for n <- ended, do: delegate(table, n, "ended")
+
+    slow = fn id, server -> start_supervised!(Supervisor.child_spec({Slow, server}, id: id)) end
+    registry = slow.(:slow_registry, ctx.registry)
+    waits = slow.(:slow_scheduler, scheduler)
+
+    child =
+      {Delegates,
+       host: "test",
+       db: db,
+       sessions_db: db,
+       sessions: ctx.sessions,
+       stream: ctx.stream,
+       usage: start_supervised!({Usage, accounts: accounts, host: "test", db: db}),
+       accounts: accounts,
+       transcripts: transcripts,
+       registry: registry,
+       scheduler: waits,
+       mailbox: mailbox,
+       launch: [],
+       projects: %{},
+       intake: intake,
+       intake_db: db,
+       idle_bound: @day,
+       stall_bound: @day}
+
+    names = %{registry => "Registry", waits => "Scheduler", transcripts => "Transcripts"}
+    names = Map.merge(names, %{mailbox => "Mailbox", ctx.stream => "Stream"})
+
+    %{child: child, names: names, table: table, paths: paths}
+    |> Map.merge(%{transcripts: transcripts, registry: registry, scheduler: waits})
+  end
+
   # One cue of `topic` after `change`, and what `Delegates` did until its settle was over.
   defp settle(delegates, names, topic, change) do
     patterns()
     change.()
+    {:reductions, before} = Process.info(delegates, :reductions)
     1 = :erlang.trace(delegates, true, [:call, :monotonic_timestamp])
     Delegates.cue(delegates, %{topic: topic, ids: [1]})
-    counted(delegates, names)
+    counted(delegates, names, before)
   end
 
   # `child` started, and what its first settle did.
@@ -269,7 +327,7 @@ defmodule CodingAgentFramework.SettleMeasureTest do
     :erlang.trace(:new_processes, true, [:call, :monotonic_timestamp])
     delegates = start_supervised!(child)
     :erlang.trace(:new_processes, false, [:call])
-    {delegates, counted(delegates, names)}
+    {delegates, counted(delegates, names, 0)}
   end
 
   defp patterns do
@@ -283,14 +341,15 @@ defmodule CodingAgentFramework.SettleMeasureTest do
     for mfa <- folds ++ store, do: :erlang.trace_pattern(mfa, returns, [])
   end
 
-  defp counted(delegates, names) do
+  defp counted(delegates, names, before) do
     _ = :sys.get_state(delegates, scaled(1_800_000))
+    {:reductions, now} = Process.info(delegates, :reductions)
     :erlang.trace(delegates, false, [:call])
     ref = :erlang.trace_delivered(delegates)
     assert_receive {:trace_delivered, ^delegates, ^ref}, scaled(5_000)
     :erlang.trace_pattern({:_, :_, :_}, false, [:local])
     :erlang.trace_pattern({:_, :_, :_}, false, [])
-    folded(delegates, [], %{}, names)
+    folded(delegates, [], %{reductions: now - before, read: 0, folded: 0}, names)
   end
 
   # The trace as `%{name => {calls, own native time}}`: a stack of the calls under way, each
@@ -298,10 +357,15 @@ defmodule CodingAgentFramework.SettleMeasureTest do
   defp folded(pid, stack, sums, names) do
     receive do
       {:trace_ts, ^pid, :call, {m, f, args}, at} ->
+        # The text a fold is given, counted each time it is given.
+        bytes = for a <- args, m == Fold and is_binary(a), do: byte_size(a)
+        sums = Map.update!(sums, :folded, &(&1 + Enum.sum(bytes)))
         folded(pid, [{name(m, f, args, names), at, 0} | stack], sums, names)
 
-      {:trace_ts, ^pid, :return_from, _mfa, _value, at} ->
+      {:trace_ts, ^pid, :return_from, _mfa, value, at} ->
         [{name, from, inside} | stack] = stack
+        read = with {:ok, %{bytes: bytes}} <- value, do: byte_size(bytes), else: (_ -> 0)
+        sums = Map.update!(sums, :read, &(&1 + read))
         whole = at - from
         add = fn {calls, time} -> {calls + 1, time + whole - inside} end
         sums = Map.update(sums, name, add.({0, 0}), add)
@@ -337,7 +401,14 @@ defmodule CodingAgentFramework.SettleMeasureTest do
     )
 
     # The middle run by its time, its calls the longest first.
-    run = runs |> Enum.sort_by(& &1.whole) |> Enum.at(div(length(runs), 2)) |> Map.delete(:whole)
+    run = runs |> Enum.sort_by(& &1.whole) |> Enum.at(div(length(runs), 2))
+    {counts, run} = Map.split(run, [:whole, :reductions, :read, :folded])
+    %{read: read, folded: folded, reductions: reductions} = counts
+
+    IO.puts(
+      "    #{mb(read)} MB read, #{mb(folded)} MB given to folds, " <>
+        "#{div(reductions, 1_000)}k reductions"
+    )
 
     {own, calls} =
       run |> Map.delete("settle") |> Enum.split_with(&String.ends_with?(elem(&1, 0), "(own)"))
@@ -351,11 +422,13 @@ defmodule CodingAgentFramework.SettleMeasureTest do
         do: IO.puts("    #{name}: #{calls} calls, #{ms(time)} ms")
   end
 
+  defp mb(bytes), do: Float.round(bytes / 1_048_576, 3)
+
   defp ms(native),
     do: Float.round(System.convert_time_unit(native, :native, :microsecond) / 1000, 1)
 
   # A running interactive delegate: its live process, its session file, its transcript and rows.
-  defp live(ctx, table, dir, n) do
+  defp live(ctx, table, dir, n, body) do
     port = Port.open({:spawn_executable, program!(:sh)}, args: ["-c", "read -r _"])
     {:os_pid, pid} = Port.info(port, :os_pid)
     args = ["-o", "lstart=", "-p", "#{pid}"]
@@ -380,7 +453,7 @@ defmodule CodingAgentFramework.SettleMeasureTest do
     {:ok, path} = Transcripts.path(dir, Path.join(ctx.dir, name), sid)
     File.mkdir_p!(Path.dirname(path))
     brief = %{type: "user", message: %{content: "Look.\n\n[delivery #{uuid}]"}}
-    File.write!(path, [line(brief) | Enum.map(1..@tools, &line(tool(&1)))])
+    File.write!(path, [line(brief) | body])
     path
   end
 
@@ -419,13 +492,27 @@ defmodule CodingAgentFramework.SettleMeasureTest do
 
   defp line(map), do: [JSON.encode!(map), "\n"]
 
-  defp result(n) do
-    content = [
-      %{type: "tool_result", tool_use_id: "t#{n}", content: String.duplicate("y", 4_300)}
-    ]
+  defp result(n, size \\ 4_300) do
+    text = String.duplicate("y", size)
+    content = [%{type: "tool_result", tool_use_id: "t#{n}", content: text}]
 
     %{type: "user", message: %{content: content}}
   end
+
+  # A command in the background that never ends: each turn it is open at is progress.
+  defp open_call(n) do
+    input = %{command: "sleep 1", run_in_background: true}
+    use = %{type: "tool_use", id: "b#{n}", name: "Bash", input: input}
+    %{type: "assistant", message: %{id: "b#{n}", content: [use]}}
+  end
+
+  defp said(n) do
+    text = [%{type: "text", text: String.duplicate("A reply. ", 200)}]
+    message = %{id: "r#{n}", stop_reason: "end_turn", content: text}
+    %{type: "assistant", uuid: "r-#{n}", message: message}
+  end
+
+  defp wake, do: %{type: "user", message: %{content: "<task-notification>done"}}
 
   defp tool(n) do
     input = %{command: "mix test #{String.duplicate("x", 400)}"}
