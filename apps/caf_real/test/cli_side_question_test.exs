@@ -8,7 +8,7 @@ defmodule CodingAgentFramework.Cli.SideQuestionTest do
   # that a real one is renewed.
   use CodingAgentFramework.CliCase, async: true
 
-  alias CodingAgentFramework.{ScriptedApi, TestHost, Timeline}
+  alias CodingAgentFramework.{Screen, ScriptedApi, TestHost, Timeline}
 
   @hold 120_000
   @question "go side"
@@ -204,6 +204,81 @@ defmodule CodingAgentFramework.Cli.SideQuestionTest do
     if background?, do: ends_untouched!(ctx)
   end
 
+  # The panel's screens (F-1100), which `Screen`'s fixtures are captures of, each as it reads.
+  for {form, width} <- [{"wide", 120}, {"narrow", 60}] do
+    test "the panel still answering, then answered, in a #{form} pane" do
+      ctx = panel!(unquote(form), unquote(width))
+      ask!(ctx, "go side")
+      reads = &{:ok, %{answer: &1, question: "go side"}}
+      shown = kept!(ctx, "answering-#{unquote(form)}", &(&1 =~ "Answering…"))
+      assert shown == reads.(:pending)
+      let_go!(ctx)
+      shown = kept!(ctx, "answered-#{unquote(form)}", &(&1 =~ @answer))
+      assert shown == reads.(:drawn)
+      close!(ctx)
+    end
+  end
+
+  test "the panel with an answer taller than the pane" do
+    ctx = panel!("long", 120)
+    ask!(ctx, "go long")
+    shown = kept!(ctx, "answered-long", &(&1 =~ "of a long side answer"))
+    assert {:ok, %{answer: :drawn}} = shown
+    close!(ctx)
+  end
+
+  test "the panel of a question whose request failed" do
+    ctx = panel!("failed", 120)
+    ask!(ctx, "go wrong")
+    shown = kept!(ctx, "failed", &(&1 =~ "/btw go wrong" and not (&1 =~ "Answering…")))
+    assert {:ok, %{answer: :failed}} = shown
+    close!(ctx)
+  end
+
+  test "Escape closes the panel while it answers, and the next turn runs" do
+    ctx = panel!("closed", 120)
+    ask!(ctx, "go side")
+    await_screen!(ctx, ctx.main, "Answering…", 60_000)
+    close!(ctx)
+    assert reading(ctx, ctx.main) == {:ok, %{state: :idle, box: :empty}}
+    assert kept!(ctx, "closed", &(not (&1 =~ "esc to close")), "Noted.") == :none
+    turn!(ctx, "go next", "Next.")
+  end
+
+  defp panel!(form, width) do
+    ctx = start!("panel-" <> form)
+    turn!(ctx, "go work", "Noted.")
+    args = ["-S", Path.join(ctx.home, "tmux.sock"), "resize-window", "-t", "=#{ctx.main}:"]
+    {_, 0} = System.cmd(TestHost.program!(:tmux), args ++ ["-x", "#{width}", "-y", "50"])
+    ctx
+  end
+
+  defp ask!(ctx, question), do: type!(ctx, ctx.main, "/btw " <> question)
+
+  # The panel says "Answering…" before the scripted server holds the request.
+  defp let_go!(ctx) do
+    freed = fn -> if ScriptedApi.release(ctx.api) > 0, do: {:ok, true}, else: {:not_yet, nil} end
+    await!(ctx, "the held answer released", freed, 60_000)
+  end
+
+  defp kept!(ctx, what, shown?, text \\ "esc to close") do
+    ready = fn ->
+      screen = capture(ctx, ctx.main)
+      if screen =~ text and shown?.(screen), do: {:ok, true}, else: {:not_yet, screen}
+    end
+
+    await!(ctx, "the panel #{what}", ready, 120_000)
+    what = "side-question-" <> what
+    assert {:ok, _read} = record_shown(ctx, ctx.main, {text, "no such text"}, what, 30_000)
+    Screen.side_question(capture(ctx, ctx.main), release())
+  end
+
+  defp close!(ctx) do
+    press(ctx, ["Escape"])
+    await!(ctx, "the panel closed", fn -> closed(ctx) end, 60_000)
+    await!(ctx, "the session file reads idle", fn -> idle(ctx) end, 60_000)
+  end
+
   # The same fields and messages before the question's own, under marks of one hour.
   defp shares_start!(main, side) do
     {a, b} = {decode(main.body), decode(side.body)}
@@ -307,6 +382,8 @@ defmodule CodingAgentFramework.Cli.SideQuestionTest do
       "bg" => [{:tool, "Bash", bg}, {:text, "Waiting."}],
       "work" => [{:text, "Noted."}],
       "side" => [{:hold, @hold, {:text, @answer}}],
+      "long" => [{:text, Enum.map_join(1..90, "\n", &"- line #{&1} of a long side answer")}],
+      "wrong" => [{:error, 400, "The side question failed."}],
       "next" => [{:text, "Next."}]
     }
   end

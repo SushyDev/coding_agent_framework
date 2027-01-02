@@ -91,6 +91,11 @@ defmodule CodingAgentFramework.Screen.Reading do
     * `commands`: each typed command `Screen.result/3` reads, by the text typed, which is
       echoed above the box after `❯` and a plain space once it is sent: the pattern of its
       result line, the first line under that echo, matched with its indent;
+    * `side_question` (F-1100, only on a release whose panel was captured): the panel of `/btw
+      <question>`, which `Screen.side_question/2` reads. `rule` is the character of the rule
+      above it; `pending`, its whole last line while Claude Code answers, and `spinner`, a line
+      that stands over it then; `drawn`, each whole last line it has once the answer stands;
+      and `failed`, its whole last line once the request failed;
     * `mcp_reconnect` (F-781, only on a release whose lines were measured): the result lines of
       `/mcp reconnect`, which `Screen.reconnect/3` reads, each matched with its indent. `server`
       holds the lines of a reconnect by name, by outcome, each with the capture `server`;
@@ -121,6 +126,13 @@ defmodule CodingAgentFramework.Screen.Reading do
         }
 
   @type t :: %{
+          optional(:side_question) => %{
+            rule: String.t(),
+            pending: String.t(),
+            spinner: Regex.t(),
+            drawn: [String.t()],
+            failed: String.t()
+          },
           optional(:mcp_reconnect) => %{
             server: [{:reconnected | :failed | :no_server, Regex.t()}],
             none_needed: Regex.t(),
