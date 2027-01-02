@@ -30,6 +30,46 @@ defmodule CodingAgentFramework.Sessions.TurnTest do
              :not_running
   end
 
+  # `Aside.tla`: the panel of the framework's own side question is no dialog (PanelIsNoDialog),
+  # and what it may hide is bounded (HiddenEnds, PermissionShown, OlderShown, OtherStartShown).
+  test "the framework's own side question reads as what was behind it, for its time only" do
+    mark = %{
+      "start" => 5,
+      "question" => "Say OK.",
+      "status" => "idle",
+      "at" => 10,
+      "until" => 20
+    }
+
+    row = Map.merge(@main, %{started_at: 5, aside: JSON.encode!(mark)})
+    open = %{"waitingFor" => "dialog open"}
+    file = Map.merge(@session_file, %{status: "waiting", status_updated_at: 10, extra: open})
+    reads = fn row, file, now -> Turn.interactive(row, [file], false, now) end
+
+    assert reads.(row, file, 10) == :idle
+    assert Turn.interactive(row, [file], true, 19) == :ended
+    shell = %{row | aside: JSON.encode!(%{mark | "status" => "shell"})}
+    assert reads.(shell, file, 19) == :background
+
+    # Left behind, it ends by itself.
+    assert reads.(row, file, 20) == :waiting
+    # Another start's, none, and one that can't be read.
+    assert reads.(%{row | started_at: 6}, file, 10) == :waiting
+
+    for text <- [nil, "{}", "no"],
+        do: assert(reads.(%{row | aside: text}, file, 10) == :waiting)
+
+    # A dialog of a turn's, one from before the field, and one whose time is not known.
+    permission = %{file | extra: %{"waitingFor" => "permission prompt"}}
+    assert reads.(row, permission, 10) == :waiting
+    assert reads.(row, %{file | extra: %{}}, 10) == :waiting
+    assert reads.(row, %{file | status_updated_at: 9}, 10) == :waiting
+    assert reads.(row, %{file | status_updated_at: nil}, 10) == :waiting
+    # Any other word of the file stays.
+    assert reads.(row, %{file | status: "busy"}, 10) == :running
+    assert reads.(row, %{file | alive: :gone}, 10) == :gone
+  end
+
   test "a headless turn is its fold's: ended once the result is read" do
     row = %{status: "running", role: "delegate"}
     fold = %{idle: true, gone: false, ending: false, requests: %{}}
@@ -47,46 +87,6 @@ defmodule CodingAgentFramework.Sessions.TurnTest do
   # it, so `Mailbox` and a go-on never read it as an ended turn. A reply that is no error reads
   # ended as before.
   test "a headless turn that ended on a lost login is not an ended turn" do
-    # `Aside.tla`: the panel of the framework's own side question is no dialog (PanelIsNoDialog),
-    # and what it may hide is bounded (HiddenEnds, PermissionShown, OlderShown, OtherStartShown).
-    test "the framework's own side question reads as what was behind it, for its time only" do
-      mark = %{
-        "start" => 5,
-        "question" => "Say OK.",
-        "status" => "idle",
-        "at" => 10,
-        "until" => 20
-      }
-
-      row = Map.merge(@main, %{started_at: 5, aside: JSON.encode!(mark)})
-      open = %{"waitingFor" => "dialog open"}
-      file = Map.merge(@session_file, %{status: "waiting", status_updated_at: 10, extra: open})
-      reads = fn row, file, now -> Turn.interactive(row, [file], false, now) end
-
-      assert reads.(row, file, 10) == :idle
-      assert Turn.interactive(row, [file], true, 19) == :ended
-      shell = %{row | aside: JSON.encode!(%{mark | "status" => "shell"})}
-      assert reads.(shell, file, 19) == :background
-
-      # Left behind, it ends by itself.
-      assert reads.(row, file, 20) == :waiting
-      # Another start's, none, and one that can't be read.
-      assert reads.(%{row | started_at: 6}, file, 10) == :waiting
-
-      for text <- [nil, "{}", "no"],
-          do: assert(reads.(%{row | aside: text}, file, 10) == :waiting)
-
-      # A dialog of a turn's, one from before the field, and one whose time is not known.
-      permission = %{file | extra: %{"waitingFor" => "permission prompt"}}
-      assert reads.(row, permission, 10) == :waiting
-      assert reads.(row, %{file | extra: %{}}, 10) == :waiting
-      assert reads.(row, %{file | status_updated_at: 9}, 10) == :waiting
-      assert reads.(row, %{file | status_updated_at: nil}, 10) == :waiting
-      # Any other word of the file stays.
-      assert reads.(row, %{file | status: "busy"}, 10) == :running
-      assert reads.(row, %{file | alive: :gone}, 10) == :gone
-    end
-
     row = %{status: "running", role: "delegate"}
     text = "Login expired · Please run /login"
     expired = %{is_error: true, error: "authentication_failed", text: text}
