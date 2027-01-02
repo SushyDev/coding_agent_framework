@@ -375,7 +375,7 @@ defmodule CodingAgentFramework.DelegatesInteractivePartsTest do
   defp reported(ctx, w) do
     taken? = &(&1.status == "finished" and &1.report == "taken")
     assert {:ok, row} = cue_until(ctx, w.id, taken?)
-    kind = if row.taken_by == "open_work", do: "notice", else: "reply"
+    kind = if row.taken_by in ~w(open_work forced), do: "notice", else: "reply"
     assert {:ok, %{kind: ^kind}} = Mailbox.answer_to(ctx.mailbox, w.brief)
     row
   end

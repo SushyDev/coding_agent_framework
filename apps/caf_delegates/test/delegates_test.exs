@@ -5832,7 +5832,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     # Its last reply can't be read either, and its parent is told so, once.
     {:ok, row} = cue_until(ctx, id, &(&1.report == "taken"))
-    assert %{status: "finished", taken_by: "open_work", reason: "row_unreadable"} = row
+    assert %{status: "finished", taken_by: "forced", reason: "row_unreadable"} = row
     assert row.text =~ "the operator ended it, and its last reply was not read"
     cue(ctx, current(ctx))
     assert [%{to_agent: "main"}] = Enum.filter(rows(ctx), &(&1.text == row.text))
