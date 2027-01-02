@@ -7640,6 +7640,24 @@ The cue also settles a row `sending` by the last waiter: a turn's end starts the
 so the transcript then holds the take. `Mailbox`'s timers are the take bound's, per row, and
 the deliver bound's, one for the next queued row to reach it.
 
+**A message taken back** (F-1099, `Delivery.tla`'s `Withdraw` under `WithdrawSpec`). The operator
+takes back a message of its own that no agent was handed yet: `Operator.withdraw_message/2`, by the
+id its send answered. `Mailbox` does it in one step of the table, as it does a mark, so one of the
+two comes first and the other finds it done. A row that is `queued` and in no hand becomes
+`withdrawn`, which is final (`WithdrawnStays`). No transport, start or tool call takes it then, so it
+wakes no one (`WithdrawnNotIn`). Nobody gets a notice, since it is no failure. Any other row is
+refused and stays as it is: `already_sent` for one that is `sending`, `delivered` or `unknown`
+(`Break_Delivery_WithdrawSending`), `not_waiting` for one given up before.
+
+The answer has the text as it was sent. The framework adds its words (who sent it, the delivery
+mark) at the hand-on and never to the stored text. It knows no attached files: an app that wrote file
+paths into the text takes them out again. A message sent again under the `key:` of a withdrawn one is
+that row still, and goes nowhere, so an app gives the new one a new key.
+
+Two limits. A wake line typed for the row before the withdrawal can still start a turn, which does
+not get the message. An agent on another host keeps the order it has: the row is `sending` and is
+refused until that host refused the order (`HostMail.tla`, rule 15, `Break_HostMail_WithdrawsSent`).
+
 **No row stays open for ever** (F-440, `Delivery.tla`'s `Expire`, `OpenSettles`,
 `ToldOnlyIfNotIn`, `BoundSpec`). A row still `queued` past `Mailbox`'s `deliver_bound:` from its
 store (one hour, not measured) is `undelivered`, `attempt` `["deliver_bound", last]`, where
@@ -8662,6 +8680,7 @@ changed (R6).
 | `waiter` | an interactive session with a waiter | the transcript's lines carrying the row's uuid: the `queue-operation` `enqueue` (it reached Claude Code's queue), then its take, a `dequeue` and the user line `Stop hook blocking error …` into an ended turn, or a `remove` and a `queued_command` attachment into a running one; delivered at the take; due again once the take bound past its hand-on has passed with no line, or its process is gone with no take | settled from the same lines: delivered if the take is there, kept while only the `enqueue` is, due again if no line is there and the take bound has passed |
 | `typed` | an interactive session with no waiter | the `Inlet`'s answer, then the transcript's user line, its own or its pointer's, delivered at once whether its turn has ended or not: `Mailbox` settles at its cues, and an app's own answer to a waiter may start the next turn before any cue reads the last one ended (F-277, `Break_Delivery_SettleAtIdle`); due again as `waiter`; refused on its screen, stuck for the wake line and the wait bound (F-540) | as `waiter`; an unknown write is never typed again |
 | (any but `call`) | every row `queued` | past the deliver bound, `undelivered` ("No row stays open for ever") | never given up on while it shows a sign of going in; due again by its transport once the sign is gone |
+| (any) | a message `queued`, in no hand | its sender takes it back, `withdrawn` ("A message taken back") | refused once it is marked |
 | `ride` (any but `call`) | a quiet row (`wake` 0), and any row due with a waking carrier (F-638) | its carrier's settling, read from the table (F-488) | settled by its carrier once that settles; due again with it, first only if it or the carrier was |
 | `launch` | the first row to an interactive session's new process | its start: the text is the start's prompt argument, read from a file into the last argument (`ClaudeCLI.prompted/5`, at most `ClaudeCLI.prompt_max/1` for the host's operating system; a longer row's text is written to the agent's due directory and the prompt is one line naming it, with the row's uuid, F-155); then the transcript's first user line whose text is the prompt, its mark last (the launch's own line, never a waiter's), delivered at it, read in the session the start made: from the mark's offset when it is the session the agent row named at the mark (a resume), else from the transcript's first byte (a new start, F-282, `Break_Delivery_OldWindow`); a start refused makes it due again; with no line, due again only once no process of the start runs: a startup dialog holds the first turn for as long as a person takes, so no take bound stands for it, and the row is handed to no other transport while its process lives (F-153's new-1, `Break_Delivery_LaunchBound`) | settled from the same evidence; with the start's answer lost, in the session the agent row names now, which the start wrote (F-282); with no agent row, it waits for the start's deadline, after which a brief is `ended` (`attempt` `no_start`: a later start stores its own) and any other row is due again (F-284, `NoStart`) |
 | `call` | a waiting `run_delegate` | the endpoint's write, and the calling process still running after it | due again, for the parent's waiter: the call it answered is gone |
@@ -9706,8 +9725,8 @@ row.
 
 **Built** (F-683): the `queued` of `conversation/3` holds every message row to the agent that
 is not delivered, whatever holds it, so an app never reads caf's database to show one. A row
-is `queued`, `sending`, `unknown` or `undelivered`; a `delivered`, `ended` or `superseded` row
-is left out, and so is an `undelivered` one a report replaced. Each is `%{source: :framework,
+is `queued`, `sending`, `unknown` or `undelivered`; a `delivered`, `ended`, `withdrawn` or
+`superseded` row is left out, and so is an `undelivered` one a report replaced. Each is `%{source: :framework,
 id, uuid, from, kind, text, status, at, key, wake, reason}`, oldest first by id. `reason` is
 the name that leads the row's stored `attempt` (`"wait_bound"` for a row no waiter came to
 within the bound, `"no_waiter"`), and nil when none was recorded. It is a read of the same

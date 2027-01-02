@@ -217,6 +217,11 @@ defmodule CodingAgentFramework.Mailbox do
   process is gone, or its agent row says it ended), or its start was refused (`ended/3`), its
   `queued` rows are settled `ended`.
 
+  **Withdrawn** (F-1099, `Delivery.tla`'s `Withdraw`). The sender of a message may take it back
+  while it is `queued` (`withdraw_message/4`). Its row is then `withdrawn`, for good. It is no
+  failure, so no one gets a notice. This is a `status`; the `kind` `withdrawn` is an ask's
+  (`withdraw/4`).
+
   **A carrier that does not arrive** (F-965, `Carried.tla`). When a row that carries others ends
   `undelivered` or `ended`, or a newer head supersedes it, the rows it carried are taken up in the
   same transaction (`Table.free/2`): one of them is due in its place, so its text goes once. With
@@ -947,6 +952,35 @@ defmodule CodingAgentFramework.Mailbox do
     do: call(mailbox, {:take_back, key, reason}, opts)
 
   @doc """
+  Takes message `id` back for its sender `by`, when no agent was handed it yet (F-1099,
+  `Delivery.tla`'s `Withdraw`). Its row is `withdrawn` from then on: no transport takes it, and it
+  wakes no one. Answers `{:ok, %{id, to, text}}`, with `text` as `by` sent it, and the same again
+  for a message that is `withdrawn` already. Else nothing changes, and the answer is
+  `{:refused, reason}`:
+
+  - `{:already_sent, status}`: its text is in, or may be. `status` is `sending`, `delivered` or
+    `unknown`. A row that is `queued` while its wake line is typed also reads `sending` here;
+  - `{:not_waiting, status}`: it was given up before, `undelivered` or `ended`;
+  - `:not_yours`: another one sent it;
+  - `:not_a_message`: `by` sent it as a brief or as the answer to an ask;
+  - `:unknown_message`: there is no row `id`.
+
+  The withdrawal and a mark are steps of this process, so only one of the two happens. A message
+  that an agent on another host may have is `sending` until its host says otherwise, and is refused.
+  The row keeps its `key:`: the same text sent again under that key answers this row's id, and goes
+  nowhere. Send it under a new key.
+
+      Mailbox.withdraw_message(mailbox, "operator", 12)
+      #=> {:ok, %{id: 12, to: "app-main", text: "Hold the release."}}
+  """
+  @spec withdraw_message(GenServer.server(), String.t(), integer, keyword) ::
+          {:ok, %{id: integer, to: String.t(), text: String.t()}}
+          | {:refused, term}
+          | {:unknown, term}
+  def withdraw_message(mailbox, by, id, opts \\ []) when is_binary(by) and is_integer(id),
+    do: call(mailbox, {:withdraw_message, by, id}, opts)
+
+  @doc """
   Waits up to `timeout` ms for the answer to the row stored under `key` (a delegate's report,
   the answer to its brief) to `to`, and takes it for a call that answers with it
   (`run_delegate`): the `call` transport. Once it is `queued`, first among `to`'s rows from its
@@ -991,8 +1025,9 @@ defmodule CodingAgentFramework.Mailbox do
 
   @doc """
   What became of row `id`: `{:ok, %{id, from, to, kind, status, via, attempt, reply_to, subtype,
-  is_error}}`, `status` being `queued`, `sending`, `delivered`, `ended`, `kept` (a row to the operator, never
-  delivered) or `unknown` (in flight at a forced end, never resent, F-170), `reply_to` the uuid
+  is_error}}`, `status` being `queued`, `sending`, `delivered`, `ended`, `withdrawn` (its sender took it back,
+  `withdraw_message/4`), `kept` (a row to the operator, never delivered) or `unknown` (in flight at a
+  forced end, never resent, F-170), `reply_to` the uuid
   of the row an answer answers (`key:<key>` for a `notify/4` stored under a key, `msg:<n>:<from><m>:<to><key>`
   (`n` and `m` the names' byte lengths) for a `message/5` stored under one, nil for any other), and `subtype` and `is_error` a reply's result's; or `{:refused, :no_message}`.
   """
@@ -1829,6 +1864,23 @@ defmodule CodingAgentFramework.Mailbox do
       end
 
     {:reply, answer, s}
+  end
+
+  # `Delivery.tla`'s `Withdraw`. The rows that waited behind it go in the pass that follows.
+  defp handle_request({:withdraw_message, by, id}, _from, s) do
+    m = Table.get(s.db, id)
+
+    case m && withdrawable(s, m, by) do
+      nil ->
+        {:reply, {:refused, :unknown_message}, s}
+
+      {:refused, _} = refused ->
+        {:reply, refused, s}
+
+      :ok ->
+        if m.status == "queued", do: write(s, m, status: "withdrawn")
+        {:reply, {:ok, %{id: id, to: m.to_agent, text: m.text}}, s, {:continue, :settle}}
+    end
   end
 
   # F-644 (`Progress.tla`'s Report): the drop is in the report's own step, so no mark comes
@@ -2739,6 +2791,24 @@ defmodule CodingAgentFramework.Mailbox do
 
     Enum.find_value(words, &Table.answer(s.db, "key:#{&1}:" <> m.uuid))
   end
+
+  # Whether `by` may take row `m` back. A host's word that it went in may be in the table before a
+  # pass read it (`HostMail.tla`'s `WentIn`).
+  defp withdrawable(s, m, by) do
+    cond do
+      m.from_agent != by -> {:refused, :not_yours}
+      m.kind not in [nil, "msg"] -> {:refused, :not_a_message}
+      m.status == "withdrawn" -> :ok
+      m.status in ["sending", "delivered", "unknown"] -> {:refused, {:already_sent, m.status}}
+      m.status != "queued" -> {:refused, {:not_waiting, m.status}}
+      MapSet.member?(handing(s), m.id) -> {:refused, {:already_sent, "sending"}}
+      m.host != nil and host_has?(s, m) -> {:refused, {:already_sent, "delivered"}}
+      true -> :ok
+    end
+  end
+
+  defp host_has?(%{hosts: nil}, _m), do: false
+  defp host_has?(s, m), do: Transport.Host.settle(m, words(s, m), m.fence) == :delivered
 
   defp with_text({:ok, shown}, m), do: {:ok, Map.put(shown, :text, m.text)}
 
@@ -5605,9 +5675,14 @@ defmodule CodingAgentFramework.Mailbox do
   defp write(s, m, fields) do
     changed =
       case {m.status, fields[:status]} do
-        {_, bad} when bad in ["undelivered", "ended"] -> write(s, m, fields, &Table.free/2)
-        {"undelivered", "delivered"} -> write(s, m, fields, &Table.retake/2)
-        _ -> with :ok <- Table.update(s.db, m.id, fields), do: []
+        {_, bad} when bad in ["undelivered", "ended", "withdrawn"] ->
+          write(s, m, fields, &Table.free/2)
+
+        {"undelivered", "delivered"} ->
+          write(s, m, fields, &Table.retake/2)
+
+        _ ->
+          with :ok <- Table.update(s.db, m.id, fields), do: []
       end
 
     for id <- [m.id | changed], do: announce(s, id)

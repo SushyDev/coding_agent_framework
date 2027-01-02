@@ -97,6 +97,28 @@ defmodule CodingAgentFramework.MailboxHeldTest do
     assert HeadlessStandIn.taken(ctx.dir) |> length() == 2
   end
 
+  # `Delivery.tla`'s WithdrawnStays (F-1099): the seat comes back, and the withdrawn row starts no
+  # turn of the headless session, and rides with no later one.
+  test "a message withdrawn while the seat is not held never goes in", ctx do
+    started(ctx, "d1")
+    Agent.update(ctx.seat, fn _ -> false end)
+    {:ok, {:queued, id}} = Mailbox.message(ctx.mailbox, "main", "d1", "Taken back.")
+    {:ok, _} = cue(ctx)
+    assert {:ok, %{text: "Taken back."}} = Mailbox.withdraw_message(ctx.mailbox, "main", id)
+    assert {:ok, held} = Mailbox.held(ctx.mailbox)
+    refute Map.has_key?(held, "d1")
+
+    Agent.update(ctx.seat, fn _ -> true end)
+    {:ok, _} = cue(ctx)
+    {:ok, {:queued, next}} = Mailbox.message(ctx.mailbox, "main", "d1", "Kept.")
+    {:ok, _} = until(ctx, next, &(&1.status == "delivered"))
+    # The brief's turn and the kept message's, and no third.
+    assert [_, kept] = HeadlessStandIn.taken(ctx.dir)
+    assert inspect(kept) =~ "Kept."
+    refute inspect(kept) =~ "Taken back."
+    assert %{status: "withdrawn", via: nil} = Table.get(ctx.mtable, id)
+  end
+
   # A reply or a notice is no message its sender waits on: only `msg` rows are told.
   test "a held notice is not itself told as held", ctx do
     assert {:ok, _} = Mailbox.notify(ctx.mailbox, "d1", "a notice", key: "n1", mode: :next_turn)

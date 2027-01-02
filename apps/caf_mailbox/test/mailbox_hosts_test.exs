@@ -458,6 +458,39 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     assert notices(ctx) == []
   end
 
+  # `HostMail.tla`'s Withdraws (F-1099): no act takes an order back from a host, so one that is
+  # there is refused, also while nothing is heard of the host.
+  test "a message is withdrawn once its host refused it, and not before", ctx do
+    m = send_to(ctx, "Taken back.")
+    order = ordered()
+    back = fn -> Mailbox.withdraw_message(ctx.mailbox, "main", m.id) end
+    assert back.() == {:refused, {:already_sent, "sending"}}
+
+    said(ctx, order, "refused", "no_process")
+    becomes(ctx, m, "queued")
+    assert back.() == {:ok, %{id: m.id, to: "d1", text: "Taken back."}}
+
+    # Another run takes what waits, without it.
+    runs(ctx, "s:2:1")
+    next = send_to(ctx, "Kept.")
+    assert uuids(ordered()) == [next.uuid]
+    assert back.() == {:ok, %{id: m.id, to: "d1", text: "Taken back."}}
+    assert notices(ctx) == []
+  end
+
+  # The mail has not read the word yet: no cue came with it.
+  test "a waiting message whose host says it went in is not withdrawn", ctx do
+    m = send_to(ctx, "In after all.")
+    said(ctx, ordered(), "refused", "no_process")
+    becomes(ctx, m, "queued")
+    passed(ctx)
+    sql = "UPDATE host_messages SET word = 'late' WHERE message = ?1"
+    Store.query(ctx.hosts, sql, [m.uuid])
+
+    assert Mailbox.withdraw_message(ctx.mailbox, "main", m.id) ==
+             {:refused, {:already_sent, "delivered"}}
+  end
+
   test "a refused message whose agent ended is told as not delivered", ctx do
     m = send_to(ctx, "hi")
     said(ctx, ordered(), "refused", "ended")

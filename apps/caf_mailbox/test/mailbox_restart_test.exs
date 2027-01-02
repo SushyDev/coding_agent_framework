@@ -108,6 +108,30 @@ defmodule CodingAgentFramework.MailboxRestartTest do
     assert {:ok, []} = Mailbox.open_to(mailbox, "d1")
   end
 
+  # F-1099: while the wake line is typed the row is in a hand, and the withdrawal is refused. After
+  # it, the row is taken back, and the one behind it goes at once: this Mailbox's wait bound is long.
+  test "a row that waits after its wake line is withdrawn, and the next one goes", ctx do
+    d1(ctx, ctx.sessions)
+    mailbox = start_mailbox(%{ctx | mopts: Keyword.delete(ctx.mopts, :wait_bound)}, :wake)
+    long = String.duplicate("x", Transport.Typed.bound())
+    {:ok, {:queued, one}} = Mailbox.message(mailbox, "main", "d1", long)
+    {:ok, {:queued, two}} = Mailbox.message(mailbox, "main", "d1", "hi")
+    wake = wake(ctx, one)
+    assert {:ok, [^wake]} = submitted(ctx, 1)
+
+    assert {:ok, %{text: ^long}} =
+             await(fn ->
+               case Mailbox.withdraw_message(mailbox, "main", one) do
+                 {:refused, {:already_sent, "sending"}} -> nil
+                 {:ok, back} -> {:ok, back}
+               end
+             end)
+
+    line = "From main (message): hi [delivery #{Table.get(ctx.mtable, two).uuid}]"
+    assert {:ok, [^wake, ^line]} = submitted(ctx, 2)
+    assert %{status: "withdrawn"} = Table.get(ctx.mtable, one)
+  end
+
   # WakeOnce (Break_Delivery_WakeInMemory): the wake line's mark is in the table, written before
   # its keys, so a Mailbox started between the line and a waiter types no second one. The
   # bound runs from the same mark.

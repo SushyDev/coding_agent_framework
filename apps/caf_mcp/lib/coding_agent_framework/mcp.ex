@@ -78,6 +78,8 @@ defmodule CodingAgentFramework.MCP do
     (`Prompts.answer/5`, F-179), which `Mailbox.withdraw/4` settles: a person dismissed the ask
     in the app, and the agent reads the reason once, in the answer's place. Answers `Mailbox`'s
     answer, refused `:settled` once the ask was answered or withdrawn;
+  - `withdraw_message(id)`: the operator's alone (F-1099); any other caller is refused
+    `:operator_only`. `Mailbox.withdraw_message/4` with the operator as the sender;
   - `reload_tools()`: `Grants.may_use?/2`, then the tools' names; the endpoint sends the client
     `notifications/tools/list_changed` first. Its old name `reload` is an alias that no list
     shows, and a renamed tool or argument is refused with its new name (`MCP.Renamed`);
@@ -497,7 +499,7 @@ defmodule CodingAgentFramework.MCP do
   @server "caf"
 
   # The operator's alone: each is refused `:operator_only` to an agent, and listed to none.
-  @operator ~w(answer_startup withdraw reload_plugins reconnect_mcp mcp_servers set_model set_effort allow_action
+  @operator ~w(answer_startup withdraw withdraw_message reload_plugins reconnect_mcp mcp_servers set_model set_effort allow_action
                remove_allowed allowed_actions hold_host release_host resume_quiet login_start login_screen
                login_send tidy_worktrees)
   @holds ~w(hold_host release_host resume_quiet)
@@ -1107,6 +1109,13 @@ defmodule CodingAgentFramework.MCP do
         properties: %{ask: %{type: "integer"}, reason: @str},
         required: ["ask", "reason"]
       }
+    },
+    %{
+      name: "withdraw_message",
+      description:
+        "The operator's: takes back message `id` the operator sent, when no agent was handed it " <>
+          "yet, and answers its text.",
+      inputSchema: %{type: "object", properties: %{id: %{type: "integer"}}, required: ["id"]}
     },
     %{
       name: "reload_plugins",
@@ -2400,6 +2409,15 @@ defmodule CodingAgentFramework.MCP do
          true <- ctx.prompts != nil or {:refused, :no_prompts} do
       {mod, server} = ctx.prompts
       mod.answer(server, "ask:#{ask}", {:withdraw, reason}, caller)
+    end
+  end
+
+  # F-1099: the operator takes back a message of its own. The withdrawal and the hand-on race in
+  # `Mailbox`, which alone says which came first.
+  defp act(ctx, caller, _id, "withdraw_message", %{"id" => id}) when is_integer(id) do
+    with true <- caller == Grants.operator(ctx.grants) or {:refused, :operator_only} do
+      {mod, server} = ctx.mailbox
+      mod.withdraw_message(server, caller, id, timeout: ctx.step)
     end
   end
 

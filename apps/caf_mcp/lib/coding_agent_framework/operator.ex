@@ -143,6 +143,27 @@ defmodule CodingAgentFramework.Operator do
   end
 
   @doc """
+  Takes back message `id`, the id that `message/4` answered, when no agent was handed it yet
+  (F-1099). The agent never gets it, and it wakes no one. It answers the text as it was sent, so
+  an app can put it back in its input box. The same call again answers the same.
+
+      Operator.withdraw_message(mcp, 12)
+      #=> {:ok, %{id: 12, to: "app-main", text: "Hold the release."}}
+
+  Else nothing changes: `{:refused, {:already_sent, status}}` when the text is in, or may be
+  (`"sending"`, `"delivered"` or `"unknown"`); `{:refused, {:not_waiting, status}}` when it was given
+  up before (`"undelivered"` or `"ended"`); `{:refused, :not_yours}` for another sender's;
+  `{:refused, :not_a_message}` for a brief or the answer to an ask; `{:refused,
+  :unknown_message}` for no such id. `Mailbox.withdraw_message/4` has the details.
+
+  The framework keeps no list of attached files. An app that wrote file paths into the text takes
+  them out of it itself. No file is deleted: not one that the text names, nor one the framework
+  wrote for a long text.
+  """
+  @spec withdraw_message(GenServer.server(), integer) :: answer
+  def withdraw_message(mcp, id), do: MCP.operate(mcp, "withdraw_message", %{"id" => id})
+
+  @doc """
   Interrupts `agent`'s turn, under a claim on its current state: a delegate's through
   `Delegates`, a main session's through `Mains.interrupt/3` (F-258). Answers `{:ok, %{done:
   :sent, claim, settled}}` once the turn has ended; refused `{:screen, reading}` when no turn

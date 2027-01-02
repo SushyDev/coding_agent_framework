@@ -38,6 +38,11 @@ defmodule CodingAgentFramework.MCPTest do
       end
     end
 
+    def withdraw_message(test, by, id, _opts) do
+      send(test, {:withdraw_message, by, id})
+      {:ok, %{id: id, to: "app-main", text: "Hold."}}
+    end
+
     # A `Delegates` whose every start answers at once, and a `Mailbox` whose every report is
     # ready at once; each tells the test what it was told.
     # A start of `unit/queued` that does not wait answers its place in the queue (F-170).
@@ -1000,6 +1005,17 @@ defmodule CodingAgentFramework.MCPTest do
     assert {:ok, {:queued, 13}} = Operator.withdraw(operator, 12, "Dismissed.")
     assert_received {:prompt_answer, "ask:12", {:withdraw, "Dismissed."}, "op"}
 
+    # So is a message's withdrawal, with the operator as its sender (F-1099).
+    assert tool(ctx.mcp, t["app-main"], "withdraw_message", %{"id" => 7}) ==
+             %{"refused" => "operator_only"}
+
+    refute_received {:withdraw_message, _, _}
+
+    assert Operator.withdraw_message(operator, 7) ==
+             {:ok, %{id: 7, to: "app-main", text: "Hold."}}
+
+    assert_received {:withdraw_message, "op", 7}
+
     # So is a startup dialog's answer, through the inbox, as the operator.
     assert tool(ctx.mcp, t["app-main"], "answer_startup", %{
              "agent" => "app-main",
@@ -1013,7 +1029,7 @@ defmodule CodingAgentFramework.MCPTest do
     # The operator's own tools are in its list alone (F-172's new-5).
     own =
       ~w(answer_startup withdraw reload_plugins reconnect_mcp mcp_servers set_model set_effort) ++
-        ~w(allow_action) ++
+        ~w(allow_action withdraw_message) ++
         ~w(remove_allowed allowed_actions)
 
     assert own -- Enum.map(MCP.tools(operator, "op"), & &1.name) == []

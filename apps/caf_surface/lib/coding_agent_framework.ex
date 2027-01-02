@@ -729,7 +729,7 @@ defmodule CodingAgentFramework do
 
   `queued` is what waits for the agent, each entry marked by its `source`: first every row to
   it not yet delivered, whatever holds it (`queued`, `sending`, `unknown`, or `undelivered`;
-  not `delivered`, `superseded`, or one a report replaced), oldest first, each `%{source:
+  not `delivered`, `withdrawn`, `superseded`, or one a report replaced), oldest first, each `%{source:
   :framework, id, uuid, from, kind, text, status, at, key, wake, reason}`, `wake` false for a
   row sent with `wake: false`, which waits for the next row that wakes the agent (F-488), and
   `reason` why the row waits when the framework recorded one (`"wait_bound"`), else nil
