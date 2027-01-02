@@ -554,10 +554,13 @@ defmodule CodingAgentFramework.MailboxTest do
   test "a queued row is settled by its id with no notice, and one being sent is not", ctx do
     {:ok, {:queued, id}} = Mailbox.message(ctx.mailbox, "main", "d1", "One more thing.")
     %{uuid: uuid} = Table.get(ctx.mtable, id)
-    Table.update(ctx.mtable, id, status: "sending", via: "stream")
+    # As a start marks its first row: until `sent_at` a settle pass leaves it being sent.
+    ahead = System.os_time(:millisecond) + 600_000
+    Table.update(ctx.mtable, id, status: "sending", via: "stream", sent_at: ahead)
+    cue(ctx)
     assert {:refused, {:not_queued, "sending"}} = Mailbox.settle_row(ctx.mailbox, id)
 
-    Table.update(ctx.mtable, id, status: "queued", via: nil)
+    Table.update(ctx.mtable, id, status: "queued", via: nil, sent_at: nil)
     assert {:ok, :ended} = Mailbox.settle_row(ctx.mailbox, id)
     assert {:ok, "ended"} = Mailbox.settle_row(ctx.mailbox, id)
     assert Table.answer(ctx.mtable, "key:ended:" <> uuid) == nil

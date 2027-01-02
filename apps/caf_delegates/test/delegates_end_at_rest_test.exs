@@ -259,8 +259,11 @@ defmodule CodingAgentFramework.DelegatesEndAtRestTest do
     :sys.resume(ctx.delegates)
   end
 
-  defp sending(ctx, id),
-    do: Mailbox.Table.update(mtable(ctx), id, status: "sending", via: "launch", sent_at: nil)
+  # As a start marks its first row: until `sent_at` a settle pass of `Mailbox` leaves it so.
+  defp sending(ctx, id) do
+    ahead = System.os_time(:millisecond) + 600_000
+    Mailbox.Table.update(mtable(ctx), id, status: "sending", via: "stream", sent_at: ahead)
+  end
 
   defp back(ctx, id),
     do: Mailbox.Table.update(mtable(ctx), id, status: "queued", via: nil, sent_at: nil)
