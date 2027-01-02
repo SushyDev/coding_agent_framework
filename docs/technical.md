@@ -261,8 +261,8 @@ Built, each from a checked model in `model/tla/`:
   command its own `Bash`; and every subscriber of a topic reached, however many there are;
 - a resume on its row's account (F-177, against `Move.tla`): a stopped main session, an
   imported one's included, resumes where its conversation is, and on another account only
-  when its own is refused, after a copy of the conversation as a move makes; and an import
-  refused while a Claude Code run by hand on the account or the source may run;
+  after a person's yes when its own is refused, with a copy of the conversation as a move makes;
+  and an import refused while a Claude Code run by hand on the account or the source may run;
 - one inbox of prompts (F-179, B6's first part, against `Prompt.tla` and `Boxes.tla`): a held
   permission request, a `Stop` held at the cap, a startup dialog and an agent's ask read in one
   place (`CodingAgentFramework.prompts/2`) as one function of their owners' rows, cued on

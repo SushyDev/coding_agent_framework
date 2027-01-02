@@ -1169,8 +1169,9 @@ Report(a) ==
                    stored, ownGone, pressedOn, streak, grants, moves, moveVars, startVars, blind,
                    acct, poolVars, sessVars>>
 
-\* A start of new work is asked for: a delegate's, a main's, or a resume that must leave its
-\* account.
+\* A start of new work is asked for: a delegate's, a main's, or a delegate's resume that must
+\* leave its account. A main's resume never takes another account by Pick: with another that has
+\* room it asks a person first, and waits (Move.tla's Asked, F-1093); with none it waits as here.
 StartAsked ==
     /\ Starts /\ sr = "none"
     /\ sr' = "new"

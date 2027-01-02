@@ -76,11 +76,21 @@ defmodule CodingAgentFramework.Mains do
 
   **A resume** (`resume_main/3`, F-177; `Move.tla`'s Resume) runs on the account its row
   names, where its conversation is: a conversation lives only in the account it ran on or was
-  imported into. Only when that account is refused (not prepared, logged out, or its windows
-  spent by `allowance:`) does it go to the one `Usage.pick/4` names among the others that are
-  not, which first takes a copy of the conversation (`Transcripts.Copy`, the `Mover`'s
-  copy), an act `copy` in `Acts`, then resumes there under the same session id. A copy refused
-  leaves the row on its own account, the start refused `{:copy, reason}`.
+  imported into. Only after a person's yes does it go to another, which first takes a copy of
+  the conversation (`Transcripts.Copy`, the `Mover`'s copy), an act `copy` in `Acts`, then
+  resumes there under the same session id. A copy refused leaves the row on its own account,
+  the start refused `{:copy, reason}`.
+
+  **The question** (F-1093; `Move.tla`'s Asked): when the main's own account is refused (not
+  prepared, logged out, flagged by the app, or its windows spent by `allowance:`) and another is
+  not, the resume writes its row `waiting` with a question (`Mains.Question`) and answers at
+  once, `asked:` the account `Usage.pick/4` names. The row is a `limit` prompt: resume there, or
+  wait. Unanswered, or after `wait`, the row waits for the main's own account. It reads that
+  account again at its reset plus `limit_margin:`, or for a refusal with no reset at each pass,
+  at the latest every `check_wait:`, and resumes there. Only another refusal of it asks again. A
+  yes reads the named account's room again; with none the row waits on, and the prompt says why.
+  The row ends with the main: `running` once the main runs by another act, `refused` `ended`
+  once it ended. A caller that names the account (`account:`) has the person's yes already.
 
   **At a usage limit** (F-196; `Limit.tla`'s StartRefusedAtLimit): a start or a resume that
   finds every usable account limited writes its row `waiting` for the soonest reset, its
@@ -89,7 +99,8 @@ defmodule CodingAgentFramework.Mains do
   `limit_margin:` (default 120 000 ms) it picks its account again and asks for its lease under
   its own row (StartAtReset); a newer limit makes it wait for that reset. A start's sender is
   told its outcome once by a notice; a resume's has its prompt and its act. While it waits,
-  a start, resume or end of the name is refused `{:waiting, name}`.
+  a start, resume or end of the name is refused `{:waiting, name}`, but for a resume that names
+  its account, and the end of a main whose resume asks.
   A start picked again whose account checks cannot tell (an unknown, or Usage not yet read)
   asks again at each later pass, until its row's deadline plus `check_wait:` (default 300 000
   ms); past it the row is refused `{:unchecked, bound}` (F-932, PickUnsure); it wakes once at its bound, so no cue is needed.
@@ -114,7 +125,7 @@ defmodule CodingAgentFramework.Mains do
 
   alias CodingAgentFramework.{Sessions, Shell, Store, Stream, Transcripts, Usage}
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
-  alias CodingAgentFramework.Mains.{Checkout, Import, Rename, Starts, Table, Work}
+  alias CodingAgentFramework.Mains.{Checkout, Import, Question, Rename, Starts, Table, Work}
   alias CodingAgentFramework.Sessions.{Agents, Menu, Worktree}
   require Logger
 
@@ -236,11 +247,14 @@ defmodule CodingAgentFramework.Mains do
   `Scheduler` for a lease of its own, class main session, as `start_main/5` does, and then
   `Sessions.resume/6` on the account its row names, where its conversation is (F-177). When
   that account is refused (`{:not_prepared, account}`, `{:login, :logged_out}`, `{:allowance,
-  retry_at}`), the conversation is first copied to the account `Usage.pick/4` finds among the
-  others not refused, and resumed there; with none, the resume is refused
-  `{:account, account, reason}`, or waits as a start does when every usable account is
-  limited (`waiting: until`), and a copy refused `{:copy, reason}`, the row left on its
-  account. Options: `model:` (else the model its row keeps), `effort:` (as `start_main/5`'s;
+  retry_at}`) and another is not, the resume waits and asks a person whether it may run there
+  (F-1093): `{:ok, %{id, name, account: nil, session_id: nil, waiting: until, asked: account}}`,
+  `until` the own account's reset, or nil for a refusal with none. With no other, the resume is
+  refused `{:account, account, reason}`, or waits as a start does when every usable account is
+  limited (`waiting: until`). A copy refused is `{:copy, reason}`, the row left on its account.
+  Options: `account:` (the account a person named for it, which is their yes: it runs there or
+  is refused `{:account, account, reason}`, and takes up a resume of it that waits), `model:`
+  (else the model its row keeps), `effort:` (as `start_main/5`'s;
   else the effort its row keeps, which a switch or the status line may have moved, F-357),
   `title:` (as `start_main/5`'s:
   a new title, which the row keeps from then on; else the title its row keeps, so an app
@@ -257,8 +271,8 @@ defmodule CodingAgentFramework.Mains do
   def resume_main(mains, name, opts \\ []) do
     timeout = Keyword.get(opts, :timeout, 300_000)
     models = {opts[:model], opts[:effort]}
-    resume = {:resume_main, name, models, Keyword.get(opts, :state, :any), opts[:title]}
-    call(mains, resume, timeout)
+    {state, title, account} = {Keyword.get(opts, :state, :any), opts[:title], opts[:account]}
+    call(mains, {:resume_main, name, models, state, title, account}, timeout)
   end
 
   @doc """
@@ -269,10 +283,19 @@ defmodule CodingAgentFramework.Mains do
   Answers `{:ok, :waiting}` or `{:ok, :left}`; `{:refused, :settled}` for a row no longer
   waiting or answered for this reset; `{:refused, :no_start}`; `{:refused, {:bad, :choice}}`.
 
+  A resume that asks for another account (F-1093) takes `"wait"`, for as long as its own account
+  is refused for the same reason, `"leave"`, also after `wait`, and `{"resume", account}`, a yes
+  for the account the question names, whose room is read again now. It answers `{:ok,
+  :resuming}`; `{:refused, {:no_room, account, reason}}`, the question still open; and
+  `{:refused, :settled}` for an account the question does not name.
+
       Mains.answer_wait(mains, 3, "wait", "sam")
       #=> {:ok, :waiting}
+      Mains.answer_wait(mains, 4, {"resume", "spare"}, "sam")
+      #=> {:ok, :resuming}
   """
-  @spec answer_wait(GenServer.server(), integer, String.t(), String.t()) :: outcome(atom)
+  @spec answer_wait(GenServer.server(), integer, choice, String.t()) :: outcome(atom)
+        when choice: String.t() | {String.t(), String.t()}
   def answer_wait(mains, id, choice, who), do: call(mains, {:answer_wait, id, choice, who}, @step)
 
   @doc """
@@ -467,9 +490,12 @@ defmodule CodingAgentFramework.Mains do
   @spec cue(GenServer.server(), map) :: :ok
   def cue(mains, %{topic: _}), do: GenServer.cast(mains, :settle)
 
-  @doc "What `Mains` reads, for `Cues`: the agent rows (a start that runs, or is refused)."
+  @doc """
+  What `Mains` reads, for `Cues`: the agent rows (a start that runs, or is refused), and the
+  logins (the own account of a resume that asks, logged in again).
+  """
   @spec reads() :: %{topics: [String.t()], cue: (pid, map -> :ok)}
-  def reads, do: %{topics: ~w(sessions), cue: &cue/2}
+  def reads, do: %{topics: ~w(sessions logins), cue: &cue/2}
 
   defp call(mains, request, timeout) do
     GenServer.call(mains, request, timeout)
@@ -754,8 +780,11 @@ defmodule CodingAgentFramework.Mains do
       start = Map.put(start, :resume, nil)
 
       case picked do
-        {:ok, account} -> begin_start(s, {project, name, uuid}, start, account, from)
-        {:refused, {:allowance, until}} -> wait(s, {project, name, uuid}, start, until)
+        {:ok, account} ->
+          begin_start(s, {project, name, uuid}, start, account, from)
+
+        {:refused, {:allowance, until}} ->
+          wait(s, {project, name, uuid}, start, limited(s, until))
       end
     else
       refused -> {:reply, refused, s}
@@ -764,11 +793,13 @@ defmodule CodingAgentFramework.Mains do
 
   # F-141's new-5: a resume is new work, so it asks for a lease of its own, as a start does.
   # A fix's resume acts only on the state its claim holds (Team.tla's CanAct).
-  defp handle_request({:resume_main, name, {model, effort}, claimed, title}, from, s) do
+  defp handle_request({:resume_main, name, {model, effort}, claimed, title, named}, from, s) do
     agent = Agents.get(s.agents, name)
+    waits = waiting(s, name)
 
     with :ok <- resumable(s, agent),
-         :ok <- not_waiting(s, name),
+         # F-1093: a resume that names its account takes up the one that waits.
+         true <- waits == nil or (named != nil and waits.resume != nil) or not_waiting(s, name),
          :ok <- claimed(s, agent, claimed),
          {:ok, p} <- Map.fetch(s.projects, agent.project) |> known(agent.project),
          :ok <- made(s, agent.project),
@@ -783,14 +814,21 @@ defmodule CodingAgentFramework.Mains do
       start = Map.merge(start, %{resume: session_of(agent), effort: effort})
       start = Map.put(start, :kept_effort, agent[:effort])
 
-      case resume_account(s, agent) do
+      case if(named, do: named_account(s, agent, named), else: resume_account(s, agent)) do
+        {:ok, account, copy} when waits != nil ->
+          go(s, waits, start, {account, copy, nil}, from)
+
         {:ok, account, copy} ->
           row = starting(s, agent.project, name, account, nil, session_of(agent))
           leased(s, row, Map.merge(start, %{account: account, copy: copy}), from)
 
         # Limit.tla's StartRefusedAtLimit (F-196): no usable account has room.
         {:refused, {:allowance, until}} ->
-          wait(s, {agent.project, name, nil}, start, until)
+          wait(s, {agent.project, name, nil}, start, limited(s, until))
+
+        # Move.tla's Asked (F-1093): another has room, and a person says whether to go there.
+        {:ask, question} ->
+          wait(s, {agent.project, name, nil}, start, asked(s, question))
 
         refused ->
           {:reply, refused, s}
@@ -801,19 +839,19 @@ defmodule CodingAgentFramework.Mains do
   end
 
   defp handle_request({:answer_wait, id, choice, who}, _from, s) do
-    reply =
-      case Starts.get(s.starts, id) do
-        %{host: host, status: "waiting"} = row when host == s.host ->
-          wait_answer(s, row, choice, who)
+    case Starts.get(s.starts, id) do
+      %{host: host, status: "waiting"} = row when host == s.host ->
+        case {Question.of(row), choice} do
+          {%{} = question, {"resume", account}} -> agreed(s, row, question, account, who)
+          {question, _choice} -> {:reply, wait_answer(s, row, question, choice, who), s}
+        end
 
-        %{host: host} when host == s.host ->
-          {:refused, :settled}
+      %{host: host} when host == s.host ->
+        {:reply, {:refused, :settled}, s}
 
-        _ ->
-          {:refused, :no_start}
-      end
-
-    {:reply, reply, s}
+      _ ->
+        {:reply, {:refused, :no_start}, s}
+    end
   end
 
   defp handle_request({:fix_state, name, fix}, _from, s) do
@@ -864,13 +902,16 @@ defmodule CodingAgentFramework.Mains do
   defp handle_request(:end_wait, _from, s), do: {:reply, {:refused, {:bad, :press}}, s}
 
   defp handle_request({:end_main, name, force, within}, from, s) do
+    waits = waiting(s, name)
+
     cond do
       Enum.any?(Starts.starting_rows(s.starts, s.host), &(&1.name == name)) and
           not on_dialog?(s, name) ->
         {:reply, {:refused, {:starting, name}}, s}
 
-      not_waiting(s, name) != :ok ->
-        {:reply, not_waiting(s, name), s}
+      # One that asks a person (F-1093) may wait for long: its end closes the question.
+      waits != nil and Question.of(waits) == nil ->
+        {:reply, {:refused, {:waiting, name}}, s}
 
       true ->
         {sessions, press} = {s.sessions, s.press}
@@ -985,70 +1026,197 @@ defmodule CodingAgentFramework.Mains do
   defp picked_or_limited(other), do: other
 
   # One start or resume of a name at a time: one that waits at a limit holds it (F-196).
-  defp not_waiting(s, name) do
-    if Enum.any?(Starts.with_status(s.starts, s.host, "waiting"), &(&1.name == name)),
-      do: {:refused, {:waiting, name}},
-      else: :ok
-  end
+  defp not_waiting(s, name),
+    do: if(waiting(s, name), do: {:refused, {:waiting, name}}, else: :ok)
+
+  defp waiting(s, name),
+    do: Enum.find(Starts.with_status(s.starts, s.host, "waiting"), &(&1.name == name))
 
   # Limit.tla's StartRefusedAtLimit (F-196): every usable account is limited, so the start's
-  # row waits for the soonest reset, its request kept on it and its sender owed the outcome;
-  # the caller is answered at once.
-  defp wait(s, {project, name, uuid}, start, until) do
+  # row waits for the soonest reset (`limited/2`), or a resume's own account is refused and it
+  # asks for another (`asked/2`). Its request is kept on it and its sender owed the outcome; the
+  # caller is answered at once.
+  defp wait(s, {project, name, uuid}, start, waits) do
     kept = Map.put(Map.delete(start, :p), :project, project)
     fields = %{host: s.host, project: project, name: name, brief_uuid: uuid, resume: start.resume}
-    fields = Map.merge(fields, %{until: until, deadline: until + s.margin, start: kept})
-    row = Starts.waiting(s.starts, Map.put(fields, :tell, start.from))
+    fields = Map.merge(Map.merge(fields, Map.new(waits)), %{start: kept, tell: start.from})
+    row = Starts.waiting(s.starts, fields)
     announce(s, row.id)
     wake(s, row)
-    answer = %{name: name, account: nil, session_id: nil, waiting: until}
-    {:reply, {:ok, Map.put(answer, :id, row.id)}, s}
+    answer = %{id: row.id, name: name, account: nil, session_id: nil, waiting: row.until}
+    question = Question.of(row)
+    {:reply, {:ok, if(question, do: Map.put(answer, :asked, question["to"]), else: answer)}, s}
   end
 
-  defp wait_answer(_s, %{waited: by}, _choice, _who) when is_binary(by), do: {:refused, :settled}
+  # A row's fields while it waits for a limit's reset, and while it asks. A refusal with no
+  # reset (a login, an account not prepared, the app's flag) is read again at each pass, and at
+  # its deadline at the latest.
+  defp limited(s, until),
+    do: [until: until, deadline: until + s.margin, reason: nil, waited: nil]
 
-  defp wait_answer(s, row, "wait", who) do
+  defp asked(s, question) do
+    until = Question.reset(question)
+    at = if until, do: until + s.margin, else: s.clock.() + s.check_wait
+    [until: until, deadline: at, reason: Question.text(question), waited: nil]
+  end
+
+  # Move.tla's AnswerYes (F-1093): the yes goes to the account the question names and to no
+  # other, and its room is read again now. With none the row waits on and says why.
+  defp agreed(s, row, question, account, who) do
+    with true <- (row.waited == nil and question["to"] == account) or {:refused, :settled},
+         {:ok, start} <- request(s, row),
+         :ok <- same_session(s, row, start),
+         {:room, {:ok, to}} <- {:room, usable(s, account)} do
+      copy = %{from: question["own"], why: question["why"]}
+      {:noreply, s} = go(s, row, start, {to, copy, who}, nil)
+      {:reply, {:ok, :resuming}, s}
+    else
+      {:room, {_refused, why}} ->
+        write(s, row, reason: Question.text(Question.no_room(question, why)))
+        {:reply, {:refused, {:no_room, account, why}}, s}
+
+      refused ->
+        {:reply, refused, s}
+    end
+  end
+
+  # A waiting row's start goes on: it has its account and asks for its lease. `who` is the
+  # person who said yes to another account than the main's own, or nil.
+  defp go(s, row, start, {account, copy, who}, from) do
+    # The call's time as `Starts.starting/2` stamps it, which the agent row's start is read by.
+    now = System.os_time(:millisecond)
+    fields = [status: "starting", account: account.name, called_at: now, deadline: deadline(s)]
+    write(s, row, fields ++ [waited: who, reason: nil])
+    start = Map.merge(start, %{account: account, copy: copy})
+    leased(s, Starts.get(s.starts, row.id), start, from)
+  end
+
+  # A question is left also after a person's `wait`: only this frees the row for a home move.
+  defp wait_answer(_s, %{waited: by}, question, choice, _who)
+       when is_binary(by) and (question == nil or choice != "leave"),
+       do: {:refused, :settled}
+
+  defp wait_answer(s, row, _question, "wait", who) do
     write(s, row, waited: who)
     {:ok, :waiting}
   end
 
-  defp wait_answer(s, row, "leave", who) do
+  defp wait_answer(s, row, _question, "leave", who) do
     write(s, row, status: "refused", reason: "left", waited: who)
     drop_brief(s, row)
     tell_later()
     {:ok, :left}
   end
 
-  defp wait_answer(_s, _row, _choice, _who), do: {:refused, {:bad, :choice}}
+  defp wait_answer(_s, _row, _question, _choice, _who), do: {:refused, {:bad, :choice}}
 
   # Limit.tla's StartAtReset (F-196): a waiting row, at its deadline (the reset plus the margin),
   # whether a person answered `wait` or not, picks its account again and asks for its lease
   # under its own request id; a newer limit makes it wait for that reset. Any other refusal
-  # refuses the row; a read that failed decides nothing.
+  # refuses the row; a read that failed decides nothing. A row that asks is taken at each pass.
   defp waits(s) do
     now = s.clock.()
 
-    Enum.filter(Starts.with_status(s.starts, s.host, "waiting"), &(&1.deadline <= now))
+    for row <- Starts.with_status(s.starts, s.host, "waiting"),
+        {question, due?} <- [{Question.of(row), row.deadline <= now}],
+        question != nil or due?,
+        do: {row, question, due?}
   end
 
-  defp repick(s, row) do
-    with {:ok, start} <- kept(row),
-         {:ok, p} <- Map.fetch(s.projects, start.project) |> known(start.project),
-         start = Map.put(start, :p, p),
-         {:ok, account, copy} <- again_account(s, row, start) do
-      # The call's time as `Starts.starting/2` stamps it, which the agent row's start is read by.
-      now = System.os_time(:millisecond)
-      fields = [status: "starting", account: account.name, called_at: now]
-      write(s, row, fields ++ [deadline: deadline(s), waited: nil])
-      start = Map.merge(start, %{account: account, copy: copy})
+  defp waited(s, {row, nil, _due?}), do: repick(s, row, nil)
 
-      {:noreply, s} = leased(s, Starts.get(s.starts, row.id), start, nil)
+  # F-1093: the question ends with the main. Else its own account is read again, at its reset
+  # for a limit; `due?` is its deadline passed.
+  defp waited(s, {row, question, due?}) do
+    agent = Agents.get(s.agents, row.name)
+
+    cond do
+      Agents.moving?(agent) ->
+        s
+
+      Agents.running?(agent) ->
+        write(s, row, status: "running", account: agent.account, reason: nil)
+        s
+
+      agent == nil or Agents.ended?(agent) ->
+        write(s, row, status: "refused", reason: "ended")
+        s
+
+      due? or Question.reset(question) == nil ->
+        repick(s, row, question)
+
+      true ->
+        s
+    end
+  end
+
+  defp repick(s, row, question) do
+    with {:ok, start} <- request(s, row),
+         {:ok, account, copy} <- again_account(s, row, start) do
+      {:noreply, s} = go(s, row, start, {account, copy, nil}, nil)
       s
     else
+      {:ask, new} -> ask_again(s, row, question, new)
+      {_, _} = answer when question != nil -> waits_on(s, row, question, answer)
+      {_, _} = answer -> not_picked(s, row, answer)
+    end
+  end
+
+  # One question per refusal (`Move.tla`'s AskedOnce): answered `wait` or open, it stays as it
+  # is while the own account is refused for the same reason.
+  defp ask_again(s, row, question, new) do
+    if question != nil and question["to"] != nil and question["why"] == new["why"],
+      do: rest(s, row),
+      else: rewait(s, row, asked(s, new))
+  end
+
+  # The own account refused and no other with room: a resume that asked waits on.
+  defp waits_on(s, row, question, answer) do
+    case answer do
+      # The soonest reset may be another account's, which is no new refusal of its own.
       {:refused, {:allowance, until}} ->
-        write(s, row, until: until, deadline: until + s.margin, waited: nil)
-        wake(s, Starts.get(s.starts, row.id))
-        s
+        case usable(s, question["own"]) do
+          {:refused, {:allowance, _own}} -> rewait(s, row, limited(s, until))
+          {:refused, why} -> refused_still(s, row, question, why)
+          _works_or_unknown -> rest(s, row)
+        end
+
+      {:refused, {:account, _own, why}} ->
+        refused_still(s, row, question, why)
+
+      {:refused, {:usage, :unread}} ->
+        rest(s, row)
+
+      {:unknown, _} ->
+        rest(s, row)
+
+      refused ->
+        not_picked(s, row, refused)
+    end
+  end
+
+  defp refused_still(s, row, question, why) do
+    if Question.same?(question, why),
+      do: rest(s, row),
+      else: rewait(s, row, asked(s, Question.new(question["own"], why, nil, s.clock.())))
+  end
+
+  # Nothing changed: the row is read again after `check_wait:`, if no cue comes first.
+  defp rest(s, row) do
+    now = s.clock.()
+    if row.deadline <= now, do: rewait(s, row, deadline: now + s.check_wait), else: s
+  end
+
+  defp rewait(s, row, fields) do
+    write(s, row, fields)
+    wake(s, Starts.get(s.starts, row.id))
+    s
+  end
+
+  defp not_picked(s, row, answer) do
+    case answer do
+      {:refused, {:allowance, until}} ->
+        rewait(s, row, limited(s, until))
 
       {:refused, {:usage, :unread}} ->
         again_or_refused(s, row)
@@ -1083,6 +1251,13 @@ defmodule CodingAgentFramework.Mains do
     end
   end
 
+  # The row's kept request with its project.
+  defp request(s, row) do
+    with {:ok, start} <- kept(row),
+         {:ok, p} <- Map.fetch(s.projects, start.project) |> known(start.project),
+         do: {:ok, Map.put(start, :p, p)}
+  end
+
   # The row's kept request, or the row refused for it (F-390): a request that does not read is
   # never taken as one of nils, which would name a wrong cause.
   defp kept(row) do
@@ -1105,11 +1280,17 @@ defmodule CodingAgentFramework.Mains do
   end
 
   defp again_account(s, row, start) do
+    with :ok <- same_session(s, row, start),
+         do: resume_account(s, Agents.get(s.agents, row.name))
+  end
+
+  # The main may still be resumed, with the conversation the waiting resume was asked for.
+  defp same_session(s, row, start) do
     agent = Agents.get(s.agents, row.name)
 
     with :ok <- resumable(s, agent),
          true <- session_of(agent) == start.resume or {:refused, {:moved, session_of(agent)}},
-         do: resume_account(s, agent)
+         do: :ok
   end
 
   # Delegate.tla's StartTold, for a main start that waited at a limit: once its row leaves
@@ -1676,8 +1857,8 @@ defmodule CodingAgentFramework.Mains do
   defp transcript_here(_s, _agent), do: :ok
 
   # F-177: a conversation lives only in the account it ran on or was imported into, so a
-  # resume runs on its row's account (`Move.tla`'s ResumeHere); only one refused there goes to
-  # the picked account among those not refused, with a copy first (CopyAsked).
+  # resume runs on its row's account (`Move.tla`'s ResumeHere). One refused there asks for the
+  # picked account among those not refused (Asked, F-1093), and never goes there by itself.
   defp resume_account(s, %{account: own}) do
     case usable(s, own) do
       {:ok, account} ->
@@ -1691,7 +1872,7 @@ defmodule CodingAgentFramework.Mains do
 
           others ->
             case pick(s, others) do
-              {:ok, account} -> {:ok, account, %{from: own, why: why}}
+              {:ok, account} -> {:ask, Question.new(own, why, account.name, s.clock.())}
               {:refused, {:allowance, at}} -> {:refused, {:allowance, soonest(at, why)}}
               refused -> refused
             end
@@ -1701,6 +1882,14 @@ defmodule CodingAgentFramework.Mains do
       # and the resume says why it did not go (F-181).
       {:unknown, why} ->
         {:unknown, {:account, own, why}}
+    end
+  end
+
+  # Move.tla's Named (F-1093): the account a person named, and no other.
+  defp named_account(s, %{account: own}, name) do
+    case usable(s, name) do
+      {:ok, account} -> {:ok, account, if(name != own, do: %{from: own, why: :named})}
+      {outcome, why} -> {outcome, {:account, name, why}}
     end
   end
 
@@ -1939,7 +2128,7 @@ defmodule CodingAgentFramework.Mains do
   # Each due wait is a step (F-469): a busy store stops the settle there and keeps the starts
   # the waits before it began. The rows' own writes change no state here.
   defp settle(s) do
-    case Skip.steps(__MODULE__, s, waits(s), &repick(&2, &1)) do
+    case Skip.steps(__MODULE__, s, waits(s), &waited(&2, &1)) do
       {:ok, s} -> __MODULE__ |> Skip.write(s, fn -> settle_rows(s) end) |> elem(1)
       {:busy, s} -> s
     end

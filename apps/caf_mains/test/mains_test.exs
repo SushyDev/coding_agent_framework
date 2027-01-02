@@ -53,6 +53,7 @@ defmodule CodingAgentFramework.MainsTest do
   doctest CodingAgentFramework.Mains.Checkout
   doctest CodingAgentFramework.Mains.Table
   doctest CodingAgentFramework.Mains.Starts
+  doctest CodingAgentFramework.Mains.Question
   doctest CodingAgentFramework.Mains.Import
 
   import CodingAgentFramework.TestHost
@@ -64,7 +65,7 @@ defmodule CodingAgentFramework.MainsTest do
   alias CodingAgentFramework.Registry
   alias CodingAgentFramework.Scheduler
   alias CodingAgentFramework.{ScreenStandIn, Sessions, SessionsSetup, Transcripts, Usage}
-  alias CodingAgentFramework.Mains.{Checkout, Import, Starts, Work}
+  alias CodingAgentFramework.Mains.{Checkout, Import, Question, Starts, Work}
   alias CodingAgentFramework.Sessions.{Agents, Dialog, Memory}
 
   # The press bound a press's caller holds (F-828); the tree gives each caller the Inlet's.
@@ -1373,100 +1374,312 @@ defmodule CodingAgentFramework.MainsTest do
     Sessions.Table.update(ctx.agents.db, id, fields)
   end
 
-  test "a resume runs on its row's account, and on another only after a copy", ctx do
-    {:ok, accounts} = Accounts.new(Path.join(ctx.dir, "home"), ["work", "spare"])
-    {:ok, spare} = Accounts.prepare(accounts, "spare", %{})
-    {:ok, file} = Accounts.usage_file(accounts, "spare")
-    week = %{"seven_day" => %{"used_percentage" => 5, "resets_at" => 4_000_000_000}}
-    File.write!(file, JSON.encode!(%{"rate_limits" => week}))
+  # Two accounts more than the one the test's sessions run on, `spare` and `third`, each with
+  # room, and a `Mains` whose reads of an account's room and login the test sets (`room!/3`,
+  # `login!/3`). The stopped main `app-epic` of `work` is one an import leaves.
+  defp accounts!(ctx, more \\ []) do
+    {:ok, accounts} = Accounts.new(Path.join(ctx.dir, "home"), ["work", "spare", "third"])
+
+    for {name, used} <- [{"spare", 5}, {"third", 15}] do
+      {:ok, _} = Accounts.prepare(accounts, name, %{})
+      {:ok, file} = Accounts.usage_file(accounts, name)
+      week = %{"seven_day" => %{"used_percentage" => used, "resets_at" => 4_000_000_000}}
+      File.write!(file, JSON.encode!(%{"rate_limits" => week}))
+    end
+
     usage_opts = [accounts: accounts, host: "test", db: Path.join(ctx.dir, "usage2.db")]
     usage = start_supervised!(Supervisor.child_spec({Usage, usage_opts}, id: :usage2))
     {:ok, _} = Usage.read(usage)
-    room = start_supervised!(Supervisor.child_spec({Agent, fn -> %{} end}, id: :room))
+    reads = start_supervised!(Supervisor.child_spec({Agent, fn -> %{} end}, id: :reads))
     acts_db = Path.join(ctx.dir, "acts.db")
     acts = start_supervised!({Acts, db: acts_db, start_id: "s1", host: "test", instance: "t"})
-    allowance = fn account -> Agent.get(room, &Map.get(&1, account, :room)) end
-    # The login as `Logins.check/3` answers it (F-181): `spare` not logged in at first.
-    login = start_supervised!(Supervisor.child_spec({Agent, fn -> %{} end}, id: :login))
-    Agent.update(login, &Map.put(&1, "spare", {:refused, {:login, :logged_out}}))
+    allowance = fn account -> Agent.get(reads, &Map.get(&1, {:room, account}, :room)) end
 
+    # The login as `Logins.check/3` answers it (F-181).
     usable = fn account ->
       with {:ok, a} <- Accounts.ready(accounts, account),
-           :ok <- Agent.get(login, &Map.get(&1, account, :ok)),
+           :ok <- Agent.get(reads, &Map.get(&1, {:login, account}, :ok)),
            do: {:ok, a}
     end
 
-    more = [accounts: accounts, usage: usage, allowance: allowance, acts: acts, usable: usable]
-    mains = mains(%{ctx | mains_opts: Keyword.merge(ctx.mains_opts, more)})
+    opts = [accounts: accounts, usage: usage, allowance: allowance, acts: acts, usable: usable]
+    ctx = %{ctx | mains_opts: Keyword.merge(ctx.mains_opts, opts ++ more)}
+    ctx = Map.merge(ctx, %{reads: reads, acts: acts, accounts: accounts})
+    mains = mains(ctx)
     assert {:ok, _} = level(ctx, mains)
+    {ctx, mains}
+  end
+
+  defp room!(ctx, account, answer),
+    do: Agent.update(ctx.reads, &Map.put(&1, {:room, account}, answer))
+
+  defp login!(ctx, account, answer),
+    do: Agent.update(ctx.reads, &Map.put(&1, {:login, account}, answer))
+
+  @logged_out {:refused, {:login, :logged_out}}
+
+  # The copies `Mains` made for a resume on another account.
+  defp copies(ctx), do: for(%{act: "copy"} = row <- elem(Acts.rows(ctx.acts), 1), do: row)
+
+  # A resume that goes on under row `id` on `account`. A start on another account than `work` is
+  # never confirmed by this Registry, so the row alone shows it.
+  defp goes_on(ctx, id, account) do
+    case Starts.get(ctx.starts, id) do
+      %{status: status, account: ^account} = row when status in ["starting", "running"] ->
+        {:ok, row}
+
+      row ->
+        row
+    end
+  end
+
+  # A pass that answered a cue of an account's login.
+  defp pass(mains) do
+    Mains.cue(mains, %{topic: "logins:test", ids: []})
+    state_of(mains)
+  end
+
+  test "a resume runs on its row's account, and on another only after a yes and a copy", ctx do
+    {ctx, mains} = accounts!(ctx)
+    for name <- ["spare", "third"], do: login!(ctx, name, @logged_out)
 
     # A stopped main session of `work`, as an import leaves one: its conversation is there alone.
-    {:ok, transcript} = Transcripts.path(ctx.account.config_dir, ctx.checkout, "s-epic")
-    write!(transcript, ~s({"type":"user"}\n))
+    transcript = imported(ctx, "app-epic", "s-epic")
     write!(Path.join([Path.rootname(transcript), "subagents", "a.jsonl"]), "{}\n")
-    entry = %{session_id: "s-epic", account: "work", project: "app", meta: nil}
-    entry = Map.merge(entry, %{name: "app-epic", cwd: ctx.checkout})
-    assert {:ok, _} = Sessions.import_main(ctx.sessions, "app-epic", entry)
 
     # `spare` has more allowance left; the resume runs where the conversation is (ResumeHere).
-    assert {:ok, _} = Mains.resume_main(mains, "app-epic")
+    login!(ctx, "spare", :ok)
+    assert {:ok, started} = Mains.resume_main(mains, "app-epic")
+    refute Map.has_key?(started, :asked)
     assert [%{account: "work", resume: "s-epic"}] = Starts.rows(ctx.starts, "test")
     assert {:ok, %{account: "work"}} = await(fn -> running(ctx, "app-epic") end)
     assert {:ok, _} = await(fn -> settled(ctx, mains) end)
     assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "app-epic", press: @press)
     assert {:ok, :none} = await(fn -> held(ctx) end)
 
-    # `work`'s windows spent, and `spare` never logged in: no usable account has room, so the
-    # resume waits for the reset (F-196), until a person leaves it.
-    Agent.update(room, &Map.put(&1, "work", {:spent, 4_000_000_000_000}))
+    # `work`'s windows spent, and no other logged in: no usable account has room, so the resume
+    # waits for the reset (F-196), until a person leaves it.
+    login!(ctx, "spare", @logged_out)
+    room!(ctx, "work", {:spent, 4_000_000_000_000})
 
     assert {:ok, %{id: waiting, waiting: 4_000_000_000_000}} =
              Mains.resume_main(mains, "app-epic")
 
-    assert %{status: "waiting", resume: "s-epic", tell: nil} = Starts.get(ctx.starts, waiting)
+    assert %{status: "waiting", resume: "s-epic", tell: nil, reason: nil} =
+             Starts.get(ctx.starts, waiting)
+
     assert {:refused, {:waiting, "app-epic"}} = Mains.resume_main(mains, "app-epic")
+
+    assert {:refused, {:bad, :choice}} =
+             Mains.answer_wait(mains, waiting, {"resume", "spare"}, "sam")
+
     assert {:ok, :left} = Mains.answer_wait(mains, waiting, "leave", "sam")
     assert %{status: "refused", reason: "left"} = Starts.get(ctx.starts, waiting)
 
-    # `spare` logged in, but the copy refused: the row stays on `work`, stopped (CopyRefused).
-    Agent.update(login, &Map.delete(&1, "spare"))
+    # `spare` logged in: the resume asks for it, and nothing is copied before the yes. The copy
+    # refused, the row stays on `work`, stopped (CopyRefused).
+    login!(ctx, "spare", :ok)
     File.rename!(transcript, transcript <> ".away")
-    assert {:refused, {:copy, {:no_transcript, :enoent}}} = Mains.resume_main(mains, "app-epic")
+    assert {:ok, %{id: id, asked: "spare"}} = Mains.resume_main(mains, "app-epic")
+    assert copies(ctx) == []
+    assert {:ok, :resuming} = Mains.answer_wait(mains, id, {"resume", "spare"}, "sam")
+
+    assert {:ok, %{account: "spare", reason: reason}} =
+             await(fn -> start_row(ctx, id, "refused") end)
+
+    assert reason == ~s(["copy",["no_transcript","enoent"]])
     assert %{account: "work", status: "stopped"} = Agents.get(ctx.agents, "app-epic")
-    assert %{status: "refused", account: "spare"} = List.last(Starts.rows(ctx.starts, "test"))
     File.rename!(transcript <> ".away", transcript)
     assert {:ok, :none} = await(fn -> held(ctx) end)
 
-    # The copy, then the resume on `spare` under the same session id (ResumeCopied). This
-    # Registry reads only `work`'s sessions, so a start on `spare` is never confirmed, and with
-    # its dialogs pressed by the rule (F-313) its call waits to its deadline: it runs aside.
-    resume = Task.async(fn -> Mains.resume_main(mains, "app-epic") end)
-    {:ok, copy} = Transcripts.path(spare.config_dir, ctx.checkout, "s-epic")
+    # The yes again: the copy, then the resume on `spare` under the same session id.
+    assert {:ok, %{id: id, asked: "spare"}} = Mains.resume_main(mains, "app-epic")
+    assert {:ok, :resuming} = Mains.answer_wait(mains, id, {"resume", "spare"}, "sam")
+    {:ok, spare} = Accounts.config_dir(ctx.accounts, "spare")
+    {:ok, copy} = Transcripts.path(spare, ctx.checkout, "s-epic")
     subagent = Path.join([Path.rootname(copy), "subagents", "a.jsonl"])
 
-    # The copy writes the session's file and its subagents' files in turn, so wait for both:
-    # the session's file can match before the subagent's file is there (F-477). Its act is
-    # recorded `verified` only after the files, so wait for that row too (F-599).
-    copies = fn -> for %{act: "copy"} = row <- elem(Acts.rows(acts), 1), do: row end
-
-    starting = fn ->
-      case List.last(Starts.rows(ctx.starts, "test")) do
-        %{status: "starting", account: "spare", resume: "s-epic"} = row ->
-          if File.read(copy) == File.read(transcript) and File.exists?(subagent) and
-               match?([_, %{outcome: "verified"}], copies.()),
-             do: {:ok, row}
-
-        _ ->
-          nil
-      end
-    end
-
-    assert {:ok, _} = await(starting)
+    # The copy's act is recorded `verified` only after its files (F-477, F-599).
+    copied = fn -> if match?([_, %{outcome: "verified"}], copies(ctx)), do: {:ok, :copied} end
+    assert {:ok, _} = await(copied)
     assert File.read!(copy) == File.read!(transcript)
     assert File.exists?(subagent)
-    assert [%{outcome: "failed"}, %{outcome: "verified"}] = copies.()
+    assert {:ok, %{waited: "sam", resume: "s-epic"}} = await(fn -> goes_on(ctx, id, "spare") end)
+    assert {:refused, :settled} = Mains.answer_wait(mains, id, {"resume", "spare"}, "sam")
+  end
 
+  # Move.tla's Asked, AskedOnce, WaitGoesOn and its restart (F-1093).
+  test "a resume whose account is refused asks once, and resumes there once it works", ctx do
+    {ctx, mains} = accounts!(ctx)
+    imported(ctx, "app-epic", "s-epic")
+    login!(ctx, "work", @logged_out)
+
+    assert {:ok, %{id: id, account: nil, session_id: nil, waiting: nil, asked: "spare"}} =
+             Mains.resume_main(mains, "app-epic")
+
+    assert %{status: "waiting", account: "", until: nil, waited: nil} =
+             row = Starts.get(ctx.starts, id)
+
+    question = Question.of(row)
+    assert %{"own" => "work", "to" => "spare", "why" => ["login", "logged_out"]} = question
+    assert {:refused, {:waiting, "app-epic"}} = Mains.resume_main(mains, "app-epic")
+
+    # A restart and its passes keep the one question as it is.
+    Process.exit(mains, :kill)
+    mains = mains(ctx)
+    pass(mains)
+    assert [^row] = Starts.rows(ctx.starts, "test")
+
+    # `wait` holds for this refusal: no pass asks again, and no yes is taken.
+    assert {:refused, {:bad, :choice}} = Mains.answer_wait(mains, id, "resume", "sam")
+    assert {:ok, :waiting} = Mains.answer_wait(mains, id, "wait", "sam")
+    pass(mains)
+    assert %{status: "waiting", waited: "sam"} = row = Starts.get(ctx.starts, id)
+    assert Question.of(row) == question
+    assert {:refused, :settled} = Mains.answer_wait(mains, id, {"resume", "spare"}, "sam")
+
+    # Nor once the other accounts are spent: the refusal is the main's own account's, not theirs.
+    spent = %{"seven_day" => %{"used_percentage" => 100, "resets_at" => 4_000_000_000}}
+
+    for name <- ["spare", "third"] do
+      {:ok, file} = Accounts.usage_file(ctx.accounts, name)
+      File.write!(file, JSON.encode!(%{"rate_limits" => spent}))
+    end
+
+    {:ok, _} = Usage.read(ctx.mains_opts[:usage])
+    pass(mains)
+    assert Starts.get(ctx.starts, id) == row
+
+    # A check that cannot tell is no refusal and no room: the row waits on.
+    login!(ctx, "work", {:unknown, :timeout})
+    pass(mains)
+    assert %{status: "waiting", waited: "sam"} = Starts.get(ctx.starts, id)
+
+    # Its own account logged in again: the resume goes on there, with no copy.
+    login!(ctx, "work", :ok)
+    pass(mains)
+    assert {:ok, _} = await(fn -> goes_on(ctx, id, "work") end)
+    assert {:ok, %{account: "work"}} = await(fn -> running(ctx, "app-epic") end)
+    assert copies(ctx) == []
+  end
+
+  # Limit.tla's StartAtReset for a resume (`again_account/3`), and Move.tla's Asked at it.
+  test "a resume that waited for a reset asks there, and a newer limit asks anew", ctx do
+    clock = [clock: fn -> Agent.get(ctx.clock, & &1) end, check_wait: @subject_hold_check_wait]
+    {ctx, mains} = accounts!(ctx, clock)
+    imported(ctx, "app-epic", "s-epic")
+    now = Agent.get(ctx.clock, & &1)
+    {first, second, third} = {now + 3_600_000, now + 7_200_000, now + 10_800_000}
+    at! = fn ms -> Agent.update(ctx.clock, fn _ -> ms end) && pass(mains) end
+
+    # Every account spent: a plain wait. At its reset `work` is limited anew and `spare` has room.
+    for name <- ["work", "spare", "third"], do: room!(ctx, name, {:spent, first})
+    assert {:ok, %{id: id, waiting: ^first} = plain} = Mains.resume_main(mains, "app-epic")
+    refute Map.has_key?(plain, :asked)
+    room!(ctx, "work", {:spent, second})
+    room!(ctx, "spare", :room)
+    at!.(first + 120_000)
+    assert %{status: "waiting", until: ^second} = row = Starts.get(ctx.starts, id)
+    assert row.deadline == second + 120_000
+    assert %{"to" => "spare", "why" => ["allowance", ^second]} = Question.of(row)
+    assert {:ok, :waiting} = Mains.answer_wait(mains, id, "wait", "sam")
+
+    # A later limit of `work` at that reset is another refusal: a new question.
+    room!(ctx, "work", {:spent, third})
+    at!.(second + 120_000 - 1)
+    assert %{until: ^second, waited: "sam"} = Starts.get(ctx.starts, id)
+    at!.(second + 120_000)
+    assert %{until: ^third, waited: nil} = later = Starts.get(ctx.starts, id)
+    assert Question.id(later, Question.of(later)) != Question.id(row, Question.of(row))
+
+    # Unanswered at the reset, with room again: it resumes on its own account.
+    room!(ctx, "work", :room)
+    at!.(third + 120_000)
+    assert {:ok, _} = await(fn -> goes_on(ctx, id, "work") end)
+    assert copies(ctx) == []
+  end
+
+  # Move.tla's AnswerYes: the room of the named account is read at the yes, and no other goes.
+  test "a yes for an account with no room is refused, says why, and picks no other", ctx do
+    {ctx, mains} = accounts!(ctx)
+    imported(ctx, "app-epic", "s-epic")
+    login!(ctx, "work", @logged_out)
+    assert {:ok, %{id: id, asked: "spare"}} = Mains.resume_main(mains, "app-epic")
+    assert {:refused, :settled} = Mains.answer_wait(mains, id, {"resume", "third"}, "sam")
+
+    room!(ctx, "spare", {:spent, 4_000_000_000_000})
+    why = {:allowance, 4_000_000_000_000}
+
+    assert Mains.answer_wait(mains, id, {"resume", "spare"}, "sam") ==
+             {:refused, {:no_room, "spare", why}}
+
+    pass(mains)
+    assert %{status: "waiting", waited: nil} = row = Starts.get(ctx.starts, id)
+    assert %{"to" => "spare", "no_room" => ["allowance", _]} = Question.of(row)
+    assert copies(ctx) == []
+
+    # The refusal changes while no account has room: the resume waits and asks nothing.
+    room!(ctx, "third", {:spent, 4_000_000_000_000})
+    login!(ctx, "work", {:refused, {:not_prepared, "work"}})
+    pass(mains)
+    assert %{"to" => nil} = Question.of(Starts.get(ctx.starts, id))
+
+    # Then one has: it asks for that one, and the yes is followed.
+    room!(ctx, "third", :room)
+    pass(mains)
+    assert %{"to" => "third", "no_room" => nil} = Question.of(Starts.get(ctx.starts, id))
+    assert {:ok, :resuming} = Mains.answer_wait(mains, id, {"resume", "third"}, "sam")
+    assert {:ok, _} = await(fn -> goes_on(ctx, id, "third") end)
+  end
+
+  # Move.tla's Named: who names the account has said yes. F-692's row is one a failed move left.
+  test "a main a failed move left asks; a resume that names its account goes there", ctx do
+    {ctx, mains} = accounts!(ctx)
+    imported(ctx, "app-epic", "s-epic")
+    left_refused(ctx, "app-epic", "s-epic", ~s(["scope","Failed to start"]))
+    login!(ctx, "work", @logged_out)
+    assert {:ok, %{id: id, asked: "spare"}} = Mains.resume_main(mains, "app-epic")
+
+    assert Mains.resume_main(mains, "app-epic", account: "work") ==
+             {:refused, {:account, "work", {:login, :logged_out}}}
+
+    assert {:refused, {:account, "none", _}} =
+             Mains.resume_main(mains, "app-epic", account: "none")
+
+    assert %{status: "waiting"} = Starts.get(ctx.starts, id)
+
+    # It takes up the row that waits, so the prompt closes with it.
+    resume = Task.async(fn -> Mains.resume_main(mains, "app-epic", account: "third") end)
+    assert {:ok, _} = await(fn -> goes_on(ctx, id, "third") end)
+    assert [_] = Starts.rows(ctx.starts, "test")
     Task.shutdown(resume, :brutal_kill)
+  end
+
+  test "a resume's question ends with its main: ended, left, or running by another act", ctx do
+    {ctx, mains} = accounts!(ctx)
+    login!(ctx, "work", @logged_out)
+
+    [ended, left, runs] =
+      for name <- ["app-one", "app-two", "app-three"] do
+        imported(ctx, name, "s-" <> name)
+        assert {:ok, %{id: id, asked: "spare"}} = Mains.resume_main(mains, name)
+        id
+      end
+
+    assert {:ok, :ended} = Mains.end_main(mains, "app-one")
+    pass(mains)
+    assert %{status: "refused", reason: "ended"} = Starts.get(ctx.starts, ended)
+
+    # `leave` is taken after `wait` too: only it frees a waiting row for a home move.
+    assert {:ok, :waiting} = Mains.answer_wait(mains, left, "wait", "sam")
+    assert {:ok, :left} = Mains.answer_wait(mains, left, "leave", "sam")
+    assert %{status: "refused", reason: "left"} = Starts.get(ctx.starts, left)
+
+    %{id: agent} = Agents.get(ctx.agents, "app-three")
+    Sessions.Table.update(ctx.agents.db, agent, status: "running", account: "work")
+    pass(mains)
+    assert %{status: "running", account: "work", reason: nil} = Starts.get(ctx.starts, runs)
+    Sessions.Table.update(ctx.agents.db, agent, status: "stopped")
   end
 
   # F-156: a checkout an earlier build made under the project's name goes to its directory

@@ -13,12 +13,14 @@ defmodule CodingAgentFramework.PromptsTest do
   alias CodingAgentFramework.{
     Accounts,
     Acts,
+    AskingMains,
     Grants,
     Inlet,
     Intake,
     Limits,
     Logins,
     Mailbox,
+    Mains,
     Prompts,
     Refusals
   }
@@ -636,6 +638,62 @@ defmodule CodingAgentFramework.PromptsTest do
 
     assert {:ok, [%{deadline: nil, text: text}]} = Prompts.read(prompts, kind: "limit")
     assert text =~ "app-unit-two waits to start: the main sessions' accounts are kept for them"
+  end
+
+  # Move.tla's Asked (F-1093): a main's resume whose own account is refused is one prompt, on a
+  # real `Mains`, whose yes names the account, and which only an answer or the main acts on.
+  test "a resume that would leave its account is a prompt: a yes, a wait, and no room", ctx do
+    db = Path.join(ctx.dir, "caf.db")
+    out = %{"work" => {:refused, {:login, :logged_out}}}
+    logins = start_supervised!({Agent, fn -> out end}, id: :asked_logins)
+    said = fn account, answer -> Agent.update(logins, &Map.put(&1, account, answer)) end
+    mains = AskingMains.start!(ctx.dir, db, &Agent.get(logins, fn l -> Map.get(l, &1, :ok) end))
+    {:ok, table} = Sessions.Table.open(db)
+    popts = ctx.popts ++ [mains: mains, mains_db: db]
+    prompts = start_supervised!(Supervisor.child_spec({Prompts, popts}, id: :questions))
+    read = fn -> elem(Prompts.read(prompts, kind: "limit"), 1) end
+
+    asked = fn name ->
+      row = %{host: "test", name: name, socket: name, account: "work", cwd: ctx.dir}
+      agent = Sessions.Table.starting(table, Map.merge(row, %{role: "parent", resume: nil}))
+      fields = [status: "stopped", reason: "exited", session_id: "s-" <> name, project: "app"]
+      Sessions.Table.update(table, agent, fields)
+      assert {:ok, %{id: row, asked: "spare"}} = Mains.resume_main(mains, name)
+      {agent, row}
+    end
+
+    {agent, row} = asked.("app-epic")
+    assert [%{id: id, agent: "app-epic", project: "app", status: "open"} = p] = read.()
+    assert String.starts_with?(id, "limit:start:main:#{row}:spare:")
+    assert p.options == ["resume", "wait"] and p.deadline == nil
+    assert p.text =~ "resume app-epic on account spare? work is not logged in; resume copies"
+    assert p.text =~ "wait leaves it stopped until work can run it; unanswered, it waits"
+    assert {:refused, {:bad, :choice}} = Prompts.answer(prompts, id, "leave", "sam")
+
+    # No room at the yes: the prompt stays, the same one, and says why.
+    said.("spare", {:refused, {:login, :logged_out}})
+    assert {:refused, {:no_room, "spare", _}} = Prompts.answer(prompts, id, "resume", "sam")
+    assert [%{id: ^id, text: text}] = read.()
+    assert text =~ "The last yes was not followed: spare is not logged in"
+
+    # While a limit prompt of the main's own asks about a move, this one is not shown beside it.
+    until = div(System.os_time(:millisecond), 1000) + 3_600
+    limit = %{"until" => until, "step" => "prompt", "move_to" => "spare"}
+    Sessions.Table.update(table, agent, usage_limit: JSON.encode!(limit))
+    assert [%{id: "limit:app-epic:" <> _}] = read.()
+    Sessions.Table.update(table, agent, usage_limit: nil)
+    assert [%{id: ^id}] = read.()
+
+    said.("spare", :ok)
+    assert {:ok, :resuming} = Prompts.answer(prompts, id, "resume", "sam")
+    assert {:refused, :settled} = Prompts.answer(prompts, id, "resume", "sam")
+    assert read.() == []
+
+    asked.("app-api")
+    assert [%{id: id}] = read.()
+    assert {:ok, :waiting} = Prompts.answer(prompts, id, "wait", "sam")
+    assert read.() == []
+    assert {:refused, :settled} = Prompts.answer(prompts, id, "resume", "sam")
   end
 
   # F-181: an account whose login a check refused is a login prompt, with no agent, until a

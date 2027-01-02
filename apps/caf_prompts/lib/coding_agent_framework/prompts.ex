@@ -29,6 +29,7 @@ defmodule CodingAgentFramework.Prompts do
   | `limit` | the `Sessions` row of a main whose account reached its weekly share, asked whether it may move (F-1089, `Sessions.Share`) | the main runs on that account with no usage limit and no move under way, and its entry's step is `ask` |
   | `usage_credits` | `Sessions`' agent row on the usage limit menu, the account able to spend | its step is `credits` |
   | `limit` | `Delegates`' or `Mains`' start row refused at a usage limit (F-196) | the row is `waiting`, not answered for this reset |
+  | `limit` | `Mains`' row of a resume whose own account is refused, asked whether it may run on another (F-1093, `Mains.Question`) | the row is `waiting` with that question, not answered, and no `limit` prompt of the main's own asked about a move for the same limit |
   | `restarts` | `Watch`'s `host_down` symptom: a host's processes ended for good (F-958, `HostDown.tla`) | the row is `open`: nobody started the host since |
 
   A later kind is one more clause of `list/2` and of `answer/5`, and the same data.
@@ -46,7 +47,8 @@ defmodule CodingAgentFramework.Prompts do
   the wall-clock ms of the check that refused it, so an account refused again after a login
   is a new prompt, F-205), `"login:<host>:<account>:<refused_at>"` (another host's, F-891: the
   workstation's own keeps the form without a host), `"limit:<agent>:<until>"`, `"limit:account:<account>:<until>"`,
-  `"limit:share:<agent>:<account>:<until>"`, `"usage_credits:<agent>:<until>"`, `"limit:start:delegate:<row>"`, `"limit:start:main:<row>"`
+  `"limit:share:<agent>:<account>:<until>"`, `"usage_credits:<agent>:<until>"`, `"limit:start:delegate:<row>"`, `"limit:start:main:<row>"`,
+  `"limit:start:main:<row>:<account>:<asked_at>"` (a resume's question, F-1093: the account it asks for),
   `"unreadable:<agent>:<at>"`, `at` the wall-clock ms it opened, and `"restarts:<host>:<at>"`, `at`
   the one end it is for, so each end is a new prompt);
   `status` is `open`, `answering` (an answer is on its way to the owner; for a remedy answered
@@ -68,7 +70,8 @@ defmodule CodingAgentFramework.Prompts do
   it (the menu after a press whose outcome is unknown, Claude Code's own wait, the go-ons'
   bound). An account's has the earliest of its mains': past it each main left on it goes on
   where it is, and none moves. A share prompt (`limit:share:`, options `move` and `stay`) has
-  none: unanswered, the main stays (F-1089). A `limit` prompt closes as `{:framework, :default}` only where the
+  none: unanswered, the main stays (F-1089). Nor has a resume's question (`limit:start:main:`
+  with an account, options `resume` and `wait`): unanswered, the main waits (F-1093). A `limit` prompt closes as `{:framework, :default}` only where the
   healer acted at its deadline. A
   start's has its row's: the reset plus the margin, at which its owner takes the default, the
   wait, and picks its account again.
@@ -233,6 +236,7 @@ defmodule CodingAgentFramework.Prompts do
 
   alias CodingAgentFramework.Store.{Queued, Skip}
   alias CodingAgentFramework.{Acts, Delegates, Intake, Logins, Mailbox, Mains, Refusals}
+  alias CodingAgentFramework.Mains.Question
   alias CodingAgentFramework.Prompts.Hosts
   alias CodingAgentFramework.Refusals.Rule
   alias CodingAgentFramework.{Sessions, Stream}
@@ -559,6 +563,9 @@ defmodule CodingAgentFramework.Prompts do
   - a start's `limit` (`limit:start:…`): `"wait"` (its default: the row waits for its reset,
     and the prompt leaves) or `"leave"` (the row refused `left`, its parent told),
     `Delegates.answer_wait/4` or `Mains.answer_wait/4`;
+  - a resume's question (`limit:start:main:<row>:<account>:<asked_at>`, F-1093): `"resume"`, a yes
+    for the account the id names, refused `{:no_room, account, reason}` while that account has
+    no room, the prompt then open with the reason; or `"wait"`, not asked again for that refusal;
   - `limit`: `"go_on"` (the healer reads the screen again and the go-ons in a row start again)
     or `"leave"` (nothing more acts on that limit), and `"move"` where it offers one (a main's
     limit far from its reset, F-191: the healer moves it to the account the prompt names, the
@@ -1506,8 +1513,16 @@ defmodule CodingAgentFramework.Prompts do
   # a check the framework made before a start or a resume.
   defp owned(_s, %{kind: "login"}), do: {:framework, :logged_in}
 
-  # A start's wait: at its deadline its owner takes the wait, the kind's default.
-  defp owned(s, %{kind: "limit", id: "limit:start:" <> _} = p), do: due_or(s, p, :passed)
+  # A start's wait: at its deadline its owner takes the wait, the kind's default. A resume's
+  # question (F-1093) has no default, and its main may have ended.
+  defp owned(s, %{kind: "limit", id: "limit:start:" <> key} = p) do
+    with ["main", _row, _to, _at] <- String.split(key, ":"),
+         true <- Agents.ended?(Agents.get(s.agents, p.agent)) do
+      {:framework, :ended}
+    else
+      _ -> due_or(s, p, :passed)
+    end
+  end
 
   # A main's share prompt has no default: nothing but a person's answer acts on it (F-1089).
   defp owned(s, %{kind: "limit", id: "limit:share:" <> _} = p), do: ended_or(s, p, :passed)
@@ -2147,6 +2162,15 @@ defmodule CodingAgentFramework.Prompts do
           &{"main", &1, main_request(&1)}
         )
 
+    {asked, plain} =
+      Enum.split_with(waiting, fn {owner, row, _request} ->
+        owner == "main" and Question.of(row) != nil
+      end)
+
+    questions(s, Enum.map(asked, &elem(&1, 1))) ++ waits(plain)
+  end
+
+  defp waits(waiting) do
     for {owner, row, request} <- waiting, row.waited == nil do
       # F-1074: one that waits for an account not kept for the main sessions has no default: its
       # deadline is only when it asks again.
@@ -2179,6 +2203,48 @@ defmodule CodingAgentFramework.Prompts do
       }
     end
   end
+
+  # Move.tla's Asked (F-1093): one prompt per main and refusal, which only an answer acts on.
+  # None while a limit prompt of the main's own asks the same, or has been answered: it names an
+  # account to move to for the limit that refused this resume.
+  defp questions(s, asked) do
+    now = div(s.clock.(), 1000)
+
+    for row <- asked,
+        %{"to" => to} = question when is_binary(to) <- [Question.of(row)],
+        row.waited == nil,
+        limit = s.agents |> Agents.get(row.name) |> Agents.unheld(now) |> Agents.limit() || %{},
+        limit["move_to"] == nil do
+      own = question["own"]
+
+      Map.merge(of(nil), %{
+        id: Question.id(row, question),
+        kind: "limit",
+        status: "open",
+        agent: row.name,
+        project: row.project,
+        subagent: nil,
+        text:
+          "resume #{row.name} on account #{to}? #{cannot(own, question["why"])}; resume copies " <>
+            "its conversation to #{to} and starts it there, wait leaves it stopped until #{own} " <>
+            "can run it; unanswered, it waits" <> no_room(to, question["no_room"]),
+        options: Question.options(),
+        opened_at: question["at"],
+        deadline: nil
+      })
+    end
+  end
+
+  defp no_room(_to, nil), do: ""
+  defp no_room(to, why), do: ". The last yes was not followed: #{cannot(to, why)}"
+
+  # Why the account runs no session now, in a person's words.
+  defp cannot(account, ["allowance", at]) when is_integer(at),
+    do: "#{account} has reached a usage limit, which resets at #{iso(at)}"
+
+  defp cannot(account, ["login", "logged_out"]), do: "#{account} is not logged in"
+  defp cannot(account, ["not_prepared" | _]), do: "#{account} is not set up"
+  defp cannot(account, why), do: "#{account} cannot be used (#{JSON.encode!(why)})"
 
   defp decoded(nil), do: nil
   defp decoded(reason), do: JSON.decode(reason)
@@ -2502,7 +2568,7 @@ defmodule CodingAgentFramework.Prompts do
       ["limit", "start", "delegate", n] when s.ddb != nil ->
         settled_if(Delegates.Table.get(s.ddb, int(n)) != nil)
 
-      ["limit", "start", "main", n] when s.mdb != nil ->
+      ["limit", "start", "main", n | _question] when s.mdb != nil ->
         settled_if(Mains.Starts.get(s.mdb, int(n)) != nil)
 
       ["limit", "share", agent, _account, _until] ->
@@ -2711,9 +2777,19 @@ defmodule CodingAgentFramework.Prompts do
   defp hand(owners, %{kind: "limit", id: "limit:start:" <> key} = prompt, choice, who) do
     answer =
       case String.split(key, ":") do
-        ["delegate", n] when choice == "leave" -> leave(owners, prompt, int(n), who)
-        ["delegate", n] -> Delegates.answer_wait(owners.delegates, int(n), choice, who)
-        ["main", n] -> Mains.answer_wait(owners.mains, int(n), choice, who)
+        ["delegate", n] when choice == "leave" ->
+          leave(owners, prompt, int(n), who)
+
+        ["delegate", n] ->
+          Delegates.answer_wait(owners.delegates, int(n), choice, who)
+
+        ["main", n] ->
+          Mains.answer_wait(owners.mains, int(n), choice, who)
+
+        # F-1093: a yes names the account the person read.
+        ["main", n, to, _at] ->
+          said = if choice == "resume", do: {choice, to}, else: choice
+          Mains.answer_wait(owners.mains, int(n), said, who)
       end
 
     case answer do
