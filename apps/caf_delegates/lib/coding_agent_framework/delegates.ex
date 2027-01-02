@@ -88,7 +88,7 @@ defmodule CodingAgentFramework.Delegates do
   delegate no Remote Control (F-275). Its brief
   is marked by `Mailbox.launch/4` and carried by its start as the prompt; its report is the
   reply of the turn its brief (or its word to go on) began, read from its transcript
-  (`Transcripts.Fold.reply_to/2`) once that turn has ended: closed by a later turn, or its
+  (`Transcripts.Fold.reply/2`) once that turn has ended: closed by a later turn, or its
   session file read ended through `registry:`. Its resume carries the word to go on by launch.
 
   **A delegate idle with no report** (F-150, `Delegate.tla`'s `IdleNoticed`): a running row
@@ -139,7 +139,7 @@ defmodule CodingAgentFramework.Delegates do
   **An interactive report waits for its background work** (F-543, `Delegate.tla`'s ReportReady
   and OpenBound): its report is the reply of the first turn of its chain (the brief's turn,
   then each turn a background task's notification began) that ended with no background command
-  or subagent open (`Transcripts.Fold.reply_to/2`). A chain's turn that ended with work open
+  or subagent open (`Transcripts.Fold.reply/2`). A chain's turn that ended with work open
   sends the parent nothing (F-673, `Watchdog.tla`'s NothingOnOpenTurn): it is progress, which
   the parent reads when it wants it (`look`), and never a turn of its own after the report. The
   report, or the notice in its place, still names its chain's progress keys, so a progress
@@ -5198,7 +5198,7 @@ defmodule CodingAgentFramework.Delegates do
   defp turn_closed?({:ok, %{ended: true}}), do: true
   defp turn_closed?(_turn), do: false
 
-  # What the transcript holds of the turn the row `uuid` began (`Transcripts.Fold.reply_to/2`),
+  # What the transcript holds of the turn the row `uuid` began (`Transcripts.Fold.reply/2`),
   # read from its marked line once that is found (F-137's new-4): the transcript is read from
   # byte 0 only until then. A mark no longer at its offset (a file rewritten) is looked for again.
   # F-758 (`model/tla/TurnKept.tla`): each call has the reader read the file first, which reads
@@ -5206,7 +5206,7 @@ defmodule CodingAgentFramework.Delegates do
   # the account and the reader's offset after that read; while both stand, the reader took no new
   # line, and the kept reading, a fold of the same bytes, answers with no text read.
   #
-  # F-960: `ends` are the notices of ends that a turn has (`Fold.reply_to/3`).
+  # F-960: `ends` are the notices of ends that a turn has (`Fold.reply/2`).
   defp turn_of(s, row, agent, uuid, ends \\ []) do
     case reading_of(s, row, agent, uuid) do
       {{:ok, reading}, s} -> {{:ok, Fold.reply(reading, ends)}, s}

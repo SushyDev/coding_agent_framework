@@ -8245,6 +8245,20 @@ notice stands on that newer answer (`Watchdog.tla`'s `FirstRead`). When the firs
 answered, it decides nothing for any row it was for, and the one wake makes the pass again 60 s
 later, with or without a cue.
 
+**A running delegate's transcript is read once** (F-1096, `TurnKept.tla`'s `GoesOn`). A step asks
+it for the report's turn and for the turns after it. Each answer once read the text again from the
+brief to its end, at every line the delegate wrote, so a settle cost the length of every transcript
+that had grown. Now a row keeps a reading (`Fold.reading/2`), and a grown transcript costs its new
+bytes and the 64 before them. One reading answers both questions, in one pass that decodes each
+line once. It goes on only while the account and the count of rewrites stand, the reader folded
+these bytes, and the 64 bytes are the ones the reading ended with. Otherwise the text is read whole
+from the brief's line, as it is the first time, so the first settle after a start reads every running
+row's transcript once. The reading is in memory alone: a restart finds what it found before.
+A row keeps at most two, one from its brief and one from its last word to go on. A reading holds the
+last reply of each turn and the work left open, and no other text. It ends when another word
+replaces its own, once the row's report is taken and its turns have a place, when its agent has
+ended, or when a settle no longer reads the row.
+
 **A settle asks each part once for all its rows** (F-927, `RowMoves.tla`'s `PassReplies`,
 `PassFiles`, `PassMail`). Each step asked `Transcripts`, `Registry` and `Mailbox` for itself, and
 waited behind their other callers each time, so a settle took the number of rows times that wait.

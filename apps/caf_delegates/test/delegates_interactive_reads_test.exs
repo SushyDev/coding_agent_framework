@@ -321,9 +321,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveReadsTest do
     File.write!(path, brief)
     lines(path, for(n <- 11..20, do: tool_line(n)))
 
-    :sys.replace_state(ctx.dopts[:transcripts], fn state ->
-      update_in(state.folds[{"work", sid}].fold, fn _ -> Transcripts.Fold.new() end)
-    end)
+    wiped = &put_in(&1.folds[{"work", sid}].fold, Transcripts.Fold.new())
+    :sys.replace_state(ctx.dopts[:transcripts], wiped, scaled(5_000))
 
     {:ok, %{failed: []}} = Transcripts.read(ctx.dopts[:transcripts], [{"work", sid, path}])
     {:ok, %{rewrites: 0}} = Transcripts.reached(ctx.dopts[:transcripts], "work", sid)
