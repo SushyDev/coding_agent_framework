@@ -917,6 +917,11 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   once may end at an earlier turn than the whole text's; a longer name is not kept, so a
   `TaskStop` by that name does not end its subagent here.
 
+  It answers as the whole text does because an id is one thing's alone, as Claude Code writes
+  them: a call has an id of its own, and a task or a subagent one call that started it. The place
+  drops a subagent that ended, so a notice of its call with another's task would end the other
+  here, and nothing in the whole text.
+
       iex> alias CodingAgentFramework.Transcripts.Fold
       iex> brief = ~s({"type":"user","message":{"content":"Look. [delivery b-1]"}}\\n)
       iex> reply = ~s({"type":"assistant","uuid":"r-1","message":{"id":"m1",) <>
