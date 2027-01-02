@@ -1025,7 +1025,9 @@ defmodule CodingAgentFramework.Sessions do
   says so, every reader of the session file takes the open panel for what was behind it
   (`Sessions.Turn.behind/3`), and not for a dialog.
 
-  The caller writes it before the panel's first key, and clears it once the panel is closed. `mark`:
+  The caller writes it before the panel's first key, and clears it once the panel is closed. Its
+  `turn:` check of the open reads that the row still has the same `started_at`: over a later start
+  the field counts for nothing, and the panel would read as a dialog. `mark`:
 
   - `question:`, the question, which tells the panel from a person's (`Inlet.side_open/4`);
   - `status:`, what the session file says now, `"idle"` or `"shell"`;

@@ -2219,7 +2219,8 @@ the last read and the `Inlet`'s keys, and a person attached past tmux, to the se
 a panel or dialog of a person's. So the caller says on the agent's row that the panel is the
 framework's, before its first key (`Sessions.aside/5`), and clears that once the panel is closed.
 The field holds the start, the question, the status behind the panel (`idle` or `shell`) and two
-wall-clock times, `at` and `until`.
+wall-clock times, `at` and `until`. The open's `turn:` check reads that the agent still runs that start,
+so no panel opens over a later one.
 
 Every reader that has the row takes the file through `Sessions.Turn.behind/3`. It answers the status
 behind the panel when the field is of this start, the clock is before `until`, the file waits at

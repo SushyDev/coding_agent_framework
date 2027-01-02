@@ -41,6 +41,7 @@ Breaks == {
     "none",
     "PanelIsDialog", \* a reader takes our panel for a dialog
     "MarkedAfter",   \* the panel opens before the field is written
+    "OpenAnyStart",  \* the panel opens over a later start than the field names
     "ShortUntil",    \* `until` leaves out the time the open may take
     "Stale",         \* the field has no end of its own
     "AnyWait",       \* the field hides a permission prompt too
@@ -86,12 +87,14 @@ Mark ==
     /\ caller' = IF Break = "MarkedAfter" THEN caller ELSE "marked"
     /\ UNCHANGED <<now, start, file, fileAt, ends, unheld>>
 
-\* `Inlet.side_open/4`, which opens over an idle screen alone.
+\* `Inlet.side_open/4`, which opens over an idle screen alone. The caller's `turn:` check reads the
+\* row in the same turn of the queue: the agent still runs the start that the field names.
 Open ==
     /\ file = "rest"
     /\ IF Break = "MarkedAfter"
          THEN caller = "none"
          ELSE caller = "marked" /\ now <= field.at + Slack
+              /\ (field.start = start \/ Break = "OpenAnyStart")
     /\ file' = "panel" /\ fileAt' = now /\ ends' = now + Hold /\ unheld' = FALSE
     /\ caller' = "opened"
     /\ UNCHANGED <<now, start, field>>
@@ -164,7 +167,8 @@ TypeOK ==
     /\ now \in 1..MaxTime /\ start \in 1..2 /\ file \in Files /\ fileAt \in 1..MaxTime
     /\ field.start \in 0..2 /\ caller \in {"none", "marked", "opened"} /\ unheld \in BOOLEAN
 
-\* A held panel of ours never reads as a dialog. PanelIsDialog, MarkedAfter and ShortUntil break it.
+\* A held panel of ours never reads as a dialog. PanelIsDialog, MarkedAfter,
+\* OpenAnyStart and ShortUntil break it.
 PanelIsNoDialog == file = "panel" /\ ~unheld => ~Waiting
 
 \* A real dialog is hidden for the field's life at most. Stale breaks it.
