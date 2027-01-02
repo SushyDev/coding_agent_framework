@@ -33,7 +33,7 @@
 (*                                                                         *)
 (* Models `Delegates`' end (`stop_checked/7`, `end_gone/6`, `handed/5`),   *)
 (* its settle of a row whose process is gone (`gone/7`, `resume/4`,        *)
-(* `gone_bound/3`), and `Mailbox.pending/3` and `settle_row/3`. Left       *)
+(* `gone_bound/4`), and `Mailbox.pending/3` and `settle_row/3`. Left       *)
 (* abstract: what a stop asks of a live delegate's turn (StopClaim.tla),   *)
 (* a stop that answers unknown (StopOwed.tla), a chain with work open      *)
 (* (Delegate.tla), and how a row goes in (Delivery.tla).                   *)

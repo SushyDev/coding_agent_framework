@@ -3727,12 +3727,24 @@ defmodule CodingAgentFramework.Delegates do
   # A move under way ends the process and resumes it on another account itself: its end is not
   # a kill, and nothing of the row moves until the move is done.
   defp settle_row(s, row, agent) do
+    entry = s.open_work[row.id]
+
     cond do
-      orphan?(s, row, agent) -> orphaned(s, row, agent)
-      gone_row?(row, agent) -> s |> live_row(row, agent) |> gone_bound(row, agent)
-      true -> live_row(s, row, agent)
+      orphan?(s, row, agent) ->
+        orphaned(s, row, agent)
+
+      gone_row?(row, agent) ->
+        s |> live_row(row, agent) |> gone_bound(row, agent, entry)
+
+      gone_entry?(entry) ->
+        live_row(%{s | open_work: Map.delete(s.open_work, row.id)}, row, agent)
+
+      true ->
+        live_row(s, row, agent)
     end
   end
+
+  defp gone_entry?(entry), do: match?(%{key: {:gone, _started}}, entry)
 
   # A running row whose process is gone, with no move that runs it again.
   defp gone_row?(%{status: "running"}, agent),
@@ -3743,19 +3755,24 @@ defmodule CodingAgentFramework.Delegates do
   # F-1102 (`EndAtRest.tla`'s Bound): the step above resumes or settles such a row. One that it left
   # as it is waits for a read or a part's answer, and no cue has to come. Past `open_bound:` from
   # its first such step here it is settled failed. One at a usage limit is the limit's healer's.
-  defp gone_bound(s, row, agent) do
+  # `entry` is the row's from before the step, which may have put its own in that place.
+  defp gone_bound(s, row, agent, entry) do
     with nil <- Agents.limit(agent),
          %{status: "running"} = row <- row_now(s, row.id) do
       {key, now} = {{:gone, agent.started_at}, s.clock.()}
-      entry = s.open_work[row.id] || %{}
       since = if entry[:key] == key, do: entry.since, else: now
+      names = (s.open_work[row.id] || %{})[:names] || entry[:names] || []
 
       if now - since >= s.open_bound do
         s = finish(s, row, "failed", {:notice, gone_text(row, "it could not be read")})
         %{s | open_work: Map.delete(s.open_work, row.id)}
       else
-        kept = %{key: key, since: since, asked: nil, waits: false, at: since + s.open_bound}
-        put_in(s.open_work[row.id], Map.put(kept, :names, entry[:names] || []))
+        put_in(s.open_work[row.id], %{
+          key: key,
+          since: since,
+          at: since + s.open_bound,
+          names: names
+        })
       end
     else
       _limited_or_decided -> s
@@ -5342,6 +5359,10 @@ defmodule CodingAgentFramework.Delegates do
     case s.open_work[row.id] do
       %{key: ^key} = entry ->
         entry
+
+      # `gone_bound/4`'s, which asked nothing.
+      %{key: {:gone, _started}} ->
+        %{key: key, since: now, asked: nil, waits: false, at: now}
 
       %{asked: asked, waits: true} ->
         %{key: key, since: now, asked: asked, waits: true, at: asked + rest}
