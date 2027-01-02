@@ -40,7 +40,8 @@ defmodule CodingAgentFramework.Tmux do
           %{pane: pane, session: session, tag: session | nil, start: String.t()}
           | {:malformed, String.t()}
   @type client_info ::
-          %{tty: String.t(), session: session, created: integer} | {:malformed, String.t()}
+          %{tty: String.t(), session: session, created: integer, quiet: non_neg_integer}
+          | {:malformed, String.t()}
 
   @doc "The `{host, server}` that names this server."
   @callback key(server) :: key
@@ -70,6 +71,12 @@ defmodule CodingAgentFramework.Tmux do
   Every client attached to the server (a terminal showing one of its sessions, F-199): its
   `tty`, the `session` it shows, and `created`, when it attached (Unix seconds), so a client
   is one fact by its tty and that time. A line that cannot be read is `{:malformed, line}`.
+
+  `quiet` is how long ago the last input came from that terminal (F-1103, tmux's
+  `client_activity`), in whole seconds by the tmux host's own clock. Attaching counts as input. So do
+  a key, a mouse move, a focus report and a terminal's own reply to a query. What the framework
+  does is no input: a write, a paste, a capture, a resize. Nor is what the pane's program prints.
+  So a person's key is never missed, but a terminal nobody types at may read as used.
   Refusals: `:no_server`.
   """
   @callback list_clients(server) :: {:ok, [client_info]} | {:refused, term} | {:unknown, term}

@@ -188,11 +188,18 @@ defmodule CodingAgentFramework.Tmux.CLI do
 
   @impl true
   def list_clients(%__MODULE__{} = s) do
-    format = Enum.join(["\#{client_tty}", "\#{client_session}", "\#{client_created}"], "\t")
+    fields = ["client_tty", "client_session", "client_created", "client_activity"]
+    format = Enum.map_join(fields, "\t", &"\#{#{&1}}")
 
-    case run(s, ["list-clients", "-F", format]) do
+    # The host's own clock, `%s`, in the same command: another host's may be off by seconds.
+    case run(s, ["display-message", "-p", "%s", ";", "list-clients", "-F", format]) do
       {:ok, %{status: 0, output: out}} ->
-        {:ok, for(line <- String.split(out, "\n", trim: true), do: client_info(line))}
+        [now | lines] = String.split(out, "\n", trim: true)
+
+        case Integer.parse(now) do
+          {now, ""} -> {:ok, for(line <- lines, do: client_info(line, now))}
+          _ -> {:unknown, {:tmux_output, out}}
+        end
 
       other ->
         failure(other)
@@ -200,20 +207,23 @@ defmodule CodingAgentFramework.Tmux.CLI do
   end
 
   @doc """
-  One line of `list-clients` as `list_clients/1` asks for it, tty, session and creation time
-  apart by tabs: total over the line, one tmux could not have printed being kept whole.
+  One line of `list-clients` as `list_clients/1` asks for it, tty, session, creation time and
+  last input apart by tabs, read at `now` (Unix seconds): total over the line, one tmux could not
+  have printed being kept whole.
 
-      iex> CodingAgentFramework.Tmux.CLI.client_info("/dev/ttys003\\tapp-main\\t1795000000")
-      %{tty: "/dev/ttys003", session: "app-main", created: 1795000000}
-      iex> CodingAgentFramework.Tmux.CLI.client_info("/dev/ttys003")
+      iex> line = "/dev/ttys003\\tapp-main\\t1795000000\\t1795000060"
+      iex> CodingAgentFramework.Tmux.CLI.client_info(line, 1795000100)
+      %{tty: "/dev/ttys003", session: "app-main", created: 1795000000, quiet: 40}
+      iex> CodingAgentFramework.Tmux.CLI.client_info("/dev/ttys003", 1795000100)
       {:malformed, "/dev/ttys003"}
   """
-  @spec client_info(String.t()) :: Tmux.client_info()
-  def client_info(line) do
-    with [tty, session, created] <- String.split(line, "\t", parts: 3),
+  @spec client_info(String.t(), integer) :: Tmux.client_info()
+  def client_info(line, now) do
+    with [tty, session, created, active] <- String.split(line, "\t", parts: 4),
          true <- tty != "",
-         {created, ""} <- Integer.parse(created) do
-      %{tty: tty, session: session, created: created}
+         {created, ""} <- Integer.parse(created),
+         {active, ""} <- Integer.parse(active) do
+      %{tty: tty, session: session, created: created, quiet: max(now - active, 0)}
     else
       _ -> {:malformed, line}
     end

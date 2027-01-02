@@ -145,6 +145,11 @@ defmodule CodingAgentFramework.ScreenStandIn do
     pane unread (F-681); then Ctrl-O draws the menu again, its marker on its first option, and
     Ctrl-T draws the menu `:menu2` draws in its place. With `menu_garbles: :enter`, its first
     Enter is dropped instead, and the menu stays as it was;
+  - written for a release whose side question was captured (2.1.358, F-1100), an Enter of `/btw
+    <question>` draws that panel with the question, its session file `waiting` at `dialog open`
+    (F-1103). `side_answer!/2` says what it shows: `:drawn` at first, `:pending`, `:failed`, or
+    `:hidden`, the box as if the panel were still to come. A lone Escape closes it; every other key
+    draws it again. Each key it takes is a line of `<dir>/side_keys` (`side_keys/1`);
   - with `--name`, the rule above the box carries the name, as 2.1.322 draws a session started
     with `--name` (`──── name ─`, F-153's capture);
   - written with `logged_out: :expired`, each turn an Enter ends draws "● Login expired ·
@@ -181,6 +186,8 @@ defmodule CodingAgentFramework.ScreenStandIn do
   # The added-directory dialog's first option with no start prompt, and where its path goes.
   @no_dir "No, start without it"
   @added "@ADDED@"
+  # Where the side question's panel has its question.
+  @side "@QUESTION@"
   @unknown_dialog """
   ╭──────────────────────────────────────────────╮
   │ A new setting is ready for this project.     │
@@ -344,6 +351,19 @@ defmodule CodingAgentFramework.ScreenStandIn do
     end
   end
 
+  @doc "What the side question's panel in `dir` shows from its next draw on (F-1103)."
+  @spec side_answer!(Path.t(), :pending | :drawn | :failed | :hidden) :: :ok
+  def side_answer!(dir, answer) when answer in [:pending, :drawn, :failed, :hidden],
+    do: File.write!(Path.join(dir, "side_answer"), Atom.to_string(answer))
+
+  @doc "The keys the side question's panel took in `dir`, oldest first: `esc`, or the key."
+  def side_keys(dir) do
+    case File.read(Path.join(dir, "side_keys")) do
+      {:ok, text} -> String.split(text, "\n", trim: true)
+      {:error, :enoent} -> []
+    end
+  end
+
   @doc "The fixtures directory of `release`, in `caf_screen`'s tests."
   def fixtures(release),
     do: Path.expand("../../../caf_screen/test/fixtures/#{release}", __DIR__)
@@ -390,8 +410,22 @@ defmodule CodingAgentFramework.ScreenStandIn do
       menu!(screens, release, "menu2", @title2)
     end
 
+    if captured?.("side-question-failed.txt") do
+      for {answer, file} <- [pending: "answering-wide", drawn: "answered-wide", failed: "failed"] do
+        shown = File.read!(Path.join(fixtures(release), "side-question-#{file}.txt"))
+
+        shown =
+          Regex.replace(~r"^  /btw .*$"m, String.trim_trailing(shown, "\n"), "  /btw #{@side}")
+
+        File.write!(Path.join(screens, "side-#{answer}"), shown)
+      end
+    end
+
     ask!(screens, release)
-    permission!(screens, release, opts[:permission])
+
+    if captured?.("permission-menu-hook-marker-1.txt"),
+      do: permission!(screens, release, opts[:permission])
+
     dialog!(screens, release, "trust", " ", "No, exit", "Yes, I trust this folder")
 
     if captured?.("add-dir-dialog.txt") do
@@ -932,11 +966,16 @@ defmodule CodingAgentFramework.ScreenStandIn do
       drawing=''
       if [ -n "$winched" ]; then resized; fi
     }
+    # What the side question's panel shows, as the test last said (F-1103).
+    question=''
+    side() { if [ -f "#{dir}/side_answer" ]; then printf '%s' "$(<"#{dir}/side_answer")"; else printf drawn; fi; }
     paint() {
       printf '\\033[H\\033[2J'
       if [ $screen = running ] || [ $screen = limit_wait ] || [ $screen = garbled ] ||
          [ $screen = unknown_dialog ] || [ $screen = model_switch ]; then
         #{program!(:cat)} "#{screens}/$screen"
+      elif [ $screen = side ] && [ "$(side)" != hidden ]; then
+        local s; s=$(<"#{screens}/side-$(side)"); printf '%s' "${s/#{@side}/"$question"}"
       elif [ $screen = trust ] || [ $screen = imports ]; then
         #{program!(:cat)} "#{screens}/$screen-$drawn"
       elif [ $screen = add_dir ]; then
@@ -1157,6 +1196,14 @@ defmodule CodingAgentFramework.ScreenStandIn do
                    announce idle
                  fi ;;
         esac
+      elif [ $screen = side ]; then
+        # The side question's panel takes every key until a lone Escape (F-1087).
+        if [ "$key" = $'\\e' ]; then
+          seq=''; IFS= read -r -N2 -t 0.2 seq
+          key="esc$seq"
+          [ -z "$seq" ] && screen=idle && announce idle
+        fi
+        printf '%s\\n' "$key" >> "#{dir}/side_keys"
       elif [ $screen = theme ] || [ $screen = security_notes ]; then
         # An onboarding screen goes on at Enter, with its selected default (F-499).
         case $key in
@@ -1219,6 +1266,13 @@ defmodule CodingAgentFramework.ScreenStandIn do
           if [[ $box == '/model '* ]]; then model=${box#/model }; else effort=${box#/effort }; fi
           box='' view='' pastes=0
           [ "$status" = draw ] && statusline
+          read -t 0 || draw
+          continue
+        fi
+        # `/btw <question>`: its panel in the box's place, and no turn (F-1087).
+        if [[ $box == '/btw '* ]] && [ -f "#{screens}/side-drawn" ]; then
+          question=${box#/btw } box='' view='' pastes=0 screen=side
+          announce waiting
           read -t 0 || draw
           continue
         fi

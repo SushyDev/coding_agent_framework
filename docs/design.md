@@ -2192,6 +2192,28 @@ The ways out:
 Each answers `{:ok, …}`, `{:refused, why}` with no key sent (`:settled`, `:no_redraw_key`, the
 `Inlet`'s or the end's refusal), or `{:unknown, why}` once a key may have gone.
 
+**A side question's panel** (F-1103, `SideQuestion.tla`). `/btw <question>` asks Claude Code beside
+the session's turns, in a panel that takes every key until Escape. The `Inlet` has three short
+calls for it, so its one lane serves other sessions while the answer is written.
+
+- `side_open/4` types the question. It reads the release, the turn, the attached terminals and, last,
+  the screen. It sends a key only to an idle session with an empty box, whose terminals all had
+  their last input over `quiet:` ms ago. Each refusal names what it met.
+- `side_look/4` reads the panel: pending, drawn, failed, another question's, or none.
+- `side_close/4` sends one Escape, only over the panel of the same question, and reads the box back.
+
+From the open's first key to the close the session is held: a call that may send it a key waits in
+the queue, or is answered `{:refused, :busy}` at its last start. Other sessions are not held. After
+`hold:` ms the `Inlet` closes the panel itself, so a caller that died holds nothing for good.
+The hold is memory; the question is what tells an own panel from a person's, so a panel left open
+across a restart is still found and closed. A person's panel gets no key from these three calls, nor
+from a typed write: one that meets a panel answers as on a screen that can't be read, without the
+redraw key.
+
+A terminal's last input is tmux's `client_activity`: a person's keys, and also a mouse move, a focus
+report or the terminal's own reply. It errs only towards refusing. Two gaps stay: a key typed between
+the last read and the `Inlet`'s keys, and a person attached past tmux, to the session's dtach socket.
+
 **A refused call** (F-381) waits on no one, so it is no prompt: it is a row of its own,
 `Refusals`' (`caf_refusals`), which the operator reads beside the inbox so that a later unit
 (F-382) can allow exactly that action from there. A refusal is a tool call Claude Code's

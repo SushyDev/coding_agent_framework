@@ -8,7 +8,7 @@ defmodule CodingAgentFramework.Cli.SideQuestionTest do
   # that a real one is renewed.
   use CodingAgentFramework.CliCase, async: true
 
-  alias CodingAgentFramework.{Screen, ScriptedApi, TestHost, Timeline}
+  alias CodingAgentFramework.{Inlet, Screen, ScriptedApi, TestHost, Timeline, Tmux}
 
   @hold 120_000
   @question "go side"
@@ -243,6 +243,34 @@ defmodule CodingAgentFramework.Cli.SideQuestionTest do
     assert reading(ctx, ctx.main) == {:ok, %{state: :idle, box: :empty}}
     assert kept!(ctx, "closed", &(not (&1 =~ "esc to close")), "Noted.") == :none
     turn!(ctx, "go next", "Next.")
+  end
+
+  # The acts that open and close it unattended (F-1103), on the real program's box and panel.
+  test "the Inlet opens the panel, holds a write beside it, and closes it" do
+    ctx = panel!("inlet", 120)
+    await!(ctx, "the session file reads idle", fn -> idle(ctx) end, 60_000)
+    socket = {:socket, Path.join(ctx.home, "tmux.sock")}
+    {:ok, server} = Tmux.CLI.new(TestHost.programs(), socket)
+    inlet = start_supervised!({Inlet, tmux: server, see: TestHost.scaled(10_000)})
+    own = [release: release()]
+    turn = [turn: fn -> :ok end]
+    open = own ++ turn ++ [quiet: 120_000, hold: 300_000]
+
+    assert {:ok, :open} = Inlet.side_open(inlet, ctx.main, "go side", open)
+    assert {:ok, :pending} = Inlet.side_look(inlet, ctx.main, "go side", own)
+    stops = count(ctx, "Stop")
+    write = own ++ turn ++ [buffer: "caf-f1103"]
+    waits = Task.async(fn -> Inlet.type(inlet, ctx.main, "go next", write) end)
+    let_go!(ctx)
+    drawn = fn -> Inlet.side_look(inlet, ctx.main, "go side", own) end
+    await!(ctx, "the answer", fn -> with({:ok, :drawn} <- drawn.(), do: {:ok, true}) end, 60_000)
+    assert Task.yield(waits, 0) == nil
+
+    empty = %{state: :idle, box: :empty}
+    assert {:ok, {:closed, ^empty}} = Inlet.side_close(inlet, ctx.main, "go side", own)
+    assert {:ok, :sent} = Task.await(waits, TestHost.scaled(60_000))
+    await!(ctx, "the held turn ended", fn -> more(ctx, "Stop", stops) end, 180_000)
+    await_screen!(ctx, ctx.main, "Next.", 30_000)
   end
 
   defp panel!(form, width) do
