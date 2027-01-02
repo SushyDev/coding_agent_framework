@@ -16,16 +16,17 @@ defmodule CodingAgentFramework.SessionsAsideTest do
   setup {SessionsSetup, :sessions}
 
   setup ctx do
-    clock = start_supervised!({Agent, fn -> System.os_time(:millisecond) end})
+    time = {Agent, fn -> System.os_time(:millisecond) end}
+    clock = start_supervised!(Supervisor.child_spec(time, id: :clock))
     opts = Keyword.put(ctx.opts, :clock, fn -> Agent.get(clock, & &1) end)
     spec = Supervisor.child_spec({Sessions, opts}, id: :aside, restart: :temporary)
-    ctx = Map.merge(ctx, %{clock: clock, spec: spec, sessions: start_supervised!(spec)})
+    sessions = start_supervised!(spec)
 
     claude = ScreenStandIn.write!(ctx.dir, @release, stand_in_idle(), [])
     launch = SessionsSetup.launch(ctx, :at_start) |> Keyword.delete(:prompt)
     launch = Keyword.put(launch, :claude, claude)
-    assert {:ok, %{pid: pid}} = Sessions.start(ctx.sessions, "alpha", ctx.account, launch)
-    {:ok, Map.put(ctx, :pid, pid)}
+    assert {:ok, %{pid: pid}} = Sessions.start(sessions, "alpha", ctx.account, launch)
+    {:ok, clock: clock, spec: spec, sessions: sessions, pid: pid}
   end
 
   defp row(ctx), do: Table.get(ctx.table, "test", "alpha")
