@@ -349,6 +349,13 @@
 (* is as a quiet row, which has no bound. NewsWaits leaves the bound out:  *)
 (* a row that no other row comes for is never seen. Which rows are news is *)
 (* Owed.tla's.                                                             *)
+(*                                                                         *)
+(* The operator takes a message back (F-1099). Withdraw is one step of the *)
+(* table, as a mark is, so the two race once: a row still due and in no    *)
+(* hand is `withdrawn`, final; any other is refused. Only WithdrawSpec has *)
+(* that step. WithdrawSending takes a row that is sending back too. A wake *)
+(* line typed for a row before it was taken back may still start a turn,   *)
+(* which does not get the row.                                             *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -432,6 +439,7 @@ Breaks == {
     "QuietSkipped",          \* a tool call's context skips quiet now rows, as before F-591
     "NewsWaits",             \* news has no bound: it waits for a carrier for ever (F-1033)
     "OnePerTurn",            \* only quiet rows ride a carrier: one turn per waking row (F-638)
+    "WithdrawSending",       \* a row that is sending is taken back, and the operator told ok (F-1099)
     "RideJumps"              \* a ride its refused carrier left goes due again first, ahead of it
 }
 
@@ -959,6 +967,18 @@ Expire(i) ==
        \/ Break = "ExpireWentIn" /\ row[i].st = "sending" /\ row[i].via # "call"
     /\ pr[row[i].to] = 0 \/ Break = "ExpireWorking"
     /\ row' = TellExpired(i, [row EXCEPT ![i].st = "undelivered"])
+    /\ claimed' = claimed \ {i}
+    /\ UNCHANGED <<hand, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
+
+\* The operator takes a message back (F-1099): a row still due, in no hand,
+\* is withdrawn, final, in one step of the table, so a mark comes before it
+\* or never. The act answers ok in this step alone. A row that is sending,
+\* or in a hand, or that a call may have written, is refused: its text may be
+\* in. WithdrawSending answers ok for one that is sending.
+Withdraw(i) ==
+    /\ up /\ row[i].kind = "msg" /\ i \notin hand /\ i \notin unsure
+    /\ row[i].st = "due" \/ (Break = "WithdrawSending" /\ row[i].st = "sending")
+    /\ row' = [row EXCEPT ![i].st = "withdrawn"]
     /\ claimed' = claimed \ {i}
     /\ UNCHANGED <<hand, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
 
@@ -1793,12 +1813,18 @@ NextNews == Next \/ \E i \in Ids : Kept(Mailbox(NewsDue(i)))
 NewsSpec == /\ Init /\ [][NextNews]_vars /\ Fairness
             /\ \A i \in Ids : SF_vars(Kept(Mailbox(NewsDue(i))))
 
+\* The operator may take back any message, at any step, or never (F-1099): a
+\* step of WithdrawSpec alone, as the bound is of BoundSpec, with no fairness.
+NextWithdraw == Next \/ \E i \in Ids : Kept(Mailbox(Withdraw(i)))
+
+WithdrawSpec == Init /\ [][NextWithdraw]_vars /\ Fairness
+
 -----------------------------------------------------------------------------
 (* What must hold *)
 
 TypeOK ==
     /\ \A i \in Ids : /\ row[i].st \in {"none", "due", "sending", "delivered", "ended", "kept",
-                                       "unknown", "undelivered"}
+                                       "unknown", "undelivered", "withdrawn"}
                       /\ row[i].wakes \in 0..2
                       /\ row[i].redrawn \in BOOLEAN
                       /\ row[i].hook \in {"none", "held", "folded", "released", "out", "handed",
@@ -1847,6 +1873,14 @@ DeliveredWasTaken ==
 
 \* A row that says its session ended first is in no transcript.
 EndedNotDelivered == \A i \in Ids : row[i].st = "ended" => Count(i) = 0
+
+\* A withdrawn row is in no transcript, and no text of it is on its way
+\* (F-1099). It stays withdrawn: no mark, launch, hook, call or restart
+\* takes it, so it starts no turn. WithdrawSending breaks the first.
+WithdrawnNotIn ==
+    \A i \in Ids : row[i].st = "withdrawn" => NoSign(i) /\ i \notin hand
+WithdrawnStays ==
+    [][\A i \in Ids : row[i].st = "withdrawn" => row'[i] = row[i]]_row
 
 \* One answer per key: at most one reply, and never a reply and a notice.
 ReplyOnce == \A k \in Ids : Cardinality({j \in Answered(k) : row[j].kind = "reply"}) <= 1
@@ -1936,7 +1970,7 @@ ToolContextLeaves == \A i \in NowIds : row[i].st = "sending" /\ row[i].via = "to
 \* ever. Spec has no deliver bound: there a row is undelivered only by the
 \* wait bound, so only a wide one. BoundSpec checks OpenSettles.
 Settled(i) ==
-    \/ row[i].st \in {"delivered", "ended"}
+    \/ row[i].st \in {"delivered", "ended", "withdrawn"}
     \/ row[i].st = "unknown" /\ row[i].via # "tool_context" /\ row[i].to \in forced
     \/ row[i].st = "undelivered" /\ Waits(i)
 

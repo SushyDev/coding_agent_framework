@@ -14,7 +14,7 @@ defmodule CodingAgentFramework.MailboxRestartTest do
 
   alias CodingAgentFramework.{Accounts, Grants, Inlet, Intake, Mailbox, ScreenStandIn}
   alias CodingAgentFramework.Sessions
-  alias CodingAgentFramework.{SessionsSetup, Stream, Transcripts, WaiterStandIn}
+  alias CodingAgentFramework.{SessionsSetup, Stream, Tmux, Transcripts, WaiterStandIn}
   alias CodingAgentFramework.Mailbox.{Table, Transport}
 
   setup {SessionsSetup, :sessions}
@@ -108,6 +108,34 @@ defmodule CodingAgentFramework.MailboxRestartTest do
     assert {:ok, []} = Mailbox.open_to(mailbox, "d1")
   end
 
+  # F-1099: while the wake line is typed the row is in a hand, and the withdrawal is refused. After
+  # it, the row is taken back, and the one behind it goes at once: this Mailbox's wait bound is long.
+  test "a row that waits after its wake line is withdrawn, and the next one goes", ctx do
+    d1(ctx, ctx.sessions)
+    mailbox = start_mailbox(%{ctx | mopts: Keyword.delete(ctx.mopts, :wait_bound)}, :wake)
+    long = String.duplicate("x", Transport.Typed.bound())
+    {:ok, {:queued, one}} = Mailbox.message(mailbox, "main", "d1", long)
+    {:ok, {:queued, two}} = Mailbox.message(mailbox, "main", "d1", "hi")
+    wake = wake(ctx, one)
+    assert {:ok, [^wake]} = submitted(ctx, 1)
+
+    # The stand-in logs a line before it draws its empty box. A row typed between the two is refused
+    # by the screen and waits for its bound (F-240).
+    assert {:ok, :drawn} = await(fn -> if not shows?(ctx, wake), do: {:ok, :drawn} end)
+
+    assert {:ok, %{text: ^long}} =
+             await(fn ->
+               case Mailbox.withdraw_message(mailbox, "main", one) do
+                 {:refused, {:already_sent, "sending"}} -> nil
+                 {:ok, back} -> {:ok, back}
+               end
+             end)
+
+    line = "From main (message): hi [delivery #{Table.get(ctx.mtable, two).uuid}]"
+    assert {:ok, [^wake, ^line]} = submitted(ctx, 2)
+    assert %{status: "withdrawn"} = Table.get(ctx.mtable, one)
+  end
+
   # WakeOnce (Break_Delivery_WakeInMemory): the wake line's mark is in the table, written before
   # its keys, so a Mailbox started between the line and a waiter types no second one. The
   # bound runs from the same mark.
@@ -172,6 +200,13 @@ defmodule CodingAgentFramework.MailboxRestartTest do
   end
 
   defp wake(ctx, id), do: Transport.Typed.wake(Table.get(ctx.mtable, id).uuid)
+
+  defp shows?(ctx, line) do
+    {:ok, panes} = Tmux.list_panes(ctx.server)
+    pane = Enum.find_value(panes, &(&1.tag == "d1" && &1.pane))
+    {:ok, %{text: text}} = Tmux.capture(ctx.server, pane, "d1")
+    text =~ line
+  end
 
   # An Intake behind Bandit, its cues to the Mailbox of the moment, and a Sessions that puts the
   # waiter hook into a session's overlay, as `MailboxWaiterTest` sets them up.

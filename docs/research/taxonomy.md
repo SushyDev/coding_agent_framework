@@ -249,7 +249,7 @@ compile-checked attribute. The rest are in the table's moduledoc.
 | `agents` (`move`, a move's phase) | draining, stopping, copying, resuming | `sessions/table.ex:57` |
 | `delegates` (`status`) | waiting, starting, resuming, going_on, running, finished, failed, refused | `apps/caf_delegates/lib/coding_agent_framework/delegates/table.ex:82` |
 | `delegates` (`report`, `seat`) | none, held, taken; closing, free, asking | `delegates/table.ex:18`, `:28-30` |
-| `messages` (`status`) | queued, sending, delivered, ended, unknown, undelivered, kept | `apps/caf_mailbox/lib/coding_agent_framework/mailbox/table.ex:13-22` |
+| `messages` (`status`) | queued, sending, delivered, ended, withdrawn, unknown, undelivered, kept, carried, superseded | `apps/caf_mailbox/lib/coding_agent_framework/mailbox/table.ex:13-22` |
 | `messages` (`kind`) | msg, brief, resume, reply, report, notice, notify, ask, answer, withdrawn | `mailbox.ex:981`, `:420`, `:448`, `:1640`, `mailbox/table.ex:183` |
 | `main_starts` (`status`) | waiting, starting, running, refused | `apps/caf_mains/lib/coding_agent_framework/mains/starts.ex:9-21` |
 | `checkouts` (`state`) | absent, cloning, failed, ready, behind, dirty, ahead, off_trunk | `apps/caf_mains/lib/coding_agent_framework/mains/table.ex:8-10` |

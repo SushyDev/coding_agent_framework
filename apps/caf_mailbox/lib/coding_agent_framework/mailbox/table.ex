@@ -17,6 +17,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   the operator forced its addressee's end, F-170: never resent, never counted delivered), or
   `undelivered` (never typed or read: no waiter came within the wait bound, F-240, or a quiet
   notice of progress its report replaced, attempt `["replaced", <brief uuid>]`, F-644), or
+  `withdrawn` (its sender took it back while it was `queued`, F-1099; never sent, and final), or
   `queued` again if it did not go
   in, under the `uuid` it was stored with; `again` says it was made due again, so it goes first.
   `wake` is 0 for a quiet row (F-488): it never goes by itself, and rides the next waking row
@@ -429,8 +430,9 @@ defmodule CodingAgentFramework.Mailbox.Table do
 
   @doc """
   The rows not delivered, whatever holds them, oldest first: `queued`, `sending`, `unknown`,
-  or `undelivered` (F-683), each with its `attempt` as stored. A row `ended`, `kept`, `delivered`
-  or `superseded` is not here, nor an `undelivered` one a report replaced (attempt `replaced`).
+  or `undelivered` (F-683), each with its `attempt` as stored. A row `ended`, `kept`, `delivered`,
+  `withdrawn` or `superseded` is not here, nor an `undelivered` one a report replaced (attempt
+  `replaced`).
   Read-only; `open_rows/1` stays what the `Mailbox` acts on.
   """
   @spec not_delivered_rows(db) :: [map]
@@ -747,7 +749,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   defp newer(db, m) do
     where =
       "from_agent = ?1 AND to_agent = ?2 AND id > ?3 AND head IS NOT NULL AND head != ?4 AND " <>
-        "status NOT IN ('undelivered', 'ended') ORDER BY id DESC LIMIT 1"
+        "status NOT IN ('undelivered', 'ended', 'withdrawn') ORDER BY id DESC LIMIT 1"
 
     case select(db, where, [m.from_agent, m.to_agent, m.id, m.head]) do
       [n] -> n.id

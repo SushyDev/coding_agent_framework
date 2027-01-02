@@ -48,6 +48,9 @@
 (*    is short enough alone is due again, once, and that order has no      *)
 (*    other text. So rule 9 holds for an order with one message only. The  *)
 (*    others are due again too, each for itself.                           *)
+(* 15. The operator takes back a message that is due, and that no word     *)
+(*    says went in (F-1099). Nothing takes back an order that was written, *)
+(*    so one that is `sending` is refused, also while its host is away.    *)
 (*                                                                         *)
 (* The code marks less than the model: a refused row goes only to another  *)
 (* run than the one that refused it. While that run lives, rule 8's bound  *)
@@ -110,7 +113,8 @@ Breaks == {
     "NumberLast",   \* a start looks at the rows first, and then takes the highest number
     "BusyPasses",   \* the cursor passes a word although the store was busy
     "TextWaits",    \* a row that a node refused for its text is due again
-    "RidesEnd"      \* a row ends for the length of the others in its order
+    "RidesEnd",     \* a row ends for the length of the others in its order
+    "WithdrawsSent" \* a message that is `sending` is taken back too
 }
 
 ASSUME Break \in Breaks /\ Away \in BOOLEAN /\ Text \in {"own", "rides", "long"}
@@ -281,6 +285,12 @@ Expires ==
     /\ row' = "undelivered" /\ told' = told \union {"out"}
     /\ UNCHANGED <<hand, mark, alone, owes, words, link, nodes, counts>>
 
+\* The operator takes the message back. No step here reaches a host.
+Withdraws ==
+    /\ row = "queued" \/ (Break = "WithdrawsSent" /\ row = "sending")
+    /\ ~WentIn /\ row' = "withdrawn"
+    /\ UNCHANGED <<hand, mark, alone, told, owes, words, link, nodes, counts>>
+
 \* A start takes the highest number at once. A word that comes before it does is one that the look at
 \* every row finds.
 Crashes ==
@@ -379,7 +389,8 @@ LosesStore(h) ==
 Node(k) == GoesIn(k) \/ \E w \in {"done", "refused", "text", "unknown"} : Settles(k, w)
 
 Next ==
-    \/ Marks \/ Asks \/ Tells \/ Follows \/ TellsAfter \/ Expires \/ Crashes \/ GivesUp
+    \/ Marks \/ Asks \/ Tells \/ Follows \/ TellsAfter \/ Expires \/ Withdraws
+    \/ Crashes \/ GivesUp
     \/ PassesWord \/ LookedAtAll \/ NumberAfter
     \/ \E c \in calls : Writes(c) \/ TooLong(c)
     \/ \E h \in Hosts : Takes(h) \/ Applies(h) \/ Passes(h) \/ LosesStore(h)
@@ -399,7 +410,7 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 (* What must hold *)
 
 TypeOK ==
-    /\ row \in {"queued", "sending", "unknown", "delivered", "undelivered"}
+    /\ row \in {"queued", "sending", "unknown", "delivered", "undelivered", "withdrawn"}
     /\ alone \subseteq 1..(MaxHands + 1)
     /\ hand \in Hands /\ mark \in 0..MaxFences /\ fence \in Fences
     /\ told \subseteq {"unknown", "in", "out"} /\ owes \subseteq {"unknown", "in", "out"}
@@ -422,6 +433,12 @@ DeliveredIsTrue == row = "delivered" => turns = 1
 OutIsTrue ==
     row \in {"queued", "undelivered"} /\ ~WentIn =>
         /\ turns = 0 /\ limbo = {} /\ \A k \in 1..MaxHands : ord[k] \notin {"open", "in"}
+
+\* A message that was taken back never goes in, whatever a host or a word does later.
+WithdrawnIsOut ==
+    row = "withdrawn" =>
+        /\ turns = 0 /\ ~WentIn /\ limbo = {}
+        /\ \A k \in 1..MaxHands : ord[k] \notin {"open", "in"}
 
 \* While the order of a hand is not written, no word says that the message went in.
 UnwrittenIsOut == row = "sending" /\ ~Written => ~WentIn
