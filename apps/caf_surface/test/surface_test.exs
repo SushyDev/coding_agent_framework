@@ -2066,8 +2066,9 @@ defmodule CodingAgentFramework.SurfaceTest do
     # clear (F-183).
     "watch" => [:prompts, :recoveries, :absent_mains, :stuck_backgrounds, :limits],
     # A login a check refused is a login prompt (F-181); a mark cleared lets rows held at a
-    # logged-out screen go in (F-582). A node tells its instance each change (F-891).
-    "logins" => [:prompts, :mailbox, :login_facts],
+    # logged-out screen go in (F-582). A node tells its instance each change (F-891). A resume that
+    # waits for its main's own account goes on once that one is logged in again (F-1093).
+    "logins" => [:prompts, :mains, :mailbox, :login_facts],
     # A run on another host takes a message, and its word settles the row (F-929).
     # A give-up takes the agent's request out of the inbox. An agent that ended there gives back what it held.
     "host_agents" => [:ends, :host_caller, :host_reports, :mailbox, :prompts],
