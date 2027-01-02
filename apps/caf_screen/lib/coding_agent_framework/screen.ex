@@ -69,7 +69,8 @@ defmodule CodingAgentFramework.Screen do
       with `paths:`, the external paths it lists, and `shortened:`, those of them drawn
       shortened: a path wider than the pane is cut in its middle with `…` on one line, never
       wrapped, so it reads as one path that is not whole), `:add_dir` (2.1.354's dialog for a
-      directory given by `--add-dir` that no trust mark covers), `:permission` and `:usage_limit_menu`
+      directory given by `--add-dir` that no trust mark covers, that one path its `paths:`),
+      `:permission` and `:usage_limit_menu`
       (the menu at a usage limit, in place of the input box; its options are read by label,
       since the third is what the account allows, F-181's new-4). The two a start meets first,
       `:trust` and `:imports`, send no hook event. A new account's onboarding draws two more
@@ -1566,6 +1567,19 @@ defmodule CodingAgentFramework.Screen do
          true <- listed != [] and Enum.all?(listed, &(indent(&1) > depth)) do
       paths = Enum.map(listed, &String.trim/1)
       {:ok, %{paths: paths, shortened: Enum.filter(paths, &String.contains?(&1, kind.shortened))}}
+    else
+      _ -> :error
+    end
+  end
+
+  # The one path a dialog asks about, under its title with a blank line between (F-1097). A path
+  # wider than the pane goes on over the next lines, up to the blank line under it. It breaks
+  # within the path, or at a space, which the pane then does not show.
+  defp paths(body, %{path: true, title: title}) do
+    with [_ | after_it] <- Enum.drop_while(body, &(String.trim(&1) != title)),
+         [_ | _] = lines <-
+           after_it |> Enum.drop_while(&(&1 == "")) |> Enum.take_while(&(&1 != "")) do
+      {:ok, %{paths: [Enum.map_join(lines, &String.trim/1)], shortened: []}}
     else
       _ -> :error
     end

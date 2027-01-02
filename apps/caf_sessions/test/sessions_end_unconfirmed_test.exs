@@ -12,6 +12,9 @@ defmodule CodingAgentFramework.SessionsEndUnconfirmedTest do
   alias CodingAgentFramework.{Holder, Inlet, ScreenStandIn, Sessions, SessionsSetup}
   alias CodingAgentFramework.Sessions.Table
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   setup {SessionsSetup, :sessions}
 
   setup ctx do
@@ -27,29 +30,31 @@ defmodule CodingAgentFramework.SessionsEndUnconfirmedTest do
     {:ok, repo: repo, sessions: sessions}
   end
 
-  # The case F-841 was found on: the due directory's mark refused, so 2.1.354 asks about it,
-  # and the start, which takes no such dialog, is unknown at its deadline (F-843 makes it a
-  # dialog). Its end reads the held record and sends SIGTERM; no key is pressed.
+  # A dialog `Screen` does not know: the start is unknown at its deadline. Its end reads the
+  # held record and sends SIGTERM; no key is pressed. (F-841 was found on the added-directory
+  # dialog, which `Sessions` takes since F-1097.)
   # EndEnds, TermsOnlyHeld, EndedIsGone, NeverRefused.
   test "an end of an unknown delegate on a dialog it does not take ends its process", ctx do
-    claude = ScreenStandIn.write!(ctx.dir, "2.1.354", stand_in_idle(), dialogs: [:add_dir])
-    lock = Path.join(ctx.account.config_dir, ".claude.json.lock")
-    File.mkdir!(lock)
+    opts = [unknown_dialog: true, session_file: false]
+    claude = ScreenStandIn.write!(ctx.dir, "2.1.354", stand_in_idle(), opts)
     start = start_task(ctx, "d1", delegate(ctx, claude))
 
-    assert {:ok, _} = await(fn -> if ScreenStandIn.draws(ctx.dir) > 0, do: {:ok, :drawn} end)
+    assert {:ok, _} = await(fn -> if ScreenStandIn.argvs(ctx.dir) != [], do: {:ok, :ran} end)
     assert {:ok, _} = row_when(ctx, "d1", &(&1.release == "2.1.354"))
     Agent.update(ctx.clock, &(&1 + 3_600_000))
     assert {:unknown, _} = Task.await(start, scaled(30_000))
     assert %{status: "unknown", role: "parent", kind: "delegate"} = row(ctx, "d1")
     assert {:ok, :live} = Holder.state(ctx.holder, "d1")
 
-    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "d1", timeout: scaled(10_000))
+    assert {:ok, :stopped} =
+             Sessions.stop(ctx.sessions, "d1", press: @press, timeout: scaled(10_000))
+
     assert %{status: "refused", reason: "stopped"} = row(ctx, "d1")
     refute match?({:ok, :live}, Holder.state(ctx.holder, "d1"))
     assert ScreenStandIn.dialog_keys(ctx.dir) == []
-    refute File.exists?(Path.join(ctx.dir, "add_dir"))
-    assert {:refused, {:not_running, "refused"}} = Sessions.stop(ctx.sessions, "d1")
+
+    assert {:refused, {:not_running, "refused"}} =
+             Sessions.stop(ctx.sessions, "d1", press: @press)
   end
 
   # A start in its worktree's setup holds no record yet: its end is refused `unread`, nothing
@@ -61,13 +66,16 @@ defmodule CodingAgentFramework.SessionsEndUnconfirmedTest do
     start = start_task(ctx, "d2", tree_delegate(ctx, claude, "unit/d2", gate))
     assert {:ok, _} = row_when(ctx, "d2", &(&1.status == "starting"))
 
-    assert {:refused, {:unread, {:not_held, :tree}}} = Sessions.stop(ctx.sessions, "d2")
+    assert {:refused, {:unread, {:not_held, :tree}}} =
+             Sessions.stop(ctx.sessions, "d2", press: @press)
 
     File.write!(gate, "")
-    assert {:ok, _} = await(fn -> if ScreenStandIn.draws(ctx.dir) > 0, do: {:ok, :drawn} end)
+    assert {:ok, _} = await(fn -> if ScreenStandIn.argvs(ctx.dir) != [], do: {:ok, :ran} end)
     assert {:ok, :live} = Holder.state(ctx.holder, "d2")
 
-    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "d2", timeout: scaled(10_000))
+    assert {:ok, :stopped} =
+             Sessions.stop(ctx.sessions, "d2", press: @press, timeout: scaled(10_000))
+
     assert {:refused, :stopped} = Task.await(start, scaled(30_000))
     assert %{status: "refused", reason: "stopped"} = row(ctx, "d2")
     refute match?({:ok, :live}, Holder.state(ctx.holder, "d2"))
@@ -84,7 +92,8 @@ defmodule CodingAgentFramework.SessionsEndUnconfirmedTest do
     assert {:ok, _} = row_when(ctx, "d3", &(&1.status == "starting"))
 
     for _ <- 1..20 do
-      assert {:refused, {:unread, {:not_held, :tree}}} = Sessions.stop(ctx.sessions, "d3")
+      assert {:refused, {:unread, {:not_held, :tree}}} =
+               Sessions.stop(ctx.sessions, "d3", press: @press)
     end
 
     File.write!(gate, "")
@@ -109,14 +118,12 @@ defmodule CodingAgentFramework.SessionsEndUnconfirmedTest do
   # In a worktree whose setup waits for `gate`, bounded by its own deadline. The setup's
   # environment has no PATH, so its programs are named by their paths.
   defp tree_delegate(ctx, claude, branch, gate) do
-    wait = ~s(while [ ! -e "$1" ]; do "$2" 0.05; done)
-
     project = %{
       name: "app",
       repo: ctx.repo,
       trunk: "main",
       remote: nil,
-      setup: [[program!(:sh), "-c", wait, "sh", gate, program!(:sleep)]],
+      setup: [[program!(:sh), "-c", shell_until_file(gate)]],
       setup_timeout: scaled(30_000),
       env: %{"HOME" => ctx.dir}
     }

@@ -40,9 +40,10 @@ defmodule CodingAgentFramework.Prompts do
   `"permission:host:<row>"` and `"denied:host:<row>"` (another host's, whose name is then its
   `host`; nil for one of here),
   `"stop_cap:<intake id>"`, `"dialog:<agent>:<start>:<dialog>"`,
-  `"dialog:<agent>:<at>:start_menu"` and `"dialog:<agent>:<at>:menu"` (`at` the wall-clock ms
-  of the read that found the menu, a start's or a running screen's, so each menu of one start
-  is its own prompt, F-206),
+  `"dialog:<agent>:<at>:start_menu"`, `"dialog:<agent>:<at>:add_dir"` and
+  `"dialog:<agent>:<at>:menu"` (`at` the wall-clock ms of the read that found it, on a start or
+  on a running screen, so each menu of one start is its own prompt, F-206, and each directory,
+  F-1097),
   `"ask:<mailbox id>"`, `"remedy:<symptom id>"`, `"login:<account>:<refused_at>"` (`refused_at`
   the wall-clock ms of the check that refused it, so an account refused again after a login
   is a new prompt, F-205), `"login:<host>:<account>:<refused_at>"` (another host's, F-891: the
@@ -756,7 +757,7 @@ defmodule CodingAgentFramework.Prompts do
   end
 
   @doc """
-  Answers the startup dialog `kind` (`"trust"`, `"imports"`) agent `agent` shows, by its option
+  Answers the startup dialog `kind` (`"trust"`, `"imports"`, `"add_dir"`) agent `agent` shows, by its option
   `label`, as `who`: `answer/5` of that dialog's prompt, for a caller that names the agent and
   the dialog rather than the prompt (the operator's `answer_startup`). Answers as `answer/5`;
   `{:refused, :settled}` when the agent's row shows no such dialog but did once (its start went
@@ -1987,10 +1988,11 @@ defmodule CodingAgentFramework.Prompts do
   defp menu_text(%{title: title} = d), do: [Enum.join([title | d[:detail] || []], " ")]
   defp menu_text(_dialog), do: []
 
-  # A start's menu is keyed by its read (F-206), so each menu of one start is its own prompt.
+  # A start's menu is keyed by its read (F-206), and so is an added directory (F-1097), so each
+  # menu and each directory of one start is its own prompt.
   defp dialogs(rows) do
     for %{} = row <- rows, d = Agents.dialog(row), status = dialog_status(d.answers[d.kind]) do
-      key = if d.kind == :start_menu, do: d.at, else: row.started_at
+      key = if Dialog.by_read?(d.kind), do: d.at, else: row.started_at
 
       fields = %{
         id: "dialog:#{row.name}:#{key}:#{d.kind}",
@@ -1998,7 +2000,7 @@ defmodule CodingAgentFramework.Prompts do
         status: status,
         subagent: nil,
         # A start's menu names its title (F-203) and the lines under it, which may be all that
-        # tells it from the next (F-997); the imports dialog its paths.
+        # tells it from the next (F-997); the imports dialog its paths, an added directory its one.
         text: Menu.seeable(Enum.join(["#{d.kind} dialog" | menu_text(d) ++ d.paths], ": ")),
         options: d.options,
         opened_at: row.updated_at,
@@ -2686,8 +2688,9 @@ defmodule CodingAgentFramework.Prompts do
 
   defp dialog(owners, %{agent: agent, id: id}, label, opts) do
     [_, _, key, kind] = String.split(id, ":")
-    # A start's menu's id names its read, which the answer must still be for (F-206).
-    opts = if kind == "start_menu", do: opts ++ [at: int(key)], else: opts
+    # The id of a start's menu or an added directory names its read, which the answer must
+    # still be for (F-206, F-1097).
+    opts = if kind in ["start_menu", "add_dir"], do: opts ++ [at: int(key)], else: opts
 
     case Sessions.answer_dialog(owners.sessions, agent, kind, label, opts) do
       {:refused, why}

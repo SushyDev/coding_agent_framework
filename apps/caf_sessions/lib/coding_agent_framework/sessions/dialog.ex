@@ -30,6 +30,12 @@ defmodule CodingAgentFramework.Sessions.Dialog do
   title, detail and options, F-997), or of any menu once the row's was sent, is a new read; an answer to an
   earlier read is no answer to it (`answers/1`), so each menu is asked and pressed once.
 
+  A directory given by `--add-dir` that no trust mark covers draws a dialog too (`:add_dir`,
+  F-1097), one for each such directory, one after another. So it is keyed by its read as a
+  start's menu is (`by_read?/1`), and its `paths` hold the directory it asks about. No rule of
+  the operator's answers it. Its first option is `No, exit` on a start that carries a prompt,
+  and ends it; on any other start it is `No, start without it`, and the start goes on.
+
       iex> alias CodingAgentFramework.Sessions.Dialog
       iex> screen = %{state: :dialog, kind: :trust, options: ["No, exit", "Yes"], selected: "No, exit"}
       iex> row = %{dialog: Dialog.encode(screen), answers: nil}
@@ -42,10 +48,11 @@ defmodule CodingAgentFramework.Sessions.Dialog do
   """
 
   @first_run [:theme, :security_notes]
-  @kinds [:trust, :imports, :start_menu] ++ @first_run
+  @by_read [:start_menu, :add_dir]
+  @kinds [:trust, :imports] ++ @by_read ++ @first_run
 
   @typedoc "A startup dialog's kind."
-  @type kind :: :trust | :imports | :start_menu | :theme | :security_notes
+  @type kind :: :trust | :imports | :start_menu | :add_dir | :theme | :security_notes
 
   @doc "The kinds a start meets before its first turn: those `Sessions` reads and answers."
   @spec kinds() :: [kind]
@@ -75,6 +82,18 @@ defmodule CodingAgentFramework.Sessions.Dialog do
   @doc "The kinds of a new account's onboarding screens (F-499), which the operator's rule answers."
   @spec first_run_kinds() :: [kind]
   def first_run_kinds, do: @first_run
+
+  @doc """
+  Whether a start may show several dialogs of `kind`, so each is keyed by its read's `at`
+  (`seen/3`), its answer's and its prompt's too: a start's menu and an added directory.
+
+      iex> CodingAgentFramework.Sessions.Dialog.by_read?(:add_dir)
+      true
+      iex> CodingAgentFramework.Sessions.Dialog.by_read?(:trust)
+      false
+  """
+  @spec by_read?(kind) :: boolean
+  def by_read?(kind), do: kind in @by_read
 
   @doc "Whether a `Screen` reading is a startup dialog: a start's menu among them."
   @spec startup?(map) :: boolean
@@ -107,9 +126,10 @@ defmodule CodingAgentFramework.Sessions.Dialog do
 
   @doc """
   The row's `dialog` column for a startup dialog `Screen` read at `now` (`Dialog.tla`'s Read):
-  `encode/1`'s, and for a start's menu its read's `at`. The menu the row shows keeps its `at`
-  while the pane shows the same menu (its title, detail, options and count) and its answer was
-  not sent; any other menu is a new read, `at` now.
+  `encode/1`'s, and for a kind keyed by its read (`by_read?/1`) its read's `at`. The dialog the
+  row shows keeps its `at` while the pane shows the same one (a menu's title, detail, options
+  and count, an added directory's path) and its answer was not sent; any other is a new read,
+  `at` now.
 
       iex> alias CodingAgentFramework.Sessions.Dialog
       iex> screen = %{state: :dialog, kind: :menu, title: "Pick a style", detail: [],
@@ -123,50 +143,60 @@ defmodule CodingAgentFramework.Sessions.Dialog do
       200
       iex> Dialog.seen(%{dialog: first, answers: nil}, %{screen | detail: ["For diffs"]}, 200).at
       200
+      iex> added = %{state: :dialog, kind: :add_dir, paths: ["/srv/a"], shortened: [],
+      ...>   options: ["No, exit", "Yes, add it"], selected: "No, exit"}
+      iex> first = Dialog.seen(%{dialog: nil, answers: nil}, added, 100)
+      iex> Dialog.seen(%{dialog: first, answers: nil}, added, 200).at
+      100
+      iex> Dialog.seen(%{dialog: first, answers: nil}, %{added | paths: ["/srv/b"]}, 200).at
+      200
   """
   @spec seen(map, map, integer) :: map
-  def seen(row, %{state: :dialog, kind: :menu} = screen, now) do
+  def seen(row, screen, now) do
     fresh = encode(screen)
+    if by_read?(fresh.kind), do: Map.put(fresh, :at, read_at(row, fresh, now)), else: fresh
+  end
 
+  defp read_at(row, fresh, now) do
     shown = shown(row)
     last = shown[:at]
 
-    at =
-      cond do
-        not is_integer(last) -> now
-        match?(%{mark: "sent"}, answers(row)[:start_menu]) -> new_read(now, last)
-        same?(shown, fresh) -> last
-        true -> new_read(now, last)
-      end
-
-    Map.put(fresh, :at, at)
+    cond do
+      not is_integer(last) -> now
+      match?(%{mark: "sent"}, answers(row)[fresh.kind]) -> new_read(now, last)
+      same?(shown, fresh) -> last
+      true -> new_read(now, last)
+    end
   end
 
-  def seen(_row, screen, _now), do: encode(screen)
-
-  defp same?(a, b), do: Enum.all?([:title, :detail, :options, :count], &(a[&1] == b[&1]))
+  defp same?(a, b),
+    do: Enum.all?([:kind, :title, :detail, :options, :count, :paths], &(a[&1] == b[&1]))
 
   # A new read's key is later than the last one, even on a clock that has not moved.
   defp new_read(now, last), do: max(now, last + 1)
 
   @doc """
   What the Inlet's checked press names for `kind` on the row (`Inlet.choose/5`): the kind, or
-  for a start's menu `{:menu, title, detail, options, count}`, the menu the pane must still show.
+  for a start's menu `{:menu, title, detail, options, count}`, the menu the pane must still show,
+  and for an added directory `{:add_dir, paths}`, since the next one draws the same dialog.
   """
   @spec press_kind(map, kind) ::
-          kind | {:menu, String.t(), [String.t()] | nil, [String.t()], String.t() | nil}
+          kind
+          | {:menu, String.t(), [String.t()] | nil, [String.t()], String.t() | nil}
+          | {:add_dir, [String.t()]}
   def press_kind(row, :start_menu) do
     %{title: title, detail: detail, options: options, count: count} = shown(row)
     {:menu, title, detail, options, count}
   end
 
+  def press_kind(row, :add_dir), do: {:add_dir, shown(row).paths}
   def press_kind(_row, kind), do: kind
 
   @doc """
   The dialog the row shows, or showed last: `%{kind, options, selected, paths, shortened}`
   (`shortened` the paths the pane drew cut in their middle, `Screen`'s), and a start's menu's
-  `title`, `detail` (nil on a row written before it was kept) and `at` (its read's, `seen/3`);
-  or nil.
+  `title`, `detail` (nil on a row written before it was kept) and `at` (its read's, `seen/3`),
+  and an added directory's `at`; or nil.
   """
   @spec shown(map | nil) :: map | nil
   def shown(%{dialog: text}) when is_binary(text) do
@@ -181,15 +211,21 @@ defmodule CodingAgentFramework.Sessions.Dialog do
             shortened: d["shortened"] || []
           }
 
-          if kind == :start_menu,
-            do:
+          case kind do
+            :start_menu ->
               Map.merge(shown, %{
                 title: d["title"],
                 detail: d["detail"],
                 count: d["count"],
                 at: d["at"]
-              }),
-            else: shown
+              })
+
+            :add_dir ->
+              Map.put(shown, :at, d["at"])
+
+            _ ->
+              shown
+          end
         end
 
       _ ->
@@ -202,9 +238,10 @@ defmodule CodingAgentFramework.Sessions.Dialog do
 
   @doc """
   Each kind's answer on the row: `%{kind => %{label: label, mark: mark}}`, with `act` (its row
-  in `Acts`) and `cleared: true` (a person cleared a cut press of it) when it has them. A
-  start's menu's answer holds `at`, the read it answers, and is the row's only while the row
-  shows that read (F-206): an answer to an earlier menu is none to the one shown now.
+  in `Acts`) and `cleared: true` (a person cleared a cut press of it) when it has them. The
+  answer of a kind keyed by its read (`by_read?/1`) holds `at`, the read it answers, and is the
+  row's only while the row shows that read (F-206): an answer to an earlier menu is none to the
+  one shown now.
 
       iex> alias CodingAgentFramework.Sessions.Dialog
       iex> answers = ~s({"start_menu":{"label":"Dark","mark":"sent","at":100}})
@@ -221,7 +258,7 @@ defmodule CodingAgentFramework.Sessions.Dialog do
 
         for {name, %{"label" => label, "mark" => mark} = a} <- all,
             kind = kind(name),
-            kind != :start_menu or a["at"] == read,
+            not by_read?(kind) or a["at"] == read,
             into: %{} do
           extra =
             for {k, v} <- [act: a["act"], cleared: a["cleared"], at: a["at"]], v, do: {k, v}
@@ -238,8 +275,8 @@ defmodule CodingAgentFramework.Sessions.Dialog do
 
   @doc """
   The row's answers with `kind`'s marked `mark`, as the column stores them, with `fields`
-  (`act:`) over what the answer had. A start's menu's answer holds the read the row shows
-  (`at`). A refusal, which pressed nothing, takes the mark back to what it was before the
+  (`act:`) over what the answer had. The answer of a kind keyed by its read holds the read the
+  row shows (`at`). A refusal, which pressed nothing, takes the mark back to what it was before the
   press: none, or `cleared`.
   """
   @spec mark(map, kind, String.t(), String.t() | nil, keyword) :: map
@@ -257,7 +294,7 @@ defmodule CodingAgentFramework.Sessions.Dialog do
   def mark(row, kind, label, mark, fields) do
     all = answers(row)
     old = Map.take(all[kind] || %{}, [:act, :cleared])
-    read = if kind == :start_menu, do: [at: shown(row)[:at]], else: []
+    read = if by_read?(kind), do: [at: shown(row)[:at]], else: []
     Map.put(all, kind, Map.merge(old, Map.new([label: label, mark: mark] ++ read ++ fields)))
   end
 
@@ -330,9 +367,9 @@ defmodule CodingAgentFramework.Sessions.Dialog do
 
   @doc """
   Whether `label` may answer `kind` on this row now: the row shows that dialog, with that
-  option, and no answer to it has been marked but a `cleared` one. For a start's menu, `at`
-  names the read answered (its prompt's), or nil for the one shown. Refusals: `{:shown, kind |
-  nil}` (another dialog, or none), `{:read, at}` (another menu, the row's read at `at`),
+  option, and no answer to it has been marked but a `cleared` one. For a kind keyed by its read,
+  `at` names the read answered (its prompt's), or nil for the one shown. Refusals: `{:shown, kind |
+  nil}` (another dialog, or none), `{:read, at}` (another read, the row's at `at`),
   `{:no_option, label}`, `{:answered, mark}`.
 
       iex> alias CodingAgentFramework.Sessions.Dialog
@@ -359,7 +396,8 @@ defmodule CodingAgentFramework.Sessions.Dialog do
   The option an end presses on the row's dialog (F-231, `Dialog.tla`'s EndPress): the trust
   dialog's exit option, `No, exit`, while it may still be answered (`check/4`). Refused
   `{:no_exit, kind}` for a dialog with no exit option (the imports dialog goes on with imports
-  off; a start's menu names none), or `check/4`'s refusal: an end then sends SIGTERM instead.
+  off; a start's menu names none; an added directory's first option exits on some starts only),
+  or `check/4`'s refusal: an end then sends SIGTERM instead.
 
       iex> alias CodingAgentFramework.Sessions.Dialog
       iex> row = %{dialog: %{kind: :trust, options: ["No, exit", "Yes"]}, answers: nil}

@@ -1883,7 +1883,7 @@ by label, a default, a deadline, its owner and its status (`open`, `answering`, 
 |---|---|---|
 | `permission` | `Sessions`, from a held `PermissionRequest`, a subagent's included (the hook names it); a headless delegate's `can_use_tool` request held in its `Stream` fold (F-190) | `Intake`'s hold; `Stream.answer/5` |
 | `question` | `ask`, and Claude Code's question tool intercepted | `Mailbox`, a row to the agent |
-| `startup` | `Sessions`, from a dialog read on the pane: trust, imports, a new account's onboarding screens (`theme`, `security_notes`, F-499, which the operator's rule presses), and a numbered menu no rule names before the session file, an onboarding menu say (`start_menu`, F-203, its options, no default); and any numbered menu no rule names on a running interactive session's screen (F-198), its options and `esc`, with no default and no deadline | `Sessions`' checked press; a menu's read back, the marker on the label before Enter |
+| `startup` | `Sessions`, from a dialog read on the pane: trust, imports, a directory of `--add-dir` no mark covers (`add_dir`, F-1097), a new account's onboarding screens (`theme`, `security_notes`, F-499, which the operator's rule presses), and a numbered menu no rule names before the session file, an onboarding menu say (`start_menu`, F-203, its options, no default); and any numbered menu no rule names on a running interactive session's screen (F-198), its options and `esc`, with no default and no deadline | `Sessions`' checked press; a menu's read back, the marker on the label before Enter |
 | `plan` | `Sessions`, from a held call of Claude Code's plan exit | `Intake`'s hold |
 | `elicitation` | `Sessions`, from an MCP server's request for input, held by its hook | `Intake`'s hold |
 | `limit` | the start's owner (`Delegates`, `Mains`), for a start or resume every usable account refuses at a usage limit: its row `waiting` for the soonest reset, `wait` (its default at its deadline, the reset plus a margin) or `leave` (F-196); `Sessions`, with no deadline, for a `limited` agent past its bound of go-ons, a menu still shown after a press whose outcome is unknown, or a wait still shown past its reset ("Usage limits"); for a main session limited past `move_after` with another account that has room, offering "move to <account>" beside "wait" (F-181), one prompt per account and limit for all its mains (`limit:account:<account>:<until>`, each main ticked; F-416c); for a main session whose account reached its weekly share, `limit:share:<agent>:<account>:<resets_at>`, offering `move` beside `stay` (F-1089); `Mains`, for a resume whose own account is refused while another has room, `limit:start:main:<row>:<account>:<asked_at>`, offering `resume` beside `wait` (F-1093) | the owner's row: it waits and picks its account again at its deadline, or is refused `left`; `Sessions`: go on now (the press cleared, the bound started again), move (a main's, only by this answer), or leave it; the account's: the mains to move, each once, or `wait` (none), with no deadline; the share's: one move to the account it named, or none in that weekly window, with no deadline; the resume's: on the account it named, or the wait for its own, with no deadline |
@@ -5711,7 +5711,8 @@ runs, as a start's confirm makes it. "No, exit" ends the process, and the row is
 person may give up a start without answering: `Sessions.stop/3` of a row on a dialog, or the
 operator's `end` of a main session on one, presses the trust dialog's exit option, `No,
 exit`, as a person's answer, checked, an act in `Acts` (F-231, `Dialog.tla`'s EndPress). A
-dialog with no exit option (the imports dialog, a start's menu), one whose answer is marked, or
+dialog with no exit option (the imports dialog, a start's menu, an added directory, whose first
+option exits on some starts only), one whose answer is marked, or
 a press that did not end the process, gets SIGTERM to its held program's record
 (`Holder.Process`, F-144; EndTerm). The row is `stopped` once its process is gone, or `ended`
 for an end, and from the ask on it is never confirmed running: a session asked to end runs no
@@ -5731,8 +5732,13 @@ write, under the lock `.claude.json.lock` (a directory made by mkdir), and write
 lock after about 1.4 s of waiting on it; a plain read-modify-write loses its keys or the mark
 (`Break_Trust_Plain`). So the mark takes the same lock, never waits on it, and holds it for one
 read and one write: `{:refused, :locked}` while it is held, and refused, writing nothing, when
-the file is not there or not JSON. A mark not written leaves the trust dialog to the
-operator's rule below.
+the file is not there or not JSON. A program holds the lock only briefly, so a start refused
+`:locked` makes the whole mark again (F-1097): four times at most, 250 ms before each
+(`Sessions`' `mark_again:`), in the start's own task, so `Sessions` answers its other callers
+meanwhile. No try goes without the lock, and the start goes on without the mark only once every
+try met the lock held (`Trust.tla`'s `Tries`, `WriteUnderLock` and `RefusedAfterAll`). A mark
+not written in the end is one warning in the log with its reason, and leaves the trust dialog
+to the operator's rule below.
 
 **A session's due directory is trusted before the start** (F-749, `Trust.tla`). Each
 interactive start adds the session's due directory, `<home>/due/<name>`, with `--add-dir`.
@@ -5741,9 +5747,21 @@ Claude Code 2.1.354 asks about an added directory no mark covers before the firs
 dialog when `.claude.json` marks the directory, by its given or its real path, or a folder
 above it, with the same `projects[<path>].hasTrustDialogAccepted: true`. So each interactive
 start and resume marks its due directory on its account (`Accounts.trust/3`, root
-`<home>/due`), after closing the side panel and before the hold, under the same lock. The start
-goes on when the mark is not written, and says so in the log. No other added directory is
-marked, and no rule answers the dialog: a start that meets it waits on it.
+`<home>/due`), after closing the side panel and before the hold, under the same lock and with
+the same tries. The start goes on when the mark is not written, and a warning in the log says
+why. No other added directory is marked.
+
+**A question about an added directory waits on a person** (F-1097, `Dialog.tla`'s
+`AddedTwice`). A start that meets "Adding a new directory:" is on a startup dialog, kind
+`add_dir`, as on the trust dialog: its row is `dialog`, its card in the inbox names the
+directory, and a delegate's parent is told. Claude Code draws one for each unmarked directory,
+one after another, so each is keyed by its read, as a start's menu is, and a press names the
+directory it is for. The operator's rule names no such directory and never presses one
+(`Break_Dialog_AddDirByRule`); the app's callback may answer, else a person does. "Yes, add it"
+goes on and sends the start's prompt. The other option depends on the start, measured on
+2.1.358: with a prompt, as a delegate's start has, it is "No, exit" and ends the process, and
+the row is `stopped`; with none it is "No, start without it" and the session starts without
+the directory. An end asked there sends SIGTERM.
 
 **The framework trusts the folders it starts sessions in** (F-286, `Dialog.tla`'s Rule). The
 operator's rule names two kinds of folder, and nothing else: a worktree the framework made for
@@ -5759,8 +5777,8 @@ kind and its detail the rule and the folder (`why: operator_rule`), marked on th
 same write as the dialog, so no view shows it waiting, and checked as any press. The start then
 goes on to its confirm. A dialog with no such option, or a press refused before its mark, is
 left to the app or a person; a press unknown or cut is a person's, as any, and is never made
-again by the rule. Any other folder's trust and imports dialogs, and a start's menu, wait on
-the app or a person as before (`Break_Dialog_TrustAny`, `Break_Dialog_ImportsAny`). The press
+again by the rule. Any other folder's trust and imports dialogs, a start's menu, and an added
+directory in any folder, wait on the app or a person as before (`Break_Dialog_TrustAny`, `Break_Dialog_ImportsAny`). The press
 itself trusts the whole repository:
 2.1.322 writes the dialog's answer under the git root's real path, the project's checkout for a
 worktree (F-255's measure), which the rule names too. The mark above stays first in a
@@ -10196,7 +10214,10 @@ and `EndedIsGone` (a row stopped or ended has no live process).
 breaks `NeverRefused`, `Break_Dialog_TermsUnproven` (a signal with the record unread) breaks
 `TermsOnlyHeld`, `Break_Dialog_EndConfirms` (the row confirmed running under its end) breaks
 `NoTurnAfterEnd`, and `Break_Dialog_UnreadWhenRead` (`unread` with the record read) breaks
-`UnreadOnlyUnread`.
+`UnreadOnlyUnread`. F-1097's `Dialog_AddDir` (a start given two directories no mark covers, in
+a folder the rule names, with a restart and an end) adds the added-directory dialog, each its
+own read, whose "no" ends the start or lets it go on; under `Break_Dialog_AddDirByRule` the rule
+presses it, and `OnlyAsked` breaks.
 `Claim.tla`'s `Free` lets a claim let go with no act free its state,
 and `Break_Claim_FreeActed` (a row that acted freed too) breaks `OneActPerState`.
 `Break_Claim_NoClaim` (F-561: a caller acts with no claim, as the inbox's `end` of a delegate

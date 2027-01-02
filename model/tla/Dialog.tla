@@ -33,6 +33,12 @@
 (* kind, so a start that shows several menus one after another asks a      *)
 (* person each, and presses each at most once. The trust and imports       *)
 (* dialogs show once a start, so for them a read and a kind are one key.   *)
+(* The added-directory dialog (F-1097, kind `add_dir`) shows once for each *)
+(* directory no mark covers, one after another, so each is its own read    *)
+(* too, told from the next by its path. No rule answers it, in any folder  *)
+(* (Break AddDirByRule): the app's callback may, else a person does. Its   *)
+(* "no" ends a start that carries a prompt and lets any other go on with   *)
+(* no such directory, so here it does either.                              *)
 (*                                                                         *)
 (* Models Sessions' read of a starting session's pane and its answer       *)
 (* (`Sessions.answer_dialog/5`), a person's clear (`clear_dialog/4`) and   *)
@@ -239,6 +245,7 @@ Breaks == {
     "ViewerUnread",  \* a failed read of the pane reads as no dialog, as F-410's new-1 found
     "ScreenUnread",  \* an unrecognized screen reads as no dialog, as F-424's new-1 found
     "MenuByRule",    \* the rule presses a start's menu as it presses a first-run screen
+    "AddDirByRule",  \* the rule presses the added-directory dialog, which it does not name (F-1097)
     "PressUnmarked", \* a take whose mark met the busy store presses all the same, with no mark
     "NoFree",        \* a take whose mark met the busy store leaves its claim, freed by nothing
     "KeepLostFree",  \* adopt frees no claim, so a free a restart lost is never made
@@ -281,6 +288,9 @@ TrustThenMenus == <<"trust", "menu", "menu">>
 \* A new account's first start (F-499): its onboarding, the theme picker and the security notes,
 \* then the trust dialog (2.1.322 shows the onboarding first), then a menu no rule names.
 FirstRunThenTrust == <<"theme", "notes", "trust", "menu">>
+
+\* A start given two directories no mark covers (F-1097): 2.1.358 asks about each in turn.
+AddedTwice == <<"add_dir", "add_dir">>
 
 \* The onboarding, then the trust dialog alone: the fast check.
 FirstRunOnly == <<"theme", "notes", "trust">>
@@ -384,6 +394,7 @@ P == INSTANCE Prompt WITH
                   [] Break = "TrustAny" -> "AnyAnswerer"
                   [] Break = "ImportsAny" -> "AnyAnswerer"
                   [] Break = "MenuByRule" -> "AnyAnswerer"
+                  [] Break = "AddDirByRule" -> "AnyAnswerer"
                   [] Break = "RetryUnknown" -> "RetryUnknown"
                   [] Break = "PromptInMemory" -> "InMemory"
                   [] OTHER -> "none",
@@ -399,14 +410,17 @@ P == INSTANCE Prompt WITH
        turn <- "working", blocks <- 0, tools <- 0, crashes <- 0, gaveUp <- FALSE
 
 OnDialog == at \in Reads
-\* The pane shows read i's dialog: its kind, and for a menu its title, detail and options.
+\* The pane shows read i's dialog: its kind, and for a menu its title, detail and options, for an
+\* added directory its path.
 Shows(i) == at = i
 
-\* What a press with `label` does to the screen it lands on: the trust dialog's "no" exits.
+\* What a press with `label` does to the screen it lands on: the trust dialog's "no" exits, and
+\* an added directory's "no" exits or goes on without it, by how the start was made.
 Lands(label) ==
-    IF Dialogs[at] = "trust" /\ label = "no"
-    THEN live' = FALSE /\ at' = at
-    ELSE at' = at + 1 /\ live' = live
+    \/ /\ label = "no" /\ Dialogs[at] \in {"trust", "add_dir"}
+       /\ live' = FALSE /\ at' = at
+    \/ /\ ~(label = "no" /\ Dialogs[at] = "trust")
+       /\ at' = at + 1 /\ live' = live
 
 \* The dialog the pane shows becomes the row's, and its read's prompt opens once. Under ByKind
 \* a read opens none when another of its kind has one: its answer, kept by kind, is marked.
@@ -475,13 +489,15 @@ Callback ==
 \* The operator's rule, at a first-run screen it reads in any folder (F-499), or a trust or imports
 \* dialog of a folder the rule names: "yes" (a first-run screen's selected default), claimed and
 \* marked first, as the app's callback is. Under TrustAny the rule presses the trust dialog of any
-\* folder, under ImportsAny the imports dialog, and under MenuByRule a start's menu.
+\* folder, under ImportsAny the imports dialog, under MenuByRule a start's menu, and under
+\* AddDirByRule the added-directory dialog.
 Rule ==
     /\ up /\ status = "dialog" /\ shown # 0 /\ pst[shown] = "open" /\ shown \notin cleared
     /\ \/ Dialogs[shown] \in RuleKinds
        \/ Break = "TrustAny" /\ Dialogs[shown] = "trust"
        \/ Break = "ImportsAny" /\ Dialogs[shown] = "imports"
        \/ Break = "MenuByRule" /\ Dialogs[shown] = "menu"
+       \/ Break = "AddDirByRule" /\ Dialogs[shown] = "add_dir"
     /\ Takes(shown, "app", "yes")
     /\ asked' = IF Dialogs[shown] \in RuleKinds THEN asked \cup {shown} ELSE asked
     /\ UNCHANGED <<at, live, status, shown, up, restarts, call, results, cleared, lease, sent,
@@ -537,7 +553,8 @@ Take(c) ==
 \* the viewer (ViewerPress) between the Enter and the read looks the same to the Inlet; the
 \* row is stopped either way, and a press sent is never pressed again, as an unknown one.
 \* The task's checked press, in one step: the pane must show the dialog the answer names (its
-\* kind; a menu's title, detail and options), or nothing goes (the claim let go). A press that goes is
+\* kind; a menu's title, detail and options; an added directory's path), or nothing goes (the
+\* claim let go). A press that goes is
 \* the claim's act: it lands on what the pane shows; its outcome is known (sent) or not
 \* (unknown), and an unknown one may not have landed. Its answer comes back as a message; until Sessions takes it the prompt stays
 \* answering. Under Unchecked the press goes whatever the pane shows.

@@ -1253,6 +1253,37 @@ defmodule CodingAgentFramework.PromptsTest do
     assert {:ok, []} = prompts_until(ctx, &(&1 == []))
   end
 
+  # F-1097: Claude Code's question about a directory of `--add-dir` is a card like the other
+  # startup dialogs: its kind, the directory in its text, its two options, and its delegate's
+  # parent told once. Its id names the read. The Yes sends the delegate's brief.
+  test "an added directory's dialog is a prompt, told to the parent, whose Yes goes on", ctx do
+    claude = ScreenStandIn.write!(ctx.dir, "2.1.354", stand_in_idle(), dialogs: [:add_dir])
+
+    launch =
+      SessionsSetup.launch(ctx, :at_start)
+      |> Keyword.merge(claude: claude, kind: :delegate, parent: "main", project: "app")
+
+    due = Sessions.due_dir(ctx.dir, "d1")
+
+    assert {:unknown, {:dialog, :add_dir}} =
+             Sessions.start(ctx.sessions, "d1", ctx.account, launch)
+
+    {:ok, [%{id: id} = p]} = prompts_until(ctx, &(&1 != []))
+    assert id =~ ~r/^dialog:d1:\d+:add_dir$/
+    assert %{kind: "dialog", status: "open", agent: "d1", parent: "main", deadline: nil} = p
+    assert p.text == "add_dir dialog: #{due}"
+    assert p.options == ["No, exit", "Yes, add it"]
+    assert [%{text: told}] = notices(ctx, "main")
+    assert told =~ "add_dir dialog"
+
+    assert {:ok, :sent} =
+             Prompts.answer_startup(ctx.prompts, "d1", "add_dir", "Yes, add it", "sam")
+
+    assert {:refused, :settled} = Prompts.answer(ctx.prompts, id, "Yes, add it", "sam")
+    assert ScreenStandIn.added(ctx.dir) == [{"yes", due}]
+    assert {:ok, []} = prompts_until(ctx, &(&1 == []))
+  end
+
   # A main session started on the menu screen: its prompt's id once a read of its pane found it.
   defp menu_prompt(ctx, release \\ "2.1.322", drawn \\ [menu: true]) do
     claude = ScreenStandIn.write!(ctx.dir, release, stand_in_idle(), drawn)

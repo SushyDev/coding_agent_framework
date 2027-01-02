@@ -239,23 +239,23 @@ defmodule CodingAgentFramework.SessionsTrustTest do
     assert ScreenStandIn.dialog_keys(ctx.dir) == []
   end
 
-  # The mark refused while another writer holds the lock: the dialog is drawn, and the start,
-  # which answers no dialog of this kind, is not confirmed (F-749's findings). The test above
-  # holds only by the mark.
-  test "a due mark refused on 2.1.354 leaves the start on the added-directory dialog", ctx do
+  # The mark refused for as long as the start tries, in a worktree the framework made: the
+  # dialog is drawn, and the operator's rule, which names that folder, does not press it
+  # (F-1097, `Break_Dialog_AddDirByRule`). The test above holds only by the mark.
+  test "a due mark refused on 2.1.354 leaves the added-directory dialog to a person", ctx do
     claude =
       ScreenStandIn.write!(ctx.dir, "2.1.354", stand_in_idle(), dialogs: [:add_dir], marks: true)
 
-    sessions = sessions(ctx)
+    acts = acts(ctx)
+    sessions = sessions(ctx, acts: acts)
     File.mkdir!(lock(ctx.account))
-    launch = SessionsSetup.launch(ctx, :at_start) |> Keyword.put(:claude, claude)
+    launch = Keyword.put(tree_launch(ctx, "unit/t12"), :claude, claude)
 
-    answer = Sessions.start(sessions, "t12", ctx.account, launch, timeout: scaled(3_000))
-    refute match?({:ok, _}, answer)
+    assert {:unknown, {:dialog, :add_dir}} = Sessions.start(sessions, "t12", ctx.account, launch)
+    assert %{status: "dialog", trust: "worktree"} = Agents.get(ctx.agents, "t12")
     assert read_state!(ctx.account) == @state
-    assert ScreenStandIn.dialog_keys(ctx.dir) == []
-    refute File.exists?(Path.join(ctx.dir, "add_dir"))
-    assert {:unknown, _} = answer
+    assert ScreenStandIn.dialog_keys(ctx.dir) == [] and ScreenStandIn.added(ctx.dir) == []
+    assert {:ok, []} = Acts.rows(acts, act: "answer_startup")
   end
 
   defp added(argv), do: argv |> Enum.drop_while(&(&1 != "--add-dir")) |> Enum.take(2)

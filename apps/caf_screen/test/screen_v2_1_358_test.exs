@@ -18,8 +18,8 @@ defmodule CodingAgentFramework.Screen.V2_1_358Test do
 
   @states @manifest["fixtures"] |> Enum.map(& &1["state"]) |> Enum.uniq()
   @states_before @manifest_before["fixtures"] |> Enum.map(& &1["state"]) |> Enum.uniq()
-  # 2.1.354's captures of these two name another folder, so they have a test of their own.
-  @apart ~w(permission-menu-text-before-enter permission-menu-text-after-enter)
+  # 2.1.354's captures of these name another folder, so they have a test of their own.
+  @apart ~w(permission-menu-text-before-enter permission-menu-text-after-enter add-dir-dialog)
   @shared Enum.filter(@states, &(&1 in @states_before and &1 not in @apart))
 
   defp fixture(name, dir \\ @fixtures), do: File.read!(Path.join(dir, name))
@@ -54,6 +54,28 @@ defmodule CodingAgentFramework.Screen.V2_1_358Test do
       file = "#{unquote(state)}.#{unquote(form)}"
       assert {:ok, before} = Screen.read(fixture(file, @fixtures_before), @before)
       assert steady(read!(file)) == steady(before)
+    end
+  end
+
+  # F-1097: the dialog of a directory given by `--add-dir`, with that directory. Its first option
+  # ends a start that carries a prompt, and on any other goes on without the directory. A path
+  # wider than the pane wraps, and reads whole.
+  for {state, no, path} <- [
+        {"add-dir-dialog", "No, start without it", "/work/added"},
+        {"add-dir-dialog-prompt", "No, exit", "/work/added"},
+        {"add-dir-dialog-wrapped", "No, exit",
+         "/work/added/long/#{String.duplicate("abcdefghi-", 7)}/#{String.duplicate("klmnopqrs-", 7)}"}
+      ],
+      ext <- ["txt", "ansi"] do
+    test "#{state}.#{ext} names the directory it asks about" do
+      assert read!("#{unquote(state)}.#{unquote(ext)}") == %{
+               state: :dialog,
+               kind: :add_dir,
+               paths: [unquote(path)],
+               shortened: [],
+               options: [unquote(no), "Yes, add it"],
+               selected: unquote(no)
+             }
     end
   end
 

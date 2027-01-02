@@ -18,8 +18,8 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
       agents, then "esc to cancel";
     * the trust dialog's title is "Trust this folder?";
     * a directory given by `--add-dir` that no trust mark covers draws a dialog of its own
-      before the first turn, "Adding a new directory:" (kind `:add_dir`), footer "enter to
-      confirm · esc to exit". A Yes holds for that session only; a mark on the directory
+      before the first turn, "Adding a new directory:" (kind `:add_dir`), the directory's path
+      under that title, footer "enter to confirm · esc to exit". A Yes holds for that session only; a mark on the directory
       itself in `.claude.json` (`Accounts.trust/3`) keeps it from being drawn;
     * Claude Code's own question draws its header as "Ask · <header>", its options two columns
       in, "Type something else" as its free-text option, no rule inside the dialog and no "Chat
@@ -123,7 +123,8 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
           title: "Adding a new directory:",
           footer: "enter to confirm · esc to exit",
           numbered: false,
-          indent: 1
+          indent: 1,
+          path: true
         },
         %{
           kind: :imports,

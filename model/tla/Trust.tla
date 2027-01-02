@@ -16,9 +16,12 @@
 (*                                                                         *)
 (* The framework's write: mkdir the lock, or refuse at once when it is     *)
 (* held; read the file; write it whole with the mark added; remove the     *)
-(* lock. It holds the lock for at most H ticks, fewer than the K ticks the *)
-(* program waits before its unlocked write (H < K). Then the start goes    *)
-(* on, marked or not: a refused write leaves the dialog to the press.      *)
+(* lock. A start refused for the held lock tries the whole write again, at *)
+(* most Tries times in all, and only then goes on with no mark (F-1097).   *)
+(* No try waits on the lock, and none writes without it. It holds the      *)
+(* lock for at most H ticks, fewer than the K ticks the program waits      *)
+(* before its unlocked write (H < K). Then the start goes on, marked or    *)
+(* not: a refused write leaves the dialog to its answer (Dialog.tla).      *)
 (*                                                                         *)
 (* Models `CodingAgentFramework.Accounts.trust/3` and the start that calls *)
 (* it (`Sessions`' tree task), and the program's writes of `.claude.json`. *)
@@ -33,12 +36,17 @@
 (* Left abstract: the file's text (a set of keys); a program that breaks a *)
 (* stale lock (10 s, past K); a framework that dies holding its lock (the  *)
 (* program breaks it as stale); more than one program on the account (each *)
-(* takes the same lock).                                                   *)
+(* takes the same lock); how long the start waits between two tries (any    *)
+(* time: the program's steps and the ticks run in between).                *)
 (*                                                                         *)
 (* Break: "none" is the design. "Plain" writes the mark with no lock, a    *)
 (* plain read-modify-write; Break_Trust_Plain.cfg must fail. And           *)
 (* Break_Trust_LongHold.cfg holds the lock as long as the program waits    *)
-(* (H >= K), so the program writes without it; it must fail too.          *)
+(* (H >= K), so the program writes without it; it must fail too.           *)
+(* "OneTry" goes on with no mark at the first held lock, as before F-1097; *)
+(* Break_Trust_OneTry.cfg must fail RefusedAfterAll. "Steal" makes the     *)
+(* last try without the lock; Break_Trust_Steal.cfg must fail              *)
+(* WriteUnderLock.                                                         *)
 (***************************************************************************)
 EXTENDS Integers, Sequences
 
@@ -46,9 +54,11 @@ CONSTANTS
     H,      \* the most ticks the framework holds the lock
     K,      \* the ticks the program waits on a held lock before it writes without it
     MaxT,   \* the ticks the run lasts
-    Break   \* "none" or "Plain"
+    Tries,  \* the most times a start tries its write while the lock is held (F-1097)
+    Break   \* "none", "Plain", "OneTry" or "Steal"
 
-ASSUME Break \in {"none", "Plain"}
+ASSUME Break \in {"none", "Plain", "OneTry", "Steal"}
+ASSUME Tries \in Nat /\ Tries >= 1
 ASSUME H \in Nat /\ K \in Nat /\ K >= 1 /\ MaxT \in Nat
 
 \* The keys the program writes, one per write, in order; the framework's mark.
@@ -64,16 +74,18 @@ VARIABLES
     pnext,    \* the index in Prog of the program's next write
     pbuf,     \* what the program read
     pwait,    \* ticks the program has waited on the held lock
-    cpc,      \* the framework: "idle", "read", "write", "unlock", "done"
+    cpc,      \* the framework: "idle", "again", "read", "write", "unlock", "done"
+    tried,    \* the tries the start made
     cbuf,     \* what the framework read
     chold,    \* ticks the framework has held the lock
     result,   \* the write's answer: "none", "ok", "refused"
     launched, \* the start went on past the write
     wrote     \* ghost: the keys the program has written
 
-vars == <<file, lock, now, ppc, pnext, pbuf, pwait, cpc, cbuf, chold, result, launched, wrote>>
+vars == <<file, lock, now, ppc, pnext, pbuf, pwait, cpc, tried, cbuf, chold, result,
+          launched, wrote>>
 prog == <<ppc, pnext, pbuf, pwait, wrote>>
-caf == <<cpc, cbuf, chold, result, launched>>
+caf == <<cpc, tried, cbuf, chold, result, launched>>
 
 -----------------------------------------------------------------------------
 (* Time *)
@@ -85,7 +97,7 @@ Tick ==
     /\ now' = now + 1
     /\ chold' = IF lock = "caf" THEN chold + 1 ELSE chold
     /\ pwait' = IF ppc = "want" /\ lock # "free" THEN pwait + 1 ELSE pwait
-    /\ UNCHANGED <<file, lock, ppc, pnext, pbuf, cpc, cbuf, result, launched, wrote>>
+    /\ UNCHANGED <<file, lock, ppc, pnext, pbuf, cpc, tried, cbuf, result, launched, wrote>>
 
 -----------------------------------------------------------------------------
 (* The program *)
@@ -127,21 +139,32 @@ PUnlock ==
 -----------------------------------------------------------------------------
 (* The framework's write, then its start *)
 
-\* mkdir of the lock: taken, or refused at once when held. Plain takes no lock.
+\* A try: mkdir of the lock, taken, or refused at once when held. A refused try is followed by
+\* another while fewer than Tries were made, else the write is refused. Plain takes no lock;
+\* OneTry makes no other try; Steal writes at its last try without the lock.
 CLock ==
     /\ cpc = "idle"
-    /\ IF Break = "Plain"
+    /\ tried' = tried + 1
+    /\ IF Break = "Plain" \/ (Break = "Steal" /\ lock # "free" /\ tried' = Tries)
        THEN cpc' = "read" /\ UNCHANGED <<lock, result>>
        ELSE IF lock = "free"
             THEN lock' = "caf" /\ cpc' = "read" /\ UNCHANGED result
+            ELSE IF tried' < Tries /\ Break # "OneTry"
+            THEN cpc' = "again" /\ UNCHANGED <<lock, result>>
             ELSE cpc' = "done" /\ result' = "refused" /\ UNCHANGED lock
     /\ chold' = 0
     /\ UNCHANGED <<file, now, cbuf, launched, prog>>
 
+\* The wait between two tries is over: a fixed time, whoever holds the lock then.
+CAgain ==
+    /\ cpc = "again"
+    /\ cpc' = "idle"
+    /\ UNCHANGED <<file, lock, now, tried, cbuf, chold, result, launched, prog>>
+
 CRead ==
     /\ cpc = "read"
     /\ cbuf' = file /\ cpc' = "write"
-    /\ UNCHANGED <<file, lock, now, chold, result, launched, prog>>
+    /\ UNCHANGED <<file, lock, now, tried, chold, result, launched, prog>>
 
 CWrite ==
     /\ cpc = "write"
@@ -149,36 +172,37 @@ CWrite ==
     /\ IF Break = "Plain"
        THEN cpc' = "done" /\ result' = "ok"
        ELSE cpc' = "unlock" /\ UNCHANGED result
-    /\ UNCHANGED <<lock, now, cbuf, chold, launched, prog>>
+    /\ UNCHANGED <<lock, now, tried, cbuf, chold, launched, prog>>
 
 CUnlock ==
     /\ cpc = "unlock"
-    /\ lock' = "free" /\ cpc' = "done" /\ result' = "ok"
-    /\ UNCHANGED <<file, now, cbuf, chold, launched, prog>>
+    /\ lock' = IF lock = "caf" THEN "free" ELSE lock
+    /\ cpc' = "done" /\ result' = "ok"
+    /\ UNCHANGED <<file, now, tried, cbuf, chold, launched, prog>>
 
 \* The start goes on once the write answered, marked or not.
 Launch ==
     /\ cpc = "done" /\ ~launched
     /\ launched' = TRUE
-    /\ UNCHANGED <<file, lock, now, cpc, cbuf, chold, result, prog>>
+    /\ UNCHANGED <<file, lock, now, cpc, tried, cbuf, chold, result, prog>>
 
 -----------------------------------------------------------------------------
 
 Init ==
     /\ file = {} /\ lock = "free" /\ now = 0
     /\ ppc = "want" /\ pnext = 1 /\ pbuf = {} /\ pwait = 0
-    /\ cpc = "idle" /\ cbuf = {} /\ chold = 0 /\ result = "none" /\ launched = FALSE
+    /\ cpc = "idle" /\ tried = 0 /\ cbuf = {} /\ chold = 0 /\ result = "none" /\ launched = FALSE
     /\ wrote = {}
 
 Next ==
     \/ Tick
     \/ PLock \/ PFallback \/ PRead \/ PWrite \/ PUnlock
-    \/ CLock \/ CRead \/ CWrite \/ CUnlock \/ Launch
+    \/ CLock \/ CAgain \/ CRead \/ CWrite \/ CUnlock \/ Launch
 
 Fairness ==
     /\ WF_vars(PLock) /\ WF_vars(PFallback) /\ WF_vars(PRead) /\ WF_vars(PWrite)
     /\ WF_vars(PUnlock) /\ WF_vars(CLock) /\ WF_vars(CRead) /\ WF_vars(CWrite)
-    /\ WF_vars(CUnlock) /\ WF_vars(Launch) /\ WF_vars(Tick)
+    /\ WF_vars(CAgain) /\ WF_vars(CUnlock) /\ WF_vars(Launch) /\ WF_vars(Tick)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -190,7 +214,7 @@ TypeOK ==
     /\ lock \in {"free", "prog", "caf"}
     /\ ppc \in {"want", "read", "write", "unlock", "fbread", "fbwrite", "done"}
     /\ pnext \in 1..Len(Prog)
-    /\ cpc \in {"idle", "read", "write", "unlock", "done"}
+    /\ cpc \in {"idle", "again", "read", "write", "unlock", "done"} /\ tried \in 0..Tries
     /\ result \in {"none", "ok", "refused"}
     /\ launched \in BOOLEAN
     /\ wrote \subseteq Keys
@@ -207,7 +231,14 @@ MarkBeforeStart == launched => (cpc = "done" /\ (result = "ok" => Mark \in file)
 \* A refused write wrote nothing.
 RefusedWroteNothing == result = "refused" => Mark \notin file
 
-\* The write is answered and the start goes on, whatever the program does.
+\* The framework reads and writes the file only while it holds the lock (F-1097): no try that
+\* met a held lock goes on without it.
+WriteUnderLock == cpc \in {"read", "write", "unlock"} => lock = "caf"
+
+\* A start goes on with no mark only after every try met a held lock (F-1097).
+RefusedAfterAll == result = "refused" => tried = Tries
+
+\* The write is answered and the start goes on, whatever the program does: the tries are bounded.
 Started == <>launched
 
 =============================================================================

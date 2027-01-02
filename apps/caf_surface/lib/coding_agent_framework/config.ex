@@ -485,7 +485,7 @@ defmodule CodingAgentFramework.Config do
     Agents only;
 
   - `dialogs`: how a startup dialog is answered (F-140, `Sessions`' `dialog:`), its kind
-    (`:trust`, `:imports`) to the label of the option to press; a kind not named, or a label
+    (`:trust`, `:imports`, `:add_dir`) to the label of the option to press; a kind not named, or a label
     the dialog does not show, waits on a person (the `dialog` prompt). None by default: every
     dialog waits. A start's menu (`:start_menu`, F-203) has no default and is refused here.
     `dialog/3` is the answer the tree hands `Sessions`;

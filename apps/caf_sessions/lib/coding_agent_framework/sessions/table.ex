@@ -59,7 +59,7 @@ defmodule CodingAgentFramework.Sessions.Table do
   the start made) or `checkout` (a main session's configured checkout), or NULL: the folder's
   trust dialog is then a person's.
   `dialog` is the startup dialog the start's pane shows, or showed last, as JSON (`kind`,
-  `options`, `selected`, and the imports dialog's `paths` and `shortened`), and `answers` each
+  `options`, `selected`, the imports dialog's `paths` and `shortened`, and an added directory's `paths`), and `answers` each
   kind's answer as JSON (`kind => {label, mark, act, cleared}`, `mark` one of `pressing`, `sent`,
   `unknown`, `cut` and `cleared`, F-144); both NULL until a start meets a dialog
   (`CodingAgentFramework.Sessions.Dialog`).

@@ -219,7 +219,7 @@ defmodule CodingAgentFramework.MCP do
     what comes next for its job on another host (`Runs.NodeOwn`). Refused `:no_own` without `own:`.
   - `answer_startup(agent, kind, label)`: the operator's alone (F-140); any other caller is
     refused `:operator_only`. The startup dialog an interactive start waits on (`kind`
-    `trust` or `imports`, as the agent row shows it, `Sessions.Agents.dialog/1`), answered by
+    `trust`, `imports` or `add_dir`, as the agent row shows it, `Sessions.Agents.dialog/1`), answered by
     its option's label as the inbox's prompt (`Prompts.answer_startup/5`, F-179), whose owner
     `Sessions.answer_dialog/5` writes it as an act in `Acts`, actor the operator, marks it on
     the row before its checked press and never presses it twice. Answers `Sessions`' answer,
@@ -1048,13 +1048,13 @@ defmodule CodingAgentFramework.MCP do
     %{
       name: "answer_startup",
       description:
-        "The operator's: answers the startup dialog (trust or imports) an agent's start waits " <>
+        "The operator's: answers the startup dialog (trust, imports or add_dir) an agent's start waits " <>
           "on, by its option's label, as the agent row shows it.",
       inputSchema: %{
         type: "object",
         properties: %{
           agent: @str,
-          kind: %{type: "string", enum: ["trust", "imports"]},
+          kind: %{type: "string", enum: ["trust", "imports", "add_dir"]},
           label: @str
         },
         required: ["agent", "kind", "label"]
