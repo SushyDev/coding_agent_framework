@@ -437,6 +437,70 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
     assert Agent.get(ctx.state, & &1.answered) == nil
   end
 
+  # F-1091: the menu of an MCP tool that asks before each call. The capture has the hint added that a live
+  # screen had, which keeps the menu unread on a release whose reading lacks it.
+  describe "an MCP tool's menu with the hint that reports it" do
+    setup ctx do
+      hint = "tab to amend · ctrl+x r to report unwanted prompt · "
+
+      yes =
+        "permission-mcp-wide.txt" |> fixture("2.1.358") |> String.replace("tab to amend · ", hint)
+
+      no = yes |> String.replace("❯ 1. Yes", "  1. Yes") |> String.replace("  2. No", "❯ 2. No")
+      idle = fixture("idle-empty.txt", "2.1.358")
+      Agent.update(ctx.state, &%{&1 | screens: {yes, no}, idle: idle, width: 180})
+      {:ok, press: press(ctx.inlet, "2.1.358"), yes: yes}
+    end
+
+    test "its yes, no and esc each reach the agent", ctx do
+      menu = menu(ctx.yes, "2.1.358")
+
+      for {choice, keys, answered} <- [
+            {"Yes", [["Enter"]], 1},
+            {"No", [["Down"], ["Enter"]], 2},
+            {:esc, [["Escape"]], :esc}
+          ] do
+        Agent.update(ctx.state, &%{&1 | answered: nil, marker: 1})
+        assert {:ok, :sent} = Inlet.choose(ctx.inlet, "alpha", menu, choice, ctx.press)
+        for sent <- keys, do: assert_received({:write, {:keys, ^sent}})
+        refute_received {:write, _}
+        assert Agent.get(ctx.state, & &1.answered) == answered
+      end
+    end
+
+    test "an interrupt is refused with the menu, as at any other, and sends no key", ctx do
+      assert {:refused, {:screen, %{kind: :menu, title: "Tool use", options: ["Yes", "No"]}}} =
+               Inlet.interrupt(ctx.inlet, "alpha", release: "2.1.358")
+
+      refute_received {:write, _}
+    end
+  end
+
+  # F-1091: auto mode's confirm after three blocked calls, with that hint. It closes itself at the end of
+  # its countdown.
+  test "auto mode's confirm takes a yes in a narrow pane, and after it closed itself no key",
+       ctx do
+    hint = "tab to amend · ctrl+x r to report unwanted prompt · "
+
+    screen =
+      "auto-confirm-narrow.txt" |> fixture("2.1.358") |> String.replace("tab to amend · ", hint)
+
+    later = String.replace(screen, ~r/\b\d:\d\d, to avoid/, "0:07, to avoid")
+    idle = fixture("idle-empty.txt", "2.1.358")
+    menu = menu(screen, "2.1.358")
+    press = press(ctx.inlet, "2.1.358")
+
+    # The clock the press reads is not the one the card was read with.
+    Agent.update(ctx.state, &%{&1 | screens: {later}, idle: idle, width: 60})
+    assert {:ok, :sent} = Inlet.choose(ctx.inlet, "alpha", menu, "Yes", press)
+    assert_received {:write, {:keys, ["Enter"]}}
+
+    assert {:refused, {:screen, %{state: :idle}}} =
+             Inlet.choose(ctx.inlet, "alpha", menu, "Yes", press)
+
+    refute_received {:write, _}
+  end
+
   # F-1025: 2.1.354's menu takes no key while the box under it holds a person's text.
   describe "a menu while the box holds a person's text" do
     setup ctx do

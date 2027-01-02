@@ -747,6 +747,90 @@
       "state": "usage-limit-went-on",
       "escapes": true,
       "width": 120
+    },
+    {
+      "file": "permission-mcp-wide.txt",
+      "state": "permission-mcp-wide",
+      "escapes": false,
+      "width": 180
+    },
+    {
+      "file": "permission-mcp-wide.ansi",
+      "state": "permission-mcp-wide",
+      "escapes": true,
+      "width": 180
+    },
+    {
+      "file": "permission-mcp-narrow.txt",
+      "state": "permission-mcp-narrow",
+      "escapes": false,
+      "width": 60
+    },
+    {
+      "file": "permission-mcp-narrow.ansi",
+      "state": "permission-mcp-narrow",
+      "escapes": true,
+      "width": 60
+    },
+    {
+      "file": "permission-mcp-long.txt",
+      "state": "permission-mcp-long",
+      "escapes": false,
+      "width": 180
+    },
+    {
+      "file": "permission-mcp-long.ansi",
+      "state": "permission-mcp-long",
+      "escapes": true,
+      "width": 180
+    },
+    {
+      "file": "permission-mcp-narrow-long.txt",
+      "state": "permission-mcp-narrow-long",
+      "escapes": false,
+      "width": 60
+    },
+    {
+      "file": "permission-mcp-narrow-long.ansi",
+      "state": "permission-mcp-narrow-long",
+      "escapes": true,
+      "width": 60
+    },
+    {
+      "file": "auto-confirm.txt",
+      "state": "auto-confirm",
+      "escapes": false,
+      "width": 180
+    },
+    {
+      "file": "auto-confirm.ansi",
+      "state": "auto-confirm",
+      "escapes": true,
+      "width": 180
+    },
+    {
+      "file": "auto-confirm-narrow.txt",
+      "state": "auto-confirm-narrow",
+      "escapes": false,
+      "width": 60
+    },
+    {
+      "file": "auto-confirm-narrow.ansi",
+      "state": "auto-confirm-narrow",
+      "escapes": true,
+      "width": 60
+    },
+    {
+      "file": "auto-confirm-moved.txt",
+      "state": "auto-confirm-moved",
+      "escapes": false,
+      "width": 180
+    },
+    {
+      "file": "auto-confirm-moved.ansi",
+      "state": "auto-confirm-moved",
+      "escapes": true,
+      "width": 180
     }
   ]
 }

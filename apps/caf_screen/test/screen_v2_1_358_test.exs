@@ -131,4 +131,59 @@ defmodule CodingAgentFramework.Screen.V2_1_358Test do
       assert List.last(menu.rows) == last
     end
   end
+
+  # F-1091: the menu of an MCP tool that asks before each call. No capture has the hint that reports an
+  # unwanted prompt: a live 2.1.358 screen had it, so the tests put it into the captures' last line.
+  @amend "tab to amend · "
+  @report "ctrl+x r to report unwanted prompt"
+  @mcp ~w(wide narrow long narrow-long)
+
+  defp reported(screen, hint \\ @report),
+    do: String.replace(screen, @amend, @amend <> hint <> " · ")
+
+  test "an MCP tool's menu reads alike with that hint and without, in each pane and input" do
+    for what <- @mcp, ext <- ~w(txt ansi), file = "permission-mcp-#{what}.#{ext}" do
+      menu = read!(file)
+      assert %{kind: :menu, title: "Tool use", options: [@yes, "No"], selected: @yes} = menu
+      assert ["shelf — Read this page Tool: (MCP)", "limit: 3", "slug:" <> _ | _] = menu.detail
+      assert List.last(menu.detail) == "Do you want to proceed?"
+      refute Map.has_key?(menu, :withheld)
+      if what =~ "long", do: assert(Enum.join(menu.detail, " ") =~ ~r{words\s+end\b})
+      assert fixture(file) =~ @amend
+      assert Screen.read(reported(fixture(file)), @release) == {:ok, menu}
+    end
+  end
+
+  test "that hint is this release's alone, and no other hint is read in its place" do
+    screen = fixture("permission-mcp-wide.txt")
+    assert {:ok, _} = Screen.read(reported(screen), @release)
+    assert {:unknown, {:unrecognized, @before}} = Screen.read(reported(screen), @before)
+
+    for other <- ["ctrl+x r to allow this prompt", @report <> " now", @report <> " · " <> @report],
+        do:
+          assert({:unknown, {:unrecognized, _}} = Screen.read(reported(screen, other), @release))
+  end
+
+  # F-1091: auto mode's confirm after three blocked calls counts down to a denial, and takes that line
+  # away at the first key that moves the marker.
+  test "auto mode's confirm reads with its reason, with the reporting hint too" do
+    for what <- ["", "-narrow", "-moved"], file = "auto-confirm#{what}.txt" do
+      menu = read!(file)
+      assert %{kind: :menu, title: "Bash command", options: [@yes, _, "No"]} = menu
+      detail = Enum.join(menu.detail, " ")
+      assert detail =~ "3 consecutive actions were blocked."
+      assert detail =~ "Latest blocked action: Scripted verdict"
+      assert detail =~ "automatically block this request in" == (what != "-moved")
+      assert Screen.read(reported(fixture(file)), @release) == {:ok, menu}
+    end
+  end
+
+  test "its clock is no change to a settle, also where a narrow pane starts a line with it" do
+    for what <- ["", "-narrow"], file = "auto-confirm#{what}.txt" do
+      later = file |> fixture() |> String.replace(~r{\b\d:\d\d, to avoid}, "0:07, to avoid")
+      assert {:ok, later} = Screen.read(later, @release)
+      assert later != read!(file)
+      assert Screen.still(later, @release) == Screen.still(read!(file), @release)
+    end
+  end
 end

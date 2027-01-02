@@ -358,7 +358,17 @@ a `permission` prompt, and the `answer` tool answers it.
 - **Shows**: "Tool use", the server and tool ("f506 — Echo Tool: (MCP)"), its arguments, and
   "Do you want to proceed?". Under S-10 the options are unnumbered, "❯ No" then "Yes", with a
   line saying auto mode could not check this one.
-- **Reads**: unrecognized. **Acts**: the permission hold. *Captured* (the auto mode form only).
+- **On 2.1.358** the dialog says what the tool does: "About the … Tool:", then its description, cut
+  with "…" and "(ctrl+o to expand description)". A tool whose `_meta` holds
+  `anthropic/requiresUserInteraction` asks before each call, also in auto mode. Its dialog has Yes and No
+  alone, and gives no reason. An ask rule or a `PreToolUse` hook that answers `ask` adds "Yes, and don't
+  ask again for …" and a line with the reason. In auto mode `destructiveHint` alone did not ask.
+- **The hint** "ctrl+x r to report unwanted prompt" may stand in the last line on 2.1.358, before "esc to
+  cancel". By its text its keys report the prompt and answer nothing, so it is no option. No capture of
+  ours shows it: the text is from a live 2.1.358 screen, passed on as text.
+- **Reads**: a permission menu, by the release's reading; with any other unknown hint, unrecognized. **Acts**: the
+  menu's card. The `PermissionRequest` is posted with no `tool_use_id`, so it opens no card of its own.
+  *Captured* on 2.1.358 in panes 180 and 60 columns wide, with a short and a long input.
 - **Test**: the `mcp` answer with S-8's server approved.
 
 ### S-47. Read outside the folder
@@ -394,18 +404,18 @@ a `permission` prompt, and the `answer` tool answers it.
 - **Test**: `/add-dir /tmp`.
 
 ### S-104. Auto mode asks after three blocked actions
-- **Trigger**: auto mode, once its classifier blocked three actions in a row. Seen live (F-664),
-  on a Bash call.
-- **Shows**: "Bash command"; "Auto mode needs your confirmation for this command. 3 consecutive
-  actions were blocked…"; "⚠ Claude Code will automatically block this request in 1:56, to
-  avoid holding up an unattended session", its clock drawn again every second (with a screen
-  reader, "in about 2 minutes"); "Do you want to proceed?"; then "Yes"; "Yes, and don't ask
-  again for: <pattern>"; "No". When the clock runs out the call is denied, as S-41.
-- **Reads**: **misread** as the generic `menu` titled "Bash command", the countdown in its
-  detail, not `permission`. **Acts**: F-198's `dialog` prompt; its press leaves the clock out
-  of the settle (`Screen.still/2`). Not captured: the entry and the stand-in's countdown
-  (`ScreenStandIn`'s `countdown:`) are written from the live prompt and the binary's strings.
-- **Test**: none. A scripted endpoint turns the classifier off (S-10), so no block is counted.
+- **Trigger**: auto mode, once its check blocked three actions in a row.
+- **Shows**: the tool's dialog, such as "Bash command", with a `│` block: "Auto mode needs your confirmation
+  for this command. 3 consecutive actions were blocked. Please review the transcript before continuing."
+  and "Latest blocked action: " with the check's reason. Then "⚠ Claude Code will automatically block this
+  request in 1:53, to avoid holding up an unattended session", its clock drawn again every second (with a
+  screen reader, "in about 2 minutes"), "Do you want to proceed?", and the tool's options.
+- **The countdown** goes away at the first key that moves the marker, and the dialog then stays. At its
+  end the call is denied, as S-41. The next blocked call asks at once, with "4 consecutive" and no countdown.
+- **Reads**: a permission menu, also with S-46's hint. Its reason and countdown are in the detail.
+  **Acts**: the menu's card, which closes with the dialog. A No is lost at the first press
+  (F-1091, new-4). *Captured* on 2.1.358 in panes 180 and 60 columns wide.
+- **Test**: three `{:judged, :flagged, _}` steps in a row (`cli_mcp_dialog_record_test.exs`).
 
 ## 5. Modes and plan mode
 
