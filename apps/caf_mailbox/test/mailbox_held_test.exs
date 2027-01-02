@@ -113,9 +113,8 @@ defmodule CodingAgentFramework.MailboxHeldTest do
     {:ok, {:queued, next}} = Mailbox.message(ctx.mailbox, "main", "d1", "Kept.")
     {:ok, _} = until(ctx, next, &(&1.status == "delivered"))
     # The brief's turn and the kept message's, and no third.
-    assert [_, kept] = HeadlessStandIn.taken(ctx.dir)
-    assert inspect(kept) =~ "Kept."
-    refute inspect(kept) =~ "Taken back."
+    kept = "message #{Table.get(ctx.mtable, next).uuid}"
+    assert [_, ^kept] = HeadlessStandIn.taken(ctx.dir)
     assert %{status: "withdrawn", via: nil} = Table.get(ctx.mtable, id)
   end
 
