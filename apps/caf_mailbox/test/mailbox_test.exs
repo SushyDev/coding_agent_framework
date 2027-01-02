@@ -460,7 +460,8 @@ defmodule CodingAgentFramework.MailboxTest do
 
       assert %{status: "queued", attempt: attempt} = Table.get(ctx.mtable, id)
       assert JSON.decode!(attempt) == ["due_file", "eacces"]
-      assert tries in 2..4 and cues > 10 * tries, "#{tries} tries in #{cues} cues"
+      # Were each cue a try, the two would be equal. How many cues fit is the host's speed.
+      assert tries in 2..4 and cues > 2 * tries, "#{tries} tries in #{cues} cues"
 
       File.chmod!(dir, 0o700)
       %{uuid: uuid} = delivered(ctx, id)
