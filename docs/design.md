@@ -6143,6 +6143,29 @@ ended the process: the row is `running` with report `none` again, and is walked 
   rule: its `deadline` is its start's, long passed. A row with reason `replaced` is never reopened.
 - The stop's own answer does not change: a refused one says why.
 
+**A delegate at rest can always be ended by its parent** (F-1102, `EndAtRest.tla`). Two states held
+`end` for ever: a message of the parent itself that never went in, and a process that is gone while
+the row still runs.
+
+- The parent's own messages that are still `queued` do not refuse its end. Once the stop ended the
+  delegate they are settled `ended`, and the answer names them: `{:ok, {:stopped, %{settled: ids}}}`,
+  with `report:` for what the end says of the report (`Break_EndAtRest_OwnHolds`, `_Unnamed`). A
+  refused stop leaves them queued (`_SettlesFirst`).
+- Another sender's message that is due, and any message being sent, refuses the end `{:open, ids}`
+  (`_EndsOthers`, `_EndsSending`). So do the parent's own to a headless delegate whose process runs,
+  since they go in by its stream.
+- A running row whose process is gone has nothing to stop. Its end settles the row by what its
+  transcript holds: the last reply is the report; a reply with work left open goes to the parent in
+  a notice; with no reply the row ends `unreported` (`_GoneRefused`). A transcript not read in time
+  says nothing of a reply, so a plain end answers `{:unknown, {:turn_unread, why}}`, and one with
+  `unreported: true` ends it (`_DropsUnread`). One that its reader refuses for good ends the row
+  `failed`, with a notice.
+- The settle decides such a row too. A launch refused frees the claim of its resume, so a later cue
+  resumes it (`_SpendsClaim`). A claim that a restart cut is never taken again, so the row is settled
+  `failed` (`_LostWaits`). A row that nothing decides within `open_bound:` is settled `failed`
+  (`_NoBound`). Each tells the parent once. The bound is kept in memory, and a restart starts it
+  again. A row at a usage limit is its healer's.
+
 **A parent's stop of a delegate whose report is not read yet** (F-641, `Delegate.tla`'s
 `StopTakes` and `EndTakesReport`; `Break_Delegate_StopWaitsWalk`). The walk reads each row in
 turn, and on a busy host it reached a finished delegate's row only hours after its turn ended.
@@ -6220,15 +6243,13 @@ what the parent can do:
 - `reply`: idle with nothing due, but the turn its brief began is not closed, or holds a reply
   the framework may still take as its report. A plain end only: end it with `unreported: true`
   once its answer reached the parent another way.
-- `session`: its process is not running (`session:` its agent row's status); the next cue
-  resumes or settles it.
 - `moving`: a move of it is under way.
 - `headless`: a headless delegate's report is its turn's result; wait for that turn to end, and
   for the background work of its brief (F-943).
 
 A state the act could not read is `{:unknown, :state_unread}`, never a refusal. A quiet row
-(`wake: false`) still `queued` is no cause: it holds no stop and ends with the delegate, its
-sender told (F-488, F-556). So a parent's own quiet message never holds its unreported end.
+(`wake: false`) still `queued` is no cause: it holds no stop and ends with the delegate. Its
+sender is told (F-488, F-556), and the parent that ends it by the answer (F-1102, above).
 The model shows why: counted as open, a quiet row queued to an idle delegate waits for a waking
 row for ever, and the stop is refused for ever (`UnreportedStops`).
 

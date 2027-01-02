@@ -549,6 +549,20 @@ defmodule CodingAgentFramework.MailboxTest do
   end
 
   # EndedFirst, EndedNotDelivered: a session that ended for good, or a start that was refused.
+  # F-1102: a parent's end settles its own queued rows by their ids, and its answer names them.
+  test "a queued row is settled by its id with no notice, and one being sent is not", ctx do
+    {:ok, {:queued, id}} = Mailbox.message(ctx.mailbox, "main", "d1", "One more thing.")
+    %{uuid: uuid} = Table.get(ctx.mtable, id)
+    Table.update(ctx.mtable, id, status: "sending", via: "stream")
+    assert {:refused, {:not_queued, "sending"}} = Mailbox.settle_row(ctx.mailbox, id)
+
+    Table.update(ctx.mtable, id, status: "queued", via: nil)
+    assert {:ok, :ended} = Mailbox.settle_row(ctx.mailbox, id)
+    assert {:ok, "ended"} = Mailbox.settle_row(ctx.mailbox, id)
+    assert Table.answer(ctx.mtable, "key:ended:" <> uuid) == nil
+    assert {:refused, :no_message} = Mailbox.settle_row(ctx.mailbox, id + 1000)
+  end
+
   test "a delegate that ended takes nothing: its queued rows are settled ended", ctx do
     {sid, brief} = started(ctx, "d1")
     until_taken(ctx, ["message #{brief}"])

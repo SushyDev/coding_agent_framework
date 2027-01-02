@@ -923,10 +923,13 @@ defmodule CodingAgentFramework.MCP do
           "you send unreported: false. A report still due to you comes in this answer as report, " <>
           "once: read it here. A report on its way or a message open to it still refuses it. A refused report none names its cause and your next step: " <>
           "refused{report, none, {why, next}}, why open (rows names each message), turn, " <>
-          "reply, session, moving or headless. Your own wake: false message queued to it " <>
-          "never refuses it, and ends with it. unknown{busy, ms}: the framework served " <>
+          "reply, moving or headless. Your own message still queued to it " <>
+          "never refuses it: it never goes in, and the answer names it, ok{stopped, " <>
+          "{settled: [id], report}}. One whose process is gone ends too, by what its " <>
+          "transcript holds. unknown{busy, ms}: the framework served " <>
           "other calls first; ask again. unknown{turn_unread} says its transcript's turn " <>
-          "could not be read, which is the operator's too. unknown{log_place_gone, offset}: its " <>
+          "could not be read: ask again, or send unreported: true once you have its answer. " <>
+          "unknown{log_place_gone, offset}: its " <>
           "event log lost its end, and only the operator's force: true ends it: " <>
           "ok{stopped, log_lines_lost}. unknown{row_unreadable, session}: what the framework " <>
           "stored of it can't be read, and force: true alone ends it too: " <>

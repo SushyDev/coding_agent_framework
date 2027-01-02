@@ -843,12 +843,13 @@ defmodule CodingAgentFramework.Mailbox do
   was refused (`Mains`, F-143), while other rows to that name stay queued for its next start.
   A `queued` row is settled `ended`; answers `{:ok, :ended}`, `{:ok, status}` for a row already
   settled, or `{:refused, {:not_queued, status}}` for one in flight, or `{:refused,
-  :no_message}`.
+  :no_message}`. A message's `id` names it too: a parent's end settles the parent's own messages
+  so (`Delegates`), and its answer names them, so no notice is stored for its sender.
 
       Mailbox.settle_row(mailbox, "6f1c…")
       #=> {:ok, :ended}
   """
-  def settle_row(mailbox, uuid, opts \\ []), do: call(mailbox, {:settle_row, uuid}, opts)
+  def settle_row(mailbox, row, opts \\ []), do: call(mailbox, {:settle_row, row}, opts)
 
   @doc """
   Agent `from` asks a person (`docs/design.md`, `ask`; `Team.tla`'s `Ask`), with `questions`
@@ -2057,9 +2058,9 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
-  defp handle_request({:settle_row, uuid}, _from, s) do
+  defp handle_request({:settle_row, row}, _from, s) do
     reply =
-      case Table.by_uuid(s.db, uuid) do
+      case if(is_integer(row), do: Table.get(s.db, row), else: Table.by_uuid(s.db, row)) do
         nil ->
           {:refused, :no_message}
 

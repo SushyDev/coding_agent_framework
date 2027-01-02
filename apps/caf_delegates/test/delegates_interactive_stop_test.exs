@@ -169,14 +169,15 @@ defmodule CodingAgentFramework.DelegatesInteractiveStopTest do
   # F-688: a message to the delegate still open refuses the parent's word too, as it refuses a
   # plain stop: the message would start a turn the stop cuts. F-738: the refusal names the row,
   # so the parent knows what holds the end; before, it read `{:report, "none"}` alone.
+  # Another sender's: the parent's own is settled by its end (F-1102).
   test "a parent's unreported stop is refused naming the message open to the delegate", ctx do
     {id, name, _u, _path} = answered_by_message(ctx)
-    {:ok, {:queued, open}} = Mailbox.message(ctx.mailbox, "main", name, "One more thing.")
-    assert {:ok, %{status: status}} = Mailbox.status(ctx.mailbox, open)
+    {:ok, {:queued, open}} = Mailbox.notify(ctx.mailbox, name, "A run ended.", key: "run:1")
+    assert {:ok, %{status: status, from: from}} = Mailbox.status(ctx.mailbox, open)
     assert status in ~w(queued sending)
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
 
-    assert {:refused, {:report, "none", %{why: "open", rows: [%{id: ^open, from: "main"}]}}} =
+    assert {:refused, {:report, "none", %{why: "open", rows: [%{id: ^open, from: ^from}]}}} =
              Delegates.fix(ctx.delegates, "main", name, {:end, :unreported}, state)
 
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
@@ -185,14 +186,14 @@ defmodule CodingAgentFramework.DelegatesInteractiveStopTest do
   # F-738, the field case: ten idle delegates that answered by message, each with its parent's
   # own `wake: false` message queued to it. A quiet row still queued waits for a waking row,
   # holds no stop and ends with its addressee (F-488): the parent's word ends the delegate, and
-  # the row is ended and its sender told it was not delivered (F-556).
+  # the row is ended, and the stop's answer names it (F-1102).
   test "a parent's unreported stop ends a delegate with the parent's quiet message queued", ctx do
     {id, name, _u, _path} = answered_by_message(ctx)
     {:ok, {:queued, quiet}} = Mailbox.message(ctx.mailbox, "main", name, "FYI.", wake: false)
     assert {:ok, []} = Mailbox.open_to(ctx.mailbox, name)
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
 
-    assert {:ok, {:stopped, :unreported}} =
+    assert {:ok, {:stopped, %{report: :unreported, settled: [^quiet]}}} =
              Delegates.fix(ctx.delegates, "main", name, {:end, :unreported}, state)
 
     assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
