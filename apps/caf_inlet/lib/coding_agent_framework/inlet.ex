@@ -275,7 +275,9 @@ defmodule CodingAgentFramework.Inlet do
   before Enter. The detail names the call a permission menu is about: two calls' menus often
   share the rest (F-997). The count (`"1 of 2"`, `nil` for none) tells equal calls that run side
   by side apart (F-1011). The detail is compared with a countdown's clock left out
-  (`Screen.still/2`); `nil`, a menu read before its detail was kept, is no menu shown. `label` `:esc` presses Escape in
+  (`Screen.still/2`); `nil`, a menu read before its detail was kept, is no menu shown. The dialog
+  about a directory of `--add-dir` is named `{:add_dir, paths}` (F-1097): a start draws one for
+  each such directory, so the pane must show that path. `label` `:esc` presses Escape in
   place of a choice, checked the same way: the pane shows that dialog and settles, Escape goes as its own
   command, and the dialog leaves; unknown `{:escape, reason}` or `{:still_shown, reading}`.
 
@@ -311,7 +313,8 @@ defmodule CodingAgentFramework.Inlet do
           String.t(),
           atom
           | {:menu, String.t(), [String.t()] | nil, [String.t()], String.t() | nil}
-          | {:cut_menu, String.t(), [String.t()], [String.t()]},
+          | {:cut_menu, String.t(), [String.t()], [String.t()]}
+          | {:add_dir, [String.t()]},
           String.t() | :esc,
           keyword
         ) :: outcome
@@ -1027,7 +1030,7 @@ defmodule CodingAgentFramework.Inlet do
   # draw half done (F-701). Nor does any other failed capture. A dialog that reads the same is
   # another one once `another` says so (`Menu.tla`'s Left, F-1011). A menu on a pane whose
   # width is not `width`, that of the settled read, says nothing by its lines, which wrap anew: a
-  # person may have attached with another terminal (F-1014).
+  # person may have attached with another terminal (F-1014). An added directory's path wraps too.
   defp left(tmux, pane, session, release, {kind, another, width} = dialog, deadline) do
     {reading, now_width} =
       case Tmux.capture(tmux, pane, session) do
@@ -1042,7 +1045,8 @@ defmodule CodingAgentFramework.Inlet do
         when shown in [:menu, :cut_menu] and elem(kind, 0) == :cut_menu ->
           asked(another, :left, screen) == {:ok, true}
 
-        {:ok, %{kind: :menu}} when is_tuple(kind) and now_width != width ->
+        {:ok, %{kind: shown}}
+        when now_width != width and {elem(kind, 0), shown} in [menu: :menu, add_dir: :add_dir] ->
           another.() == {:ok, true}
 
         {:ok, screen} ->
@@ -1172,6 +1176,9 @@ defmodule CodingAgentFramework.Inlet do
 
   defp shows?(%{kind: :cut_menu} = s, {:cut_menu, title, detail, options}, _release),
     do: {s.title, s.detail, s.options} == {title, detail, options}
+
+  defp shows?(%{state: :dialog, kind: :add_dir, paths: paths}, {:add_dir, paths}, _release),
+    do: true
 
   defp shows?(%{state: :dialog, kind: kind}, kind, _release) when is_atom(kind), do: true
   defp shows?(_screen, _kind, _release), do: false

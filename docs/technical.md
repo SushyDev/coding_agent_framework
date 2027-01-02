@@ -167,8 +167,8 @@ Built, each from a checked model in `model/tla/`:
   in as its start's prompt (the `launch` transport, read from a file into the last argument),
   and its report is the reply to its brief read from its transcript, never a later turn's;
 - startup dialogs (F-140), against `Dialog.tla`: an interactive start that stops on Claude
-  Code's folder trust dialog or its external imports dialog, which send no hook event and leave
-  no session file, is read from its pane; its agent row says `dialog`, with the dialog's
+  Code's folder trust dialog, its external imports dialog or its question about an added
+  directory (F-1097), which send no hook event and leave no session file, is read from its pane; its agent row says `dialog`, with the dialog's
   options and listed paths, and waits on a person through its deadline and a restart, its lease
   held. Nothing answers one on its own: the app may choose kinds through a callback, and a
   person answers by label (`CodingAgentFramework.answer/4`, the operator's `answer_startup`),
@@ -491,8 +491,8 @@ Built, each from a checked model in `model/tla/`:
   groups read beside it, `unknown` on macOS.
 - a worktree the framework makes is trusted before Claude Code starts in it (F-255): an
   interactive start marks the tree's real path in its account's `.claude.json`, under Claude
-  Code's own lock (`Trust.tla`), so no trust dialog shows; a mark refused leaves the dialog to
-  the press.
+  Code's own lock (`Trust.tla`), so no trust dialog shows; a mark refused for a held lock is
+  tried again a few times (F-1097), and one not written leaves the dialog to the press.
 - `bin/caf-login`'s gh step sets up git's credential helper when a kept login has none, and
   its check reads it in the home's git config (F-263).
 - an interactive delegate's reply to a message is stored (F-257): `Delegates` reads each ended

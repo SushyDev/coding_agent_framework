@@ -2264,11 +2264,12 @@ defmodule CodingAgentFramework.Mover do
     with :ok <- settle, do: cleared(s, row)
   end
 
-  # The prompt's id as the inbox names a startup dialog: by the row's name, start and kind.
+  # The prompt's id as the inbox names a startup dialog: by the row's name, its start (or its
+  # read, for a kind a start may show several of) and its kind.
   defp standing_detail(row) do
     dialog =
       case Agents.dialog(row) do
-        %{kind: :start_menu, at: at} -> "dialog:#{row.name}:#{at}:start_menu"
+        %{kind: kind, at: at} -> "dialog:#{row.name}:#{at}:#{kind}"
         %{kind: kind} -> "dialog:#{row.name}:#{row.started_at}:#{kind}"
         nil -> nil
       end

@@ -70,7 +70,8 @@ defmodule CodingAgentFramework.Screen.Reading do
       `footer` (what starts its last line) or its `hints`, whether its options are `numbered`,
       their `indent` (the spaces before the selection mark), and, for a dialog that lists
       paths, the heading above them (`paths`) and the character of its rule (`rule`) when it
-      is not `─`. Two kinds that share a footer differ by their title or their rule.
+      is not `─`. A dialog about one directory (`path: true`) draws its path under the title.
+      Two kinds that share a footer differ by their title or their rule.
     * `hints`, a permission menu's (F-993): its last line is hints between ` · `, and which
       are drawn changes with the marked option and the caller. `known` names each hint the
       release draws, and `cancel` the one always drawn. The line is the menu's footer when
@@ -102,6 +103,7 @@ defmodule CodingAgentFramework.Screen.Reading do
           required(:numbered) => boolean,
           required(:indent) => pos_integer,
           optional(:paths) => String.t(),
+          optional(:path) => true,
           optional(:rule) => String.t()
         }
 

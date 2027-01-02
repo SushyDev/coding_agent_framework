@@ -87,11 +87,12 @@ defmodule CodingAgentFramework.ScreenStandIn do
     `$CLAUDE_CONFIG_DIR/.claude.json` marks under `projects`, as 2.1.322 does (F-255): the
     entry `{"hasTrustDialogAccepted":true}` as `Accounts.trust/3` writes a new one, compact;
   - written for 2.1.354 with `:add_dir` among `dialogs`, it draws that release's "Adding a new
-    directory:" dialog (`add-dir-dialog`) after the trust dialog when it was given an
-    `--add-dir`, as 2.1.354 does (F-749). Both answers go on and write the choice to
-    `<dir>/add_dir` (`no` or `yes`); its keys go to `<dir>/dialog_keys` as the trust dialog's.
-    With `marks: true` too, it draws none once `.claude.json` marks every path given to
-    `--add-dir`, as that path is given;
+    directory:" dialog (`add-dir-dialog`) after the trust dialog for each `--add-dir` it was
+    given, one after another, with that path (F-749, F-1097). Each answer is a line of
+    `<dir>/add_dir` (`added/1`), its keys go to `<dir>/dialog_keys` as the trust dialog's. Yes
+    goes on. The other option is "No, exit" with a start's prompt, and exits, and "No, start
+    without it" with none, and goes on, as 2.1.358 does. With `marks: true` too, it draws none
+    for a path that `.claude.json` marks, as that path is given;
   - written for a release, it draws only the screens that release's fixtures hold: 2.1.354's
     have no `garbled-pane` and no `menu`, so its stand-in takes neither `garbled:` nor `menu:`,
     and its "Login expired" line is marked `∷`, as its capture draws it;
@@ -173,6 +174,9 @@ defmodule CodingAgentFramework.ScreenStandIn do
 
   # A dialog no rule names and no hook event announces, its options unnumbered and with no
   # footer, so `Screen` reads it unrecognized (F-548). Modeled, not captured.
+  # The added-directory dialog's first option with no start prompt, and where its path goes.
+  @no_dir "No, start without it"
+  @added "@ADDED@"
   @unknown_dialog """
   ╭──────────────────────────────────────────────╮
   │ A new setting is ready for this project.     │
@@ -386,8 +390,15 @@ defmodule CodingAgentFramework.ScreenStandIn do
     permission!(screens, release, opts[:permission])
     dialog!(screens, release, "trust", " ", "No, exit", "Yes, I trust this folder")
 
-    if captured?.("add-dir-dialog.txt"),
-      do: dialog!(screens, release, "add_dir", " ", "No, start without it", "Yes, add it")
+    if captured?.("add-dir-dialog.txt") do
+      dialog!(screens, release, "add_dir", " ", @no_dir, "Yes, add it")
+
+      # The path is drawn by the script: each `--add-dir`'s own.
+      for file <- ["add_dir-no", "add_dir-yes"], path = Path.join(screens, file) do
+        shown = File.read!(path)
+        File.write!(path, Regex.replace(~r/(new directory:\n\n ).*/, shown, "\\1#{@added}"))
+      end
+    end
 
     dialog!(
       screens,
@@ -580,6 +591,21 @@ defmodule CodingAgentFramework.ScreenStandIn do
     case File.read(Path.join(dir, "escapes")) do
       {:ok, lines} -> lines |> String.split("\n", trim: true) |> length()
       {:error, :enoent} -> 0
+    end
+  end
+
+  @doc """
+  The answers the stand-ins started in `dir` took on their added-directory dialogs, in order:
+  `{"yes" | "no", path}` each (F-1097).
+  """
+  def added(dir) do
+    case File.read(Path.join(dir, "add_dir")) do
+      {:ok, lines} ->
+        for line <- String.split(lines, "\n", trim: true),
+            do: line |> String.split(" ", parts: 2) |> List.to_tuple()
+
+      {:error, :enoent} ->
+        []
     end
   end
 
@@ -776,7 +802,8 @@ defmodule CodingAgentFramework.ScreenStandIn do
         --model) model=$2; shift 2 ;;
         --effort) effort=$2; shift 2 ;;
         --settings) settings=$2; shift 2 ;;
-        --add-dir) adds+=("$2"); shift 2 ;;
+        # One flag takes every directory up to the next flag, as the real one does.
+        --add-dir) shift; while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do adds+=("$1"); shift; done ;;
         --ignore-escapes) ignore=$2; shift 2 ;;
         --) prompt=$2; break ;;
         *) shift ;;
@@ -796,15 +823,17 @@ defmodule CodingAgentFramework.ScreenStandIn do
       mark="\\"$(pwd -P)\\":{\\"hasTrustDialogAccepted\\":true"
       [[ $json == *"$mark"* ]] && dialogs=${dialogs#trust}
       # 2.1.354 asks about no `--add-dir` directory such a mark names, by the path given
-      # (F-749); the dialog goes once every one of them is marked.
-      unmarked=''
+      # (F-749).
+      unmarked=()
       for a in "${adds[@]}"; do
-        [[ $json == *"\\"$a\\":{\\"hasTrustDialogAccepted\\":true"* ]] || unmarked=1
+        [[ $json == *"\\"$a\\":{\\"hasTrustDialogAccepted\\":true"* ]] || unmarked+=("$a")
       done
-      [ -z "$unmarked" ] && dialogs=${dialogs/add_dir/}
+      adds=("${unmarked[@]}")
     fi
-    # With no `--add-dir`, there is nothing to ask about.
-    [ ${#adds[@]} -eq 0 ] && dialogs=${dialogs/add_dir/}
+    # One dialog for each directory left to ask about, none when there is none.
+    each=''
+    for a in "${adds[@]}"; do each="$each add_dir"; done
+    dialogs=${dialogs/add_dir/$each}
     # The status line's `refreshInterval` from the `--settings` file (F-357), in seconds, at
     # least 1 as 2.1.322 takes it (`Math.max(1,n)*1000`): with `draw`, it draws again every
     # interval past its startup dialogs, a key or none.
@@ -900,8 +929,12 @@ defmodule CodingAgentFramework.ScreenStandIn do
       if [ $screen = running ] || [ $screen = limit_wait ] || [ $screen = garbled ] ||
          [ $screen = unknown_dialog ] || [ $screen = model_switch ]; then
         #{program!(:cat)} "#{screens}/$screen"
-      elif [ $screen = trust ] || [ $screen = imports ] || [ $screen = add_dir ]; then
+      elif [ $screen = trust ] || [ $screen = imports ]; then
         #{program!(:cat)} "#{screens}/$screen-$drawn"
+      elif [ $screen = add_dir ]; then
+        local s; s=$(<"#{screens}/$screen-$drawn") s=${s/#{@added}/${adds[0]}}
+        [ -n "$prompt" ] && s=${s/#{@no_dir}/No, exit}
+        printf '%s' "$s"
       elif [ $screen = menu ] && [ -n "$countdown" ]; then
         # The countdown's line under the menu's detail, one second less at each tick (F-664).
         local s left; s=$(<"#{screens}/$screen-$sel") left=$((countdown - ticks))
@@ -1140,8 +1173,9 @@ defmodule CodingAgentFramework.ScreenStandIn do
               [ $choice = yes ] || exit 1
               : > "#{dir}/trusted"
             elif [ $screen = add_dir ]; then
-              # Either answer goes on: "No, start without it" starts with no added directory.
-              printf '%s' $choice > "#{dir}/add_dir"
+              printf '%s %s\\n' $choice "${adds[0]}" >> "#{dir}/add_dir"
+              [ $choice = no ] && [ -n "$prompt" ] && exit 1
+              adds=("${adds[@]:1}")
             else
               printf '%s' $choice > "#{dir}/imports"
             fi

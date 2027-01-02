@@ -71,7 +71,8 @@ defmodule CodingAgentFramework.HeadlessStandIn do
 
   With a file `<dir>/question` it stops as `claude -p` does before it goes on with another
   account's conversation (2.1.341, F-1066): with that text on the stream the file names, `stdout`
-  or `stderr`, and status 1. With `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG` set it goes on, and
+  or `stderr`, and status 1, once its first line came, which it neither records nor replays. With
+  `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG` set it goes on, and
   `no_question/1` names its session.
 
   It records each line it takes in `<dir>/taken` (`message <uuid>`, `answer <id>`, `interrupt`,
@@ -159,6 +160,8 @@ defmodule CodingAgentFramework.HeadlessStandIn do
     rec() { printf '%s\n' "$1" >> "DIR/taken"; }
     if [ -n "$CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG" ]; then printf '%s\n' "$sid" >> "DIR/no_question"
     elif [ -e "DIR/question" ]; then
+      # Once its line came: one that went before it would leave the line unwritten (F-1097).
+      IFS= read -r -t IDLE _
       said='This session was started with another sign-in, and this run would send its history.'
       [ "$(< "DIR/question")" = stdout ] && printf '%s\n' "$said" || printf '%s\n' "$said" >&2
       exit 1

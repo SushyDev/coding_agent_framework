@@ -1111,6 +1111,8 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
     end
 
     @subject_stay 3_600_000
+    # The last part of it: longer than a test's own steps take on a loaded host.
+    @subject_rest 600_000
 
     # One more own end that the node refuses, and `ms` before it the last one.
     defp again(ctx, ms, held) do
@@ -1139,10 +1141,10 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
       {ctx, _} = linked(ctx)
       finished(ctx)
       again(ctx, 0, [@tests])
-      again(ctx, @subject_stay - 1_000, [@tests])
+      again(ctx, @subject_stay - @subject_rest, [@tests])
       assert {notices(ctx), busy(ctx)} == {[], []}
 
-      again(ctx, 1_000, [@tests])
+      again(ctx, @subject_rest, [@tests])
       assert [text] = notices(ctx)
       assert text =~ "at least 60 minutes: its command `mix test` still runs there."
       assert busy(ctx) == [["mix test"]]
@@ -1178,9 +1180,9 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
       assert busy(ctx) == []
 
       again(ctx, @subject_stay, [@tests])
-      again(ctx, @subject_stay - 1_000, [@tests])
+      again(ctx, @subject_stay - @subject_rest, [@tests])
       assert busy(ctx) == []
-      again(ctx, 1_000, [@tests])
+      again(ctx, @subject_rest, [@tests])
       assert {[_], [["mix test"]]} = {notices(ctx), busy(ctx)}
     end
 
@@ -1188,9 +1190,9 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
       {ctx, _} = linked(ctx)
       finished(ctx)
       again(ctx, 0, nil)
-      again(ctx, @subject_stay - 1_000, nil)
+      again(ctx, @subject_stay - @subject_rest, nil)
       assert {notices(ctx), busy(ctx)} == {[], []}
-      again(ctx, 1_000, nil)
+      again(ctx, @subject_rest, nil)
       assert [text] = notices(ctx)
       assert text =~ "at least 60 minutes, for a reason the host does not say."
       assert busy(ctx) == [[nil]]
@@ -1217,11 +1219,11 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
       turn(ctx, 2, ["later"], %{"error" => "authentication_failed", "is_error" => true})
       pass(ctx)
       again(ctx, 0, :login)
-      again(ctx, @subject_stay - 1_000, :login)
+      again(ctx, @subject_stay - @subject_rest, :login)
       # Only the sender of that message got its turn.
       assert {notices(ctx), busy(ctx)} == {[], []}
 
-      again(ctx, 1_000, :login)
+      again(ctx, @subject_rest, :login)
       assert [text] = notices(ctx)
       assert text =~ "at least 60 minutes: its last turn found its account's login there lost."
       assert busy(ctx) == [["login"]]

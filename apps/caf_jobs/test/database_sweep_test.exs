@@ -131,6 +131,8 @@ defmodule CodingAgentFramework.Jobs.DatabaseSweepTest do
       String.trim_trailing(prefix, "_") <> "Zkeep"
     ]
 
+    # A server too busy for the start's sweep is swept later: that one drops `e2`'s, of no run.
+    late_swept(c)
     for name <- keep, do: create(c, name)
 
     assert {:ok, %{exit: 0}} = run(c, "e1", script: extras(c, "e1"))
@@ -154,6 +156,7 @@ defmodule CodingAgentFramework.Jobs.DatabaseSweepTest do
     # The crash: `Jobs` goes while the job runs; the job runs on. Its row is `running`, or
     # still `starting` when the call had not yet written the start it read.
     c = restart(c, c.opts)
+    late_swept(c)
     assert TestPostgres.databases(c.pg, ghost) == []
     assert TestPostgres.databases(c.pg, prefix) == [prefix <> "a", prefix <> "b"]
 

@@ -53,6 +53,8 @@ defmodule CodingAgentFramework.Screen.V2_1_354Test do
     "add-dir-dialog" => %{
       state: :dialog,
       kind: :add_dir,
+      paths: ["/work/due/agent-a"],
+      shortened: [],
       options: ["No, start without it", "Yes, add it"],
       selected: "No, start without it"
     },

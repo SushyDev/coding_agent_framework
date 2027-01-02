@@ -64,7 +64,8 @@ defmodule CodingAgentFramework.Sessions do
   session may show the folder trust dialog, then the external imports dialog, or a numbered
   menu no rule names (an onboarding menu on a new account, say: kind `:start_menu`, F-203,
   which the callback is never asked, so a person answers it; several one after another, each
-  its own read, F-206); none sends a hook event, and no
+  its own read, F-206), or a dialog for each directory of `--add-dir` no trust mark covers
+  (kind `:add_dir`, F-1097, each its own read too); none sends a hook event, and no
   session file exists while one is shown. With `inlet:`, an interactive
   start reads its pane (`Inlet.look/4`) at each check while it has no session file. A startup
   dialog makes the row `dialog`, with the dialog (`Sessions.Dialog`), and a cue. The trust
@@ -73,8 +74,8 @@ defmodule CodingAgentFramework.Sessions do
   `trust`), are pressed by the framework itself, "Yes, I trust this folder" and "Yes, allow
   external imports", before any callback: each an act in `Acts` by actor `framework`, with the
   rule and the folder in its detail, checked as any press, and the start goes on to its
-  confirm. Any other folder's trust and imports dialogs, and a start's menu, are the app's or
-  a person's. The app's `dialog:` callback is asked once per kind: `{:answer, label}` presses that option, and
+  confirm. Any other folder's trust and imports dialogs, a start's menu, and an added
+  directory in any folder, are the app's or a person's. The app's `dialog:` callback is asked once per kind: `{:answer, label}` presses that option, and
   `:ask`, the default, leaves it to a person: the start answers `{:unknown, {:dialog, kind}}`
   at once, and the row waits, through the start's deadline and a restart, until
   `answer_dialog/5` presses an option. Each press is an act in `Acts` (F-144), marked on the
@@ -82,7 +83,8 @@ defmodule CodingAgentFramework.Sessions do
   back as a message, and never made twice: a press a restart cut is `cut`, and only a person's
   clear (`clear_dialog/4`) lets it be made once more. A person gives up a start on a dialog by
   `stop/3`, and the operator ends a main session waiting on one by `end_main/3` (F-231): the
-  trust dialog's exit option is pressed, as a person's answer is, else SIGTERM goes to its held
+  trust dialog's exit option is pressed, as a person's answer is, else (any other dialog, an
+  added directory among them) SIGTERM goes to its held
   program's record. While a row waits, its pane is read
   every `look:` ms and at each cue: the next dialog becomes the row's, and once the session
   file names the process the row is `running`, as a start's confirm makes it. A start whose
@@ -277,6 +279,9 @@ defmodule CodingAgentFramework.Sessions do
   @left_told 120_000
   # F-964: the gap before a row past its deadline is read again, and the longest one.
   @wake {5_000, 60_000}
+  # F-1097: how often a trust mark refused for the lock another writer holds is tried again, and
+  # the ms before each. Claude Code holds the lock for one read and one write of its file.
+  @mark_again {4, 250}
   # F-1016: the stop bound of an agent's scope. systemd kills what ignores its TERM that long. It
   # is below the 15 s a settle gives `systemctl stop` (`Holder.Process.settle_scope/3`).
   @scope_stop 10_000
@@ -350,7 +355,10 @@ defmodule CodingAgentFramework.Sessions do
   called; `tidy_cap:` the trees one pass reads, default 20; and `tidy_retry:` the ms a pass put
   off by a held heavy lease or a busy store waits, default 60 000, F-809), `wake:` (`{first,
   most}`: the ms before a start or a stop past its deadline is read again when a read of it got no
-  answer, doubled up to `most`, default `{5_000, 60_000}`, F-964), `launch_env:` (`fn name, project ->
+  answer, doubled up to `most`, default `{5_000, 60_000}`, F-964), `mark_again:` (`{times, ms}`:
+  how often a start tries a trust mark again that another writer's lock refused, and the ms
+  before each, default `{4, 250}`, F-1097; the start's `timeout:` counts on meanwhile, and the
+  other callers are answered), `launch_env:` (`fn name, project ->
   [{variable, value}] end`: the variables an agent's start or resume adds to its environment
   after the launch's own, `project` the agent row's or nil; none by default, F-705), `ran_on:`
   (`fn name, session_id -> [account] end`: the accounts a conversation was on by what the app
@@ -568,6 +576,14 @@ defmodule CodingAgentFramework.Sessions do
   "waiting", waiting_for: what, cut: text}}}`, `waiting_for` the file's own word (`"permission
   prompt"`, `"dialog open"`) or nil. It says what the file said when it was read, just before the
   SIGTERM: a turn that an answer let go on in between is cut. `busy` and `shell` are refused.
+  A delegate's start never confirmed, headless or interactive, its row `starting` or `unknown`
+  with no dialog on its pane (F-152, F-841; `Dialog.tla`'s EndHeld): its held program's record
+  is read by the row's own socket within this call. Read, its process gets SIGTERM by pid and
+  start time, or nothing when it is gone, and the row is `refused`, reason `stopped`, once the
+  process is gone and its socket dead. Unread, nothing is signaled, the name is not held, and
+  the stop is refused `{:unread, why}`: a start still in its worktree or setup holds no record
+  yet (`why` is `{:not_held, kind}`), or the holder did not answer. Stop it again once its
+  hold is there. A second stop while one is under way is refused `:stopping`.
   A stop that meets a busy store at its first write answers `{:unknown, :store_busy}`, with
   nothing written. One whose deadline comes while a write is owed answers `{:unknown,
   :deadline}`: its row was written `stopping`, or a key was pressed or a signal sent, and the
@@ -612,6 +628,7 @@ defmodule CodingAgentFramework.Sessions do
       Sessions.stop(sessions, "main", press: 71_040)
       #=> {:ok, :stopped}
       #=> {:refused, {:not_idle, "busy"}}
+      #=> {:refused, {:unread, {:unknown, :no_reading}}}
   """
   @spec stop(GenServer.server(), String.t(), keyword) :: outcome(:stopped | {:stopped, map})
   def stop(sessions, name, opts \\ []),
@@ -654,12 +671,13 @@ defmodule CodingAgentFramework.Sessions do
   @doc """
   Answers the startup dialog agent `name`'s start waits on (its row `dialog`) by the option
   labeled `label`: a person's answer, from the app's view or the operator's tool. `kind` is the
-  dialog's (`:trust`, `:imports` or `:start_menu`, or its name), so an answer meant for one
+  dialog's (`:trust`, `:imports`, `:start_menu` or `:add_dir`, or its name), so an answer meant for one
   dialog never presses another. The answer is an act in `Acts` (with `acts:`), actor `by:` (the person, by
   default `"person"`; the operator's tool names the operator) and state the row's start, the
   dialog and its mark, so each is answered once. It is marked on the row, then the `Inlet`'s
   checked press goes (`Inlet.choose/5`) in a task, so `Sessions` answers other calls meanwhile;
-  the start then goes on as before. A start may show several menus (F-206): each is its own
+  the start then goes on as before. A start may show several menus (F-206) or added
+  directories (F-1097): each is its own
   read (`Sessions.Dialog.seen/3`), answered and pressed once, and `at:` names the read an answer
   is for (its prompt's), so an answer to one menu never presses the next.
 
@@ -671,7 +689,7 @@ defmodule CodingAgentFramework.Sessions do
   `clear_dialog/4`), `:no_inlet`, `{:acts, answer}`, or the `Inlet`'s refusal. Unknown: the
   `Inlet`'s, once a key may have gone; that answer is never pressed again. `{:unknown,
   :store_busy}` pressed nothing, and the person may answer again. Options: `by:`,
-  `at:` (a start's menu's read; nil for the one shown), and the press's call options (F-828):
+  `at:` (a start's menu's or added directory's read; nil for the one shown), and the press's call options (F-828):
   `press:` (required: the press bound the tree gives each caller, as `Sessions`' `Inlet`
   answers it, else `{:refused, {:bad, :press}}`), `caller_deadline:` (wall-clock ms on this
   `Sessions`' `clock:`; an answer taken at or past it is refused `:caller_gone`, nothing claimed
@@ -1433,6 +1451,7 @@ defmodule CodingAgentFramework.Sessions do
           since: nil
         },
         wake: %{gaps: Keyword.get(opts, :wake, @wake), rows: %{}, timer: nil},
+        mark_again: Keyword.get(opts, :mark_again, @mark_again),
         cwds: cwd_read(programs),
         pending: %{}
       }
@@ -1603,7 +1622,7 @@ defmodule CodingAgentFramework.Sessions do
          {:ok, way} <- way(state, role, account, name, place.cwd, resume, launch),
          :ok <- memory(state, account, place.cwd),
          :ok <- side_panel(way, account, name),
-         :ok <- due_trusted(state, way, account, name),
+         due = due_trusted(state, way, account, name),
          deadline = state.clock.() + timeout + budget(place.tree),
          row = new_row(state, name, account, role, place, resume, way, deadline, launch),
          row = Map.merge(row, agent),
@@ -1639,22 +1658,30 @@ defmodule CodingAgentFramework.Sessions do
         releasing: nil
       }
 
-      case place.tree do
-        nil ->
-          {:noreply, hold_and_view(state, name, pending)}
+      # What is left before the hold runs in a task, since other calls go on meanwhile: the
+      # tree's Checked, Added and setup, which may take minutes, and the due mark's next tries
+      # (F-1097). The task is linked, so Sessions' death ends it, and the reaper its commands'
+      # groups.
+      # An interactive start's tree is marked trusted on its account before the hold (F-255): a
+      # headless one meets no trust dialog.
+      steps =
+        case place.tree do
+          nil ->
+            fn -> {nil, :ok} end
 
-        # Checked, Added and the setup, in a task: a setup may take minutes, and other calls
-        # go on meanwhile. The task is linked, so Sessions' death ends it, and the reaper its
-        # commands' groups.
-        # An interactive start's tree is marked trusted on its account before the hold
-        # (F-255): a headless one meets no trust dialog.
-        tree ->
-          run = runner(state)
-          trust = if Map.has_key?(way, :stream), do: nil, else: account
-          task = Task.async(fn -> prepare(run, tree, place.cwd, how, trust) end)
+          tree ->
+            run = runner(state)
+            trust = if Map.has_key?(way, :stream), do: nil, else: account
+            fn -> prepare(run, tree, place.cwd, how, trust) end
+        end
 
-          {:noreply,
-           put_in(state.pending[name], %{pending | kind: :tree} |> Map.put(:task, task.ref))}
+      if place.tree == nil and due == :ok do
+        {:noreply, hold_and_view(state, name, pending)}
+      else
+        task = Task.async(fn -> with {_, :ok} = made <- steps.(), do: due_again(due, made) end)
+
+        {:noreply,
+         put_in(state.pending[name], %{pending | kind: :tree} |> Map.put(:task, task.ref))}
       end
     else
       {:late, state} -> {:reply, {:refused, :caller_gone}, state}
@@ -2286,8 +2313,9 @@ defmodule CodingAgentFramework.Sessions do
 
       # F-152: a delegate's start never confirmed (its init never came) has no turn to read
       # idle from either: its held program's record takes the SIGTERM, and the start is
-      # refused once its process is gone.
-      %{status: status, role: "delegate"} = row
+      # refused once its process is gone. F-841: an interactive delegate's too (role
+      # `parent`), whose pane shows no dialog `Dialog` takes (Dialog.tla's EndHeld).
+      %{status: status, kind: "delegate"} = row
       when status in ~w(starting unknown) and how in [:end, :now] ->
         stop_unconfirmed(state, name, row, from, deadline)
 
@@ -2306,6 +2334,11 @@ defmodule CodingAgentFramework.Sessions do
   # The start's own call, when under way and past its hold, waits for the exit and answers
   # refused; with no call under way (after a restart, or an unknown answer), the stop waits for
   # it and writes the row refused. A start still in its worktree or setup holds nothing yet.
+  # The record is read and the stop answered here, in this call, before the name is put in
+  # `pending`: a refused stop holds the name for no step, so the start's `{:check, name}` and
+  # the settle run between any two stops, and stops asked again and again never keep a start
+  # from its confirm. Dialog.tla takes the ask and the read as one step for that reason
+  # (AskEnd, GoesOn); a read moved into a task would need the model split again (F-841).
   defp stop_unconfirmed(state, name, row, from, deadline) do
     pending = state.pending[name]
 
@@ -2339,7 +2372,9 @@ defmodule CodingAgentFramework.Sessions do
   defp stoppable(nil), do: :ok
   defp stoppable(%{kind: :start, stop: _}), do: {:refused, :stopping}
   defp stoppable(%{kind: :start}), do: :ok
-  defp stoppable(%{kind: kind}), do: {:refused, {:not_held, kind}}
+  # Another call of the start holds the name (its worktree or setup task): no record to read
+  # yet, so the stop is refused `unread`, as an end Dialog.tla's EndHeld refuses.
+  defp stoppable(%{kind: kind}), do: {:not_held, kind}
 
   # What a main session's end may do with its row: nothing more, write it ended, or stop it
   # first; refused while a delegate of it has not ended, a move or a call is under way, or a
@@ -3005,7 +3040,8 @@ defmodule CodingAgentFramework.Sessions do
 
         case prepared do
           {how, :ok} ->
-            write(state, pending.row, worktree: how)
+            # No tree was made for a start that only tried its due mark again (F-1097).
+            if how, do: write(state, pending.row, worktree: how)
             hold_and_view(clear_aside(state), name, %{pending | kind: :start})
 
           {how, {_, reason}} ->
@@ -3644,7 +3680,7 @@ defmodule CodingAgentFramework.Sessions do
   # its own claim (F-206).
   defp taken(row, kind) do
     taken = %{start: row.started_at, dialog: kind, mark: Dialog.from_mark(row, kind)}
-    if kind == :start_menu, do: Map.put(taken, :read, Dialog.shown(row).at), else: taken
+    if Dialog.by_read?(kind), do: Map.put(taken, :read, Dialog.shown(row).at), else: taken
   end
 
   # Dialog.tla's TakeUnmarked (F-792). The claim and its mark are written in one handler, so no
@@ -5456,19 +5492,44 @@ defmodule CodingAgentFramework.Sessions do
   # F-749: Claude Code 2.1.354 asks about each `--add-dir` directory no trust mark covers
   # ("Adding a new directory:") before the first turn, and a Yes holds for that session only.
   # So each interactive start and resume marks the session's due directory, as a worktree is
-  # marked. The start goes on when the mark is not written, as `side_panel/3`'s does, and says
-  # so in the log; the dialog is then on the screen.
+  # marked. The start goes on when the mark is not written, and the log says so; the dialog is
+  # then on the screen, and a person's (`Dialog.tla`).
+  # F-1097: the first try is made here, and one that met the lock held answers the tries left,
+  # for the start's task (`due_again/2`), so no other call waits on them.
   defp due_trusted(%{home: nil}, _way, _account, _name), do: :ok
   defp due_trusted(_state, %{stream: _}, _account, _name), do: :ok
 
   defp due_trusted(state, _way, account, name) do
-    case Accounts.trust(account, Path.join(state.home, "due"), due_dir(state.home, name)) do
-      {:ok, _} ->
-        :ok
+    {root, dir} = {Path.join(state.home, "due"), due_dir(state.home, name)}
+    mark = fn -> Accounts.trust(account, root, dir) end
 
-      other ->
-        Logger.debug("sessions: the due directory of #{name} was not trusted: #{inspect(other)}")
+    case mark.() do
+      {:refused, :locked} -> {:again, state.mark_again, mark, dir}
+      answer -> told_mark(answer, dir)
     end
+  end
+
+  defp due_again(:ok, made), do: made
+
+  defp due_again({:again, again, mark, dir}, made) do
+    {:refused, :locked} |> mark_again(again, mark) |> told_mark(dir)
+    made
+  end
+
+  # `Trust.tla`'s CAgain and CLock: a mark refused for a held lock is tried anew, whole, a fixed
+  # number of times with a fixed wait before each. No try waits on the lock or goes without it.
+  defp mark_again({:refused, :locked}, {times, wait}, mark) when times > 0 do
+    Process.sleep(wait)
+    mark_again(mark.(), {times - 1, wait}, mark)
+  end
+
+  defp mark_again(answer, _again, _mark), do: answer
+
+  # A mark not written leaves its dialog to an answer, so the log says why (F-1097).
+  defp told_mark({:ok, _}, _dir), do: :ok
+
+  defp told_mark(other, dir) do
+    Logger.warning("sessions: the directory #{dir} was not marked trusted: #{inspect(other)}")
   end
 
   # The account's memory of the cwd links to the home's one folder of it, before every start
@@ -5593,7 +5654,8 @@ defmodule CodingAgentFramework.Sessions do
       git: git,
       sh: state.holder.sh,
       reaper: state.reaper,
-      cwds: state.cwds
+      cwds: state.cwds,
+      mark_again: state.mark_again
     }
   end
 
@@ -5615,7 +5677,7 @@ defmodule CodingAgentFramework.Sessions do
       how = if how == :add, do: "added", else: "reused"
 
       case setup(run, project, path) do
-        :ok when account != nil -> {how <> "; " <> trusted(account, tree.root, path), :ok}
+        :ok when account != nil -> {how <> "; " <> trusted(run, account, tree.root, path), :ok}
         set_up -> {how, set_up}
       end
     else
@@ -5623,8 +5685,12 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
-  defp trusted(account, root, path) do
-    case Accounts.trust(account, root, path) do
+  defp trusted(run, account, root, path) do
+    mark = fn -> Accounts.trust(account, root, path) end
+    answer = mark_again(mark.(), run.mark_again, mark)
+    told_mark(answer, path)
+
+    case answer do
       {:ok, :trusted} -> "trusted"
       {:ok, :already} -> "trusted already"
       {:refused, reason} -> "not trusted: " <> Store.text(reason)

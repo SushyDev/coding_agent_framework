@@ -17,6 +17,30 @@
       "width": 120
     },
     {
+      "file": "add-dir-dialog-prompt.txt",
+      "state": "add-dir-dialog-prompt",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "add-dir-dialog-prompt.ansi",
+      "state": "add-dir-dialog-prompt",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "add-dir-dialog-wrapped.txt",
+      "state": "add-dir-dialog-wrapped",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "add-dir-dialog-wrapped.ansi",
+      "state": "add-dir-dialog-wrapped",
+      "escapes": true,
+      "width": 120
+    },
+    {
       "file": "api-error-500.txt",
       "state": "api-error-500",
       "escapes": false,
