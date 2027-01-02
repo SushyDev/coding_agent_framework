@@ -567,11 +567,9 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
   # The ends whose notice this line carries.
   defp taken([], _line), do: []
+  defp taken(ends, line), do: carried(ends, line_marks(line))
 
-  defp taken(ends, line) do
-    marks = line_marks(line)
-    Enum.filter(ends, &Enum.any?(&1, fn uuid -> uuid in marks end))
-  end
+  defp carried(ends, marks), do: Enum.filter(ends, &Enum.any?(&1, fn uuid -> uuid in marks end))
 
   # A turn that holds another message too is that message's.
   defp only_ends?(_texts, []), do: false
@@ -588,7 +586,10 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   # Its last turn is over already: closing it here too would name its progress twice.
   defp chain_answer(c), do: Map.put(c.done || c.last, :progress, c.progress)
 
-  # The background work a fold holds open: its commands and its subagents in the background.
+  # The background work a fold holds open: its commands and its subagents in the background. A
+  # closed turn of a reading (`reading/2`) holds the names alone.
+  defp open_work(%{open: open}), do: open
+
   defp open_work(fold) do
     shells = for {_, sh} <- fold.shells, do: sh.summary || "a background command"
 
@@ -603,8 +604,10 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   # Claude Code ends a turn's lines with its own `system` line `turn_duration`, after the reply
   # and the Stop hooks' `stop_hook_summary` (2.1.322, F-269). A later assistant line of the same
   # turn means it went on, so only a turn-end line after the last one counts.
-  defp turn_end(line, ended) do
-    case JSON.decode(line) do
+  defp turn_end(line, ended), do: ended?(JSON.decode(line), ended)
+
+  defp ended?(entry, ended) do
+    case entry do
       {:ok, %{"isSidechain" => true}} -> ended
       {:ok, %{"type" => "system", "subtype" => "turn_duration"}} -> true
       {:ok, %{"type" => "assistant"}} -> false
@@ -684,6 +687,170 @@ defmodule CodingAgentFramework.Transcripts.Fold do
            text: reply && reply.text,
            closed: i < count - 1
          }, Enum.into(carried, seen)}
+      end)
+
+    turns
+  end
+
+  @doc """
+  A reading of the turns from the line `mark` is in, for a transcript that grows (F-1096): it
+  starts at byte `from`, and `read_on/2` folds only the whole lines written since. `reply/2` and
+  `turns/1` answer from it what `reply_to/3` and `turns/2` answer over the whole text.
+
+    * `to` and `seam`: the byte the reading came to, and the last bytes before it, at most
+      #{@seam}. Bytes with another seam before them are of another file, and go in no reading;
+    * `at`: the byte of the mark's line, nil until it is found;
+    * the turn open there, and of each closed turn what the answers need: its marks, the work
+      open at its end, and its last reply.
+
+  It holds the last reply's text of every turn, as `turns/2`'s answer does, the calls that wait
+  for their results and the commands open in the background, at most #{@kept_inputs} and
+  #{@kept_shells}, and a small entry for each subagent. It refers to none of the bytes it read.
+
+      iex> alias CodingAgentFramework.Transcripts.Fold
+      iex> brief = ~s({"type":"user","message":{"content":"Look. [delivery b-1]"}}\\n)
+      iex> reply = ~s({"type":"assistant","uuid":"r-1","message":{"id":"m1",) <>
+      ...>   ~s("stop_reason":"end_turn","content":[{"type":"text","text":"Done."}]}}\\n)
+      iex> reading = Fold.read_on(Fold.reading("[delivery b-1]"), brief)
+      iex> {:ok, %{reply: nil}} = Fold.reply(reading)
+      iex> reading = Fold.read_on(reading, reply)
+      iex> {:ok, %{reply: "Done.", closed: false}} = Fold.reply(reading)
+      iex> [%{marks: ["b-1"], uuid: "r-1", closed: false}] = Fold.turns(reading)
+      iex> reading.to == byte_size(brief <> reply)
+      true
+  """
+  @spec reading(String.t(), non_neg_integer) :: map
+  def reading(mark, from \\ 0),
+    do: %{mark: mark, to: from, seam: "", at: nil, fold: light(new()), turn: nil, closed: []}
+
+  @doc """
+  Folds `bytes`, the transcript from the reading's `to`, into it, in one pass that reads each line
+  once. A last line with no newline yet is not taken: the next read starts at it.
+  """
+  @spec read_on(map, binary) :: map
+  def read_on(reading, bytes) do
+    next = read_lines(reading, bytes)
+    taken = next.to - reading.to
+    last = reading.seam <> binary_part(bytes, taken, -min(taken, @seam))
+    seam = binary_part(last, byte_size(last), -min(byte_size(last), @seam))
+    turn = next.turn && %{next.turn | fold: light(next.turn.fold)}
+    Map.merge(next, own_bytes(%{seam: seam, fold: light(next.fold), turn: turn}))
+  end
+
+  defp read_lines(r, bytes) do
+    case :binary.split(bytes, "\n") do
+      [_partial] ->
+        r
+
+      [line, rest] ->
+        next = read_line(r, JSON.decode(line))
+        read_lines(%{next | to: r.to + byte_size(line) + 1}, rest)
+    end
+  end
+
+  defp read_line(%{turn: nil} = r, e),
+    do: if(carries?(e, r.mark), do: begin(%{r | at: r.to}, e), else: r)
+
+  defp read_line(r, e),
+    do: if(begins?(e), do: begin(%{r | closed: [closed(r) | r.closed]}, e), else: in_turn(r, e))
+
+  # Each turn has a reply of its own. `fold` goes on over all turns, as `reply_to/3`'s does, for the
+  # work they leave open; the turn's own begins anew, as `turns/2`'s does.
+  defp begin(r, e) do
+    texts = entry_texts(e)
+    first = Enum.flat_map(texts, &marks/1)
+    notice = Enum.any?(texts, &notification/1)
+    turn = %{first: first, notice: notice, marks: [], ended: false, fold: light(new())}
+    in_turn(Map.merge(r, %{turn: turn, fold: %{r.fold | last_reply: nil}}), e)
+  end
+
+  defp in_turn(%{turn: t} = r, e) do
+    marks = e |> entry_texts() |> Enum.flat_map(&marks/1)
+    t = %{t | marks: t.marks ++ marks, ended: ended?(e, t.ended), fold: spoken(t.fold, e, r.to)}
+    %{r | turn: t, fold: entry(r.fold, e, r.to, nil)}
+  end
+
+  # Of a turn's own fold only its last reply is asked, which an assistant line's texts give.
+  defp spoken(fold, {:ok, %{"type" => "assistant", "message" => %{"content" => c}} = e}, at)
+       when is_list(c) do
+    texts = Enum.filter(c, &match?(%{"type" => "text"}, &1))
+    entry(fold, {:ok, put_in(e["message"]["content"], texts)}, at, nil)
+  end
+
+  defp spoken(fold, _e, _at), do: fold
+
+  defp closed(%{turn: t, fold: fold}) do
+    turn = Map.take(t, [:first, :notice, :marks, :ended])
+    own_bytes(Map.merge(turn, %{open: open_work(fold), last: said(fold), own: said(t.fold)}))
+  end
+
+  defp said(%{last_reply: reply}), do: reply && Map.take(reply, [:uuid, :text])
+
+  # What the lines to come and the answers need of a fold. With no `costs` it counts none.
+  defp light(fold) do
+    kept = Map.take(fold, [:message, :last_reply, :shells, :stops, :inputs, :subagents])
+    Map.merge(%{new() | costs: nil}, kept)
+  end
+
+  # A text decoded from a line is a part of the bytes read, and would keep all of them in memory.
+  defp own_bytes(term), do: term |> :erlang.term_to_binary() |> :erlang.binary_to_term()
+
+  # Its turns, oldest first, the open one last.
+  defp all_turns(%{turn: nil}), do: []
+  defp all_turns(r), do: Enum.reverse(r.closed, [closed(r)])
+
+  @doc "What `reply_to/3` answers over the whole text, of a reading (`reading/2`)."
+  @spec reply(map, [[String.t()]]) :: :absent | {:ok, map}
+  def reply(reading, ends \\ []) do
+    case all_turns(reading) do
+      [] ->
+        :absent
+
+      [first | later] ->
+        chain = %{i: 0, in: true, last: nil, done: nil, progress: [], due: ends}
+        chain = Enum.reduce_while(later, chain_turn(chain, first), &chain_on/2)
+        chain = if chain.done, do: chain, else: turn_over(chain, false)
+        uuid = chain.fold.last_reply && chain.fold.last_reply.uuid
+        {:ok, Map.merge(chain_answer(chain), %{due: chain.due, uuid: uuid})}
+    end
+  end
+
+  defp chain_on(t, c) do
+    c = turn_over(c, true)
+
+    if c.done do
+      {:halt, c}
+    else
+      ends = carried(c.due, t.first)
+      ends? = ends != [] and Enum.all?(t.first, &(&1 in List.flatten(ends)))
+      {:cont, chain_turn(%{c | i: c.i + 1, in: (t.notice and t.first == []) or ends?}, t)}
+    end
+  end
+
+  # The chain at the end of a turn of it, or of one that goes by.
+  defp chain_turn(c, t) do
+    fold = %{last_reply: t.last, open: t.open}
+    due = c.due -- carried(c.due, t.marks)
+    Map.merge(c, %{fold: fold, ended: t.ended, of: t.marks, due: due})
+  end
+
+  @doc "What `turns/2` answers over the text from the mark's line, of a reading (`reading/2`)."
+  @spec turns(map) :: [map]
+  def turns(reading) do
+    turns = all_turns(reading)
+    count = length(turns)
+
+    {turns, _seen} =
+      turns
+      |> Enum.with_index(1)
+      |> Enum.map_reduce(MapSet.new(), fn {t, i}, seen ->
+        {%{
+           marks: t.marks |> Enum.uniq() |> Enum.reject(&MapSet.member?(seen, &1)),
+           own: t.marks == [] and t.notice,
+           uuid: t.own && t.own.uuid,
+           text: t.own && t.own.text,
+           closed: i < count
+         }, Enum.into(t.marks, seen)}
       end)
 
     turns
@@ -964,12 +1131,10 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   defp background_input(_call), do: nil
 
   # A user line's texts, or a queued text's; none for any other line.
-  defp line_texts(line) do
-    case JSON.decode(line) do
-      {:ok, %{} = e} -> texts(e)
-      _ -> []
-    end
-  end
+  defp line_texts(line), do: entry_texts(JSON.decode(line))
+
+  defp entry_texts({:ok, %{} = e}), do: texts(e)
+  defp entry_texts(_), do: []
 
   defp line(fold, l), do: lines(fold, l <> "\n")
 
@@ -979,8 +1144,10 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   # F-914 (`Reply.tla`'s ReportArrives): a compact summary is such a line too, and begins none.
   # Claude Code compacts in the middle of a turn and then goes on with it, so a turn begun there
   # would close the brief's turn with no reply, and its report would never be found.
-  defp opens?(line) do
-    case JSON.decode(line) do
+  defp opens?(line), do: begins?(JSON.decode(line))
+
+  defp begins?(entry) do
+    case entry do
       {:ok, %{"isCompactSummary" => true}} ->
         false
 
@@ -1670,12 +1837,9 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
   # A user line, or a text queued or handed into the running turn (F-858): a row the waiter or
   # a tool call's context took in carries its mark there.
-  defp marked?(line, mark) do
-    case JSON.decode(line) do
-      {:ok, %{} = e} -> Enum.any?(texts(e), &String.contains?(&1, mark))
-      _ -> false
-    end
-  end
+  defp marked?(line, mark), do: carries?(JSON.decode(line), mark)
+
+  defp carries?(entry, mark), do: Enum.any?(entry_texts(entry), &String.contains?(&1, mark))
 
   # A compact summary quotes earlier prompts, marks and all: it carries no delivery (F-858).
   defp texts(%{"isCompactSummary" => true}), do: []
@@ -1712,14 +1876,13 @@ defmodule CodingAgentFramework.Transcripts.Fold do
         read = fold.seam <> line <> "\n"
         seam = binary_part(read, byte_size(read), -min(byte_size(read), @seam))
         fold = %{fold | offset: end_at, seam: seam, entries: fold.entries + 1}
-        lines(entry(fold, line, end_at, agent), rest, agent)
+        fold = if line == "", do: fold, else: entry(fold, JSON.decode(line), end_at, agent)
+        lines(fold, rest, agent)
     end
   end
 
-  defp entry(fold, "", _at, _agent), do: fold
-
-  defp entry(fold, line, at, agent) do
-    case JSON.decode(line) do
+  defp entry(fold, decoded, at, agent) do
+    case decoded do
       {:ok, %{"type" => type} = e} when type in @read ->
         fold = fold |> costed(type, e, agent) |> stamp(agent, e)
         e = if agent, do: Map.merge(e, %{"isSidechain" => true, "agentId" => agent}), else: e
@@ -1745,6 +1908,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   # A line's part in the turns' costs (F-487), by the file it is of: `agent` for a subagent's own
   # file, nil for the session's. A sidechain entry in the session's own file, an older release's
   # way to write a subagent, gives none: 2.1.322 writes each subagent to its own file.
+  defp costed(%{costs: nil} = fold, _type, _e, _agent), do: fold
   defp costed(fold, _type, %{"isSidechain" => true}, nil), do: fold
 
   defp costed(fold, "assistant", %{"message" => %{"id" => id} = m} = e, agent)

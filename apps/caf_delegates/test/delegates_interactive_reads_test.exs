@@ -18,6 +18,9 @@ defmodule CodingAgentFramework.DelegatesInteractiveReadsTest do
   @subject_finished_budget 200
   @subject_read_bound 200
   @subject_end_bound 60_000
+
+  # The running rows of a settle that reads what each grew by.
+  @grown 6
   @subject_tell_reserve 1_500
 
   alias CodingAgentFramework.DelegatesInteractiveSetup
@@ -260,8 +263,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveReadsTest do
   end
 
   # F-758 (`TurnKept.tla`): a running delegate's turn was read from its brief's mark to the end of
-  # its transcript at every settle. It is kept while the reader's offset stands. A settle reads a
-  # running row's text twice once it moved: for its turn and for its own turns (`turns_read/4`).
+  # its transcript at every settle. It is kept while the reader's offset stands.
   test "a running delegate's turn is read again only once its transcript moved", ctx do
     {path, _id} = running(ctx, "unit/one", 1)
     assert {:ok, _} = turn_kept(ctx)
@@ -276,6 +278,63 @@ defmodule CodingAgentFramework.DelegatesInteractiveReadsTest do
     assert Enum.count(calls, &(&1 == :text)) > 0
     assert Enum.count(settles(ctx, 1), &(&1 == :text)) == 0
   end
+
+  # F-1096 (`TurnKept.tla`'s GoesOn): what a transcript grew by is read once, with the reading's own
+  # seam before it, however long the transcript is. Counted in bytes, since a time would measure
+  # the host's load.
+  test "a running delegate's transcript that grew costs only its new bytes", ctx do
+    {path, _id} = running(ctx, "unit/one", 400)
+    assert {:ok, _} = turn_kept(ctx)
+
+    for n <- 1..3 do
+      size = File.stat!(path).size
+      assert size > 150_000
+      calls = settles(ctx, 2, fn -> lines(path, [tool_line(1_000 + n)]) end)
+      assert text_bytes(calls) == [File.stat!(path).size - size + 64]
+    end
+  end
+
+  # The same over many rows: each settle reads of each row only what it grew by.
+  test "a settle of many grown transcripts reads only their new bytes", ctx do
+    ctx = restart_with(ctx, put_in(ctx.dopts, [:projects, "app", :cap], @grown))
+    paths = for n <- 1..@grown, do: elem(running(ctx, "unit/g#{n}", 200), 0)
+    assert {:ok, _} = turn_kept(ctx, @grown)
+    before = Map.new(paths, &{&1, File.stat!(&1).size})
+
+    calls = settles(ctx, 1, fn -> for p <- paths, do: lines(p, [tool_line(1_000)]) end)
+
+    assert Enum.sort(text_bytes(calls)) ==
+             Enum.sort(for p <- paths, do: File.stat!(p).size - before[p] + 64)
+  end
+
+  # `TurnKept.tla`'s NoPlaceSeam: a file rewritten past the kept reading, which the reader read anew
+  # with its table wiped, is read whole. Its offset moved on and its count of rewrites stands, so
+  # only the reading's own seam tells it from the file that reading was of.
+  test "a transcript rewritten under a wiped reader is read whole, not gone on with", ctx do
+    {path, id} = running(ctx, "unit/one", 3)
+    assert {:ok, _} = turn_kept(ctx)
+    sid = Path.basename(path, ".jsonl")
+    size = File.stat!(path).size
+
+    :ok = :sys.suspend(ctx.delegates)
+    brief = path |> File.stream!() |> Enum.at(0)
+    File.write!(path, brief)
+    lines(path, for(n <- 11..20, do: tool_line(n)))
+
+    wiped = &put_in(&1.folds[{"work", sid}].fold, Transcripts.Fold.new())
+    :sys.replace_state(ctx.dopts[:transcripts], wiped, scaled(5_000))
+
+    {:ok, %{failed: []}} = Transcripts.read(ctx.dopts[:transcripts], [{"work", sid, path}])
+    {:ok, %{rewrites: 0}} = Transcripts.reached(ctx.dopts[:transcripts], "work", sid)
+    :ok = :sys.resume(ctx.delegates)
+
+    calls = settles(ctx, 1)
+    # The seam's read, which finds another file, then the whole of it.
+    assert text_bytes(calls) == [File.stat!(path).size - size + 64, File.stat!(path).size]
+    assert %{status: "running"} = Table.get(ctx.dtable, id)
+  end
+
+  defp text_bytes(calls), do: for({:bytes, n} <- Enum.reverse(calls), do: n)
 
   # F-758 (`TurnKept.tla`'s KeepUnfolded): a text read while the reader is blind to a rewrite (a
   # new file at its fold's size) is not of the file the reader folded. It is used, never kept:
@@ -332,13 +391,13 @@ defmodule CodingAgentFramework.DelegatesInteractiveReadsTest do
     end
   end
 
-  # Cues until the one running delegate's turn is kept (F-758), whichever settle read it.
-  defp turn_kept(ctx) do
+  # Cues until the turns of `n` running delegates are kept (F-758), whichever settle read them.
+  defp turn_kept(ctx, n \\ 1) do
     await(fn ->
       cue_read(ctx)
       own = Map.values(:sys.get_state(ctx.delegates, scaled(600_000)).own)
-      keys = Enum.flat_map(own, &Map.keys/1)
-      if Enum.any?(keys, &match?({:turn, _, _}, &1)), do: {:ok, keys}
+      kept = for %{} = kept <- own, {{:reading, _}, {_, %{turn: %{}}}} <- kept, do: kept
+      if length(kept) == n, do: {:ok, kept}
     end)
   end
 
