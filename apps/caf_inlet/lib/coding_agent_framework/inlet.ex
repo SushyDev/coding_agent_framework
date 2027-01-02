@@ -62,6 +62,16 @@ defmodule CodingAgentFramework.Inlet do
   screen. A press's bound is `press_bound/1`; the other calls' bounds are not counted, so each
   starts while its deadline has not passed.
 
+  **A side question** (F-1103, `model/tla/SideQuestion.tla`). `/btw <question>` opens a panel that
+  takes every key until Escape. `side_open/4`, `side_look/4` and `side_close/4` are calls of their
+  own, so this process serves other sessions while the answer is written. From the open's first key
+  to the close the session is held: each other call that may send it a key waits in the queue, and
+  is answered `{:refused, :busy}` as above. The hold ends by itself after `hold:` ms, when this process
+  closes the panel. The hold is this process's memory, but a close needs only the question: a panel
+  left open across a restart of this process is told by its text, and closed. A typed write that
+  meets such a panel, or a person's own, sends it no redraw key: it answers `{:unknown, {:screen,
+  :unrecognized}}` at once, as for a release with none.
+
       iex> {:ok, fake} = CodingAgentFramework.Tmux.Fake.start_link(key: {"laptop", "fake"})
       iex> server = CodingAgentFramework.Tmux.Fake.new(fake, {"laptop", "fake"})
       iex> {:ok, inlet} = CodingAgentFramework.Inlet.start_link(tmux: server)
@@ -577,6 +587,95 @@ defmodule CodingAgentFramework.Inlet do
   end
 
   @doc """
+  Opens a side question in `session` (F-1103): types `/btw <question>` and Enter, then waits for its
+  panel (`see:` ms). In one turn of the queue it reads, each with its own refusal and no key sent:
+
+  1. the release: `{:unknown_command, "/btw"}` for one whose panel `Screen.side_question/2` can't
+     read, `:no_release` or `{:unknown_release, release}`;
+  2. the turn, by `turn:`, as `type/4` does: `{:turn, reason}`;
+  3. every terminal attached to the session: the last input from each came over `quiet:` ms ago, else
+     `{:client_active, %{tty: tty, quiet: seconds}}`. No terminal passes, and one that can't be read
+     is `{:clients, reason}`. Input is more than keys (`Tmux`'s `c:Tmux.list_clients/1`), so this errs
+     towards refusing. tmux counts whole seconds, so it may refuse up to a second too long;
+  4. the screen, last before the keys: idle with an empty box, else `{:screen, reading}`, or `{:panel,
+     question}` when a side question's panel is open, this process's own or a person's.
+
+  Also refused: `{:bad_question, question}` (not one line of text, or with a space at an end),
+  `{:too_long, max}` (it must fit on the box's line), `{:unread, reason}` and `Tmux`'s. Options, all
+  required but the last two: `release:`, `turn:`, `quiet:`, `hold:`, `see:` and `timeout:`.
+
+  Answers `{:ok, :open}`, or `{:unknown, reason}` once a key may have gone: `{:keys, reason}`, `{:not_seen,
+  reading}` (no Enter went), `{:enter, reason}` or `{:not_open, reading}` (the panel was not drawn
+  in time). On both the session is held until `side_close/4`, or for `hold:` ms, after which this
+  process closes the panel itself. The caller picks a question no person would type, since the
+  question is what tells its panel from a person's.
+
+  A key that a person types between the last read and the keys here can't be seen, and the question
+  is then typed after it. A terminal attached past tmux, to the session's own dtach socket, is not
+  counted.
+
+      iex> {:ok, fake} = CodingAgentFramework.Tmux.Fake.start_link(key: {"laptop", "fake"})
+      iex> server = CodingAgentFramework.Tmux.Fake.new(fake, {"laptop", "fake"})
+      iex> {:ok, inlet} = CodingAgentFramework.Inlet.start_link(tmux: server)
+      iex> opts = [release: "2.1.354", turn: fn -> :ok end, quiet: 120_000, hold: 60_000]
+      iex> CodingAgentFramework.Inlet.side_open(inlet, "alpha", "Say only OK.", opts)
+      {:refused, {:unknown_command, "/btw"}}
+  """
+  @spec side_open(GenServer.server(), String.t(), String.t(), keyword) ::
+          {:ok, :open} | {:refused, term} | {:unknown, term}
+  def side_open(inlet, session, question, opts) do
+    [release, turn, quiet, hold] =
+      Enum.map([:release, :turn, :quiet, :hold], &Keyword.fetch!(opts, &1))
+
+    if is_binary(question) and question =~ ~r/\A[^\s[:cntrl:]]([^[:cntrl:]]*[^\s[:cntrl:]])?\z/u do
+      request = {:side_open, session, question, {release, turn, quiet, hold}}
+      call(inlet, request, Keyword.get(opts, :see), opts)
+    else
+      {:refused, {:bad_question, question}}
+    end
+  end
+
+  @doc """
+  Reads the side question's panel in `session` by one capture, and sends nothing (F-1103). Answers
+  `{:ok, :pending | :drawn | :failed}` for the panel of `question`, as `Screen.side_question/2` has
+  them; `{:ok, {:panel, other}}` for another question's; `{:ok, {:screen, reading}}` when no panel is
+  open; `{:unknown, {:unrecognized, release}}`; or a refusal, as `side_open/4`'s release and `Tmux`'s.
+  It needs no open of this process's. Options `release:` (required) and `timeout:`.
+  """
+  @spec side_look(GenServer.server(), String.t(), String.t(), keyword) ::
+          {:ok, :pending | :drawn | :failed | {:panel, String.t()} | {:screen, Screen.t()}}
+          | {:refused, term}
+          | {:unknown, term}
+  def side_look(inlet, session, question, opts),
+    do: call(inlet, {:side_look, session, question, Keyword.fetch!(opts, :release)}, 0, opts)
+
+  @doc """
+  Closes the side question's panel in `session` by one Escape (F-1103), only over the panel of
+  `question`, then reads the screen until it is another (`see:` ms). It needs no open of this
+  process's, so it also closes a panel left open across a restart. Options `release:` (required),
+  `see:` and `timeout:`.
+
+  Answers, with the session no longer held:
+
+  - `{:ok, {:closed, reading}}`, the screen as it reads now: `%{state: :idle, box: :empty}`, or
+    another when a turn started behind the panel or a person typed since;
+  - `{:ok, {:gone, reading}}`: no panel was open, and no key went. After an open that did not see
+    its panel the session stays held for its `hold:`, since the panel may still come;
+  - `{:refused, {:panel, other}}`: another question's panel, a person's, which gets no key;
+  - `{:refused, :no_pane | :no_server}`: the session ended.
+
+  Answers, with the session still held as it was: `{:refused, {:screen, :unrecognized}}`, another
+  refusal as `side_look/4`'s, or `{:unknown, reason}` once the Escape may have gone: `{:escape, reason}` or
+  `{:still_shown, reading}`. It may then be called again: it reads the panel first.
+  """
+  @spec side_close(GenServer.server(), String.t(), String.t(), keyword) ::
+          {:ok, {:closed | :gone, Screen.t()}} | {:refused, term} | {:unknown, term}
+  def side_close(inlet, session, question, opts) do
+    request = {:side_close, session, question, Keyword.fetch!(opts, :release)}
+    call(inlet, request, Keyword.get(opts, :see), opts)
+  end
+
+  @doc """
   Whether this process can type into a session of `release`: `:ok`, or the refusal that each
   typing call gives, for a caller that changes something before it types (F-986).
 
@@ -652,8 +751,12 @@ defmodule CodingAgentFramework.Inlet do
 
   @impl true
   # `spells`: the sessions whose redraw key went and whose screen no typed write has read
-  # recognized since (F-548).
-  def init(state), do: {:ok, Map.merge(state, %{queue: [], running: nil, spells: MapSet.new()})}
+  # recognized since (F-548). `sides`: each held session's side question, `seen` once its panel
+  # was, and the `ref` its hold's end names (F-1103).
+  def init(state) do
+    memory = %{queue: [], running: nil, spells: MapSet.new(), sides: %{}}
+    {:ok, Map.merge(state, memory)}
+  end
 
   @impl true
   def handle_call({:press_bound, _see, _deadline}, _from, state),
@@ -670,10 +773,24 @@ defmodule CodingAgentFramework.Inlet do
   end
 
   @impl true
-  def handle_info({ref, {answer, spell}}, %{running: %{ref: ref, from: from}} = state) do
+  def handle_info({ref, {answer, change}}, %{running: %{ref: ref, from: from}} = state) do
     Process.demonitor(ref, [:flush])
-    GenServer.reply(from, answer)
-    {:noreply, next(%{state | running: nil, spells: spelled(state.spells, spell)})}
+    if from, do: GenServer.reply(from, answer)
+    {:noreply, next(remember(%{state | running: nil}, change))}
+  end
+
+  # The hold's time is up: this process closes the panel itself, before any queued call, and frees
+  # the session whatever it finds. Nobody waits for it, so it has no deadline.
+  def handle_info({:hold_end, session, ref}, state) do
+    case state.sides do
+      %{^session => %{ref: ^ref, question: question, release: release}} ->
+        request = {:side_end, session, question, release}
+        entry = %{id: ref, from: nil, request: request, see: state.see, timer: nil}
+        {:noreply, next(%{state | queue: [entry | state.queue]})}
+
+      _ ->
+        {:noreply, state}
+    end
   end
 
   def handle_info({:late, id}, state) do
@@ -687,23 +804,37 @@ defmodule CodingAgentFramework.Inlet do
     end
   end
 
-  # The oldest call's turn. The task is linked, as a call run in this process was: a call that
-  # crashes ends the Inlet, and its caller's call answers the exit unknown.
-  defp next(%{running: nil, queue: [entry | rest]} = state) do
-    Process.cancel_timer(entry.timer)
-
-    if now() + entry.bound <= entry.deadline do
-      tmux = state.tmux
-      spells = state.spells
-      task = Task.async(fn -> run(entry.request, entry.see, tmux, spells) end)
-      %{state | queue: rest, running: %{ref: task.ref, from: entry.from}}
-    else
-      GenServer.reply(entry.from, {:refused, :busy})
-      next(%{state | queue: rest})
+  # The turn of the oldest call whose session no side question holds (`SideQuestion.tla`'s
+  # WriteStart): a held one stays queued, and its timer answers it at its last start. The task is
+  # linked, as a call run in this process was: a call that crashes ends the Inlet, and its
+  # caller's call answers the exit unknown.
+  defp next(%{running: nil} = state) do
+    case Enum.split_while(state.queue, &held?(&1.request, state.sides)) do
+      {_held, []} -> state
+      {held, [entry | rest]} -> start(entry, %{state | queue: held ++ rest})
     end
   end
 
   defp next(state), do: state
+
+  defp start(entry, state) do
+    if entry.timer, do: Process.cancel_timer(entry.timer)
+
+    if entry.from == nil or now() + entry.bound <= entry.deadline do
+      tmux = state.tmux
+      memory = Map.take(state, [:spells, :sides])
+      task = Task.async(fn -> run(entry.request, entry.see, tmux, memory) end)
+      %{state | running: %{ref: task.ref, from: entry.from}}
+    else
+      GenServer.reply(entry.from, {:refused, :busy})
+      next(state)
+    end
+  end
+
+  # The calls that may send a key; the looks, and the side question's own calls, are never held.
+  @sending [:type, :command, :reconnect, :slash, :interrupt, :mend, :choose]
+  defp held?(request, sides),
+    do: elem(request, 0) in @sending and is_map_key(sides, elem(request, 1))
 
   # A call's own bound: a press's is counted (F-245); the others' are not, so they start
   # while their deadline has not passed.
@@ -742,12 +873,63 @@ defmodule CodingAgentFramework.Inlet do
          do: {:ok, before}
   end
 
-  # A call's answer, and what it did to its session's spell (F-548): only a typed write opens
-  # or closes one.
-  defp run({:type, session, _text, _checks, _buffer} = request, see, tmux, spells),
-    do: type_write(request, see, tmux, MapSet.member?(spells, session))
+  # A call's answer, and what this process remembers of it (`remember/2`): a typed write opens or
+  # closes its session's spell (F-548), a side question holds its session or frees it (F-1103).
+  defp run({:type, session, _text, _checks, _buffer} = request, see, tmux, memory),
+    do: type_write(request, see, tmux, MapSet.member?(memory.spells, session))
 
-  defp run({:mend, session, way, release}, see, tmux, _spells) do
+  defp run({:side_open, session, question, {release, turn, quiet, hold}}, see, tmux, memory) do
+    with :ok <- unheld(memory.sides, session),
+         :ok <- side_release(release),
+         {:ok, panes} <- unread(Tmux.list_panes(tmux)),
+         {:ok, pane} <- pane_of(panes, session),
+         :ok <- turn(turn),
+         :ok <- quiet(tmux, for(%{pane: ^pane, session: shown} <- panes, do: shown), quiet),
+         :ok <- side_box(tmux, pane, session, release, "/btw " <> question) do
+      {answer, seen?} = ask_aside(tmux, pane, session, release, question, see)
+      hold = %{question: question, release: release, seen: seen?, ms: hold}
+      {answer, if(match?({:refused, _}, answer), do: nil, else: {:hold, session, hold})}
+    else
+      refused -> {refused, nil}
+    end
+  end
+
+  defp run({:side_look, session, question, release}, _see, tmux, _memory) do
+    with :ok <- side_release(release),
+         {:ok, pane} <- pane(tmux, session) do
+      case side_screen(tmux, pane, session, release) do
+        {:panel, %{question: ^question, answer: answer}} -> {{:ok, answer}, nil}
+        {:panel, %{question: other}} -> {{:ok, {:panel, other}}, nil}
+        {:screen, reading, _width} -> {{:ok, {:screen, reading}}, nil}
+        unread -> {unread, nil}
+      end
+    else
+      unread -> {unread, nil}
+    end
+  end
+
+  defp run({:side_close, session, question, release}, see, tmux, _memory) do
+    with :ok <- side_release(release),
+         {:ok, pane} <- pane(tmux, session) do
+      case side_screen(tmux, pane, session, release) do
+        {:panel, %{question: ^question}} -> escape_side(tmux, pane, session, release, see)
+        {:panel, %{question: other}} -> {{:refused, {:panel, other}}, {:free, session}}
+        {:screen, reading, _width} -> {{:ok, {:gone, reading}}, {:free_seen, session}}
+        {:refused, why} -> {{:refused, why}, freed(why, session)}
+        {:unknown, {:unrecognized, _}} -> {{:refused, {:screen, :unrecognized}}, nil}
+        {:unknown, why} -> {{:refused, {:unread, why}}, nil}
+      end
+    else
+      {_, why} -> {{:refused, why}, freed(why, session)}
+    end
+  end
+
+  defp run({:side_end, session, question, release}, see, tmux, memory) do
+    {answer, _} = run({:side_close, session, question, release}, see, tmux, memory)
+    {answer, {:free, session}}
+  end
+
+  defp run({:mend, session, way, release}, see, tmux, _memory) do
     with :ok <- if(is_binary(release), do: :ok, else: {:refused, :no_release}),
          {:ok, pane} <- pane(tmux, session) do
       case screen_read(tmux, pane, session, release) do
@@ -760,7 +942,133 @@ defmodule CodingAgentFramework.Inlet do
     end
   end
 
-  defp run(request, see, tmux, _spells), do: {act(request, see, tmux), nil}
+  defp run(request, see, tmux, _memory), do: {act(request, see, tmux), nil}
+
+  defp unheld(sides, session) do
+    case sides do
+      %{^session => %{question: question}} -> {:refused, {:panel, question}}
+      _ -> :ok
+    end
+  end
+
+  # A release whose panel can't be read is refused before anything else.
+  defp side_release(nil), do: {:refused, :no_release}
+
+  defp side_release(release) do
+    with :none <- Screen.side_question("", release), do: :ok
+  end
+
+  # Before any key, what could not be read is a refusal.
+  defp unread({:unknown, why}), do: {:refused, {:unread, why}}
+  defp unread(read), do: read
+
+  # The last input of every terminal that shows the pane came over `ms` ago. `quiet` counts whole
+  # seconds, so the true time is over one second less.
+  defp quiet(tmux, shown, ms) do
+    case Tmux.list_clients(tmux) do
+      {:ok, clients} ->
+        Enum.find_value(clients, :ok, fn
+          {:malformed, _} = line ->
+            {:refused, {:clients, line}}
+
+          %{session: session, tty: tty, quiet: seconds} ->
+            if session in shown and (seconds - 1) * 1_000 < ms,
+              do: {:refused, {:client_active, %{tty: tty, quiet: seconds}}}
+        end)
+
+      {:unknown, why} ->
+        {:refused, {:clients, why}}
+
+      refused ->
+        refused
+    end
+  end
+
+  # The screen: a side question's panel, a reading of `Screen.read/2`, or why there is none.
+  defp side_screen(tmux, pane, session, release) do
+    with {:ok, %{text: screen, width: width}} <- Tmux.capture(tmux, pane, session),
+         :none <- Screen.side_question(screen, release),
+         {:ok, reading} <- read(screen, release, true) do
+      {:screen, reading, width}
+    else
+      {:ok, panel} -> {:panel, panel}
+      other -> other
+    end
+  end
+
+  defp side_box(tmux, pane, session, release, text) do
+    case side_screen(tmux, pane, session, release) do
+      {:screen, %{state: :idle, box: :empty}, width} -> fits(text, width)
+      {:screen, reading, _width} -> refused(reading)
+      {:panel, %{question: question}} -> {:refused, {:panel, question}}
+      {:unknown, {:unrecognized, _}} -> refused(:unrecognized)
+      other -> unread(other)
+    end
+  end
+
+  # The keys and the panel they open, and whether it was seen.
+  defp ask_aside(tmux, pane, session, release, question, see) do
+    text = "/btw " <> question
+
+    with {:ok, :sent} <- Tmux.write(tmux, pane, session, {:text, text}),
+         :seen <- seen(tmux, pane, session, release, text, now() + see),
+         {:ok, :sent} <- enter(tmux, pane, session) do
+      own? = &match?({:panel, %{question: ^question}}, &1)
+
+      case side_until(tmux, pane, session, release, own?, now() + see) do
+        {:ok, _panel} -> {{:ok, :open}, true}
+        {:late, last} -> {{:unknown, {:not_open, last}}, false}
+      end
+    else
+      {:refused, why} -> {{:refused, why}, false}
+      {:not_seen, reading} -> {{:unknown, {:not_seen, reading}}, false}
+      {:unknown, {:enter, _}} = unknown -> {unknown, false}
+      {:unknown, why} -> {{:unknown, {:keys, why}}, false}
+    end
+  end
+
+  # One Escape, then the screen read until it is no panel. A turn that runs by then, or a box with a
+  # person's text, is a close too: the reading says which.
+  defp escape_side(tmux, pane, session, release, see) do
+    case Tmux.write(tmux, pane, session, {:keys, ["Escape"]}) do
+      {:ok, :sent} ->
+        left? = &(elem(&1, 0) in [:screen, :refused])
+
+        case side_until(tmux, pane, session, release, left?, now() + see) do
+          {:ok, {:screen, reading, _width}} -> {{:ok, {:closed, reading}}, {:free, session}}
+          {:ok, {:refused, why}} -> {{:refused, why}, freed(why, session)}
+          {:late, last} -> {{:unknown, {:still_shown, last}}, nil}
+        end
+
+      {:refused, why} ->
+        {{:refused, why}, freed(why, session)}
+
+      {:unknown, why} ->
+        {{:unknown, {:escape, why}}, nil}
+    end
+  end
+
+  defp side_until(tmux, pane, session, release, done?, deadline) do
+    screen = side_screen(tmux, pane, session, release)
+
+    cond do
+      done?.(screen) ->
+        {:ok, screen}
+
+      now() >= deadline ->
+        {:late, screen}
+
+      true ->
+        receive do
+        after
+          @look -> side_until(tmux, pane, session, release, done?, deadline)
+        end
+    end
+  end
+
+  # A session whose pane is gone has no panel to hold it for.
+  defp freed(why, session) when why in [:no_pane, :no_server], do: {:free, session}
+  defp freed(_why, _session), do: nil
 
   defp screen_read(tmux, pane, session, release) do
     with {:ok, %{text: screen}} <- Tmux.capture(tmux, pane, session) do
@@ -809,9 +1117,24 @@ defmodule CodingAgentFramework.Inlet do
     end
   end
 
-  defp spelled(spells, nil), do: spells
-  defp spelled(spells, {:open, session}), do: MapSet.put(spells, session)
-  defp spelled(spells, {:close, session}), do: MapSet.delete(spells, session)
+  defp remember(state, nil), do: state
+  defp remember(s, {:open, session}), do: %{s | spells: MapSet.put(s.spells, session)}
+  defp remember(s, {:close, session}), do: %{s | spells: MapSet.delete(s.spells, session)}
+
+  defp remember(state, {:hold, session, hold}) do
+    ref = make_ref()
+    Process.send_after(self(), {:hold_end, session, ref}, hold.ms)
+    %{state | sides: Map.put(state.sides, session, Map.put(hold, :ref, ref))}
+  end
+
+  defp remember(s, {:free, session}), do: %{s | sides: Map.delete(s.sides, session)}
+
+  # No panel was open. One that no read has seen yet may still come (`SideQuestion.tla`'s GoneDrops).
+  defp remember(state, {:free_seen, session}) do
+    if match?(%{^session => %{seen: false}}, state.sides),
+      do: state,
+      else: remember(state, {:free, session})
+  end
 
   defp type_write({:type, session, text, {release, turn, lost}, buffer}, see, tmux, spent?) do
     with :ok <- Tmux.paste_text(text),
@@ -849,9 +1172,12 @@ defmodule CodingAgentFramework.Inlet do
   # `Inlet.tla`'s FirstRead and SecondRead). A recognized read closes the session's spell; the
   # key, or a release with none, opens it. A spell already open refuses as before, no key.
   defp redrawn_box(tmux, pane, session, release, spent?, see) do
-    case empty_box(tmux, pane, session, release) do
+    case box(tmux, pane, session, release) do
       {:refused, {:screen, :unrecognized}} = refused when spent? -> {refused, nil}
       {:refused, {:screen, :unrecognized}} -> redraw(tmux, pane, session, release, see)
+      # A side question's panel is drawn well and takes every key, so it gets none (F-1103).
+      :panel when spent? -> {{:refused, {:screen, :unrecognized}}, nil}
+      :panel -> {{:unknown, {:screen, :unrecognized}}, :open}
       {:ok, _width} = ok -> {ok, :close}
       {:refused, {:screen, _reading}} = refused -> {refused, :close}
       other -> {other, nil}
@@ -1270,11 +1596,13 @@ defmodule CodingAgentFramework.Inlet do
 
   # The session's pane is the one its tag names; the writes check that tag again themselves.
   defp pane(tmux, session) do
-    with {:ok, panes} <- Tmux.list_panes(tmux) do
-      case Enum.find(panes, &match?(%{tag: ^session}, &1)) do
-        %{pane: pane} -> {:ok, pane}
-        nil -> {:refused, :no_pane}
-      end
+    with {:ok, panes} <- Tmux.list_panes(tmux), do: pane_of(panes, session)
+  end
+
+  defp pane_of(panes, session) do
+    case Enum.find(panes, &match?(%{tag: ^session}, &1)) do
+      %{pane: pane} -> {:ok, pane}
+      nil -> {:refused, :no_pane}
     end
   end
 
@@ -1287,12 +1615,26 @@ defmodule CodingAgentFramework.Inlet do
   end
 
   defp empty_box(tmux, pane, session, release) do
+    with :panel <- box(tmux, pane, session, release), do: refused(:unrecognized)
+  end
+
+  # As `empty_box/4`, but a side question's panel is told from a screen that can't be read.
+  defp box(tmux, pane, session, release) do
     with {:ok, %{text: screen, width: width}} <- Tmux.capture(tmux, pane, session) do
       case read(screen, release, true) do
-        {:ok, %{state: :idle, box: :empty}} -> {:ok, width}
-        {:ok, reading} -> {:refused, {:screen, reading}}
-        {:unknown, {:unrecognized, _}} -> {:refused, {:screen, :unrecognized}}
-        {:refused, _} = refused -> refused
+        {:ok, %{state: :idle, box: :empty}} ->
+          {:ok, width}
+
+        {:ok, reading} ->
+          refused(reading)
+
+        {:unknown, {:unrecognized, _}} ->
+          if match?({:ok, _panel}, Screen.side_question(screen, release)),
+            do: :panel,
+            else: refused(:unrecognized)
+
+        {:refused, _} = refused ->
+          refused
       end
     end
   end
