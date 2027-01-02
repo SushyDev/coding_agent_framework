@@ -105,6 +105,12 @@ defmodule CodingAgentFramework.Sessions do
   spinner of a compaction comes or goes. A look that failed makes a running one unknown, never
   ended, and so does a restart.
 
+  **A screen nobody can read** (F-1095, `model/tla/Inlet.tla`'s LookUnread). When two such reads in
+  a row find the screen unrecognized while the session file waits at a dialog with no card, the
+  row's `unreadable` prompt opens, with no message typed (`Sessions.Unread`). It is the prompt
+  that `unreadable/3` opens for `Mailbox`, so an agent has one. It closes at a look that reads the
+  screen, or that finds the file no longer waiting.
+
   **A delegate** (role `:delegate`) runs headless ("Headless delegates"): after its row, which
   keeps the session id the framework chose, `Stream.follow/5` makes its directory and FIFO under
   `<home>/streams/<session id>/`, then `ClaudeCLI.headless/2`'s argv is held inside
@@ -249,7 +255,7 @@ defmodule CodingAgentFramework.Sessions do
   }
 
   alias CodingAgentFramework.Sessions.Table
-  alias CodingAgentFramework.Sessions.{Compaction, Tree, Turn, Worktree}
+  alias CodingAgentFramework.Sessions.{Compaction, Tree, Turn, Unread, Worktree}
 
   @timeout 30_000
   # The statuses of a row no process of which lives.
@@ -767,9 +773,10 @@ defmodule CodingAgentFramework.Sessions do
   Opens agent `name`'s unreadable prompt (F-503c, `Inlet.tla`'s Open): `Mailbox` asks it when
   a typed write's one redraw left the screen unrecognized. Written on the row's `unreadable`
   field, `%{"at", "start"}`, only while the row is `running`; a field already open for this
-  start is kept, so a pane has at most one. The prompt closes when this process's look reads
-  the screen recognized, when the row stops running, or when a way out is picked
-  (`answer_unreadable/5`).
+  start is kept, so a pane has at most one. One that a look opened (F-1095) is the write's from
+  then on: it no longer closes when the session file stops waiting. The prompt closes when this
+  process's look reads the screen recognized, when the row stops running, or when a way out is
+  picked (`answer_unreadable/5`).
 
   Answers `{:ok, :opened}` or `{:ok, :open}` (one was open already); refused `:no_session` or
   `{:not_running, status}`. Option `:timeout`.
@@ -827,7 +834,8 @@ defmodule CodingAgentFramework.Sessions do
   written by its answer. A recognized screen (`{:ok, :readable}` or `{:ok, :mended}`) closes
   the prompt. A redraw that leaves the screen unrecognized opens a new prompt in its place,
   since its key began a new spell; an interrupt that does closes it, and the next typed write
-  sends its own redraw key. Any other answer leaves the prompt open.
+  sends its own redraw key. When the session still waits at that dialog, two more looks open it
+  again (F-1095). Any other answer leaves the prompt open.
 
   Answers the `Inlet`'s answer; refused before any key `:no_session`, `{:not_running, status}`,
   `:settled` (no prompt opened at `at` is open now) or `:no_inlet`. Option `:timeout` (ms, the
@@ -1421,6 +1429,8 @@ defmodule CodingAgentFramework.Sessions do
         rereading: %{},
         # name -> the ref of the read of a running row's pane for a menu under way (F-198).
         menus: %{},
+        # By name, `{start, ms}`: the first look in a row that found a wait it can't read (F-1095).
+        unread: %{},
         # why the file of owed calls could not be read, so that it is logged once (F-1031)
         owed_unread: nil,
         worktrees: root(host, holder.sh, programs, Keyword.get(opts, :home)),
@@ -1902,12 +1912,20 @@ defmodule CodingAgentFramework.Sessions do
   defp handle_request({:unreadable, name}, _from, state) do
     reply =
       with {:ok, row} <- running_row(state, name) do
-        if Agents.unreadable(row) do
-          {:ok, :open}
-        else
-          field = %{"at" => state.clock.(), "start" => row.started_at}
-          write(state, row, unreadable: JSON.encode!(field))
-          {:ok, :opened}
+        case Agents.unreadable(row) do
+          nil ->
+            field = %{"at" => state.clock.(), "start" => row.started_at}
+            write(state, row, unreadable: JSON.encode!(field))
+            {:ok, :opened}
+
+          # A look's prompt is the write's from here on (F-1095): its redraw key is spent, so the
+          # prompt may not close while the screen still reads unrecognized.
+          %{"by" => _look} = field ->
+            write(state, row, unreadable: field |> Map.delete("by") |> JSON.encode!())
+            {:ok, :open}
+
+          _field ->
+            {:ok, :open}
         end
       end
 
@@ -1937,10 +1955,14 @@ defmodule CodingAgentFramework.Sessions do
           write(state, row, unreadable: nil)
 
         # A new prompt, so a new id: its `at` is later than the old one's, the clock even if
-        # it has not moved since.
+        # it has not moved since. Its key is spent, so it is no look's (F-1095).
         {:redraw, {:unknown, {:screen, :unrecognized}}} ->
-          at = max(state.clock.(), at + 1)
-          write(state, row, unreadable: JSON.encode!(%{field | "at" => at}))
+          field = %{Map.delete(field, "by") | "at" => max(state.clock.(), at + 1)}
+          write(state, row, unreadable: JSON.encode!(field))
+
+        # The key may have gone, and the `Inlet` counts it as spent.
+        {:redraw, {:unknown, {:key, _}}} ->
+          write(state, row, unreadable: field |> Map.delete("by") |> JSON.encode!())
 
         {:interrupt, {:unknown, {:screen, :unrecognized}}} ->
           write(state, row, unreadable: nil)
@@ -1950,7 +1972,8 @@ defmodule CodingAgentFramework.Sessions do
       end
     end
 
-    {:reply, :ok, state}
+    # An interrupt that left the dialog standing: two looks from now open the prompt again.
+    {:reply, :ok, %{state | unread: Map.delete(state.unread, name)}}
   end
 
   defp handle_request({:switched, name, pid, change}, _from, state) do
@@ -2871,11 +2894,14 @@ defmodule CodingAgentFramework.Sessions do
   # that start, running, with no call under way for its name, and this read is the one asked
   # last (an answer's press drops the one before it). Its write may meet the busy store, and
   # then it is owed (F-824).
-  def handle_info({ref, {:menu_looked, name, started, answer, marked, ran}} = message, state)
+  def handle_info(
+        {ref, {:menu_looked, name, started, answer, marked, ran, wait}} = message,
+        state
+      )
       when is_reference(ref) do
     Process.demonitor(ref, [:flush])
     state = pane_ran(state, name, answer, ran)
-    {:noreply, owing(state, message, &menu_seen(&1, ref, name, started, answer, marked))}
+    {:noreply, owing(state, message, &menu_seen(&1, ref, name, started, answer, marked, wait))}
   end
 
   # A menu's press answered, from its task (Menu.tla's Pressed): sent or unknown stays marked,
@@ -3939,10 +3965,12 @@ defmodule CodingAgentFramework.Sessions do
   # A menu read stays its name's (`state.menus`) until its write is made, so an owed read is
   # still the latest when sent again, and no newer read starts meanwhile. A mark drops it,
   # and a call under way when it is sent again drops it, as at its first run.
-  defp menu_seen(state, ref, name, started, answer, marked) do
+  defp menu_seen(state, ref, name, started, answer, marked, wait) do
     if state.menus[name] == ref do
-      if not Map.has_key?(state.pending, name),
-        do: menu_write(state, name, started, answer, marked)
+      state =
+        if Map.has_key?(state.pending, name),
+          do: state,
+          else: menu_write(state, name, started, answer, marked, wait)
 
       owed_unread(%{state | menus: Map.delete(state.menus, name)}, answer)
     else
@@ -3961,7 +3989,8 @@ defmodule CodingAgentFramework.Sessions do
   defp owed_unread(state, {:ok, %{calls: %{}}}), do: %{state | owed_unread: nil}
   defp owed_unread(state, _answer), do: state
 
-  defp menu_write(state, name, started, answer, marked) do
+  # Answers the state with what the next look needs of this one (`unread/5`).
+  defp menu_write(state, name, started, answer, marked, wait) do
     with %{status: "running", started_at: ^started} = row <-
            Table.get(state.db, state.host.name, name) do
       now = state.clock.()
@@ -3969,11 +3998,45 @@ defmodule CodingAgentFramework.Sessions do
       compacting =
         seen_field(:compacting, Compaction.seen(Compaction.field(row), answer, started, now))
 
-      fields = compacting ++ screen_fields(row, answer, marked, now)
+      {unread, first} = unread(state, row, answer, wait, now)
+      fields = compacting ++ screen_fields(row, answer, marked, now) ++ unread
       if fields != [], do: write(state, row, fields)
-    end
 
-    :ok
+      if first,
+        do: put_in(state.unread[name], {started, first}),
+        else: %{state | unread: Map.delete(state.unread, name)}
+    else
+      _ -> state
+    end
+  end
+
+  # F-1095 (`Inlet.tla`'s LookUnread): what a look at an unrecognized screen writes on the row's
+  # `unreadable` field, and when the first such look in a row was asked. A look that failed reads
+  # no screen, so it changes neither.
+  defp unread(state, row, {:unknown, {:unrecognized, _}}, {asked, waits}, now) do
+    {act, first} = Unread.seen(row, first_unread(state, row), waits, asked, state.look)
+
+    case act do
+      :open ->
+        field = %{"at" => now, "start" => row.started_at, "by" => "look"}
+        {[unreadable: Store.text(field)], first}
+
+      :close ->
+        {[unreadable: nil], first}
+
+      :keep ->
+        {[], first}
+    end
+  end
+
+  defp unread(_state, _row, {:ok, _screen}, _wait, _now), do: {[], nil}
+  defp unread(state, row, _failed, _wait, _now), do: {[], first_unread(state, row)}
+
+  defp first_unread(state, %{name: name, started_at: started}) do
+    case state.unread[name] do
+      {^started, first} -> first
+      _ -> nil
+    end
   end
 
   defp screen_fields(row, {:ok, screen}, marked, now) do
@@ -4006,6 +4069,7 @@ defmodule CodingAgentFramework.Sessions do
         pane = {state.pane_login, row.account, row.session_id, ran}
         field = Agents.menu(row)
         calls = {state.db_path, calls_of(state, row), Menu.place(field), Menu.over(field)}
+        {registry, asked} = {state.registry, System.monotonic_time(:millisecond)}
 
         task =
           Task.async(fn ->
@@ -4020,12 +4084,29 @@ defmodule CodingAgentFramework.Sessions do
             answer = look(pane_read, calls)
 
             {:menu_looked, name, started, answer, mark_lost(lost, answer),
-             pane_login(pane, answer)}
+             pane_login(pane, answer), {asked, waits(registry, row, answer, calls)}}
           end)
 
         %{state | menus: Map.put(state.menus, name, task.ref)}
     end
   end
+
+  # Whether the session waits at a dialog with no card (F-1095), read only once its screen read
+  # unrecognized: the `Registry`'s stored rows and then `Intake`'s, no file or program of the
+  # session's host. Nil when a read failed.
+  defp waits(registry, row, {:unknown, {:unrecognized, _}}, {path, session, _place, _over})
+       when registry != nil do
+    with {:ok, %{rows: files}} <- Registry.rows(registry, row.account),
+         true <- Unread.waits(row, files),
+         {:ok, held?} <- Calls.held?(path, session) do
+      not held?
+    else
+      false -> false
+      _unread -> nil
+    end
+  end
+
+  defp waits(_registry, _row, _answer, _calls), do: nil
 
   # Whose calls a row's are, as `Calls` names them.
   defp calls_of(state, row), do: {state.host.name, row.account, row.session_id}

@@ -59,7 +59,11 @@ defmodule CodingAgentFramework.ScreenStandIn do
     `ask` (F-994), the release's `permission-menu-hook-marker` captures at the stand-in's width,
     in the box's place, its marker on "Yes", and with `--name` the box's named rule under it. It
     takes keys as the menu does, and writes "Yes" or "No" itself to `<dir>/menu`. Its session
-    file says what the menu's does; what Claude Code's own says there was not captured;
+    file says `waiting` with `waitingFor` `permission prompt`, as 2.1.358's does (F-1092);
+  - written with `permission: {:hint, text}`, it does as with `permission: true`, but the menu's
+    last line ends with the hint `text`. `Screen` knows no such line, so the screen reads
+    unrecognized, as a new release's menu may (F-1095). `ask_command!/3` takes the hint off at
+    the next draw;
   - started with `--screen ask`, it draws the `ask-question` fixture's screen (F-230), Claude
     Code's own question in the box's place, its marker on its first of four options, its
     session file `waiting` as the menu's, and takes keys as the menu does: Enter writes its
@@ -718,6 +722,8 @@ defmodule CodingAgentFramework.ScreenStandIn do
         _ -> " touch ran"
       end
 
+    hint = with {:hint, text} <- how, do: " · " <> text, else: (_ -> "")
+
     for n <- 1..2 do
       shown =
         Path.join(fixtures(release), "permission-menu-hook-marker-#{n}.txt")
@@ -726,6 +732,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
         |> String.replace(~r/^─+$/mu, String.duplicate("─", w))
         |> String.replace(~r/^╌+$/mu, String.duplicate("╌", w))
         |> String.replace(~r/^ touch ran$/mu, fn _ -> command end)
+        |> String.replace(~r/^ Esc to cancel.*$/mu, &(&1 <> hint))
 
       File.write!(Path.join(screens, "permission-#{n}"), shown)
     end
@@ -870,6 +877,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
       fi
       waiting=''
       [ "$1" = waiting ] && waiting=', "waitingFor": "dialog open"'
+      [ -n "$waiting" ] && [ $screen = permission ] && waiting=', "waitingFor": "permission prompt"'
       #{program!(:mkdir)} -p "${file%/*}"
       wrote_at=$(ms)
       printf '{"pid": %d, "sessionId": "%s", "cwd": "%s", "startedAt": %s, "procStart": "%s", "version": "%s", "kind": "interactive", "name": "%s", "status": "%s", "updatedAt": %s%s%s}' \\

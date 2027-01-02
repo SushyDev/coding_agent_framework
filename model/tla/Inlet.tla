@@ -75,6 +75,23 @@
 (* so the next write has its own key. `end` is End. A field already set   *)
 (* is kept, so a restart's new spell opens no second prompt.              *)
 (*                                                                         *)
+(* The second opener (F-1095). A write goes only to an idle session, so no *)
+(* write meets a dialog that holds the turn, and a dialog `Screen` cannot  *)
+(* read has no card of its own. Sessions' look therefore opens the same    *)
+(* prompt when two looks in a row read the pane unrecognized while the     *)
+(* session file says `waiting` and no prompt of the agent is open          *)
+(* (LookUnread). The field is then marked as a look's (`by`). A look's     *)
+(* prompt also closes once a look finds the file no longer waiting. A      *)
+(* write's never does: its spell's key is spent, so no later write opens   *)
+(* one again. So a write that ends unknown over a look's prompt takes the  *)
+(* mark off, and so does a redraw picked from it. A file that waits for a  *)
+(* person's own panel (`dialog open`), or for a dialog whose request       *)
+(* `Intake` holds, which has its card, opens none. Sessions remembers the  *)
+(* first look in its process, so a restart (SessionsRestart) asks for two  *)
+(* again. Left abstract: that the second look is asked at least one        *)
+(* interval after the first, and a look that failed, which decides         *)
+(* nothing.                                                                *)
+(*                                                                         *)
 (* Left abstract: a press's screen (Dialog.tla's Press), and what Mailbox  *)
 (* does with each answer (Delivery.tla's typed: ScreenRefused,             *)
 (* ScreenUnknown). A caller that dies. `press_bound/1`, which the Inlet's  *)
@@ -95,6 +112,7 @@ CONSTANTS
     MaxRestarts, \* restarts of the Inlet, each of which forgets its spell
     MaxPicks,    \* ways out picked of the unreadable prompt, at most (F-503c)
     CanEnd,      \* the agent may end (F-503c)
+    CanWait,     \* the session file may say `waiting` (F-1095)
     Break        \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -107,12 +125,18 @@ Breaks == {
     "TwoPrompts",     \* the prompt's field is written over one already set (F-503c)
     "ShowEnded",      \* the inbox lists the prompt of an agent row that ended (F-503c)
     "WayBlind",       \* a way out sends its key without reading the screen first (F-503c)
-    "CutUnread"       \* a menu taller than its pane reads unrecognized (F-1014)
+    "CutUnread",      \* a menu taller than its pane reads unrecognized (F-1014)
+    "LookSilent",     \* no look opens the prompt: only a write does (F-1095)
+    "OneLook",        \* the first look opens it (F-1095)
+    "LookBeside",     \* a look opens it whatever prompt is open (F-1095)
+    "PanelTold",      \* a look opens it for a panel a person opened (F-1095)
+    "MarkKept"        \* a write that ends unknown leaves a look's mark on the prompt (F-1095)
 }
 
 ASSUME Break \in Breaks
 ASSUME \A c \in Callers : Bound[c] \in Nat \ {0} /\ Timeout[c] \in Nat
 ASSUME HasKey \in BOOLEAN /\ MaxRestarts \in Nat /\ MaxPicks \in Nat /\ CanEnd \in BOOLEAN
+ASSUME CanWait \in BOOLEAN
 
 \* idle: not called yet
 \* queued: called, waiting for its turn
@@ -130,6 +154,13 @@ States == {"idle", "queued", "running", "done", "busy"}
 \*   cut      a permission menu taller than the pane (recognized, F-1014; a redraw leaves it)
 Panes == {"empty", "text", "garbled", "dialog", "cut"}
 Unrecognized == {"garbled", "dialog"} \cup (IF Break = "CutUnread" THEN {"cut"} ELSE {})
+
+\* What the session file waits for, beside `idle` (F-1095).
+\*   no      it does not say `waiting`
+\*   dialog  a dialog that holds the turn
+\*   panel   a panel a person opened (`dialog open`)
+\*   carded  a dialog whose request `Intake` holds, so its card is open
+Waits == {"no", "dialog", "panel", "carded"}
 
 \* A started call's run: its first read, its second read after the key, ended.
 Phases == {"read", "redrawn", "end"}
@@ -152,11 +183,17 @@ VARIABLES
     wrong,     \* ghost: what a guard should have refused
     prompt,    \* the agent row's unreadable prompts: 0 or 1 (more only under TwoPrompts)
     ended,     \* the agent row ended
-    picks      \* ways out picked so far
+    picks,     \* ways out picked so far
+    by,        \* whose the open prompt is by its field: "none", "write" or "look" (F-1095)
+    asked,     \* ghost: a write or a redraw that spent its key left the open prompt
+    wait,      \* what the session file waits for, one of Waits
+    looked     \* Sessions' memory: looks in a row that found the wait and opened no prompt
 
 queueVars == <<now, pc, deadline, started, queue>>
-promptVars == <<prompt, ended, picks>>
-screenVars == <<pane, idle, spell, restarts, ph, out, keys, told, wrong, promptVars>>
+promptVars == <<prompt, by, asked, ended, picks>>
+lookVars == <<wait, looked>>
+screenVars == <<pane, idle, spell, restarts, ph, out, keys, told, wrong, promptVars,
+                lookVars>>
 vars == <<queueVars, screenVars>>
 
 \* What the inbox lists: the field of a live row. ShowEnded lists an ended one's.
@@ -165,8 +202,13 @@ Shown == IF ended /\ Break # "ShowEnded" THEN 0 ELSE prompt
 \* Mailbox asks Sessions to open the prompt at the unknown answer: written on
 \* a running row only, and kept when one is open.
 Open ==
-    prompt' = IF ended THEN prompt
-              ELSE IF prompt = 0 \/ Break = "TwoPrompts" THEN prompt + 1 ELSE prompt
+    /\ prompt' = IF ended THEN prompt
+                 ELSE IF prompt = 0 \/ Break = "TwoPrompts" THEN prompt + 1 ELSE prompt
+    /\ by' = IF ended \/ (Break = "MarkKept" /\ prompt > 0) THEN by ELSE "write"
+    /\ asked' = (asked \/ ~ended)
+
+\* The prompt's field is taken off the row.
+Closed == prompt' = 0 /\ by' = "none" /\ asked' = FALSE
 
 \* What a key sent over the pane, or a prompt opened for it, does wrong.
 KeyOver == IF pane = "text" THEN {"key over text"}
@@ -198,6 +240,10 @@ Init ==
     /\ prompt = 0
     /\ ended = FALSE
     /\ picks = 0
+    /\ by = "none"
+    /\ asked = FALSE
+    /\ wait = "no"
+    /\ looked = 0
 
 \* The call wrapper sets the deadline from the caller's timeout, and the
 \* Inlet queues the call.
@@ -255,7 +301,7 @@ GoesOn(c) ==
          THEN out' = [out EXCEPT ![c] = "sent"] /\ idle' = FALSE
          ELSE out' = [out EXCEPT ![c] = "refused"] /\ UNCHANGED idle
     /\ Recognized
-    /\ UNCHANGED <<pane, wrong, promptVars>>
+    /\ UNCHANGED <<pane, wrong, promptVars, lookVars>>
 
 \* The run ends with an answer, the screen as it is.
 Ends(c, o) ==
@@ -276,22 +322,24 @@ RedrawFor(p) == IF Break = "RedrawOnText" THEN p # "empty" ELSE p \in Unrecogniz
 FirstRead(c) ==
     /\ pc[c] = "running" /\ ph[c] = "read"
     /\ IF ~idle
-         THEN Ends(c, "refused") /\ UNCHANGED <<pane, idle, spell, keys, told, wrong, promptVars>>
+         THEN /\ Ends(c, "refused")
+              /\ UNCHANGED <<pane, idle, spell, keys, told, wrong, promptVars, lookVars>>
        ELSE IF ~RedrawFor(pane)
          THEN GoesOn(c)
        ELSE IF spell /\ Break # "TwoRedraws"
          \* The spell's key is spent: refused, no key.
-         THEN Ends(c, "refused") /\ UNCHANGED <<pane, idle, spell, keys, told, wrong, promptVars>>
+         THEN /\ Ends(c, "refused")
+              /\ UNCHANGED <<pane, idle, spell, keys, told, wrong, promptVars, lookVars>>
        ELSE IF ~HasKey
          \* The release's Reading has no redraw key: nothing sent, unknown at once.
          THEN /\ Ends(c, "unknown") /\ spell' = TRUE /\ told' = told + 1 /\ Open
               /\ wrong' = wrong \cup PromptOver
-              /\ UNCHANGED <<pane, idle, keys, ended, picks>>
+              /\ UNCHANGED <<pane, idle, keys, ended, picks, lookVars>>
        ELSE /\ \E p \in Redrawn(pane) : pane' = p
             /\ spell' = TRUE /\ keys' = keys + 1
             /\ wrong' = wrong \cup KeyOver
             /\ ph' = [ph EXCEPT ![c] = "redrawn"]
-            /\ UNCHANGED <<idle, out, told, promptVars>>
+            /\ UNCHANGED <<idle, out, told, promptVars, lookVars>>
     /\ UNCHANGED <<queueVars, restarts>>
 
 \* The second read, after the key. Recognized: the write goes on as at a
@@ -305,10 +353,10 @@ SecondRead(c) ==
        ELSE IF Break = "BlindDelivered"
          THEN /\ Ends(c, "sent") /\ idle' = FALSE
               /\ wrong' = wrong \cup {"pasted unread"}
-              /\ UNCHANGED <<pane, spell, keys, told, promptVars>>
+              /\ UNCHANGED <<pane, spell, keys, told, promptVars, lookVars>>
        ELSE /\ Ends(c, "unknown") /\ told' = told + 1 /\ Open
             /\ wrong' = wrong \cup PromptOver
-            /\ UNCHANGED <<pane, idle, spell, keys, ended, picks>>
+            /\ UNCHANGED <<pane, idle, spell, keys, ended, picks, lookVars>>
     /\ UNCHANGED <<queueVars, restarts>>
 
 \* The pane changes by itself, at any time: its drawing goes wrong, a dialog
@@ -319,12 +367,24 @@ PaneMoves ==
           /\ p \in {"dialog", "cut"} => pane = "empty"
           /\ pane \in {"dialog", "cut"} => p = "empty"
           /\ pane' = p
-    /\ UNCHANGED <<queueVars, idle, spell, restarts, ph, out, keys, told, wrong, promptVars>>
+    /\ UNCHANGED <<queueVars, idle, spell, restarts, ph, out, keys, told, wrong, promptVars,
+                   lookVars>>
 
-\* A turn starts or ends.
+\* A turn starts or ends. A file that says `waiting` is not idle.
 TurnMoves ==
+    /\ wait = "no"
     /\ idle' = ~idle
-    /\ UNCHANGED <<queueVars, pane, spell, restarts, ph, out, keys, told, wrong, promptVars>>
+    /\ UNCHANGED <<queueVars, pane, spell, restarts, ph, out, keys, told, wrong, promptVars,
+                   lookVars>>
+
+\* The session file says `waiting`, or no longer, or for another reason: at any
+\* time, since the file and the pane are not written in one step.
+WaitMoves ==
+    /\ CanWait
+    /\ \E w \in Waits \ {wait} : wait' = w
+    /\ idle' = FALSE
+    /\ UNCHANGED <<queueVars, pane, spell, restarts, ph, out, keys, told, wrong, promptVars,
+                   looked>>
 
 \* The Inlet restarts between calls: its memory, and so its spell, is gone.
 \* The ghosts count a new spell from here.
@@ -332,25 +392,65 @@ Restart ==
     /\ restarts < MaxRestarts /\ Running = {}
     /\ restarts' = restarts + 1
     /\ spell' = FALSE /\ keys' = 0 /\ told' = 0
-    /\ UNCHANGED <<queueVars, pane, idle, ph, out, wrong, promptVars>>
+    /\ UNCHANGED <<queueVars, pane, idle, ph, out, wrong, promptVars, lookVars>>
 
 -----------------------------------------------------------------------------
-(* The unreadable prompt's close (F-503c)                                  *)
+(* The unreadable prompt's close (F-503c) and its second opener (F-1095)   *)
 
 \* Sessions' look, an Inlet call of its own: a recognized read closes the
 \* prompt. It writes nothing to the Inlet's spell, which the next write closes.
 Look ==
-    /\ Running = {} /\ prompt > 0 /\ ~ended
+    /\ Running = {} /\ (prompt > 0 \/ looked > 0) /\ ~ended
     /\ pane \notin Unrecognized
-    /\ prompt' = 0
-    /\ UNCHANGED <<queueVars, pane, idle, spell, restarts, ph, out, keys, told, wrong, ended, picks>>
+    /\ Closed /\ looked' = 0
+    /\ UNCHANGED <<queueVars, pane, idle, spell, restarts, ph, out, keys, told, wrong, ended, picks,
+                   wait>>
+
+\* The file waits at a dialog that no card is open for.
+Alone == \/ wait = "dialog"
+         \/ wait = "panel" /\ Break = "PanelTold"
+         \/ wait = "carded" /\ Break = "LookBeside"
+
+\* Sessions' look reads the pane unrecognized (F-1095), then the session file.
+\* The first such look in a row is remembered, and the next opens the prompt. A
+\* look whose file does not wait so forgets the first, and closes a look's own
+\* prompt. An open prompt is otherwise kept as it is.
+LookUnread ==
+    /\ CanWait /\ Running = {} /\ ~ended
+    /\ pane \in Unrecognized
+    /\ IF ~Alone
+         THEN /\ looked' = 0
+              /\ IF by = "look"
+                   THEN /\ Closed
+                        /\ wrong' = wrong \cup (IF asked THEN {"closed a write's"} ELSE {})
+                   ELSE UNCHANGED <<prompt, by, asked, wrong>>
+       ELSE IF prompt > 0 /\ Break # "LookBeside"
+         THEN looked' = 0 /\ UNCHANGED <<prompt, by, asked, wrong>>
+       ELSE IF Break = "LookSilent" \/ (looked = 0 /\ Break # "OneLook")
+         THEN /\ looked < 2 /\ looked' = looked + 1
+              /\ UNCHANGED <<prompt, by, asked, wrong>>
+       ELSE /\ prompt' = prompt + 1 /\ by' = "look" /\ looked' = 0
+            /\ wrong' = wrong \cup PromptOver
+                     \cup (IF looked = 0 THEN {"told at one look"} ELSE {})
+                     \cup (IF wait = "panel" THEN {"prompt for a panel"} ELSE {})
+                     \cup (IF wait = "carded" THEN {"prompt beside a card"} ELSE {})
+            /\ UNCHANGED asked
+    /\ UNCHANGED <<queueVars, pane, idle, spell, restarts, ph, out, keys, told, ended, picks, wait>>
+
+\* Sessions restarts: its memory of the first look is gone, and the field stays.
+SessionsRestart ==
+    /\ looked > 0
+    /\ looked' = 0
+    /\ UNCHANGED <<queueVars, pane, idle, spell, restarts, ph, out, keys, told, wrong, promptVars,
+                   wait>>
 
 \* The agent ends: the `end` way out, or any other end. The row is no longer
 \* live, so the inbox no longer lists its prompt.
 End ==
     /\ CanEnd /\ ~ended
     /\ ended' = TRUE
-    /\ UNCHANGED <<queueVars, pane, idle, spell, restarts, ph, out, keys, told, wrong, prompt, picks>>
+    /\ UNCHANGED <<queueVars, pane, idle, spell, restarts, ph, out, keys, told, wrong, prompt, picks,
+                   by, asked, lookVars>>
 
 \* What a way's key does: the redraw key as a typed write's; Escape leaves
 \* a dialog with no hook event or a menu, or leaves it shown, and draws
@@ -373,18 +473,20 @@ Way(w) ==
     /\ w = "redraw" => HasKey
     /\ picks' = picks + 1
     /\ IF pane \notin Unrecognized /\ Break # "WayBlind"
-         THEN /\ prompt' = 0 /\ Recognized
+         THEN /\ Closed /\ Recognized
               /\ UNCHANGED <<pane, wrong>>
        ELSE \E p \in Keyed(w, pane) :
             /\ pane' = p
             /\ wrong' = wrong \cup KeyOver
             /\ IF p \notin Unrecognized
-                 THEN prompt' = 0 /\ Recognized
+                 THEN Closed /\ Recognized
                ELSE IF w = "redraw"
                  THEN /\ prompt' = IF Break = "TwoPrompts" THEN prompt + 1 ELSE prompt
+                      /\ by' = "write" /\ asked' = TRUE
                       /\ spell' = TRUE /\ keys' = 1 /\ told' = 1
-               ELSE prompt' = 0 /\ spell' = FALSE /\ keys' = 0 /\ told' = 0
-    /\ UNCHANGED <<queueVars, idle, restarts, ph, out, ended>>
+               ELSE Closed /\ spell' = FALSE /\ keys' = 0 /\ told' = 0
+    /\ looked' = 0
+    /\ UNCHANGED <<queueVars, idle, restarts, ph, out, ended, wait>>
 
 -----------------------------------------------------------------------------
 
@@ -404,8 +506,8 @@ Next ==
     \/ \E c \in Callers : Call(c) \/ Busy(c) \/ Finish(c) \/ FirstRead(c) \/ SecondRead(c)
     \/ Start
     \/ Tick
-    \/ PaneMoves \/ TurnMoves \/ Restart
-    \/ Look \/ End \/ \E w \in {"redraw", "interrupt"} : Way(w)
+    \/ PaneMoves \/ TurnMoves \/ WaitMoves \/ Restart \/ SessionsRestart
+    \/ Look \/ LookUnread \/ End \/ \E w \in {"redraw", "interrupt"} : Way(w)
 
 \* A started call's run goes on: the Inlet's own reads are fair.
 Fairness == \A c \in Callers : WF_vars(FirstRead(c)) /\ WF_vars(SecondRead(c))
@@ -426,6 +528,8 @@ TypeOK ==
     /\ ph \in [Callers -> Phases] /\ out \in [Callers -> Outcomes]
     /\ keys \in Nat /\ told \in Nat
     /\ prompt \in Nat /\ ended \in BOOLEAN /\ picks \in 0..MaxPicks
+    /\ by \in {"none", "write", "look"} /\ (by = "none" <=> prompt = 0)
+    /\ asked \in BOOLEAN /\ wait \in Waits /\ looked \in 0..2
 
 \* The Inlet runs one call at a time.
 OneAtATime == \A a, b \in Running : a = b
@@ -465,6 +569,23 @@ OnePromptPerAgent == prompt <= 1
 
 \* No prompt is shown for an agent that ended (F-503c). ShowEnded breaks it.
 NoPromptForEnded == ended => Shown = 0
+
+\* Two looks in a row that find the session waiting at a dialog nobody can read
+\* leave its prompt open (F-1095). LookSilent breaks it: the agent waits, and
+\* nobody is asked.
+ToldAtTwoLooks == looked <= 1
+
+\* One look is not enough: a pane may be read half drawn. OneLook breaks it.
+NotAtOneLook == "told at one look" \notin wrong
+
+\* No look's prompt opens for a person's own panel, nor beside the card of the
+\* dialog's held request. PanelTold and LookBeside break them.
+NoPromptForPanel == "prompt for a panel" \notin wrong
+NoPromptBesideCard == "prompt beside a card" \notin wrong
+
+\* A prompt whose key is spent closes only at a recognized read, a way out or
+\* the end: no later write would open it again. MarkKept breaks it.
+WritesPromptStays == "closed a write's" \notin wrong
 
 \* A started call's run ends: no loop of keys and reads.
 RunEnds == \A c \in Callers : pc[c] = "running" ~> ph[c] = "end"
