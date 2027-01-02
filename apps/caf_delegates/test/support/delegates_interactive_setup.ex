@@ -147,7 +147,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveSetup.Hold do
   # one in a task of its own, so a slow call holds no other, and every cast goes as it is. Armed
   # with a test of a request, it holds the first call that passes it and tells the test, which
   # releases it to the real server. Told to lose a request's answer, it answers `{:unknown, :lost}`
-  # to each that passes the test, `:sent` to the real server first or `:unsent`.
+  # to each that passes the test, `:sent` to the real server first or `:unsent`. Given
+  # `{:answer, answer}`, it answers that in the real server's place, which it does not ask.
   use GenServer
 
   def start_link({server, test}), do: GenServer.start_link(__MODULE__, {server, test})
@@ -181,6 +182,9 @@ defmodule CodingAgentFramework.DelegatesInteractiveSetup.Hold do
 
       lost.(request) and how == :unsent ->
         {:reply, {:unknown, :lost}, s}
+
+      lost.(request) and is_tuple(how) ->
+        {:reply, elem(how, 1), s}
 
       lost.(request) ->
         lose_answer(s.server, request, from)

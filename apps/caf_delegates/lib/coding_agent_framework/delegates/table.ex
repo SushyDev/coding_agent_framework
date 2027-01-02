@@ -18,7 +18,8 @@ defmodule CodingAgentFramework.Delegates.Table do
   Then, or at once, `starting`, `resuming` (after a kill) and `going_on` (with the word to go on
   after a usage limit, F-187, not counted in `resumes`) while a call of `Sessions` is under way (`called_at`,
   in wall-clock ms, tells that call's agent row from an earlier one; `deadline` is the
-  wall-clock time it is settled by), then `running`, then `finished` (a reply is its report) or
+  wall-clock time it is settled by, and once a stop is asked, the time after which `Sessions`
+  takes no such stop, F-1098), then `running`, then `finished` (a reply is its report) or
   `failed` (a notice is) once, or `refused` with its `reason` (`left` for a waiting start a
   person left, `stopped` for one its parent stopped, F-503b). `brief_uuid` and `resume_uuid`
   are the uuids of `Mailbox`'s rows of the brief and of the word to go on, chosen before they
@@ -31,7 +32,9 @@ defmodule CodingAgentFramework.Delegates.Table do
   `taken_by` says how a finished row's report was taken, written with it (F-202): `result` (a
   headless turn's `result` named the brief), `transcript` (the transcript's last reply, read
   once the process was gone with no `result` or no turn's end: a recovery's path), or
-  `turn_end` (an interactive delegate's turn read ended). It is NULL for a failure's notice,
+  `turn_end` (an interactive delegate's turn read ended), or, for a notice in a reply's place,
+  `open_work` (its work outlasted the bound) or `forced` (the operator's forced stop, which the
+  parent gets only once the process is gone, F-1098). It is NULL for a failure's notice,
   which is the framework's, and for a row written before F-202.
   `seat` is a finished row's seat (F-301, `Delegate.tla`'s `seat`): NULL while it holds its
   lease, then `closing`, `free`, `asking`, and NULL again once a lease is granted for its next

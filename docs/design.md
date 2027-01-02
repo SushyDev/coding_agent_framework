@@ -1231,8 +1231,8 @@ waits for that mark, which comes as a `mailbox` cue and brings the next ask at o
 
 The operator's forced stop takes no report, but it drops no reply that is held. The last reply
 goes to the parent in a notice that names the open work, as at the bound. The delegate's row keeps
-the notice as `held` before the stop, and the settle hands it over. So the stop waits for no
-`Mailbox`, and a restart in between tells it once. When the reply can't be read, the stop goes on
+the notice as `held` before the stop, and the settle hands it over once the process is gone
+(F-1098). So the stop waits for no `Mailbox`, and a restart in between tells it once. When the reply can't be read, the stop goes on
 and the notice says so.
 
 The command's end
@@ -6089,13 +6089,36 @@ a run's notice) closed it with no reply, read from the transcript, not from the 
 alone, which may still read idle from before the prompt. The row is written `finished` with
 report `unreported` first, so a cue after the process ends does not resume it, and its agent
 row is ended once free (no report to wait for), which frees its place under the cap. A stop
-cut or refused after that write leaves the row so while its process runs; the parent's next
-stop ends it. A delegate whose turn runs is refused as before, and one whose report is still
+that does not end the process leaves the report owed ("A stop that did not end a delegate",
+below). A delegate whose turn runs is refused as before, and one whose report is still
 to be read has it taken by the stop (below). The operator's `force` skips the report checks too
 ("A forced end", below). Its replies to its parent were already delivered as replies, so nothing
 of its work is lost. A headless delegate's turn always ends with a result, its report, so
 this applies to interactive delegates only. Taking a later turn's reply as the report is a
 separate unit (F-454's findings).
+
+**A stop that did not end a delegate** (F-1098, `StopOwed.tla`; `Break_StopOwed_NeverReopens`).
+A stop writes the row `finished` first and asks `Sessions` after. `Sessions` may refuse it, or its
+answer may be unknown. The row then read `unreported` for good while the delegate worked on, and
+its last reply reached nobody. So the settle undoes the write once the stop is known not to have
+ended the process: the row is `running` with report `none` again, and is walked at once.
+
+- The agent row decides, never a wait. `stopping` says that the process may still end, so the row
+  stays as it is. A free one says that it ended. `running`, with no stop under way, says that the
+  stop did nothing.
+- A stop is under way until `Delegates` hears it refused, or its deadline passes. The row's
+  `deadline` holds that time, and `Sessions.stop/3` gets it as `caller_deadline:`, so it takes no
+  stop later. After a restart of `Delegates`, which loses the answer, the deadline alone decides.
+  An unknown answer waits for it too, since `Sessions` may still have the stop. So does a refusal
+  of a stop that was asked beside an earlier one still under way: it says nothing of the other
+  (`Break_StopOwed_ClearsBeside`).
+- A row reopened while its stop could still come would read as a killed delegate once that stop
+  ended the process, and be resumed (`StopSeen`, `Break_StopOwed_ReopensAtOnce`).
+- A forced stop's notice (F-975) is handed over only once the process is gone. If the delegate
+  goes on, the notice is dropped, and its parent gets the report alone (`ToldOnce`).
+- A row that an earlier build left `unreported` with its process running is owed again by the same
+  rule: its `deadline` is its start's, long passed. A row with reason `replaced` is never reopened.
+- The stop's own answer does not change: a refused one says why.
 
 **A parent's stop of a delegate whose report is not read yet** (F-641, `Delegate.tla`'s
 `StopTakes` and `EndTakesReport`; `Break_Delegate_StopWaitsWalk`). The walk reads each row in

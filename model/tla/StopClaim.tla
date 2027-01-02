@@ -121,7 +121,8 @@
 (* report is read from a transcript (Delegate.tla). The act is             *)
 (* one step, as `Sessions` checks idle and the rows sending in one step;  *)
 (* the row's `unreported` write comes just before it in the code, so a cue*)
-(* after the process ends does not resume it (F-454).                      *)
+(* after the process ends does not resume it (F-454). What becomes of that *)
+(* write when the stop did not end the process is StopOwed.tla's (F-1098). *)
 (*                                                                         *)
 (* Fairness: the framework's steps happen while they stay possible, a      *)
 (* turn's end though dialogs come between (SF), and the stop is asked      *)
@@ -429,11 +430,12 @@ Act ==
 
 \* F-631's field case: the act ran, the row written as it is before the stop is handed
 \* on, and the stop answered unknown with the process still up. The claim settles
-\* not_verified with an act's time, and its row holds the state's key.
+\* not_verified with an act's time, and its row holds the state's key. The report is owed again
+\* once that stop can't end the process (StopOwed.tla), so the next stop may read either.
 LostAct ==
     /\ pc = "claimed" /\ ~answer /\ ~starting /\ ~ended /\ ~lost /\ ~Refused
     /\ pc' = "none" /\ lost' = TRUE /\ spent' = "end"
-    /\ report' = Written
+    /\ report' \in {report, Written}
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, ended, cut, starting, early,
                    atStop, quiet, stops>>
 

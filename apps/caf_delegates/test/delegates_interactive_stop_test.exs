@@ -10,6 +10,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveStopTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, Delegates, Intake, Mailbox}
+  alias CodingAgentFramework.DelegatesInteractiveSetup.Hold
   alias CodingAgentFramework.{ScreenStandIn, Store}
   alias CodingAgentFramework.{SessionsSetup, Transcripts}
   alias CodingAgentFramework.Transcripts.Fold
@@ -322,6 +323,166 @@ defmodule CodingAgentFramework.DelegatesInteractiveStopTest do
 
       assert %{status: "finished", report: "taken"} = Table.get(ctx.dtable, id)
     end
+  end
+
+  # F-1098, `StopOwed.tla`'s StillOwed: the parent's stop wrote the row unreported, and `Sessions`
+  # refused it. The delegate goes on, its work ends, and the turn that wakes gives the reply.
+  test "a parent's stop that Sessions refuses leaves the report owed", ctx do
+    {ctx, hold} = held_sessions(ctx)
+    {id, name, u, path} = answered_by_message(ctx)
+    :ok = Hold.lose(hold, &stop?/1, {:answer, {:refused, {:not_idle, "busy"}}})
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+
+    assert {:refused, {:not_idle, "busy"}} =
+             Delegates.fix(ctx.delegates, "main", name, {:end, :unreported}, state)
+
+    work_ends(path)
+    reported(ctx, id, name, u)
+  end
+
+  # F-1098: the same for the operator's forced stop of a delegate at a dialog, which has no reply
+  # yet. Its dialog is answered later, and its turn ends with one.
+  test "a forced stop at a dialog that Sessions refuses leaves the report owed", ctx do
+    {ctx, hold} = held_sessions(ctx)
+    {id, sid} = idle_delegate(ctx, "unit/one")
+    %{name: name, brief_uuid: u} = Table.get(ctx.dtable, id)
+    shell!(ctx, sid, "waiting", %{"waitingFor" => "permission prompt"})
+    :ok = Hold.lose(hold, &stop?/1, {:answer, {:refused, {:not_idle, "waiting"}}})
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+
+    assert {:refused, {:not_idle, "waiting"}} =
+             Delegates.fix(ctx.delegates, "main", name, {:end, :force}, state)
+
+    shell!(ctx, sid, "idle", %{}, "waiting")
+    lines(transcript_path(ctx, sid), [reply("m1", "Green: all 12 tests pass."), turn_end()])
+    reported(ctx, id, name, u)
+  end
+
+  # F-1098: a forced stop keeps the last reply as a notice. The delegate goes on, so the notice is
+  # dropped with the stop, and its parent gets its report alone (`StopOwed.tla`'s ToldOnce).
+  test "a forced stop that Sessions refuses gives its parent the report, not the notice", ctx do
+    {ctx, hold} = held_sessions(ctx)
+    {id, name, u, path} = answered_by_message(ctx)
+    :ok = Hold.lose(hold, &stop?/1, {:answer, {:refused, {:not_idle, "busy"}}})
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+
+    assert {:refused, {:not_idle, "busy"}} =
+             Delegates.fix(ctx.delegates, "main", name, {:end, :force}, state)
+
+    settle(ctx)
+    assert %{status: "running", report: "none", text: nil} = Table.get(ctx.dtable, id)
+    assert {:refused, :no_answer} = Mailbox.answer_to(ctx.mailbox, u)
+    work_ends(path)
+    reported(ctx, id, name, u)
+  end
+
+  # F-1098, `StopOwed.tla`'s StopSeen: `Delegates` restarts with its stop under way, so its answer
+  # is lost. The row waits for the stop's deadline, and is owed after it. `Sessions` takes the
+  # stop only then, and refuses it, so the delegate lives on.
+  test "a stop a restart cut leaves the report owed once the stop can't come", ctx do
+    {ctx, hold} = held_sessions(ctx)
+    {id, name, u, path} = answered_by_message(ctx)
+    pid = Agents.get(ctx.agents, name).pid
+    :ok = Hold.arm(hold, &stop?/1)
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+    delegates = ctx.delegates
+
+    spawn(fn -> Delegates.fix(delegates, "main", name, {:end, :unreported}, state) end)
+    assert_receive {:holding, _stop}, scaled(10_000)
+    ctx = restart_with(ctx, ctx.dopts)
+    settle(ctx)
+    assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
+
+    # A second stop's refusal says nothing of the first (`Break_StopOwed_ClearsBeside`).
+    :ok = Hold.lose(hold, &stop?/1, {:answer, {:refused, {:not_idle, "busy"}}})
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+
+    assert {:refused, {:not_idle, "busy"}} =
+             Delegates.fix(ctx.delegates, "main", name, {:end, :unreported}, state)
+
+    settle(ctx)
+    assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
+
+    past_stop(ctx, id)
+    settle(ctx)
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+
+    :ok = Hold.release(hold)
+    work_ends(path)
+    reported(ctx, id, name, u)
+    assert alive?(pid)
+    assert Agents.get(ctx.agents, name).status == "running"
+  end
+
+  # F-1098: the stop ended the delegate and only its answer was lost. No time makes it run again.
+  test "a stop that ended the delegate stays so when its answer is unknown", ctx do
+    {ctx, hold} = held_sessions(ctx)
+    {id, name, _u, _path} = answered_by_message(ctx)
+    pid = Agents.get(ctx.agents, name).pid
+    :ok = Hold.lose(hold, &stop?/1, :sent)
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+
+    assert {:unknown, :lost} =
+             Delegates.fix(ctx.delegates, "main", name, {:end, :unreported}, state)
+
+    refute alive?(pid)
+    past_stop(ctx, id)
+
+    {:ok, _} =
+      await(fn ->
+        if(settle(ctx) && Agents.ended?(Agents.get(ctx.agents, name)), do: {:ok, 1})
+      end)
+
+    assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
+  end
+
+  # F-1098: a row an earlier build left `unreported` with its process running is owed again at the
+  # first settle after a start. One that a later start of its name replaced is left as it is.
+  test "a row stuck unreported with its process running is owed again, a replaced one not", ctx do
+    {id, name, u, path} = answered_by_message(ctx)
+    stuck = [status: "finished", report: "unreported", deadline: 1]
+    Table.update(ctx.dtable, id, [reason: "replaced"] ++ stuck)
+    ctx = restart_with(ctx, ctx.dopts)
+    settle(ctx)
+    assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
+
+    Table.update(ctx.dtable, id, reason: nil)
+    ctx = restart_with(ctx, ctx.dopts)
+    settle(ctx)
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    work_ends(path)
+    reported(ctx, id, name, u)
+  end
+
+  defp stop?(request), do: match?({{:stop, _, _, _, _, _, _}, _}, request)
+
+  # The clock goes past the deadline of the row's last stop, which grows with the host's load.
+  defp past_stop(ctx, id) do
+    left = Table.get(ctx.dtable, id).deadline - ctx.dopts[:clock].()
+    Agent.update(ctx.clock, &(&1 + max(left, 0) + 1))
+  end
+
+  # `Delegates` over a stand-in that passes each call on to the real `Sessions`.
+  defp held_sessions(ctx) do
+    hold = start_supervised!({Hold, {ctx.dopts[:sessions], self()}})
+    dopts = Keyword.put(ctx.dopts, :sessions, hold)
+    {restart_with(%{ctx | dopts: dopts}, dopts), hold}
+  end
+
+  # The background command of `open_turn/2` ends, and the turn it wakes closes the chain.
+  defp work_ends(path) do
+    done = user(task_done("b-1", "tu-1"))
+    lines(path, [done, reply("m3", "Green: all 12 tests pass."), turn_end()])
+  end
+
+  # The report is the delegate's reply, stored once to its parent as a row that wakes it.
+  defp reported(ctx, id, name, u) do
+    assert {:ok, %{status: "finished", text: text}} = cue_until(ctx, id, &(&1.report == "taken"))
+    assert text =~ "Green: all 12 tests pass."
+    assert {:ok, %{id: row, kind: "reply", from: ^name}} = Mailbox.answer_to(ctx.mailbox, u)
+    {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.dir, "caf.db"))
+    assert %{to_agent: "main", wake: wake} = Mailbox.Table.get(mtable, row)
+    assert wake not in [0, false]
   end
 
   # The brief's turn left `mix test` open; a message's turn gave the answer, and no line ever
