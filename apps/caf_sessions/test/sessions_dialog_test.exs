@@ -303,7 +303,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
   # F-248: a stop's bound is its steps plus the exit press's wait, derived from the `Inlet`'s
   # `see:` (F-245's table, with F-249's queue), never a number set apart from it.
   test "a stop's bound is its steps and the exit press's wait" do
-    for {see, bound} <- [{10_000, 123_560}, {2_000, 99_560}] do
+    for {see, bound} <- [{10_000, 134_580}, {2_000, 102_580}] do
       press =
         see
         |> Inlet.press_bound_at(Shell.bound(5_000))
@@ -543,8 +543,8 @@ defmodule CodingAgentFramework.SessionsDialogTest do
   end
 
   # F-245: each bound that waits on a press derives from the one below it, plus a stated
-  # margin: a tmux command's (`Shell.bound/1` of the server's timeout), the `Inlet`'s (three
-  # reads, the first past its settle, F-246; seven commands; and 1 000), the press's timeout
+  # margin: a tmux command's (`Shell.bound/1` of the server's timeout), the `Inlet`'s (four
+  # reads, two of them past a settle, F-246 and F-1094; seven commands; and 1 000), the press's timeout
   # (and the queue's 10 000 and the answer's 1 000, F-249), and `Sessions`' call (and 5 000).
   # F-828b: the tree computes the press's timeout from the options it starts the `Inlet` with,
   # and gives it to `Sessions` and every caller; no process asks another for it.
@@ -554,11 +554,11 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     assert Tmux.bound(ctx.server) == command
 
     for {see, inlet, press, call} <- [
-          {10_000, 77_560, 88_560, 93_560},
-          {2_000, 53_560, 64_560, 69_560}
+          {10_000, 88_580, 99_580, 104_580},
+          {2_000, 56_580, 67_580, 72_580}
         ] do
       assert Inlet.press_bound_at(see, command) ==
-               3 * (see + 20) + Inlet.settle() + 7 * command + 1_000
+               4 * (see + 20) + 2 * Inlet.settle() + 7 * command + 1_000
 
       assert Inlet.press_bound_at(see, command) == inlet
       # F-249: up to 10 000 in the Inlet's queue, and 1 000 for the answer's way back.
@@ -569,8 +569,8 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     end
 
     inlet = start_supervised!({Inlet, tmux: ctx.server, see: 10_000}, id: :ten_seconds)
-    assert {:ok, 77_560} = Inlet.press_bound(inlet)
-    assert SessionsSetup.press(10_000, ctx.server) == 88_560
+    assert {:ok, 88_580} = Inlet.press_bound(inlet)
+    assert SessionsSetup.press(10_000, ctx.server) == 99_580
     # With an `Inlet` and no `press:`, `Sessions` does not start; with no `Inlet` it needs none.
     opts = Keyword.merge(ctx.opts, inlet: inlet, press: nil)
     assert {:error, {:bad, :press}} = GenServer.start(Sessions, opts)

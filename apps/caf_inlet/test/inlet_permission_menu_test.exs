@@ -5,6 +5,10 @@ defmodule CodingAgentFramework.InletPermissionMenuTest.Pane do
   to drop, it drops that many, as a program that missed them would. With `next: {key, screens}`
   it draws another menu, its marker on the first option, once `key` was taken, and with `next:
   {key, screens, width}` on a pane of that width. It tells the test each write.
+
+  With `counts: %{screens: screens, lag: n, deaf: ms}` it is auto mode's confirm (F-1094). Its
+  countdown goes at the first key that moves the marker: after `n` more captures it draws
+  `screens`, and for `ms` from then an Enter only moves the marker one option down.
   """
   @behaviour CodingAgentFramework.Tmux
 
@@ -23,14 +27,25 @@ defmodule CodingAgentFramework.InletPermissionMenuTest.Pane do
 
   @impl true
   def capture(s, _pane, _session) do
-    Agent.get(s.state, fn
-      %{answered: nil, marker: n, screens: screens, width: width} ->
-        {:ok, %{text: elem(screens, n - 1), width: width}}
+    Agent.get_and_update(s.state, fn state ->
+      state = drawn(state)
 
-      %{idle: idle, width: width} ->
-        {:ok, %{text: idle, width: width}}
+      text =
+        if state.answered == nil, do: elem(state.screens, state.marker - 1), else: state.idle
+
+      {{:ok, %{text: text, width: state.width}}, state}
     end)
   end
+
+  defp drawn(%{counts: %{moved: true, lag: 0} = counts} = s),
+    do: %{s | screens: counts.screens, counts: %{gone: now(), deaf: counts.deaf}}
+
+  defp drawn(%{counts: %{moved: true, lag: n}} = s) when is_integer(n),
+    do: put_in(s.counts.lag, n - 1)
+
+  defp drawn(s), do: s
+
+  defp now, do: System.monotonic_time(:millisecond)
 
   @impl true
   def write(s, _pane, _session, {:keys, keys} = input) do
@@ -50,9 +65,18 @@ defmodule CodingAgentFramework.InletPermissionMenuTest.Pane do
   @impl true
   def kill_server(_s), do: {:refused, :not_here}
 
+  defp key(key, %{counts: %{screens: _} = counts} = s)
+       when key in ["Down", "Up"] and not is_map_key(counts, :moved),
+       do: key(key, %{s | counts: Map.put(counts, :moved, true)})
+
   defp key("Down", s), do: %{s | marker: min(s.marker + 1, tuple_size(s.screens))}
   defp key("Up", s), do: %{s | marker: max(s.marker - 1, 1)}
   defp key("Enter", %{drop: n} = s) when n > 0, do: %{s | drop: n - 1}
+
+  defp key("Enter", %{counts: %{gone: gone, deaf: deaf}} = s) do
+    if now() - gone < deaf, do: key("Down", s), else: %{s | answered: s.marker}
+  end
+
   defp key("Enter", s), do: %{s | answered: s.marker}
   defp key("Escape", s), do: %{s | answered: :esc}
 
@@ -94,6 +118,7 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
           answered: nil,
           drop: 0,
           next: nil,
+          counts: nil,
           screens: screens,
           idle: idle,
           width: 110
@@ -499,6 +524,94 @@ defmodule CodingAgentFramework.InletPermissionMenuTest do
              Inlet.choose(ctx.inlet, "alpha", menu, "Yes", press)
 
     refute_received {:write, _}
+  end
+
+  # F-1094, `Press.tla`'s Again. Measured: 2.1.358 loses an Enter for about 150 ms after the draw
+  # that takes the countdown away, and may draw the marker on its option before that one.
+  describe "auto mode's confirm, which counts down" do
+    setup ctx do
+      screens = confirm("auto-confirm.txt")
+      counts = %{screens: confirm("auto-confirm-moved.txt"), lag: 1, deaf: 150}
+      idle = fixture("idle-empty.txt", "2.1.358")
+      state = %{screens: screens, counts: counts, idle: idle, width: 180}
+      Agent.update(ctx.state, &Map.merge(&1, state))
+
+      {:ok,
+       menu: menu(elem(screens, 0), "2.1.358"), press: press(ctx.inlet, "2.1.358"), up: state}
+    end
+
+    test "its no and its always allow each reach the agent at the first press", ctx do
+      {:menu, _, _, [yes, always, no], _} = ctx.menu
+
+      for {choice, keys, answered} <- [
+            {yes, [["Enter"]], 1},
+            {always, [["Down"], ["Enter"]], 2},
+            {no, [["Down", "Down"], ["Enter"]], 3}
+          ] do
+        Agent.update(ctx.state, &Map.merge(&1, Map.merge(ctx.up, %{answered: nil, marker: 1})))
+        assert {:ok, :sent} = Inlet.choose(ctx.inlet, "alpha", ctx.menu, choice, ctx.press)
+        for sent <- keys, do: assert_received({:write, {:keys, ^sent}})
+        refute_received {:write, _}
+        assert Agent.get(ctx.state, & &1.answered) == answered
+      end
+    end
+
+    test "sent is not answered while it stands, and no second Enter goes", ctx do
+      {:menu, _, _, [_, always, no], _} = ctx.menu
+
+      # The lost Enter moved the marker from "always allow" to "No".
+      for choice <- [always, no] do
+        counts = %{ctx.up.counts | deaf: :timer.hours(1)}
+        up = Map.merge(ctx.up, %{counts: counts, marker: 1})
+        Agent.update(ctx.state, &Map.merge(&1, up))
+
+        assert {:unknown, {:still_shown, {:ok, %{kind: :menu, selected: ^no}}}} =
+                 Inlet.choose(ctx.inlet, "alpha", ctx.menu, choice, ctx.press)
+
+        assert_received {:write, {:keys, ["Down" | _]}}
+        assert_received {:write, {:keys, ["Enter"]}}
+        refute_received {:write, _}
+        assert Agent.get(ctx.state, & &1.answered) == nil
+      end
+    end
+
+    test "one whose countdown stays after the key gets no Enter", ctx do
+      Agent.update(ctx.state, &put_in(&1.counts.lag, :never))
+
+      assert {:unknown, {:not_selected, {:unsettled, %{selected: "No"}}}} =
+               Inlet.choose(ctx.inlet, "alpha", ctx.menu, "No", ctx.press)
+
+      assert_received {:write, {:keys, ["Down", "Down"]}}
+      refute_received {:write, _}
+    end
+
+    test "another call's confirm drawn as the countdown goes gets no Enter", ctx do
+      other =
+        for s <- Tuple.to_list(ctx.up.counts.screens), do: String.replace(s, "touch 3", "rm 3")
+
+      Agent.update(ctx.state, &put_in(&1.counts.screens, List.to_tuple(other)))
+
+      assert {:unknown, {:not_selected, {:screen, %{kind: :menu, detail: detail}}}} =
+               Inlet.choose(ctx.inlet, "alpha", ctx.menu, "No", ctx.press)
+
+      assert "rm 3" in detail
+      assert_received {:write, {:keys, ["Down", "Down"]}}
+      refute_received {:write, _}
+    end
+
+    test "a person who moved its marker took the countdown away, and the card's yes goes", ctx do
+      Agent.update(ctx.state, &%{&1 | screens: ctx.up.counts.screens, counts: nil, marker: 3})
+      assert {:ok, :sent} = Inlet.choose(ctx.inlet, "alpha", ctx.menu, "Yes", ctx.press)
+      assert_received {:write, {:keys, ["Up", "Up"]}}
+      assert_received {:write, {:keys, ["Enter"]}}
+      assert Agent.get(ctx.state, & &1.answered) == 1
+    end
+  end
+
+  # A capture's screens, the marker on each of its three options.
+  defp confirm(file) do
+    off = file |> fixture("2.1.358") |> String.replace(~r/ ❯ (\d)\. /u, "   \\1. ")
+    for(n <- 1..3, do: String.replace(off, "   #{n}. ", " ❯ #{n}. ")) |> List.to_tuple()
   end
 
   # F-1025: 2.1.354's menu takes no key while the box under it holds a person's text.

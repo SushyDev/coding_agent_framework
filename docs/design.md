@@ -5669,15 +5669,22 @@ within `see:` past the settle is refused `unsettled`: no key went. A clock the d
 not a change (F-664, `Screen.still/2`): 2.1.322's auto mode confirm counts down to an automatic
 denial on a line it draws again every second, as often as the settle, and never moves the
 marker, so the settle compares the dialog with that clock left out (`Press.tla`'s
-`PressedInTime`; `Break_Press_ClockCounts` counts the clock and never presses). Then each of
-its two reads,
+`PressedInTime`; `Break_Press_ClockCounts` counts the clock and never presses). 2.1.358 takes
+that line away at the first key that moves the marker, and for about 150 ms from then an Enter
+only moves the marker one option down (F-1094). The screen does not show when that time is over.
+So a press that moved the marker of a dialog that counted down lets it settle once more, for the
+same 1 s: the same dialog, its countdown gone, the marker on the option. Only then the Enter
+goes (`Press.tla`'s `TakenInTime`). Anything else is unknown with no Enter, and a dialog that
+stands after the Enter is unknown: no second Enter goes, since the marker is on another option
+by then. A dialog is told by everything but that line (`Screen.same?/3`). Each of
+the two other reads,
 the marker on the option before Enter and the dialog's leaving after it, waits up to the
 `Inlet`'s `see:`, the config's `press_see` (F-242). That
 `see:` has one owner, the `Inlet` (F-245), and each bound that waits on a press is the one
 below it plus a stated margin: a tmux command's (`Shell.bound/1` of the server's timeout:
 the timeout, the wait between TERM and KILL, and the wait for the exit), the `Inlet`'s
-(`Inlet.press_bound_at/2`: the settle (F-246), three reads, the seven tmux commands a press
-runs, and 1 s), the press's `timeout:` (`Inlet.press_timeout/1`, and 10 s in the `Inlet`'s
+(`Inlet.press_bound_at/2`: the two settles (F-246, F-1094), four reads, the seven tmux commands
+a press runs, and 1 s), the press's `timeout:` (`Inlet.press_timeout/1`, and 10 s in the `Inlet`'s
 queue and 1 s for the answer), and `Sessions`' call (`Sessions.press_wait/1`, and 5 s). The
 tree computes the press's `timeout:` once, from the options it starts the `Inlet` with, and
 gives it as `press:` to `Sessions` and to every caller of a press: the inbox, the `Limits`

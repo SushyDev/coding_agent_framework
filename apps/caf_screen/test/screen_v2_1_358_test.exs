@@ -208,4 +208,55 @@ defmodule CodingAgentFramework.Screen.V2_1_358Test do
       assert Screen.still(later, @release) == Screen.still(read!(file), @release)
     end
   end
+
+  # F-1094: the first key that moves the marker takes the countdown's sentence away.
+  test "the confirm without its countdown is the same dialog, and another call's is not" do
+    counted = read!("auto-confirm.txt")
+    moved = %{read!("auto-confirm-moved.txt") | selected: @yes}
+    assert Screen.same?(counted, moved, @release)
+    assert Screen.same?(counted, counted, @release)
+    # The sentence never comes back, so a dialog that has it again is another one.
+    refute Screen.same?(moved, counted, @release)
+    refute Screen.same?(counted, moved, @before)
+
+    for other <- [
+          %{moved | detail: List.replace_at(moved.detail, 0, "touch 4")},
+          %{moved | options: [@yes, "No"]},
+          %{moved | title: "Edit file"}
+        ],
+        do: refute(Screen.same?(counted, other, @release))
+  end
+
+  test "a narrow pane's wrapped countdown is left out whole" do
+    narrow = read!("auto-confirm-narrow.txt")
+    {note, rest} = Enum.split_with(narrow.detail, &(&1 =~ "automatically block" or &1 =~ "1:54"))
+    assert [_, _] = note
+    assert Screen.same?(narrow, %{narrow | detail: rest}, @release)
+    refute Screen.same?(narrow, %{narrow | detail: rest -- ["touch 3"]}, @release)
+    # Half of it gone is a draw caught in the middle, not the dialog.
+    refute Screen.same?(narrow, %{narrow | detail: narrow.detail -- [hd(note)]}, @release)
+  end
+
+  test "a command that holds the countdown's sentence is not taken for one without it" do
+    %{detail: detail} = counted = read!("auto-confirm.txt")
+    moved = read!("auto-confirm-moved.txt")
+    note = Enum.find(detail, &(&1 =~ "automatically block"))
+    within = &%{&1 | detail: List.insert_at(&1.detail, 1, note)}
+    refute Screen.same?(%{within.(moved) | selected: @yes}, %{moved | selected: @yes}, @release)
+    refute Screen.same?(within.(counted), %{moved | selected: @yes}, @release)
+    # A plain menu whose command ends in it.
+    plain = %{counted | detail: ["cat a", note, "Do you want to proceed?"]}
+    refute Screen.same?(plain, %{plain | detail: ["cat a", "Do you want to proceed?"]}, @release)
+  end
+
+  test "only the confirm that still counts down is announced to end" do
+    for file <- ~w(auto-confirm.txt auto-confirm-narrow.txt),
+        do: assert(Screen.announced?(read!(file), @release))
+
+    for file <- ~w(auto-confirm-moved.txt permission-mcp-wide.txt permission-mcp-narrow.txt),
+        do: refute(Screen.announced?(read!(file), @release))
+
+    refute Screen.announced?(read!("auto-confirm.txt"), @before)
+    refute Screen.announced?(%{state: :idle}, @release)
+  end
 end

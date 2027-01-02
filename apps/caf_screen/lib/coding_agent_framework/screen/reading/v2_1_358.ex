@@ -26,6 +26,14 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_358 do
   # Auto mode's confirm, captured (F-1091). A narrow pane may start a line with the clock.
   @countdown ~r/(\bthis request in |\A(?:in )?(?=[^,]+, to avoid))(\d+:\d{2}|about \d+ (?:minute|second)s?)/u
 
+  # The sentence that clock is in goes away at the first key that moves the marker (F-1094). Every capture
+  # of the confirm has the first sentence above it.
+  @note %{
+    under: "Auto mode needs your confirmation",
+    text:
+      "⚠ Claude Code will automatically block this request in …, to avoid holding up an unattended session"
+  }
+
   @impl true
   def reading do
     old = V2_1_354.reading()
@@ -38,7 +46,8 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_358 do
     Map.merge(old, %{
       menu: %{old.menu | hints: hints},
       dialogs: dialogs,
-      countdown: @countdown
+      countdown: @countdown,
+      countdown_note: @note
     })
   end
 end

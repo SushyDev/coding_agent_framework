@@ -516,6 +516,74 @@ defmodule CodingAgentFramework.Screen do
     end
   end
 
+  @doc """
+  Whether `later` shows the dialog that `earlier` read, both of Claude Code `release` (F-1094). They
+  are equal but for a clock (`still/2`), or `later` lacks only the sentence of the countdown, which
+  2.1.358 takes away at the first key that moves the marker. It never puts it back, so a `later`
+  that alone has the sentence is another dialog. Only the sentence's own place counts, right above
+  the question, so a call whose command holds the same words is not taken for another call.
+
+      iex> note = "⚠ Claude Code will automatically block this request in 1:53, to avoid holding up an unattended session"
+      iex> asks = ["touch a", "Auto mode needs your confirmation for this command."]
+      iex> counted = %{state: :dialog, detail: asks ++ [note, "Do you want to proceed?"]}
+      iex> moved = %{counted | detail: asks ++ ["Do you want to proceed?"]}
+      iex> CodingAgentFramework.Screen.same?(counted, moved, "2.1.358")
+      true
+      iex> CodingAgentFramework.Screen.same?(moved, counted, "2.1.358")
+      false
+  """
+  @spec same?(map, map, String.t() | nil) :: boolean
+  def same?(earlier, later, release) do
+    case {still(earlier, release), still(later, release)} do
+      {{:ok, same}, {:ok, same}} -> true
+      {{:ok, earlier}, {:ok, later}} -> unannounced(earlier, release) == {:ok, later}
+      _ -> earlier == later
+    end
+  end
+
+  @doc """
+  Whether a dialog of Claude Code `release` shows a countdown whose sentence goes away at the first
+  key that moves the marker (F-1094, `same?/3`).
+
+      iex> CodingAgentFramework.Screen.announced?(%{state: :dialog, detail: ["Proceed?"]}, "2.1.358")
+      false
+  """
+  @spec announced?(map, String.t() | nil) :: boolean
+  def announced?(screen, release) do
+    case still(screen, release) do
+      {:ok, screen} -> unannounced(screen, release) != :none
+      _ -> false
+    end
+  end
+
+  # The dialog without that sentence, or `:none` when it has none.
+  defp unannounced(%{detail: [_ | _] = detail} = screen, release) do
+    with {:ok, %{countdown_note: note}} <- reading(release),
+         [question | above] = Enum.reverse(detail),
+         {:ok, above} <- drop_note(above, note.text, []),
+         true <- Enum.any?(above, &String.starts_with?(&1, note.under)) do
+      {:ok, %{screen | detail: Enum.reverse(above, [question])}}
+    else
+      _ -> :none
+    end
+  end
+
+  defp unannounced(_screen, _release), do: :none
+
+  # The lines above the question, the last first. A narrow pane wraps the sentence.
+  defp drop_note([line | above], text, under) do
+    lines = [line | under]
+    drawn = Enum.join(lines, " ")
+
+    cond do
+      drawn == text -> {:ok, above}
+      String.ends_with?(text, " " <> drawn) -> drop_note(above, text, lines)
+      true -> :none
+    end
+  end
+
+  defp drop_note([], _text, _under), do: :none
+
   @typedoc "What a pane shows its agent doing, as `activity/2` reads it."
   @type activity :: %{
           state: :working | :idle,
