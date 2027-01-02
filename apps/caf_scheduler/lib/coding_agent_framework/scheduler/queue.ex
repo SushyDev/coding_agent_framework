@@ -43,8 +43,8 @@ defmodule CodingAgentFramework.Scheduler.Queue do
 
   @classes [:main, :landing, :delegate, :heavy]
   # The shares of a kept resource a request may be checked by besides the resource itself
-  # (F-438, F-672, F-680).
-  @shares [:long, :not_landing, :long_not_landing]
+  # (F-438, F-672, F-680, F-1101).
+  @shares [:long, :not_landing, :long_not_landing, :lent]
 
   @type entry :: %{seq: integer, asked_at: integer, req: map}
 
@@ -93,7 +93,7 @@ defmodule CodingAgentFramework.Scheduler.Queue do
     * `{:turn, id}`: a landing held back while heavy run `id` has its turn (F-648);
     * `{:full, keys}`: its units do not fit beside `held` and what the waiting requests of
       higher classes hold; `keys` are the resources short, a share as `{:long, r}` or
-      `{:not_landing, r}` or `{:long_not_landing, r}` (F-438, F-672, F-680);
+      `{:not_landing, r}`, `{:long_not_landing, r}` or `{:lent, r}` (F-438, F-672, F-680, F-1101);
     * what `why` answers for it: a gate's reason.
 
   nil means the next pass may grant it: only a request of its tier picked first holds it.
@@ -127,9 +127,11 @@ defmodule CodingAgentFramework.Scheduler.Queue do
 
   @doc """
   The units the waiting requests of a class higher than `class` need, beside `held` within
-  `capacity`. With `turn` (F-648), the heavy run whose turn it is holds its units from every
-  class but `:main`, and a landing, held back, holds none. A landing that fits in the kept units
-  (F-672) is not held back: it holds its units from the turn and the lower classes.
+  `capacity`. With `turn` (F-648), the heavy run whose turn it is holds its units from the
+  delegates and the other heavy runs, and a landing, held back, holds none. A landing that fits in
+  the kept units (F-672) is not held back: it holds its units from the turn and the lower classes,
+  and the turn holds none from it. While a kept unit is lent (F-1101) the two may want one free
+  unit, and it is the landing's.
 
   A long request (F-438) holds no unit of a kept resource `r` while the long runs'
   share, `{:long, r}`, has no room for it: it cannot take one then, and holding it would keep
@@ -200,7 +202,8 @@ defmodule CodingAgentFramework.Scheduler.Queue do
   defp before?(%{req: %{class: :landing} = req}, tier, _turn, {held, capacity}),
     do: tier in [:turn, :delegate, :heavy] and Reserve.kept?(req, held, capacity)
 
-  defp before?(%{seq: turn}, tier, turn, _read), do: tier not in [:main, :turn]
+  # The landings served in a turn are those in the kept units: the turn takes none from them.
+  defp before?(%{seq: turn}, tier, turn, _read), do: tier not in [:main, :turn, :landing]
   defp before?(e, :turn, _turn, _read), do: e.req.class == :main
   defp before?(e, tier, _turn, _read), do: rank(e.req.class) < rank(tier)
 

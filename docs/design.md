@@ -3678,6 +3678,38 @@ any reply does (new-4).
         units; one with no estimate is long. Its lease keeps the estimate, so the shares count
         it as a local lease. A remote member keeps no short share. Breaks: `PoolAlwaysLong`
         fails `ShortFindsSlot`, `NoEstimateShort` fails `ReservesApart`.
+    - **Lent to a short heavy run** (F-1101, `Schedule.tla`'s `MayLend`, shapes `Lend`,
+      `LendLong`, `LendTurn` and `LendBoth`). Nothing can land before its tests passed, and the
+      tests are heavy runs, which waited behind the empty kept unit. With `lend: %{under: 600_000}`
+      in the option, off when left out, a free kept unit may be lent to a heavy run whose estimate
+      is under `under` ms. The estimate is `Short.estimate/3`, with `short:` or without it. None is
+      long, so a key's first run on a host takes no loan unless it declares a `bound:`.
+      - **When.** Only when nothing else can be granted, so a run that fits an ordinary unit takes
+        that one. At most `reserve` units are lent (`LoansWithin`), to short runs alone
+        (`LentIsShort`), and none while a request of a served class waits here
+        (`NoLoanWhileWaits`), whatever holds that request. A lander row whose holder is gone does
+        not wait: it cannot be granted.
+      - **The other heavy runs.** The code checks a loan by `{:lent, r}`, with `reserve` as its
+        capacity, in place of `{:not_landing, r}` and `{:long_not_landing, r}`. So it takes no room
+        of a long run (`LongFindsSlot`). A loan moves neither the modules' turns nor a streak
+        (`LoanTakesNoTurn`), so short runs that keep coming do not starve a long one. `{:long, r}`
+        is still checked, so a loan leaves the units `short:` keeps.
+      - **A landing that asks meanwhile** waits for the loans then under way at most, and takes the
+        first unit that ends, lent or not, before any heavy run, one with its turn too
+        (`LandingNext`, `LentGoesFirst`). `LandingFindsSlot` holds as before when no lent unit is in
+        the way. The landing still counts as one in the kept units (`kept?/3`). **The price:** if it
+        took an ordinary unit, a long run has one less until the loan ends.
+      - **A wrong estimate.** A lent run is never ended for it. The landing's wait is then bounded
+        only by the run's own bound, such as its timeout. The overrun makes the key's next ask, and
+        its queued ones, long at once, as with `short:`.
+      - **What is shown.** The lease row says `lent`, so a restart keeps it, and `view/2` shows it. A
+        landing that waits for loans alone says `{:full, {:lent, fences}}`. A heavy run refused a free
+        kept unit says `{:full, :long}` or `{:full, {:waits, id}}`.
+      - **A pool grant on the workstation** is lent a unit by the same rules, and only when no other
+        member can take the run now.
+      - **Breaks.** `LendsPastLanding` fails `NoLoanWhileWaits`, `LendsToLong` fails `LentIsShort`,
+        `LendsSecond` fails `LoansWithin`, `FreedToHeavy` fails `LandingNext`, and `LoanTakesTurn`
+        fails `LoanTakesNoTurn`.
   - **The pool** (F-370, `Pool.tla`'s `Grant`). A run granted a pool host runs there as `caf`, as
     its entry reaches it ("Hosts", F-380), and its placement there reads the host's programs and
     locale from what the module publishes under `/etc/caf-host`, one ssh, nothing probed
@@ -4303,8 +4335,10 @@ and the specs it changes.
 8. **The filters in the model.** `JobQueue.tla` gains shapes for the pressure and budget
    checks and the reserves, which carry `Schedule.tla`'s `NoHeavyUnderHigh`,
    `NoStartUnderSevere`, `NoStartWithoutBudget`, `CpuNeverCutsAged`, `NoHeavyUnderLowMemory`,
-   `KeepsReserve`, `ReserveKept`, `ReservesApart`, `LandingFindsSlot`, `ShortFindsSlot` and
-   `OthersFindSlot`. Model only, before unit 9.
+   `KeepsReserve`, `ReserveKept`, `ReservesApart`, `LandingFindsSlot`, `ShortFindsSlot`,
+   `OthersFindSlot`, and the loans' `LentGoesFirst`, `LandingNext`, `NoLoanWhileWaits`,
+   `LentIsShort`, `LoansWithin`, `LongFindsSlot` and `LoanTakesNoTurn` (F-1101). Model only,
+   before unit 9.
 9. **The `Scheduler` ends.** Its lease queue, classes, rotation and `request/2` go. The
    pressure, budget and reserve modules move under `JobQueue`. A main session's start reads
    the seats the jobs hold. Deletes `Schedule.tla`, `Schedule`'s configs, and the leases

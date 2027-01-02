@@ -553,7 +553,9 @@ defmodule CodingAgentFramework.Config do
     `classes: [:landing, :delegate]` names (F-970: `:landing` among them, and `lease` or
     `job_lease` gives the resource to a class it leaves out); beside a `short` that
     names the same resource, the two reserves must leave a unit of the declared capacity
-    (F-680), else `{:scheduler, :landing_reserve}`, and `place_keeps`
+    (F-680), else `{:scheduler, :landing_reserve}`. Its `lend: %{under: 600_000}` (F-1101, none by
+    default) lends a free kept unit to a heavy run estimated under `under` ms while no request the
+    unit is kept for waits. And `place_keeps`
     and `place_grace` (F-607): how many times in a row an ended wait's place is kept for an
     ask again under its place key (24 by default, a day of hour-long waits; 0 keeps none) and
     for how long after each wait ends (1 800 000 ms by default). An app that asks again

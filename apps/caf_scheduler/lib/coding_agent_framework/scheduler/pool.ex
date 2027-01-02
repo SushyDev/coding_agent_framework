@@ -178,6 +178,12 @@ defmodule CodingAgentFramework.Scheduler.Pool do
       "host_a full: this run waits for its share there; b is kept for a run that no other host takes"
       iex> CodingAgentFramework.Scheduler.Pool.line([{"host_b", :last}])
       "host_b stays open, as too few other hosts take runs"
+      iex> CodingAgentFramework.Scheduler.Pool.line([{"ws", {:full, {:lent, [41]}}}])
+      "ws full: waits for lease 41, which is lent a slot kept for landings"
+      iex> CodingAgentFramework.Scheduler.Pool.line([{"ws", {:full, :long}}])
+      "ws full: its free slot is kept for landings, and this run is not short"
+      iex> CodingAgentFramework.Scheduler.Pool.line([{"ws", {:full, {:waits, "land:a"}}}])
+      "ws full: its free slot is kept for land:a, which waits"
   """
   @spec line([{String.t(), term}]) :: String.t()
   def line(whys), do: Enum.map_join(whys, "; ", fn {name, why} -> name <> " " <> said(why) end)
@@ -207,6 +213,15 @@ defmodule CodingAgentFramework.Scheduler.Pool do
   defp said({:full, :kept}), do: "full: takes no new run until this one starts"
   defp said({:full, :kept_landing}), do: said({:full, :kept}) <> ", but a landing runs there"
   defp said({:full, :share}), do: "full: this run waits for its share there"
+
+  # F-1101: the loans of the slots kept for landings.
+  defp said({:full, {:lent, ids}}),
+    do: "full: waits for lease #{Enum.join(ids, ", ")}, which is lent a slot kept for landings"
+
+  defp said({:full, :long}),
+    do: "full: its free slot is kept for landings, and this run is not short"
+
+  defp said({:full, {:waits, id}}), do: "full: its free slot is kept for #{id}, which waits"
   defp said(:needed), do: "is kept for a run that no other host takes"
   defp said(:last), do: "stays open, as too few other hosts take runs"
   defp said({:kept, id}), do: "kept for #{id}, which needs the whole host"

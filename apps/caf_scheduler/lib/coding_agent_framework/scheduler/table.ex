@@ -30,7 +30,9 @@ defmodule CodingAgentFramework.Scheduler.Table do
   asked `end` marked the lease: its job is to end, and `Jobs` reads the mark on its lease.
   `in_reserve` (F-676) is true for a landing granted in the units kept for landings
   (`Scheduler.Reserve.kept?/3`), nil on every other row: that grant passed no heavy run, so a
-  count of the landing grants in a row skips it.
+  count of the landing grants in a row skips it. `lent` (F-1101) is true for a heavy run's lease of
+  a unit kept for landings (`Scheduler.Reserve.loan/2`), false for another that was estimated for
+  one, nil on every other row. It is in the row, so a restart keeps it.
 
   `host_holds` (F-465, `Pool.tla`'s `held`; F-624): one row per host an operator holds, with its
   `why`, `since` (ms), `end_work` (1 when the hold asked its work to end), `own` (1 when the host's
@@ -65,7 +67,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
 
   @columns ~w(id request_id outcome class module account units holder asked_at decided_at
               waited reason retry_at released_at released_by host needs lost_at run copy key
-              estimate short overrun unknown_since kept taken_by end_asked place in_reserve)a
+              estimate short overrun unknown_since kept taken_by end_asked place in_reserve lent)a
   @holds ~w(host why since end_work own held_by)a
 
   @schema """
@@ -107,7 +109,9 @@ defmodule CodingAgentFramework.Scheduler.Table do
     # F-607: the place key an ended wait kept its place under.
     "place TEXT",
     # F-676: a landing granted in the units kept for landings.
-    "in_reserve INTEGER"
+    "in_reserve INTEGER",
+    # F-1101: a heavy run's lease of a unit kept for landings.
+    "lent INTEGER"
   ]
 
   # F-1022: who asked for a hold.
@@ -245,10 +249,12 @@ defmodule CodingAgentFramework.Scheduler.Table do
   key (F-672, `Scheduler.Reserve`), the units of `r` the leases of every class not in `served`
   hold (F-970, `Reserve.served/1`; landings alone by default), pool grants on this host among
   them. For each `{:long_not_landing, r}` key (F-680), the units of `r` the leases that are
-  both hold.
+  both hold. A lent lease (F-1101) counts in neither of the two, but under `{:lent, r}`; with no such
+  key, as when the option is gone, it counts as any other.
   """
   @spec held(db, map, [atom]) :: %{
-          (String.t() | {:long | :not_landing | :long_not_landing, String.t()}) => non_neg_integer
+          (String.t() | {:long | :not_landing | :long_not_landing | :lent, String.t()}) =>
+            non_neg_integer
         }
   def held(db, capacity \\ %{}, served \\ [:landing]),
     do: db |> unreleased() |> units(capacity, served)
@@ -270,17 +276,18 @@ defmodule CodingAgentFramework.Scheduler.Table do
   # The shares a lease's units of `resource` count in besides the resource itself.
   defp shares(lease, resource, shares, served) do
     long = lease.short != true
-    other = to_string(lease.class) not in served
+    lent = lease.lent == true and {:lent, resource} in shares
+    other = to_string(lease.class) not in served and not lent
 
     for {share, ^resource} = key <- shares,
         (share == :long and long) or (share == :not_landing and other) or
-          (share == :long_not_landing and long and other),
+          (share == :long_not_landing and long and other) or (share == :lent and lent),
         do: key
   end
 
   @doc """
   The granted leases of history `key`, newest first, at most `n`, whose request was estimated
-  (`short` set, F-438): what `Scheduler.Short.estimate/3` reads. Only real run times: a lease
+  (`short` or `lent` set, F-438, F-1101): what `Scheduler.Short.estimate/3` reads. Only real run times: a lease
   still held, or one released by its holder's end as the monitor read it. The reclaimer reads
   an end only after a restart, and `host_lost` reads none, so their times say nothing.
   """
@@ -289,7 +296,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
 
   def times(db, key, n) do
     where =
-      "key = ?1 AND outcome = 'granted' AND short IS NOT NULL AND " <>
+      "key = ?1 AND outcome = 'granted' AND (short IS NOT NULL OR lent IS NOT NULL) AND " <>
         "(released_at IS NULL OR released_by = 'monitor') ORDER BY id DESC LIMIT ?2"
 
     db |> Store.select("leases", @columns, where, [key, n]) |> Enum.map(&load/1)
@@ -326,7 +333,8 @@ defmodule CodingAgentFramework.Scheduler.Table do
   as `{id, decided_at}` (F-675, `Schedule.tla`'s `seen`): the heavy runs' streak, read at the
   `Scheduler`'s start. A lease the pool placed on another host is not `host`'s; a heavy lease
   on any host ends the streak, as the `Scheduler`'s grant does. A landing granted in the units
-  kept for landings (`in_reserve`, F-672) passed no heavy run, so it is skipped.
+  kept for landings (`in_reserve`, F-672) passed no heavy run, so it is skipped. A lent lease
+  (F-1101) ends no streak.
   """
   @spec landings(db, String.t(), pos_integer) :: [{pos_integer, integer}]
   def landings(db, host, n) do
@@ -334,7 +342,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
       "SELECT id, decided_at FROM leases WHERE outcome = 'granted' AND class = 'landing' AND " <>
         "in_reserve IS NOT 1 AND " <>
         "(host IS NULL OR host = ?1) AND id > (SELECT COALESCE(MAX(id), 0) FROM leases " <>
-        "WHERE outcome = 'granted' AND class = 'heavy') ORDER BY id DESC LIMIT ?2"
+        "WHERE outcome = 'granted' AND class = 'heavy' AND lent IS NOT 1) ORDER BY id DESC LIMIT ?2"
 
     for [id, at] <- Store.query(db, sql, [host, n]), do: {id, at}
   end
@@ -353,7 +361,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
   """
   @spec grant(db, map, map, map, integer, [atom], (map -> term)) ::
           {:ok, map}
-          | {:full, String.t() | {:long | :not_landing | :long_not_landing, String.t()}}
+          | {:full, String.t() | {:long | :not_landing | :long_not_landing | :lent, String.t()}}
   def grant(
         db,
         request,
@@ -390,7 +398,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
   units fit as in `grant/5`, then `choose` gets every unreleased lease and the units they hold,
   and answers where to grant, `%{host: name, units: units, holder: holder, needs: needs}`, or nil.
   The lease is written with that host, units and holder (the workstation's own, F-619), the
-  `estimate` and `short` it was checked by when `choose` gives them (the workstation's, F-747),
+  `estimate`, `short` and `lent` it was checked by when `choose` gives them (the workstation's, F-747),
   the `needs` as granted, a whole host or the run's share (F-1030), and the request's `run` and
   `copy`. Answers `{:ok, lease}`, or `{:full, resource}` with
   `:pool` when no host was chosen.
@@ -418,7 +426,10 @@ defmodule CodingAgentFramework.Scheduler.Table do
         true ->
           # F-747: a grant on the workstation keeps the estimate it was checked by.
           request =
-            Map.merge(request, Map.take(place, [:units, :holder, :estimate, :short, :needs]))
+            Map.merge(
+              request,
+              Map.take(place, [:units, :holder, :estimate, :short, :lent, :needs])
+            )
 
           own = [run: request[:run], copy: request[:copy]]
           extra = [waited: now - request.asked_at, host: place.host, needs: request.needs]
@@ -754,7 +765,9 @@ defmodule CodingAgentFramework.Scheduler.Table do
         # F-452: a place key's count.
         kept: request[:kept],
         # F-676: granted in the units kept for landings, so it passed no heavy run.
-        in_reserve: flag(request[:in_reserve])
+        in_reserve: flag(request[:in_reserve]),
+        # F-1101: a unit kept for landings, lent.
+        lent: flag(request[:lent])
       ] ++ Enum.map(extra, fn {k, v} -> {k, Store.text(v)} end)
 
     [[id]] = Store.insert(db, "leases", fields, "RETURNING id")
@@ -791,8 +804,9 @@ defmodule CodingAgentFramework.Scheduler.Table do
 
     short = if is_integer(row.short), do: row.short == 1
     in_reserve = if is_integer(row.in_reserve), do: row.in_reserve == 1
-
-    %{row | units: units, holder: holder, needs: needs, short: short, in_reserve: in_reserve}
+    lent = if is_integer(row.lent), do: row.lent == 1
+    row = %{row | units: units, holder: holder, needs: needs}
+    %{row | short: short, in_reserve: in_reserve, lent: lent}
   end
 
   # A row written before F-1030 names no share.

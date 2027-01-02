@@ -16,7 +16,8 @@ defmodule CodingAgentFramework.Scheduler.Short do
   released by its holder's end (`released_by` `monitor`: not the reclaimer's, which reads an
   end late, nor `host_lost`), or, for a lease still held that has passed its estimate, its
   time so far: an overrun counts at once, so the next ask of its key is long while it runs
-  (`ShortSlot.tla`'s `LearnsOverrun`). A run is never ended for its overrun.
+  (`ShortSlot.tla`'s `LearnsOverrun`). A run is never ended for its overrun. `landing_reserve:`'s
+  `lend:` (F-1101, `Scheduler.Reserve`) reads the same estimate against its own bound.
 
       iex> alias CodingAgentFramework.Scheduler.Short
       iex> rows = [%{decided_at: 0, released_at: 600_000, estimate: nil},
@@ -88,8 +89,8 @@ defmodule CodingAgentFramework.Scheduler.Short do
 
   def check(%{units: units}, _short), do: units
 
-  @doc "Whether an estimate is short: known and under the bound."
-  @spec short?(t, integer | nil) :: boolean
+  @doc "Whether an estimate is short: known and under the bound, this option's or `lend:`'s."
+  @spec short?(%{:under => pos_integer, optional(atom) => term}, integer | nil) :: boolean
   def short?(%{under: under}, estimate), do: is_integer(estimate) and estimate < under
 
   @doc """
