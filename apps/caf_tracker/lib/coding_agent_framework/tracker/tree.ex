@@ -44,7 +44,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
   - **An interactive delegate** (role `parent`) has no `Stream` row: its state is its session
     file's, as a main session's is (F-153's new-6).
   - **A session on a startup dialog** (its row `dialog`, F-140) is `dialog`, never `idle`
-    (`Sessions.Turn.interactive/3`), and `waits_on` names the dialog's kind and options (F-180).
+    (`Sessions.Turn.interactive/4`), and `waits_on` names the dialog's kind and options (F-180).
   - Each agent's `session_name` is the name Claude Code gave its running interactive session,
     as `Sessions` read it from the session file (F-427b): the launch's `--name`, another when a
     live session held that one, or a person's `/rename`; nil for a headless delegate, and
@@ -157,7 +157,9 @@ defmodule CodingAgentFramework.Tracker.Tree do
   `Tracker`'s own, default none): the programs, by base name, whose `flag` takes whole
   seconds, so `flag 30` or `flag=30` after one gives a background command's `until`. `heard:` (the
   `Tracker`'s own) is a function of a host's name, `:heard`, `:removed` or `{:unheard, since}`
-  (`Link.Heard.known/2`). It must not wait. Without it no host is heard. `hosts: false` leaves out the agents
+  (`Link.Heard.known/2`). It must not wait. Without it no host is heard. `now:` (the
+  `Tracker`'s own, wall-clock ms) is when the framework's own side question is read past
+  (`Sessions.Turn.behind/3`). Without it an open panel reads `waiting`. `hosts: false` leaves out the agents
   on other hosts, so one that ended here and has its name on a host now is there as it ended.
   """
   @spec agents(map, keyword) :: %{
@@ -188,7 +190,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
           do: {k, e}
 
     full = Map.new(good, &{{&1.row.host, &1.row.name}, &1.row})
-    ev = %{streams: streams, transcripts: transcripts, files: files, full: full}
+    ev = %{streams: streams, transcripts: transcripts, files: files, full: full, now: opts[:now]}
     ev = Map.put(ev, :hooks, hooks(entries.(:events)))
     ev = Map.merge(ev, %{stops: stops(entries.(:events)), groups: opts[:groups] || %{}})
     ev = Map.merge(ev, %{until_flags: until_flags(opts), waits: held_waits(entries.(:waits))})
@@ -460,7 +462,12 @@ defmodule CodingAgentFramework.Tracker.Tree do
     end
   end
 
-  defp file(row, ev), do: ev.files[Join.process({row[:host], row[:account]}, row)]
+  # An atom is over every integer, so with no `now` no side question counts.
+  defp file(row, ev) do
+    file = ev.files[Join.process({row[:host], row[:account]}, row)]
+    Turn.behind(ev.full[{row[:host], row[:name]}] || row, file, ev.now)
+  end
+
   # One that can't be read has a new fold's fields, which say nothing of its session (F-978).
   defp own_stream(row, ev) do
     case ev.streams[Join.stream(row[:session_id])] do
@@ -610,7 +617,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
         {"gone", []}
 
       # No session file exists while a startup dialog is shown: the row is the evidence.
-      Turn.interactive(row, [], false) == :dialog ->
+      Turn.interactive(row, [], false, ev.now) == :dialog ->
         {"dialog", dialog(row)}
 
       true ->

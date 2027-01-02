@@ -457,6 +457,36 @@ defmodule CodingAgentFramework.Sessions.Agents do
   def unreadable(_), do: nil
 
   @doc """
+  The framework's own side question over the row's session at `now` (F-1105, `model/tla/Aside.tla`):
+  `%{"start", "question", "status", "at", "until"}`, `status` what the session file said before its
+  panel opened (`"idle"` or `"shell"`), and the times in wall-clock ms. Nil when there is none, when
+  the field is from an earlier start, and from `until` on, so a field left behind hides no dialog
+  for longer. `Sessions.aside/5` writes it; `Sessions.Turn.behind/3` is how a session file is read
+  with it.
+
+      iex> alias CodingAgentFramework.Sessions.Agents
+      iex> text = ~s({"start":5,"question":"Say OK.","status":"idle","at":10,"until":20})
+      iex> row = %{started_at: 5, aside: text}
+      iex> {Agents.aside(row, 19)["status"], Agents.aside(row, 20)}
+      {"idle", nil}
+      iex> Agents.aside(%{row | started_at: 6}, 19)
+      nil
+  """
+  @spec aside(row | nil, integer) :: map | nil
+  def aside(%{started_at: start, aside: text}, now) when is_binary(text) do
+    case JSON.decode(text) do
+      {:ok, %{"start" => ^start, "at" => at, "until" => until} = field}
+      when is_integer(at) and is_integer(until) and now < until ->
+        field
+
+      _ ->
+        nil
+    end
+  end
+
+  def aside(_, _now), do: nil
+
+  @doc """
   A running row's screen ended a turn with the account's login lost (F-563, `Login.tla`):
   `%{"at", "start", "reason"}`, `at` the look that read it, `start` the row's start it belongs
   to, and `reason` `Screen`'s (`"expired"`, `"logged_out"`); nil when no look read it since the

@@ -2214,6 +2214,28 @@ A terminal's last input is tmux's `client_activity`: a person's keys, and also a
 report or the terminal's own reply. It errs only towards refusing. Two gaps stay: a key typed between
 the last read and the `Inlet`'s keys, and a person attached past tmux, to the session's dtach socket.
 
+**A side question is no dialog** (F-1105, `Aside.tla`). While a panel is open, the session file says
+`waiting` with `waitingFor` `dialog open`: the same words for the framework's side question and for
+a panel or dialog of a person's. So the caller says on the agent's row that the panel is the
+framework's, before its first key (`Sessions.aside/5`), and clears that once the panel is closed.
+The field holds the start, the question, the status behind the panel (`idle` or `shell`) and two
+wall-clock times, `at` and `until`. The open's `turn:` check reads that the agent still runs that start,
+so no panel opens over a later one.
+
+Every reader that has the row takes the file through `Sessions.Turn.behind/3`. It answers the status
+behind the panel when the field is of this start, the clock is before `until`, the file waits at
+`dialog open`, and it was written at `at` or later. Any other file is read as it is. A turn's
+permission prompt says `permission prompt`, so it is always a dialog.
+
+**How long a real dialog can be hidden.** A caller may end between the close and the clear, or a
+person may close the panel and open one of their own. The file can't tell that wait from ours: its
+time moves at every write of a status, the same one too. So the field ends by itself. Its life,
+`until` less `at`, is the time the open may take and the `Inlet`'s `hold:` after it. A dialog of a
+person's is hidden for that life at most. Until then its session reads as the field says: no screen
+shows it waiting, and a stop may end it. No typed line goes into it, as the `Inlet` reads the screen
+before a key. After an `Inlet` restart nothing holds the panel, so it may outlive the field. Then it
+reads `waiting`, until its caller closes it.
+
 **A refused call** (F-381) waits on no one, so it is no prompt: it is a row of its own,
 `Refusals`' (`caf_refusals`), which the operator reads beside the inbox so that a later unit
 (F-382) can allow exactly that action from there. A refusal is a tool call Claude Code's

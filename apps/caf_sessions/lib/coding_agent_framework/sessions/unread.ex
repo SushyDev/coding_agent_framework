@@ -24,14 +24,10 @@ defmodule CodingAgentFramework.Sessions.Unread do
 
   alias CodingAgentFramework.Sessions.{Agents, Menu, Turn}
 
-  # The file's `waitingFor` while a panel that a person opened covers the screen, `/btw`'s or the
-  # exit menu. A permission dialog says `permission prompt`.
-  @panel "dialog open"
-
   @doc """
   Whether the session file of `row` among `files` (`Registry`'s rows) waits at a dialog that holds
-  the turn. Nil when no file says anything of the row's process, which decides nothing. A panel
-  that a person opened is no such dialog.
+  the turn. Nil when no file says anything of the row's process, which decides nothing. An open
+  panel (`Turn.panel?/1`), a person's or the framework's own, is no such dialog.
 
       iex> file = %{pid: 7, proc_start: "Sat", alive: :live, status: "waiting", extra: %{}}
       iex> CodingAgentFramework.Sessions.Unread.waits(%{pid: 7, proc_start: "Sat"}, [file])
@@ -47,7 +43,7 @@ defmodule CodingAgentFramework.Sessions.Unread do
     file = Turn.file(row, files)
 
     case Turn.file_state(file) do
-      :waiting -> file.extra["waitingFor"] != @panel
+      :waiting -> not Turn.panel?(file)
       :unread -> nil
       _ -> false
     end

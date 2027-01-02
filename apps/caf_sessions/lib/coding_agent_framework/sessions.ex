@@ -1020,6 +1020,37 @@ defmodule CodingAgentFramework.Sessions do
     do: call(sessions, {:switched, name, pid, change}, Keyword.get(opts, :timeout, @read))
 
   @doc """
+  Says on agent `name`'s row that the framework asks its session a side question (F-1105,
+  `model/tla/Aside.tla`'s Mark), or with `nil` that no panel of it is open any more (Clear). While it
+  says so, every reader of the session file takes the open panel for what was behind it
+  (`Sessions.Turn.behind/3`), and not for a dialog.
+
+  The caller writes it before the panel's first key, and clears it once the panel is closed. Its
+  `turn:` check of the open reads that the row still has the same `started_at`: over a later start
+  the field counts for nothing, and the panel would read as a dialog. `mark`:
+
+  - `question:`, the question, which tells the panel from a person's (`Inlet.side_open/4`);
+  - `status:`, what the session file says now, `"idle"` or `"shell"`;
+  - `for:`, ms: the time until the open is over, and the `Inlet`'s `hold:` after it. Then the field
+    counts no more, whatever became of its caller. A dialog of a person's that opens after the
+    panel closed may stay hidden until then, so it is kept short.
+
+  It counts for this start of the agent only. Answers `{:ok, row}`; refused `:no_session`,
+  `{:not_running, status}`, `:replaced` (another process than `pid` runs), `:headless`, `:moving`,
+  `:ending`, `{:aside, question}` while another question's counts, or `{:bad, field}`. `nil` is
+  refused only `:no_session` and `:replaced`. Option: `:timeout` (ms, default 5 000).
+
+      mark = %{question: "Say only OK.", status: "idle", for: 75_000}
+      {:ok, _row} = Sessions.aside(sessions, "app-main", 4242, mark)
+      #=> {:ok, %{name: "app-main", aside: ~s({"at":1795254036000,...}), ...}}
+      Sessions.aside(sessions, "app-main", 4242, nil)
+      #=> {:ok, %{name: "app-main", aside: nil, ...}}
+  """
+  @spec aside(GenServer.server(), String.t(), integer, map | nil, keyword) :: outcome(map)
+  def aside(sessions, name, pid, mark, opts \\ []),
+    do: call(sessions, {:aside, name, pid, mark}, Keyword.get(opts, :timeout, @read))
+
+  @doc """
   Writes the usage limit agent `name`'s last turn ended at, or its remedy's phase, on its row
   (`Sessions.Table`'s `usage_limit`, F-185): `limit` a map with `"until"` (the reset, Unix
   seconds) and the remedy's own keys (`Sessions.Limit`), a map without `"until"` (the counts a
@@ -1990,6 +2021,20 @@ defmodule CodingAgentFramework.Sessions do
     {:reply, reply, state}
   end
 
+  defp handle_request({:aside, name, pid, mark}, _from, state) do
+    now = state.clock.()
+
+    reply =
+      with %{} = row <- Table.get(state.db, state.host.name, name) || {:refused, :no_session},
+           :ok <- if(row.pid == pid, do: :ok, else: {:refused, :replaced}),
+           {:ok, text} <- aside_text(row, mark, now) do
+        write(state, row, aside: text)
+        {:ok, Table.get(state.db, state.host.name, name)}
+      end
+
+    {:reply, reply, state}
+  end
+
   defp handle_request({:put_limit, name, limit, from}, _from, state) do
     reply =
       with {:ok, text} <- limit_text(limit),
@@ -2685,6 +2730,35 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
+  # The row's `aside` (`Aside.tla`'s Mark). No question is asked under a move, a stop or an end.
+  defp aside_text(_row, nil, _now), do: {:ok, nil}
+
+  defp aside_text(row, %{question: question, status: status, for: ms}, now) do
+    cond do
+      not (is_binary(question) and String.valid?(question)) -> {:refused, {:bad, :question}}
+      status not in ["idle", "shell"] -> {:refused, {:bad, :status}}
+      not (is_integer(ms) and ms > 0) -> {:refused, {:bad, :for}}
+      row.status != "running" -> {:refused, {:not_running, row.status}}
+      Agents.headless?(row) -> {:refused, :headless}
+      Agents.moving?(row) -> {:refused, :moving}
+      row.end_asked != nil -> {:refused, :ending}
+      other = Agents.aside(row, now) -> {:refused, {:aside, other["question"]}}
+      true -> {:ok, aside_json(row, question, status, now, now + ms)}
+    end
+  end
+
+  defp aside_text(_row, _mark, _now), do: {:refused, {:bad, :mark}}
+
+  defp aside_json(row, question, status, at, until) do
+    JSON.encode!(%{
+      "start" => row.started_at,
+      "question" => question,
+      "status" => status,
+      "at" => at,
+      "until" => until
+    })
+  end
+
   # What a stop reads before its SIGTERM, for an end whose own stop is over (F-951).
   defp idle?(state, row) do
     match?({:idle, _}, end_reading(state, row)) and open(state, row.name, :sending) == :ok
@@ -2697,7 +2771,7 @@ defmodule CodingAgentFramework.Sessions do
     with {:ok, registry} <- registry(state),
          {:ok, _} <- Registry.read(registry),
          {:ok, %{rows: files}} <- Registry.rows(registry, row.account) do
-      case Turn.file(row, files) do
+      case Turn.behind(row, Turn.file(row, files), state.clock.()) do
         %{alive: :live, status: "idle"} ->
           {:idle, record}
 

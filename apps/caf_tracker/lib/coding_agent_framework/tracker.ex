@@ -323,10 +323,11 @@ defmodule CodingAgentFramework.Tracker do
   # The tree and the tool calls are folded here from the kinds they read, so only their answer
   # is copied out. A fold that raises answers unknown and leaves the `Tracker` as it was.
   def handle_call({:tree, opts}, _from, state) do
-    opts = opts ++ [open_work: state.open_work, heard: state.heard]
+    now = state.clock.()
+    opts = opts ++ [open_work: state.open_work, heard: state.heard, now: now]
 
     answer(state, Tree.kinds(), fn state ->
-      view = Fold.view(state.fold, state.clock.(), Tree.kinds())
+      view = Fold.view(state.fold, now, Tree.kinds())
       safe(fn -> {:ok, Tree.agents(view, opts)} end)
     end)
   end

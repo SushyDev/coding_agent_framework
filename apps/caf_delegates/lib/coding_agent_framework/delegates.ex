@@ -5639,7 +5639,7 @@ defmodule CodingAgentFramework.Delegates do
     %{s | own: Map.put(s.own, row.id, own)}
   end
 
-  # The session file of its process reads its turn ended (`Sessions.Turn.interactive/3`).
+  # The session file of its process reads its turn ended (`Sessions.Turn.interactive/4`).
   defp turn_ended?(s, agent), do: interactive_turn(s, agent) == {:ok, true}
 
   defp interactive_turn(s, agent),
@@ -5647,7 +5647,7 @@ defmodule CodingAgentFramework.Delegates do
 
   defp interactive_state(s, agent) do
     with {:ok, rows} <- files_of(s, agent.account),
-         do: {:ok, SessionsTurn.interactive(agent, rows, false)}
+         do: {:ok, SessionsTurn.interactive(agent, rows, false, s.clock.())}
   end
 
   # By the settle's one read when the account is in it (F-927), else read now.

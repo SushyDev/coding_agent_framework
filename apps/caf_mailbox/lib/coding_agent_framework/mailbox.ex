@@ -5148,7 +5148,7 @@ defmodule CodingAgentFramework.Mailbox do
     with %{} = row <- s.agents |> Agents.get(name) |> Agents.unheld(div(now(), 1000)),
          {:ok, files} <- files(s, row),
          {:ok, held} <- held || waiter?(s, row) do
-      Transport.Typed.turn(Turn.interactive(row, files, held), row.pid == pid)
+      Transport.Typed.turn(Turn.interactive(row, files, held, now()), row.pid == pid)
     else
       nil -> {:refused, :no_row}
       {_, why} -> {:refused, why}
