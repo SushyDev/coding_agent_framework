@@ -51,6 +51,8 @@ defmodule CodingAgentFramework.MCP.Later do
       iex> ended = %{done: :stopped, claim: 4, settled: {:ok, :verified}}
       iex> Later.wake("end", {:ok, ended})
       :news
+      iex> Later.wake("end", {:ok, %{ended | done: {:stopped, %{settled: [41]}}}})
+      :news
       iex> Later.wake("end", {:ok, %{ended | done: {:stopped, :last_reply}}})
       true
       iex> Later.wake("start_delegate", {:ok, %{delegate: "app-fix", queued: true}})
@@ -72,6 +74,10 @@ defmodule CodingAgentFramework.MCP.Later do
   # this one did not end the agent, which the parent may not have read.
   defp nothing_to_read?(%{end: how, earlier: nil, host: _} = done),
     do: map_size(done) == 3 and how in [:ordered, :on_its_way, :over]
+
+  # The end settled messages of the caller's own (F-1102), which it wrote itself.
+  defp nothing_to_read?({:stopped, %{settled: _} = at}),
+    do: Map.delete(at, :settled) in [%{}, %{report: :unreported}]
 
   defp nothing_to_read?(done), do: done in @ended
 

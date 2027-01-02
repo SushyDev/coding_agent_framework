@@ -295,6 +295,8 @@ defmodule CodingAgentFramework.Delegates do
   # ... and how soon an own end not handed on, or one whose stop did not answer ok, is tried again.
   @end_retry 60_000
   @twice "The delegate was killed twice before its last reply; it is not resumed again."
+  @resume_cut "The delegate's process is gone with no last reply, and its one resume was cut " <>
+                "before it ran; it is not resumed again. No report will come."
   # The word a delegate failed on a lost login goes on with, once its parent resumes it (F-582).
   @login_back "The account is logged in again. Go on with your task where it stopped."
 
@@ -712,9 +714,15 @@ defmodule CodingAgentFramework.Delegates do
     stop's act refuses answers `{:refused, {:report, "none", why}}` (F-738): `why.why` is
     `"open"` (with `rows:`, each row due to it), `"turn"` (with `turn:`, and `held:` for a
     permission request), `"work"` (with `work:`, the names of its open runs, jobs and held waits,
-    F-960), `"reply"`, `"session"`, `"moving"` or `"headless"`, and `why.next` is
+    F-960), `"reply"`, `"moving"` or `"headless"`, and `why.next` is
     what its parent can do. A quiet row still `queued` is never a cause: it ends with the
     delegate. A state the act could not read is `{:unknown, :state_unread}`.
+    A row of the parent's own still `queued` is no cause either (F-1102, `EndAtRest.tla`): the
+    stop settles it once the delegate ended, and answers `{:ok, {:stopped, %{settled: ids}}}`,
+    with `report:` for what it says of the report. A running delegate whose process is gone is
+    ended by what its transcript holds: its last reply is the report, and with none it ends
+    `:unreported`; while the transcript is not read, a plain end is `{:unknown, {:turn_unread,
+    why}}` and `{:end, :unreported}` ends it.
 
         Delegates.fix(delegates, "app-main", "app-unit", {:end, :unreported}, state)
         #=> {:refused, {:report, "none", %{why: "open", rows: [%{id: 41, from: "app-main",
@@ -875,6 +883,8 @@ defmodule CodingAgentFramework.Delegates do
   defp fix_stop(%{report: report}) when report in ["taken", "unreported"], do: :ok
   # F-454: only an interactive running row may be stopped unreported; the act reads its turn.
   defp fix_stop(%{report: "none", status: "running", interactive: true}), do: :ok
+  # F-1102: with its process gone its end settles it, a headless one's too.
+  defp fix_stop(%{report: "none", status: "running", ended: true}), do: :ok
   defp fix_stop(%{report: report}), do: {:refused, {:report, report}}
 
   @doc """
@@ -3533,12 +3543,14 @@ defmodule CodingAgentFramework.Delegates do
   # out of the row's budget. `read`: `:first`, on what the settle's rows share, by which a stall
   # names no lease wait; or `:now`, with nothing shared, which reads this row's files, its rows
   # in `Mailbox` and its lease waits again, before a notice.
-  defp idle_state(s, row, agent, read) do
+  # `mine`: the parent's own rows that its end settles, which hold no end (F-1102).
+  defp idle_state(s, row, agent, read, mine \\ []) do
     with false <- Agents.moving?(agent) and :busy,
          {:ok, fold} <- followed(s, agent),
          {:ok, turn} <- turn_state(s, agent, fold),
          held = Enum.count(Map.get(fold, :requests) || %{}, &match?({_, %{state: :held}}, &1)),
          {:ok, open} <- if(turn == :ended, do: waking_open(s, row), else: {:ok, []}) do
+      open = open -- mine
       mark = Stream.Fold.progress(fold)
       why = %{turn: turn, held: held, open: length(open), retrying: fold[:retrying]}
       why = if lost?(fold), do: Map.put(why, :lost, fold.offset), else: why
@@ -3715,7 +3727,61 @@ defmodule CodingAgentFramework.Delegates do
   # A move under way ends the process and resumes it on another account itself: its end is not
   # a kill, and nothing of the row moves until the move is done.
   defp settle_row(s, row, agent) do
-    if orphan?(s, row, agent), do: orphaned(s, row, agent), else: live_row(s, row, agent)
+    entry = s.open_work[row.id]
+
+    cond do
+      orphan?(s, row, agent) ->
+        orphaned(s, row, agent)
+
+      gone_row?(row, agent) ->
+        s |> live_row(row, agent) |> gone_bound(row, agent, entry)
+
+      gone_entry?(entry) ->
+        live_row(%{s | open_work: Map.delete(s.open_work, row.id)}, row, agent)
+
+      true ->
+        live_row(s, row, agent)
+    end
+  end
+
+  defp gone_entry?(entry), do: match?(%{key: {:gone, _started}}, entry)
+
+  # A running row whose process is gone, with no move that runs it again.
+  defp gone_row?(%{status: "running"}, agent),
+    do: Agents.free?(agent) and not Agents.moving?(agent)
+
+  defp gone_row?(_row, _agent), do: false
+
+  # F-1102 (`EndAtRest.tla`'s Bound): the step above resumes or settles such a row. One that it left
+  # as it is waits for a read or a part's answer, and no cue has to come. Past `open_bound:` from
+  # its first such step here it is settled failed. One at a usage limit is the limit's healer's.
+  # `entry` is the row's from before the step, which may have put its own in that place.
+  defp gone_bound(s, row, agent, entry) do
+    with nil <- Agents.limit(agent),
+         %{status: "running"} = row <- row_now(s, row.id) do
+      {key, now} = {{:gone, agent.started_at}, s.clock.()}
+      since = if entry[:key] == key, do: entry.since, else: now
+      names = (s.open_work[row.id] || %{})[:names] || entry[:names] || []
+
+      if now - since >= s.open_bound do
+        s = finish(s, row, "failed", {:notice, gone_text(row, "it could not be read")})
+        %{s | open_work: Map.delete(s.open_work, row.id)}
+      else
+        put_in(s.open_work[row.id], %{
+          key: key,
+          since: since,
+          at: since + s.open_bound,
+          names: names
+        })
+      end
+    else
+      _limited_or_decided -> s
+    end
+  end
+
+  defp gone_text(row, why) do
+    "Delegate #{row.name} has no process, and whether it left a report is not known: #{why}. " <>
+      "No report will come. Its transcript may hold its last reply."
   end
 
   # F-1098 (`StopOwed.tla`): a stop writes its row ended before `Sessions` is asked, and may not
@@ -5294,6 +5360,10 @@ defmodule CodingAgentFramework.Delegates do
       %{key: ^key} = entry ->
         entry
 
+      # `gone_bound/4`'s, which asked nothing.
+      %{key: {:gone, _started}} ->
+        %{key: key, since: now, asked: nil, waits: false, at: now}
+
       %{asked: asked, waits: true} ->
         %{key: key, since: now, asked: asked, waits: true, at: asked + rest}
 
@@ -6040,18 +6110,9 @@ defmodule CodingAgentFramework.Delegates do
   # Sessions' settle and cue bring (Sessions refuses to start a name whose process may live). A
   # read that fails decides nothing, and so does a kill not yet recorded (`kill_seen/2`).
   defp exited(s, row, agent, fold) do
-    t = s.transcripts
-    session = {agent.account, agent.session_id, fold.transcript}
     decides? = row.resumes > 0 or Agents.free?(agent)
 
-    with {:ok, %{failed: []}} <-
-           bounded(s, :transcript_read, &Transcripts.read(t, [session], timeout: &1)),
-         {:ok, tr} <-
-           bounded(
-             s,
-             :transcript_session,
-             &Transcripts.session(t, agent.account, agent.session_id, timeout: &1)
-           ) do
+    with {:ok, tr} <- last_line(s, agent, fold) do
       cond do
         tr.ends_with_reply ->
           finish(s, row, "finished", {:reply, tr.last_reply.text, %{}}, "transcript")
@@ -6073,6 +6134,21 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
+  # A headless delegate's transcript as it is now, which says whether it ends with a reply.
+  defp last_line(s, agent, fold) do
+    t = s.transcripts
+    session = {agent.account, agent.session_id, fold.transcript}
+
+    with {:ok, %{failed: []}} <-
+           bounded(s, :transcript_read, &Transcripts.read(t, [session], timeout: &1)) do
+      bounded(
+        s,
+        :transcript_session,
+        &Transcripts.session(t, agent.account, agent.session_id, timeout: &1)
+      )
+    end
+  end
+
   defp went_in?(row, fold), do: match?(%{state: :delivered}, fold.messages[row.brief_uuid])
 
   # The row counts the resume before Sessions is asked: a restart never asks it twice. When the
@@ -6082,8 +6158,12 @@ defmodule CodingAgentFramework.Delegates do
   # An interactive delegate's resume carries the first row due to it as its prompt (the word
   # to go on, or the brief again), marked by launch after the claim; a mark refused answers the
   # claim and leaves the row running for the next cue.
+  #
+  # F-1102 (`EndAtRest.tla`'s Claim, Lost): a launch refused ran nothing, so its claim is free and a
+  # later cue claims again, its word to go on the same row. A claim that is over with the row not
+  # counted was cut by a restart: no later cue can take it, so the row is settled failed.
   defp resume(s, row, agent, went_in?) do
-    uuid = if went_in?, do: Stream.uuid()
+    uuid = if went_in?, do: Turn.word_uuid("resume:#{s.host}:#{row.id}:#{row.resumes}")
     go_on = fn -> Mailbox.go_on(s.mailbox, row.name, Turn.resumed(), uuid) end
     deadline = with {:ok, p} <- Map.fetch(s.projects, agent.project), do: deadline(s, p)
 
@@ -6105,8 +6185,14 @@ defmodule CodingAgentFramework.Delegates do
       s = call_sessions(s, row_now(s, row.id), p, account, start, nil, launched)
       if act, do: put_in(s.pending, Map.new(s.pending, &with_act(&1, row.id, act))), else: s
     else
-      {:refused, _} = refused -> elem(answered(s, row, refused), 1)
-      _not_taken -> unheard(s)
+      {:refused, _} = refused ->
+        elem(answered(s, row, refused), 1)
+
+      {:not_claimed, {:refused, {:already_claimed, _}}} ->
+        finish(s, row, "failed", {:notice, @resume_cut})
+
+      _not_taken ->
+        unheard(s)
     end
   end
 
@@ -6297,8 +6383,8 @@ defmodule CodingAgentFramework.Delegates do
   defp told({:ok, _} = ok, _s, _act), do: ok
 
   defp told(not_marked, s, act) do
-    answered = fn -> Acts.answered(s.acts, act, {:refused, not_marked}) end
-    if act, do: named(:acts_answered, answered)
+    freed = fn -> Acts.settle(s.acts, act, :failed, reason: not_marked, free: true) end
+    if act, do: named(:acts_answered, freed)
     {:not_launched, not_marked}
   end
 
@@ -6663,9 +6749,77 @@ defmodule CodingAgentFramework.Delegates do
   # F-542: a running row whose agent row another start took has no process to stop. The stop
   # settles the row as the settle would, and answers that its process was already gone.
   defp act(s, row, agent, fold, :end, from, how) do
-    if orphan_fold?(row, fold),
-      do: {:reply, {:ok, :already_stopped}, orphaned(s, row, agent)},
-      else: stop(s, row, agent, fold, from, how)
+    cond do
+      orphan_fold?(row, fold) -> {:reply, {:ok, :already_stopped}, orphaned(s, row, agent)}
+      gone_row?(row, agent) -> end_gone(s, row, agent, fold, from, how)
+      true -> stop(s, row, agent, fold, from, how)
+    end
+  end
+
+  # F-1102 (`EndAtRest.tla`'s EndGone): a running row whose process is gone has nothing to stop, and
+  # its end never waits for a cue. It settles the row by what the transcript holds: a last reply is
+  # the report, one with work open goes in the framework's notice, and with none the row ends
+  # unreported. A read that ran out of time says nothing of a reply, so a plain end then answers
+  # unknown; with the parent's word, or the operator's, no report is owed and the row ends.
+  defp end_gone(s, row, agent, fold, from, how) do
+    with {:ok, mine} <- open_before_stop(s, row, agent, how == :force, :open),
+         {read, s} = gone_last(s, row, agent, fold),
+         {:ok, s, said} <- ended_gone(s, row, read, how) do
+      # As `stop_checked/7`: the parent that ends it is not told of its end.
+      s = if how == :force, do: s, else: put_in(s.parent_ends[row.id], :asked)
+
+      Task.start(fn ->
+        GenServer.reply(from, stopped({:ok, :stopped}, said, settle_mine(s, mine)))
+      end)
+
+      {:noreply, %{s | open_work: Map.delete(s.open_work, row.id)}}
+    else
+      refused -> {:reply, refused, s}
+    end
+  end
+
+  defp ended_gone(s, row, {:ok, reply, open}, _how) when is_binary(reply) do
+    s =
+      if open == [],
+        do: finish(s, row, "finished", {:reply, reply, %{}}, "transcript"),
+        else:
+          finish(s, row, "finished", {:notice, open_notice(row, reply, open, :gone)}, "open_work")
+
+    {:ok, s, if(open == [], do: :report_taken, else: :last_reply)}
+  end
+
+  defp ended_gone(s, row, read, how) when elem(read, 0) == :ok or how != :end,
+    do: {:ok, unreported_row(s, row, []), :unreported}
+
+  # A refusal lasts, so no later read gives a reply either. A reader that is not up is no refusal.
+  defp ended_gone(s, row, {:unread, {:refused, why}}, :end) when why != :no_transcripts do
+    text = gone_text(row, "its transcript can't be read (#{Store.text(why)})")
+    {:ok, finish(s, row, "failed", {:notice, text}), :reply_unread}
+  end
+
+  defp ended_gone(_s, _row, {:unread, why}, :end), do: {:unknown, {:turn_unread, why}}
+
+  # The last reply of a process that is gone, `{:ok, reply | nil, open}`, or `{:unread, why}`. A turn
+  # that ended at a usage limit has the limit's line for a reply, which is no report.
+  defp gone_last(s, row, agent, fold) do
+    if Agents.headless?(agent) do
+      with {:ok, nil, _open} <- headless_last(s, row, fold),
+           {:ok, tr} <- last_line(s, agent, fold) do
+        {{:ok, if(tr.ends_with_reply, do: tr.last_reply.text), []}, s}
+      else
+        {:ok, _reply, _open} = last -> {last, s}
+        unread -> {{:unread, unread}, s}
+      end
+    else
+      with {{:ok, reply, _open}, s} = last when is_binary(reply) <-
+             interactive_last(s, row, agent) do
+        case interactive_limit(s, agent) do
+          :none -> last
+          :limited -> {{:ok, nil, []}, s}
+          :unread -> {{:unread, :limit}, s}
+        end
+      end
+    end
   end
 
   # `how` is `:end`, `:force` (the operator's) or `:unreported` (the parent's word, F-688).
@@ -6676,9 +6830,10 @@ defmodule CodingAgentFramework.Delegates do
     with false <- match?(%{stopped: true}, s.quiet[row.id]) and {:ok, :ending},
          true <- not Agents.ended?(agent) or {:refused, {:status, "ended"}},
          :ok <- settled(row, agent, force),
-         :ok <- unmoved(s, row, agent, fold) do
-      {s, row, took} = take_report(s, row, agent, force)
-      stop_checked(s, row, agent, fold, from, how, took)
+         :ok <- unmoved(s, row, agent, fold),
+         {:ok, mine} <- mine(s, row, agent, force) do
+      {s, row, took} = take_report(s, row, agent, force, mine)
+      stop_checked(s, row, agent, fold, from, how, {took, mine})
     else
       {:unknown, {:log_place_gone, _}} = unknown ->
         if force and lost?(fold),
@@ -6710,11 +6865,12 @@ defmodule CodingAgentFramework.Delegates do
     {:noreply, s}
   end
 
-  defp stop_checked(s, row, agent, fold, from, how, took) do
+  defp stop_checked(s, row, agent, fold, from, how, {took, idle_with}) do
     force = how == :force
 
-    with {:ok, %{status: "delivered"} = report} <- reported(s, row, agent, fold, how, took),
-         {:ok, []} <- open_before_stop(s, row, force, report[:rows] || :open) |> open() do
+    with {:ok, %{status: "delivered"} = report} <-
+           reported(s, row, agent, fold, how, {took, idle_with}),
+         {:ok, mine} <- open_before_stop(s, row, agent, force, report[:rows] || :open) do
       {s, said} =
         cond do
           row.report != "none" -> {s, took}
@@ -6724,7 +6880,7 @@ defmodule CodingAgentFramework.Delegates do
 
       # F-938 (`Owed.tla`'s EndIsQuiet): the parent that ends it is not told of its end.
       s = if force, do: s, else: put_in(s.parent_ends[row.id], :asked)
-      handed(s, row, from, [force: force] ++ stop_opts(s, agent), said)
+      handed(s, row, from, [force: force] ++ stop_opts(s, agent), said, mine)
       {:noreply, s}
     else
       {:ok, %{status: status}} -> {:reply, {:refused, {:report, status}}, s}
@@ -6816,7 +6972,8 @@ defmodule CodingAgentFramework.Delegates do
 
       {last, %{read | shared: s.shared}}
     else
-      _unread -> {:unread, %{read | shared: s.shared}}
+      {:unread, _why} = unread -> {unread, %{read | shared: s.shared}}
+      _unread -> {{:unread, :ends}, %{read | shared: s.shared}}
     end
   end
 
@@ -6826,7 +6983,10 @@ defmodule CodingAgentFramework.Delegates do
   # than the stop's own call ends, so it cuts no stop short, and no two stops of a row share one.
   # A stop beside an earlier one still under way (a restart cut that one, or it answered unknown)
   # names no stop in its refusal, which says nothing of the other: the deadline ends both.
-  defp handed(s, row, from, opts, said) do
+  #
+  # F-1102 (`EndAtRest.tla`'s Stops, Refuses): the parent's own queued rows (`mine`) are settled once
+  # the stop ended the delegate, and the answer names them. A stop refused leaves them queued.
+  defp handed(s, row, from, opts, said, mine \\ []) do
     me = self()
     wait = 2 * @call + if(s.press, do: Sessions.press_wait(s.press), else: 0)
     by = max(s.clock.() + wait + @claim_slack, row.deadline + 1)
@@ -6843,7 +7003,8 @@ defmodule CodingAgentFramework.Delegates do
         do: GenServer.cast(me, {:parent_end, row.id, refusable, reply})
 
       if match?({:ok, _}, reply) and word, do: word_had(s, row, word)
-      GenServer.reply(from, stopped(reply, said))
+      settled = if match?({:ok, _}, reply), do: settle_mine(s, mine), else: []
+      GenServer.reply(from, stopped(reply, said, settled))
       # The process is gone once Sessions answers: the row is read again for its end.
       GenServer.cast(me, :cue)
     end)
@@ -6969,10 +7130,10 @@ defmodule CodingAgentFramework.Delegates do
 
   # F-641: a report this stop took is stored in `Mailbox` and is delivered as any other; the
   # agent row ends only once it is, as after a forced stop.
-  defp reported(_s, _row, _agent, _fold, _how, :report_taken), do: delivered()
+  defp reported(_s, _row, _agent, _fold, _how, {:report_taken, _mine}), do: delivered()
 
-  defp reported(s, row, agent, _fold, how, nil),
-    do: report(s, row) |> unreported(s, row, agent, how == :unreported)
+  defp reported(s, row, agent, _fold, how, {nil, mine}),
+    do: report(s, row) |> unreported(s, row, agent, {how == :unreported, mine})
 
   defp running_turn, do: {:refused, {:not_idle, "busy"}}
   defp delivered, do: {:ok, %{status: "delivered"}}
@@ -6985,9 +7146,9 @@ defmodule CodingAgentFramework.Delegates do
   # work open. Answers the state, the row as read after, and `:report_taken` when it was taken
   # (stored in `Mailbox`); a report it could not store stays held and refuses the stop. With
   # none to take, the stop goes on as before (F-454's unreported rules). A forced stop skips it.
-  defp take_report(s, %{status: "running", report: "none"} = row, agent, false) do
-    if Agents.headless?(agent) or Agents.free?(agent) or
-         not match?({:idle, _offset, nil}, idle_state(s, row, agent, :now)) do
+  defp take_report(s, %{status: "running", report: "none"} = row, agent, false, mine) do
+    if Agents.headless?(agent) or
+         not match?({:idle, _offset, nil}, idle_state(s, row, agent, :now, mine)) do
       {s, row, nil}
     else
       s = %{(s |> pin(agent) |> settle_interactive(row, agent)) | shared: s.shared}
@@ -6996,10 +7157,19 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  defp take_report(s, row, _agent, _force), do: {s, row, nil}
+  defp take_report(s, row, _agent, _force, _mine), do: {s, row, nil}
 
   # The stop says what it wrote of the report: one it took (F-641), or none (`unreported`); or
-  # that a report may be in lines of its log that were lost (F-974).
+  # that a report may be in lines of its log that were lost (F-974). With messages of the parent
+  # that the stop settled (F-1102), what it says is a map that names them.
+  defp stopped({:ok, how}, said, [_ | _] = settled) do
+    at = with {:stopped, at} <- how, do: at, else: (_ -> %{})
+    at = if said, do: Map.put(at, :report, said), else: at
+    {:ok, {:stopped, Map.put(at, :settled, settled)}}
+  end
+
+  defp stopped(reply, said, []), do: stopped(reply, said)
+
   defp stopped({:ok, :stopped}, said) when said != nil, do: {:ok, {:stopped, said}}
 
   # A forced end at a dialog has its own word (F-1092); what was written of the report goes in it.
@@ -7044,7 +7214,7 @@ defmodule CodingAgentFramework.Delegates do
     checked =
       cond do
         Agents.headless?(agent) -> {:refused, {:report, "none", why_not(:headless)}}
-        Agents.free?(agent) -> {:refused, {:report, "none", why_not({:session, agent.status})}}
+        Agents.moving?(agent) -> {:refused, {:report, "none", why_not(:moving)}}
         true -> idle_or_unreadable(s, row, agent, word)
       end
 
@@ -7057,13 +7227,13 @@ defmodule CodingAgentFramework.Delegates do
   # cannot place with no reply in its turns, only a row `sending` refusing. A turn the
   # transcript cannot give is unknown with its reason, never a refusal that lasts (F-622).
   # The parent's word (F-688) needs idle only. Otherwise refused with what held it (F-738).
-  defp idle_or_unreadable(s, row, agent, word) do
-    idle = idle_state(s, row, agent, :now)
+  defp idle_or_unreadable(s, row, agent, {word, mine}) do
+    idle = idle_state(s, row, agent, :now, mine)
 
     case match?({:idle, _offset, nil}, idle) and (word or no_replies(s, row, agent, true)) do
       false ->
         case unreadable?(s, row, agent) and no_replies(s, row, agent, false) do
-          false -> held_by(s, row, idle)
+          false -> held_by(s, row, idle, mine)
           found -> way_out(found, :sending)
         end
 
@@ -7079,15 +7249,18 @@ defmodule CodingAgentFramework.Delegates do
   # its turn, the rows due to it (each named, read from `Mailbox`), a move, or, idle with
   # nothing due, a turn of its chain that holds a reply the framework may still take as its
   # report. A state not read is unknown, never a refusal.
-  defp held_by(s, row, {:stall, _offset, %{turn: :ended, open: n}}) when n > 0 do
+  defp held_by(s, row, {:stall, _offset, %{turn: :ended, open: n}}, mine) when n > 0 do
     case bounded(s, :mailbox, &Mailbox.pending(s.mailbox, row.name, timeout: &1)) do
       {:ok, rows} ->
-        {:refused, {:report, "none", why_not({:open, Enum.filter(rows, &due?/1)})}}
+        rows = Enum.filter(rows, &(due?(&1) and &1.id not in mine))
+        {:refused, {:report, "none", why_not({:open, rows})}}
 
       _unread ->
         {:refused, {:report, "none", why_not({:open, n})}}
     end
   end
+
+  defp held_by(s, row, idle, _mine), do: held_by(s, row, idle)
 
   defp held_by(_s, _row, {:stall, _offset, %{turn: :unread}}), do: {:unknown, :state_unread}
 
@@ -7117,13 +7290,6 @@ defmodule CodingAgentFramework.Delegates do
     do: %{
       why: "headless",
       next: "a headless delegate's report is its turn's result: wait for the turn to end"
-    }
-
-  defp why_not({:session, status}),
-    do: %{
-      why: "session",
-      session: status,
-      next: "its process is not running: the next cue resumes or settles it; end it after that"
     }
 
   defp why_not({:open, rows}),
@@ -7206,14 +7372,51 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  defp open_before_stop(_s, _row, true, _which), do: {:ok, []}
+  # F-1102 (`EndAtRest.tla`'s End): what refuses a stop is a row another sender has open to it, or
+  # one that is being sent. The parent's own queued rows do not: `{:ok, ids}` names them, for the
+  # stop to settle. A headless delegate's go in by its stream, and its process ends with its
+  # report, so they refuse its stop until then. With `:sending` no queued row refuses it.
+  defp open_before_stop(_s, _row, _agent, true, _which), do: {:ok, []}
 
-  defp open_before_stop(s, row, false, which),
-    do: bounded(s, :mailbox, &Mailbox.open_to(s.mailbox, row.name, status: which, timeout: &1))
+  defp open_before_stop(s, row, agent, false, which) do
+    with {:ok, rows} <- pending(s, row) do
+      {mine, others} = Enum.split_with(rows, &mine?(&1, agent))
 
-  defp open({:ok, []}), do: {:ok, []}
-  defp open({:ok, ids}), do: {:refused, {:open, ids}}
-  defp open(other), do: other
+      case for(r <- others, holds_stop?(r, Agents.free?(agent), which), do: r.id) do
+        [] -> {:ok, Enum.map(mine, & &1.id)}
+        ids -> {:refused, {:open, ids}}
+      end
+    end
+  end
+
+  defp pending(s, row),
+    do: bounded(s, :mailbox, &Mailbox.pending(s.mailbox, row.name, timeout: &1))
+
+  # The parent's own rows that an end settles, before the stop's checks read the delegate idle.
+  defp mine(_s, _row, _agent, true), do: {:ok, []}
+
+  defp mine(s, row, agent, false) do
+    with {:ok, rows} <- pending(s, row),
+         do: {:ok, for(r <- rows, mine?(r, agent), do: r.id)}
+  end
+
+  defp mine?(%{status: "queued", from: from}, %{parent: parent} = agent),
+    do: from == parent and (not Agents.headless?(agent) or Agents.free?(agent))
+
+  defp mine?(_row, _agent), do: false
+
+  # The framework's own word to go on, still queued to a process that is gone, ends with it.
+  defp holds_stop?(%{status: "queued", kind: "resume"}, true, _which), do: false
+  defp holds_stop?(%{status: "queued"} = r, _gone?, which), do: which == :open and due?(r)
+  defp holds_stop?(_sending, _gone?, _which), do: true
+
+  # Settles the parent's rows `ids` once the delegate is over, and answers those that never went in.
+  defp settle_mine(s, ids) do
+    for id <- ids,
+        {:ok, how} when how in [:ended, "ended"] <-
+          [Mailbox.settle_row(s.mailbox, id, timeout: @step)],
+        do: id
+  end
 
   # The transcript's last reply makes it a finish, not a resume.
   defp resumed(s, id) do

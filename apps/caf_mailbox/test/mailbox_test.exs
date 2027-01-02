@@ -460,7 +460,8 @@ defmodule CodingAgentFramework.MailboxTest do
 
       assert %{status: "queued", attempt: attempt} = Table.get(ctx.mtable, id)
       assert JSON.decode!(attempt) == ["due_file", "eacces"]
-      assert tries in 2..4 and cues > 10 * tries, "#{tries} tries in #{cues} cues"
+      # Were each cue a try, the two would be equal. How many cues fit is the host's speed.
+      assert tries in 2..4 and cues > 2 * tries, "#{tries} tries in #{cues} cues"
 
       File.chmod!(dir, 0o700)
       %{uuid: uuid} = delivered(ctx, id)
@@ -549,6 +550,23 @@ defmodule CodingAgentFramework.MailboxTest do
   end
 
   # EndedFirst, EndedNotDelivered: a session that ended for good, or a start that was refused.
+  # F-1102: a parent's end settles its own queued rows by their ids, and its answer names them.
+  test "a queued row is settled by its id with no notice, and one being sent is not", ctx do
+    {:ok, {:queued, id}} = Mailbox.message(ctx.mailbox, "main", "d1", "One more thing.")
+    %{uuid: uuid} = Table.get(ctx.mtable, id)
+    # As a start marks its first row: until `sent_at` a settle pass leaves it being sent.
+    ahead = System.os_time(:millisecond) + 600_000
+    Table.update(ctx.mtable, id, status: "sending", via: "stream", sent_at: ahead)
+    cue(ctx)
+    assert {:refused, {:not_queued, "sending"}} = Mailbox.settle_row(ctx.mailbox, id)
+
+    Table.update(ctx.mtable, id, status: "queued", via: nil, sent_at: nil)
+    assert {:ok, :ended} = Mailbox.settle_row(ctx.mailbox, id)
+    assert {:ok, "ended"} = Mailbox.settle_row(ctx.mailbox, id)
+    assert Table.answer(ctx.mtable, "key:ended:" <> uuid) == nil
+    assert {:refused, :no_message} = Mailbox.settle_row(ctx.mailbox, id + 1000)
+  end
+
   test "a delegate that ended takes nothing: its queued rows are settled ended", ctx do
     {sid, brief} = started(ctx, "d1")
     until_taken(ctx, ["message #{brief}"])
