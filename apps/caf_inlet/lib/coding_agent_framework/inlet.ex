@@ -80,9 +80,11 @@ defmodule CodingAgentFramework.Inlet do
   @see 2_000
   # The tmux commands of one press, counted in `act/3`'s choose (F-245): the pane's list
   # (`pane/2`), the dialog's capture (`dialog/5`), the keys (`move/4`) and Enter (`enter/3`)
-  # outside its reads, and the capture each of its three reads may start just before its
-  # deadline (`settling/7`, F-246; `selected/7`, `left/6`). An Escape's press runs fewer: the
-  # list, the capture, Escape and two reads.
+  # outside its reads, and the capture that may start just before the deadline of its settle
+  # (`settling/8`, F-246), its read before Enter and its read after it (`left/6`). The read
+  # before Enter is `selected/7`, and for a dialog that counted down a second settle (F-1094),
+  # whose deadline counts from that of `selected/7`, so only one capture runs past the two. An
+  # Escape's press runs fewer: the list, the capture, Escape and two reads.
   @commands 7
   # The press's own work between its commands, Screen's reading of each capture, and its
   # reply: not measured.
@@ -99,6 +101,11 @@ defmodule CodingAgentFramework.Inlet do
   # the second draw changes nothing on the screen. 1 s is over six times the common case and
   # over F-238's x4 for a loaded host.
   @settle 1_000
+  # How long a dialog that counted down must read the same again, its countdown gone, before the
+  # Enter goes (F-1094). 2.1.358 loses an Enter for about 150 ms from the draw that takes the
+  # countdown away: 36 of 36 sent within 121 ms of it, and none of 12 sent 151 ms after it or
+  # later. 1 s is over 6 times that time. Measured on that release alone.
+  @resettle 1_000
   # How long a typed command's result line may take to be drawn: not measured (F-233's new-1).
   @result 10_000
   # How long after a `/model`'s Enter its "Switch model?" dialog may take to be drawn (F-796):
@@ -160,22 +167,23 @@ defmodule CodingAgentFramework.Inlet do
 
   @doc """
   The bound of one `choose/5` by an `Inlet` whose `see:` is `see` ms, on a tmux server whose
-  one command takes at most `command` ms (`Tmux.bound/1`), F-245: its three reads, each up to
+  one command takes at most `command` ms (`Tmux.bound/1`), F-245: its four reads, each up to
   `see` and the pause between two captures (the settle's, F-246, also up to `settle/0` more;
-  then the marker's before Enter and the dialog's leaving after it); the seven tmux commands a
+  the marker's; the second settle's of a dialog that counted down, as long as the first, F-1094;
+  and the dialog's leaving after the Enter); the seven tmux commands a
   press runs (the module's `@commands`), each up to `command`; and a margin of 1 000 for the
   press's own work and its reply. The instance answers its own (`press_bound/1`); a caller that
   waits on a press takes its bound from there.
 
       iex> CodingAgentFramework.Inlet.press_bound_at(10_000, 6_500)
-      77560
+      88580
       iex> CodingAgentFramework.Inlet.press_bound_at(2_000, 6_500)
-      53560
+      56580
   """
   @spec press_bound_at(pos_integer, pos_integer) :: pos_integer
   def press_bound_at(see, command)
       when is_integer(see) and see > 0 and is_integer(command) and command > 0,
-      do: 3 * (see + @look) + @settle + @commands * command + @reply
+      do: 4 * (see + @look) + @settle + @resettle + @commands * command + @reply
 
   @doc """
   This instance's press bound: `press_bound_at/2` of its own `see:` and its server's
@@ -189,7 +197,7 @@ defmodule CodingAgentFramework.Inlet do
       iex> server = CodingAgentFramework.Tmux.Fake.new(fake, {"laptop", "fake"})
       iex> {:ok, inlet} = CodingAgentFramework.Inlet.start_link(tmux: server, see: 10_000)
       iex> CodingAgentFramework.Inlet.press_bound(inlet)
-      {:ok, 67060}
+      {:ok, 78080}
   """
   @spec press_bound(GenServer.server(), keyword) ::
           {:ok, pos_integer} | {:refused, term} | {:unknown, term}
@@ -971,8 +979,22 @@ defmodule CodingAgentFramework.Inlet do
          :ok <- standing(another, screen),
          {:ok, :sent} <- move(tmux, pane, session, keys) do
       deadline = now() + see
+      counted? = keys != [] and Screen.announced?(screen, release)
 
+      # One Enter and never a second: a lost one moved the marker one option down (F-1094), so the
+      # next would answer another option.
       with {:selected, back} <- selected(tmux, pane, session, release, kind, label, deadline),
+           {:selected, back} <-
+             resettled(
+               counted?,
+               tmux,
+               pane,
+               session,
+               release,
+               {kind, label},
+               back,
+               deadline + see
+             ),
            {:back, :ok} <- {:back, standing(another, back)},
            {:ok, :sent} <- enter(tmux, pane, session) do
         left(tmux, pane, session, release, {kind, another, screen.width}, now() + see)
@@ -1082,10 +1104,36 @@ defmodule CodingAgentFramework.Inlet do
   # Clock, F-664): it is drawn again every second, as often as @settle, so with it counted a
   # dialog that counts down never settles.
   defp settled(tmux, pane, session, release, kind, reading, see) do
-    settling(tmux, pane, session, release, kind, {reading, now()}, now() + @settle + see)
+    first = {reading, now()}
+    settling(tmux, pane, session, release, kind, first, @settle, now() + @settle + see)
   end
 
-  defp settling(tmux, pane, session, release, kind, {reading, since}, deadline) do
+  # After the marker's keys, for a dialog that counted down (`Press.tla`'s Again, F-1094): the
+  # program takes its countdown away and then no Enter for a time that the screen does not show.
+  # So the dialog is read until it stayed the same for @resettle. The countdown's going is a
+  # change, which starts that wait again. The last of these reads is the one the Enter goes on:
+  # the same dialog, its countdown gone, the marker on the label. Anything else gets no Enter.
+  defp resettled(false, _tmux, _pane, _session, _release, _asked, back, _deadline),
+    do: {:selected, back}
+
+  defp resettled(true, tmux, pane, session, release, {kind, label}, back, deadline) do
+    first = {back, now()}
+
+    case settling(tmux, pane, session, release, kind, first, @resettle, deadline + @resettle) do
+      {:ok, %{selected: ^label} = screen} ->
+        if Screen.announced?(screen, release),
+          do: {:not_selected, {:unsettled, screen}},
+          else: {:selected, screen}
+
+      {:ok, screen} ->
+        {:not_selected, {:ok, screen}}
+
+      {_, why} ->
+        {:not_selected, why}
+    end
+  end
+
+  defp settling(tmux, pane, session, release, kind, {reading, since}, settle, deadline) do
     receive do
     after
       @look -> :ok
@@ -1098,21 +1146,21 @@ defmodule CodingAgentFramework.Inlet do
         refused -> refused
       end
 
-    since = if same?(next, reading, release), do: since, else: now()
+    since = if still?(next, reading, release), do: since, else: now()
 
     cond do
       match?({:refused, _}, next) -> next
-      next != :unrecognized and now() - since >= @settle -> {:ok, next}
+      next != :unrecognized and now() - since >= settle -> {:ok, next}
       now() >= deadline -> {:refused, {:unsettled, next}}
-      true -> settling(tmux, pane, session, release, kind, {next, since}, deadline)
+      true -> settling(tmux, pane, session, release, kind, {next, since}, settle, deadline)
     end
   end
 
   # Both readings are of `release`, which `Screen` read them by, so `still/2` takes it.
-  defp same?(%{} = next, %{} = reading, release),
+  defp still?(%{} = next, %{} = reading, release),
     do: Screen.still(next, release) == Screen.still(reading, release)
 
-  defp same?(next, reading, _release), do: next == reading
+  defp still?(next, reading, _release), do: next == reading
 
   defp running(tmux, pane, session, release) do
     with {:ok, %{text: screen}} <- Tmux.capture(tmux, pane, session) do
@@ -1167,12 +1215,13 @@ defmodule CodingAgentFramework.Inlet do
   end
 
   # Whether a reading is the dialog named: a kind a rule names, or a menu by its title, detail,
-  # options and count (`Menu.tla`'s Shows, F-997, F-1011).
+  # options and count (`Menu.tla`'s Shows, F-997, F-1011). A menu that only lost its countdown is
+  # the one named (`Press.tla`'s ShownBack and ShownLeave, F-1094).
   defp shows?(%{state: :dialog, kind: :menu} = s, {:menu, title, detail, options, count}, release)
        when is_list(detail),
        do:
          s[:count] == count and
-           same?(s, %{s | title: title, detail: detail, options: options}, release)
+           Screen.same?(%{s | title: title, detail: detail, options: options}, s, release)
 
   defp shows?(%{kind: :cut_menu} = s, {:cut_menu, title, detail, options}, _release),
     do: {s.title, s.detail, s.options} == {title, detail, options}

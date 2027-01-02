@@ -66,6 +66,9 @@ defmodule CodingAgentFramework.Screen.Reading do
     * `countdown`: a clock a dialog's detail line counts down on, drawn again every second
       (F-664): its first capture is what comes before the clock, its second the clock.
       `Screen.still/2` leaves the clock out, so a settle does not count its draw as a change;
+    * `countdown_note`: on a release that takes the clock's sentence away at the first key that moves
+      the marker (F-1094), that sentence with its clock `…` (`text`), and how a line above it starts
+      (`under`). It is the last text above the dialog's question (`Screen.same?/3`);
     * `dialogs`: each dialog `Screen` knows, by its kind: its `title` (a line inside it), its
       `footer` (what starts its last line) or its `hints`, whether its options are `numbered`,
       their `indent` (the spaces before the selection mark), and, for a dialog that lists
@@ -123,6 +126,7 @@ defmodule CodingAgentFramework.Screen.Reading do
             none_needed: Regex.t(),
             counts: Regex.t()
           },
+          optional(:countdown_note) => %{under: String.t(), text: String.t()},
           box: String.t(),
           prompt: String.t(),
           continued: String.t(),
