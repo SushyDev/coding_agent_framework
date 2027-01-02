@@ -85,7 +85,7 @@ defmodule CodingAgentFramework.Deploy.BuilderTest do
          holders: %{"job" => &Jobs.Work.states(work, &1)},
          clock: now,
          interval: 100,
-         pool: [hosts: ["box"], beats: fn -> [beat(now.())] end, lost: 600_000]}
+         pool: [hosts: ["box"], beats: fn -> [beat(now.())] end, lost: scaled(600_000)]}
       )
 
     copies =
@@ -107,7 +107,7 @@ defmodule CodingAgentFramework.Deploy.BuilderTest do
            Scheduler.cue(scheduler, cue)
            if builder = Agent.get(world, & &1.builder), do: Builder.cue(builder, cue)
          end,
-         pool_lost: 600_000}
+         pool_lost: scaled(600_000)}
       )
 
     config = %{
