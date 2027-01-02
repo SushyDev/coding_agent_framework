@@ -1,8 +1,8 @@
 defmodule CodingAgentFramework.Transcripts.FoldPlaceTest do
   # F-834 (`model/tla/TurnPlace.tla`): a place folded chunk by chunk, stored and read back
   # between chunks, answers what `Fold.turns/2` and `Fold.reply_to/2` answer over the whole text.
-  # Its lines come from small pools of ids, so commands, subagents, stops, notifications and
-  # marks meet each other, within a chain and across a chunk's end.
+  # Its lines come from a few calls and small pools of ids, so commands, subagents, stops,
+  # notifications and marks meet each other, within a chain and across a chunk's end.
   use ExUnit.Case, async: true
   use ExUnitProperties
 
@@ -65,63 +65,91 @@ defmodule CodingAgentFramework.Transcripts.FoldPlaceTest do
     })
   end
 
-  defp line_gen do
-    tu = member_of(~w(tu1 tu2 tu3))
+  # What each call id of a run is, for the whole run: a tool, and the task it starts or stops.
+  #
+  # F-1106: Claude Code gives each call an id of its own and each task one call. A task's notice
+  # names both, or the `SendMessage` call that resumed the subagent, or no call. Ids drawn apart
+  # from each other made a notice of one subagent's call and another's task: the whole text then
+  # gives it to the first, which had ended, and the place, which keeps only open work, to the
+  # second. None of 1,059 notices in real transcripts was such a one, so no run draws one. A line
+  # may still come twice, or before its call, which is more than Claude Code writes.
+  defp calls_gen do
+    bind(list_of(member_of([:bg, :fg, :agent, :named]), length: 2), fn kinds ->
+      calls = for {kind, n} <- Enum.with_index(kinds, 1), do: {"tu#{n}", kind, task(kind, n)}
+      names = if :named in kinds, do: ["w1"], else: []
+      targets = names ++ for {_, _, task} <- calls, do: task
+      map(member_of(targets), &[{"tu3", :stop, &1} | calls])
+    end)
+  end
+
+  defp task(kind, n) when kind in [:bg, :fg], do: "T#{n}"
+  defp task(_agent, n), do: "a#{n}"
+
+  defp call_of({id, :bg, _}),
+    do: call(id, "Bash", %{command: "sleep 9", run_in_background: true})
+
+  defp call_of({id, :fg, _}), do: call(id, "Bash", %{command: "make"})
+  defp call_of({id, :agent, _}), do: call(id, "Agent", %{description: "look"})
+  defp call_of({id, :named, _}), do: call(id, "Agent", %{name: "w1"})
+  defp call_of({id, :stop, target}), do: call(id, "TaskStop", %{task_id: target})
+
+  # A `Bash` call's result names its task when it runs on in the background, as an `Agent`'s does.
+  defp results_of({id, kind, task}) when kind in [:bg, :fg],
+    do: [result(id, %{backgroundTaskId: task}), result(id, %{})]
+
+  defp results_of({id, kind, task}) when kind in [:agent, :named] do
+    [
+      result(id, %{status: "async_launched", agentId: task}),
+      result(id, %{status: "completed", agentId: task, totalTokens: 5}),
+      result(id, %{})
+    ]
+  end
+
+  defp results_of({id, :stop, _}), do: [result(id, %{})]
+
+  defp notices_of({_, :stop, _}), do: []
+  defp notices_of({id, kind, task}) when kind in [:bg, :fg], do: [notice(task, id)]
+  # "tu9" is the `SendMessage` call that resumed it.
+  defp notices_of({id, _agent, task}),
+    do: [notice(task, id), notice(task, "tu9"), notice_of_no_call(task)]
+
+  defp notice_of_no_call(task),
+    do:
+      "<task-notification><task-id>#{task}</task-id><status>completed</status></task-notification>"
+
+  defp queued(text),
+    do: line(%{type: "attachment", attachment: %{type: "queued_command", prompt: text}})
+
+  defp line_gen(calls) do
     msg = member_of(~w(m1 m2 m3))
     uuid = member_of(~w(r1 r2 r3 r4))
+    notices = [notice("T9", "tu8") | Enum.flat_map(calls, &notices_of/1)]
 
-    one_of([
+    prompt =
       member_of([
         user("go on"),
         user("And this? [delivery m-1]"),
-        user(notice("T1", "tu1")),
-        user(notice("a1", "tu2")),
-        user(notice("T2", "tu3", " [delivery m-2]")),
-        line(%{
-          type: "attachment",
-          attachment: %{type: "queued_command", prompt: "q [delivery m-3]"}
-        }),
-        line(%{
-          type: "attachment",
-          attachment: %{type: "queued_command", prompt: notice("T1", "tu1")}
-        }),
+        queued("q [delivery m-3]"),
         line(%{type: "system", subtype: "turn_duration", durationMs: 900}),
         boundary(),
         summary()
-      ]),
+      ])
+
+    told =
+      bind(member_of(notices), fn text ->
+        member_of([user(text), user(text <> " [delivery m-2]"), queued(text)])
+      end)
+
+    one_of([
+      one_of([prompt, told]),
       bind(
         {msg, uuid, member_of(["end_turn", nil]), member_of(["Done.", "More.", " "])},
         fn {m, u, stop, t} -> constant(assistant(m, u, stop, [text(t)])) end
       ),
-      bind({msg, uuid, tu, member_of([:bg, :fg, :agent, :named, :stop, :stop_name])}, fn
-        {m, u, id, :bg} ->
-          constant(
-            assistant(m, u, nil, [
-              call(id, "Bash", %{command: "sleep 9", run_in_background: true})
-            ])
-          )
-
-        {m, u, id, :fg} ->
-          constant(assistant(m, u, nil, [call(id, "Bash", %{command: "make"})]))
-
-        {m, u, id, :agent} ->
-          constant(assistant(m, u, nil, [call(id, "Agent", %{description: "look"})]))
-
-        {m, u, id, :named} ->
-          constant(assistant(m, u, nil, [call(id, "Agent", %{name: "w1"})]))
-
-        {m, u, id, :stop} ->
-          constant(assistant(m, u, nil, [call(id, "TaskStop", %{task_id: "T1"})]))
-
-        {m, u, id, :stop_name} ->
-          constant(assistant(m, u, nil, [call(id, "TaskStop", %{task_id: "w1"})]))
+      bind({msg, uuid, member_of(calls)}, fn {m, u, c} ->
+        constant(assistant(m, u, nil, [call_of(c)]))
       end),
-      bind({tu, member_of([:async, :task, :done, :error])}, fn
-        {id, :async} -> constant(result(id, %{status: "async_launched", agentId: "a1"}))
-        {id, :task} -> constant(result(id, %{backgroundTaskId: "T1"}))
-        {id, :done} -> constant(result(id, %{status: "completed", totalTokens: 5}))
-        {id, :error} -> constant(result(id, %{}))
-      end)
+      bind(member_of(calls), &member_of(results_of(&1)))
     ])
   end
 
@@ -195,8 +223,9 @@ defmodule CodingAgentFramework.Transcripts.FoldPlaceTest do
   end
 
   property "a place folded in chunks answers what the whole text does, after every chunk" do
-    check all before <- list_of(line_gen(), max_length: 4),
-              lines <- list_of(line_gen(), max_length: 24),
+    check all calls <- calls_gen(),
+              before <- list_of(line_gen(calls), max_length: 4),
+              lines <- list_of(line_gen(calls), max_length: 24),
               cuts <- list_of(integer(0..30), max_length: 8),
               max_runs: 500 do
       lines = before ++ [brief() | lines]
@@ -238,8 +267,9 @@ defmodule CodingAgentFramework.Transcripts.FoldPlaceTest do
   property "a reading that grows answers what the whole text does, after every read" do
     ends = member_of([[], [["m-1"]], [["m-2"], ["m-3", "x"]], [["b-1"], ["m-1"], ["gone"]]])
 
-    check all before <- list_of(line_gen(), max_length: 4),
-              lines <- list_of(line_gen(), max_length: 24),
+    check all calls <- calls_gen(),
+              before <- list_of(line_gen(calls), max_length: 4),
+              lines <- list_of(line_gen(calls), max_length: 24),
               cuts <- list_of(integer(0..4_000), max_length: 8),
               ends <- ends,
               max_runs: 500 do
@@ -431,6 +461,35 @@ defmodule CodingAgentFramework.Transcripts.FoldPlaceTest do
       assert place.at == 1
       assert [%{i: 0}, %{i: 1, uuid: "r2"}] = Enum.map(closed, &elem(&1, 0))
       assert %{i: 2, marks: ["m-1"], uuid: "r3"} = Fold.open_turn(place)
+    end
+  end
+
+  # The property meets this seldom: a cut between a stop and its result, with the task still open.
+  test "a stop whose result comes after a cut ends its task" do
+    stop = fn target ->
+      assistant("m1", "r1", nil, [call("tu2", "TaskStop", %{task_id: target})])
+    end
+
+    bash = call("tu1", "Bash", %{command: "x", run_in_background: true})
+
+    for {started, result, target} <- [
+          {bash, %{backgroundTaskId: "T1"}, "T1"},
+          {call("tu1", "Agent", %{name: "w1"}), %{status: "async_launched", agentId: "a1"}, "w1"}
+        ] do
+      lines = [
+        brief(),
+        assistant("m1", "r1", nil, [started]),
+        result("tu1", result),
+        stop.(target),
+        result("tu2", %{}),
+        assistant("m2", "r2", "end_turn", [text("Done.")]),
+        user("go on")
+      ]
+
+      assert {:ok, %{at: 0, reply: "Done."}} = Fold.reply_to(IO.iodata_to_binary(lines), @mark)
+
+      for cut <- 0..(length(lines) - 1),
+          do: assert({%{at: 0}, [_]} = fold(chunks(lines, [cut]), true))
     end
   end
 
