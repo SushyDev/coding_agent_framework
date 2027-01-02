@@ -215,6 +215,64 @@ defmodule CodingAgentFramework.Screen do
   end
 
   @doc ~S"""
+  The side question's panel in `capture` (F-1100): what `/btw <question>` opens, drawn under a
+  rule of `▔` in place of the input box. Escape closes it, and it takes every other key.
+  `{:ok, panel}` has:
+
+    - `answer`, `:pending` while Claude Code still answers, `:drawn` once the answer stands, and
+      `:failed` once the request failed, with its error drawn in the answer's place;
+    - `question`, the question as drawn, so a caller tells its own panel from a person's.
+
+  `:none` for any other screen. `read/2` calls the panel unrecognized: it hides the input box
+  and the footer, so nothing on the screen says whether a turn runs behind it. Refused
+  `{:unknown_command, "/btw"}` for a release whose panel no capture shows, and as `read/2` for
+  one with no reading.
+
+      iex> panel = &Enum.join(["▔▔▔▔", "  /btw Say only OK." | &1], "\n")
+      iex> pending = panel.(["    ✽ Answering…", "  esc to close"])
+      iex> CodingAgentFramework.Screen.side_question(pending, "2.1.358")
+      {:ok, %{answer: :pending, question: "Say only OK."}}
+      iex> drawn = panel.(["    OK", "  c to copy · f to fork · esc to close"])
+      iex> CodingAgentFramework.Screen.side_question(drawn, "2.1.358")
+      {:ok, %{answer: :drawn, question: "Say only OK."}}
+      iex> CodingAgentFramework.Screen.side_question(drawn, "2.1.354")
+      {:refused, {:unknown_command, "/btw"}}
+  """
+  @spec side_question(String.t(), String.t()) ::
+          {:ok, %{answer: :pending | :drawn | :failed, question: String.t()}}
+          | :none
+          | {:refused, {:unknown_release, term} | {:unknown_command, String.t()}}
+  def side_question(capture, release) when is_binary(capture) do
+    case reading(release) do
+      {:ok, %{side_question: panel}} -> capture |> plain_lines() |> side_question_panel(panel)
+      {:ok, _reading} -> {:refused, {:unknown_command, "/btw"}}
+      :no_reading -> {:refused, {:unknown_release, release}}
+    end
+  end
+
+  # Under its rule the question comes first and the hints last; what stands between is the
+  # spinner, or the answer, whose own words say nothing of the panel's state.
+  defp side_question_panel(lines, panel) do
+    with {:ok, _, [first | rest]} <- split_at_last_rule(lines, &dialog_rule?(&1, panel)),
+         "/btw " <> question <- String.trim_leading(first),
+         {between, [hints]} <- Enum.split(rest, -1),
+         {:ok, answer} <- side_answer(between, String.trim(hints), panel) do
+      {:ok, %{answer: answer, question: question}}
+    else
+      _ -> :none
+    end
+  end
+
+  defp side_answer(between, hints, panel) do
+    cond do
+      hints in panel.drawn -> {:ok, :drawn}
+      hints == panel.failed -> {:ok, :failed}
+      hints == panel.pending and Enum.any?(between, &(&1 =~ panel.spinner)) -> {:ok, :pending}
+      true -> :error
+    end
+  end
+
+  @doc ~S"""
   What `capture` shows of typed command `command`, one the release's reading names (F-233,
   `"/reload-plugins"`), for the caller that typed it. Only an idle screen with an empty box is
   read: the command was sent. `above` is every line above the box, so the caller tells a
@@ -724,7 +782,7 @@ defmodule CodingAgentFramework.Screen do
   # first; a screen that starts like one and is not one in full is `:error`.
   defp lines(capture, reading) do
     raw = String.split(capture, "\n")
-    lines = raw |> Enum.map(&plain/1) |> drop_trailing_blanks()
+    lines = plain_lines(capture)
 
     with {:ok, raw} <- beside_panel(Enum.take(raw, length(lines)), lines, reading) do
       lines = raw |> Enum.map(&plain/1) |> drop_trailing_blanks()
@@ -810,6 +868,9 @@ defmodule CodingAgentFramework.Screen do
     |> Enum.reverse()
     |> Enum.join()
   end
+
+  defp plain_lines(capture),
+    do: capture |> String.split("\n") |> Enum.map(&plain/1) |> drop_trailing_blanks()
 
   defp plain(line), do: line |> String.replace(@escape, "") |> String.trim_trailing(" ")
 

@@ -1,0 +1,50 @@
+
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Sonnet 5.6 · Claude Max
+ ▝▝   ▝▝   /work/repo
+
+
+❯ go ready
+
+  [delivery 4f9ec66e-2b8d-4087-8282-dac398217b9f]
+
+● Ready.
+
+✻ Cooked for 0s · done 8:09 AM
+
+❯ go work
+
+● Noted.
+
+✻ Cogitated for 0s · done 8:09 AM
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  /btw go side
+
+    ✢ Answering…
+
+  esc to close

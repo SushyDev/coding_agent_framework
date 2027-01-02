@@ -654,7 +654,7 @@ caf acts on none of them, except where the row says.
 | S-92 | `/plugin` | tabs Discover, Installed, Marketplaces, Errors; a warning when the directory is out of reach | unrecognized | `reload_plugins` types `/reload-plugins` (read by its result line) |
 | S-93 | `/skills` | the skills and where each comes from | unrecognized | none |
 | S-94 | `/help` | tabs General, Commands, Custom commands | unrecognized | none |
-| S-95 | `/btw <question>` | the side answer in a panel; "↑/↓ to scroll · c to copy · f to fork · Esc to close" | unrecognized | none |
+| S-95 | `/btw <question>` | under a `▔` rule, `/btw` and the question, then "Answering…" over "esc to close", then the answer over "c to copy · f to fork · esc to close", with "↑/↓ to scroll" before it for a long one; a failed request shows its error and no fork | unrecognized; `Screen.side_question/2` reads it on 2.1.358 | none |
 | S-96 | `/fast` | "Fast mode is currently unavailable" here | unrecognized | none |
 
 These print one result line under the command and leave the box idle. `Screen` reads them as

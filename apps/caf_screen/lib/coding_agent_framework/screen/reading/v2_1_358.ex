@@ -34,6 +34,19 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_358 do
       "⚠ Claude Code will automatically block this request in …, to avoid holding up an unattended session"
   }
 
+  # The side question's panel, captured (F-1100). An answer taller than the pane adds the scroll's
+  # hint. A request that failed has its error in the answer's place, and no fork.
+  @side_question %{
+    rule: "▔",
+    pending: "esc to close",
+    drawn: [
+      "c to copy · f to fork · esc to close",
+      "↑/↓ to scroll · c to copy · f to fork · esc to close"
+    ],
+    failed: "c to copy · esc to close",
+    spinner: ~r/\A +\S Answering…\z/u
+  }
+
   @impl true
   def reading do
     old = V2_1_354.reading()
@@ -47,7 +60,8 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_358 do
       menu: %{old.menu | hints: hints},
       dialogs: dialogs,
       countdown: @countdown,
-      countdown_note: @note
+      countdown_note: @note,
+      side_question: @side_question
     })
   end
 end

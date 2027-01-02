@@ -855,6 +855,90 @@
       "state": "auto-confirm-moved",
       "escapes": true,
       "width": 180
+    },
+    {
+      "file": "side-question-answering-wide.txt",
+      "state": "side-question-answering-wide",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "side-question-answering-wide.ansi",
+      "state": "side-question-answering-wide",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "side-question-answered-wide.txt",
+      "state": "side-question-answered-wide",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "side-question-answered-wide.ansi",
+      "state": "side-question-answered-wide",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "side-question-answering-narrow.txt",
+      "state": "side-question-answering-narrow",
+      "escapes": false,
+      "width": 60
+    },
+    {
+      "file": "side-question-answering-narrow.ansi",
+      "state": "side-question-answering-narrow",
+      "escapes": true,
+      "width": 60
+    },
+    {
+      "file": "side-question-answered-narrow.txt",
+      "state": "side-question-answered-narrow",
+      "escapes": false,
+      "width": 60
+    },
+    {
+      "file": "side-question-answered-narrow.ansi",
+      "state": "side-question-answered-narrow",
+      "escapes": true,
+      "width": 60
+    },
+    {
+      "file": "side-question-answered-long.txt",
+      "state": "side-question-answered-long",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "side-question-answered-long.ansi",
+      "state": "side-question-answered-long",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "side-question-failed.txt",
+      "state": "side-question-failed",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "side-question-failed.ansi",
+      "state": "side-question-failed",
+      "escapes": true,
+      "width": 120
+    },
+    {
+      "file": "side-question-closed.txt",
+      "state": "side-question-closed",
+      "escapes": false,
+      "width": 120
+    },
+    {
+      "file": "side-question-closed.ansi",
+      "state": "side-question-closed",
+      "escapes": true,
+      "width": 120
     }
   ]
 }
