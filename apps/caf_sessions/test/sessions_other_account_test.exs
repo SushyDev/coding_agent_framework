@@ -10,6 +10,7 @@ defmodule CodingAgentFramework.SessionsOtherAccountTest do
 
   alias CodingAgentFramework.{Accounts, HeadlessStandIn, Holder, Sessions, SessionsSetup}
   alias CodingAgentFramework.Sessions.Table
+  alias CodingAgentFramework.Stream
   alias CodingAgentFramework.Stream.Fold
 
   setup {SessionsSetup, :sessions}
@@ -72,15 +73,18 @@ defmodule CodingAgentFramework.SessionsOtherAccountTest do
       launch = headless(ctx, :on_message)
       again = fn -> Sessions.resume(ctx.sessions, "d1", ctx.account, id, launch) end
       resume = Task.async(again)
-      {:ok, _} = await(fn -> if row(ctx).status == "starting", do: {:ok, :written} end)
+      uuid = launch[:first].uuid
+      # Its line written and its process gone, as `Sessions` reads both at the deadline.
+      assert {:ok, :gone} =
+               await(fn -> if written?(ctx, id, uuid) and gone?(ctx), do: {:ok, :gone} end)
+
       Agent.update(ctx.clock, &(&1 + 3_600_000))
 
       assert Task.await(resume, scaled(20_000)) == {:refused, :other_account}
       assert %{status: "stopped", reason: "other_account"} = row(ctx)
 
-      # It read no line, so `Stream` lets no other message in before that one (`Fold.check/2`). The
+      # It replayed no line, so `Stream` lets no other message in before that one (`Fold.check/2`). The
       # next resume brings it again under its own uuid, as `Mailbox` does with a row due again.
-      uuid = launch[:first].uuid
       held = {:refused, {:undelivered, uuid}}
       stream_until(ctx, id, &(Fold.check(Fold.again(&1), {:message, "u2", "x"}) == held))
 
@@ -152,6 +156,13 @@ defmodule CodingAgentFramework.SessionsOtherAccountTest do
     assert {:ok, _} = Sessions.stop(ctx.sessions, "d1", press: ctx.press)
     freed(ctx, "d1")
   end
+
+  defp written?(ctx, id, uuid) do
+    {:ok, %{rows: rows}} = Stream.rows(ctx.stream)
+    Enum.any?(rows, &(&1.session == id and is_map_key(&1.messages, uuid)))
+  end
+
+  defp gone?(ctx), do: Holder.state(ctx.holder, "d1") in [{:ok, :stale}, {:ok, :absent}]
 
   defp freed(ctx, name) do
     absent = fn -> if Holder.state(ctx.holder, name) == {:ok, :absent}, do: {:ok, :absent} end
