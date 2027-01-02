@@ -24,7 +24,7 @@ defmodule CodingAgentFramework.Prompts do
   | `login` | `Logins`' row of an account whose login a check refused (F-181) | no check found it logged in since |
   | `login` | another host's login, as its node told it (F-891, `Logins.Hosts`) | the node told no login there since |
   | `limit` | `Sessions`' agent row at a usage limit the healer left to a person (F-186) | its step is `prompt` |
-  | `unreadable` | `Sessions`' running row whose screen still read unrecognized after a typed write's one redraw (F-503c, `Sessions.unreadable/3`) | the row's `unreadable` field is this start's |
+  | `unreadable` | `Sessions`' running row whose screen still read unrecognized after a typed write's one redraw (F-503c, `Sessions.unreadable/3`), or at two looks in a row while its session waits at a dialog with no card (F-1095) | the row's `unreadable` field is this start's |
   | `limit` | the `Sessions` rows of an account's mains whose move to another account is asked, one prompt per account and limit (F-416c) | a row of its `pool` is at step `prompt` |
   | `limit` | the `Sessions` row of a main whose account reached its weekly share, asked whether it may move (F-1089, `Sessions.Share`) | the main runs on that account with no usage limit and no move under way, and its entry's step is `ask` |
   | `usage_credits` | `Sessions`' agent row on the usage limit menu, the account able to spend | its step is `credits` |
@@ -198,7 +198,7 @@ defmodule CodingAgentFramework.Prompts do
   | `ask` | only by `answer/5` (an answer or a withdrawal) | the answer's `who`; one answered before F-194 has no answer row, and reads `{:framework, :passed}` |
   | `remedy` | the `Watch`'s row answered elsewhere (a healer copying a person's answer, F-183), or its state passed | the row's `answered_by`; `{:framework, :passed}` |
   | `login` | a check before a start or a resume finds the account logged in | `{:framework, :logged_in}` |
-  | `unreadable` | `Sessions`' look reads the screen recognized | `{:framework, :passed}` |
+  | `unreadable` | `Sessions`' look reads the screen recognized, or finds that the session of one a look opened no longer waits (F-1095) | `{:framework, :passed}` |
   | `restarts` | the host runs again, however it was started, is at another end, or has no node any more | `{:framework, :passed}` |
   | start's `limit` | its deadline passes: its owner takes the wait | `{:framework, :default}`, else `{:framework, :passed}` |
   | `usage_credits` | its deadline passes: the healer takes the stop | `{:framework, :default}` |
@@ -2033,16 +2033,17 @@ defmodule CodingAgentFramework.Prompts do
     end
   end
 
-  # A screen still unreadable after its spell's one redraw (F-503c, `Inlet.tla`): a live row's
-  # only, so an agent that ended has none. Its ways out are the options; no default and no
+  # A screen still unreadable after its spell's one redraw (F-503c, `Inlet.tla`), or at two looks
+  # while its session waits at a dialog (F-1095): one text for both, and a live row's only, so an
+  # agent that ended has none. Its ways out are the options; no default and no
   # deadline, since only a person or the parent knows what the pane needs.
   defp unreadables(rows) do
     for %{} = row <- rows, u = Agents.unreadable(row) do
       id = "unreadable:#{row.name}:#{u["at"]}"
 
       text =
-        "screen unreadable: the screen of #{row.name} still reads unrecognized after one " <>
-          "redraw, so messages to it wait. Ways out: redraw (one more redraw key), interrupt " <>
+        "screen unreadable: the screen of #{row.name} still reads unrecognized, so " <>
+          "messages to it wait. Ways out: redraw (a redraw key), interrupt " <>
           "(Escape, a person's only), end. A permission menu may be waiting on that screen. Then " <>
           "interrupt refuses the call it asks about: the agent's own call, and its turn ends " <>
           "too, or a subagent's call, and only that call. A parent answers with " <>

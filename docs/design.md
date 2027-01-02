@@ -1890,7 +1890,7 @@ by label, a default, a deadline, its owner and its status (`open`, `answering`, 
 | `usage_credits` | `Sessions`, at Claude Code's limit menu, only where the account's record allows credits | `Sessions`' checked press of the label answered: "stop and wait" (its default at the deadline) or the credits |
 | `login` | `Logins`, from an account whose `claude auth status`, read before a start or a resume, says it is not logged in (F-181), or whose session's screen, or headless delegate's result (F-570), ended a turn on "Login expired" or "Not logged in" (F-563, `Login.tla`), or whose session's `StopFailure` names `authentication_failed` (F-857, `LoginEvents`); its text then says the plan may have lapsed, which draws the same line | a person, at `bin/caf-login` or from the panel (`login_start`, F-482), then `check`: the login is checked again, and the prompt closes once a check finds it logged in, and rows held to a session that shows the line then go in (F-582); it closes too at a later `Stop` of a session that failed under it, and at a check a person's `/login` in such a session's pane runs (F-857) |
 | `exit` | `Sessions`, from Claude Code's own exit prompt read on the pane | `Sessions`' checked press |
-| `unreadable` | `Sessions`, on its running row, when `Mailbox`'s typed write answers that the screen still reads unrecognized after the `Inlet`'s one redraw (F-503c, `Inlet.tla`); one per agent, kept while open, no default and no deadline | `redraw` and `interrupt`: `Inlet.mend/4`, a read first and a key only over an unrecognized one; `end`: the agent's end by its kind |
+| `unreadable` | `Sessions`, on its running row, when `Mailbox`'s typed write answers that the screen still reads unrecognized after the `Inlet`'s one redraw (F-503c, `Inlet.tla`), or when two looks in a row find it so while the session waits at a dialog with no card (F-1095); one per agent, kept while open, no default and no deadline | `redraw` and `interrupt`: `Inlet.mend/4`, a read first and a key only over an unrecognized one; `end`: the agent's end by its kind |
 | `remedy` | the `Watch`, for a symptom state its healer leaves to a person (F-182) | the `Watch`: "approve" puts the kind's remedy back on the allow-list; "leave"; for a state asked for its bound, "act" (the remedy once, under the person's claim, F-190) in place of "approve" |
 | `restarts` | `StuckLinks`, for a host whose processes ended for good: its open `host_down` symptom (F-958); an agent's comes with B4 | `start`: the act of `start_host_link/3`, for that one end; no default and no deadline |
 | `stop_cap` | the `Stop` hold, at Claude Code's cap of 8 blocks in a row, in place of being overridden (decided) | `Intake`'s hold: go on, or let the turn end |
@@ -2148,7 +2148,29 @@ ended agent has none (`NoPromptForEnded`). A delegate's parent is told once, as 
 delegate's prompt, and the text names the prompt and its ways out. A main session has no
 parent: its prompt reaches the app through `CodingAgentFramework.prompts/2`, where its
 `limit` prompt does. It closes when `Sessions`' look reads the screen recognized, when the
-agent ends, or when a way out is picked:
+agent ends, or when a way out is picked.
+
+`Sessions`' look opens the same prompt with no message typed (F-1095, `LookUnread`). `Mailbox`
+types only into an idle session, and a dialog that holds the turn is never idle. Its card comes
+from the screen alone, so a menu `Screen` cannot read would wait with nobody asked
+(`ToldAtTwoLooks`). Two looks in a row, at least one `look:` interval apart, must each find all
+of these (`Sessions.Unread`):
+
+- The pane was read, and reads unrecognized. A failed read decides nothing: it neither counts
+  nor forgets the look before it.
+- The session file says `waiting`, for anything but `dialog open`, which is a panel that a person
+  opened.
+- The dialog has no other card: no `unreadable` or `dialog` prompt on the row, no request held by
+  `Intake`, no usage limit.
+- The row is `running`, with no move, end or other call of `Sessions` under way.
+
+The field then says `"by": "look"`. Such a prompt also closes once a look finds the file no longer
+waiting. One that `Mailbox` asked for does not, since its spell's key is spent and no later write
+would open it again (`WritesPromptStays`). A write that ends unknown over a look's prompt makes it
+the write's. The first look is kept in memory, so a restart asks for two again. The look already
+read every running pane, so this adds no screen read.
+
+The ways out:
 
 - `redraw`, the parent's (`answer` with the prompt's id as `request`) or a person's: the
   `Inlet` reads the screen and sends the redraw key only over an unrecognized read
@@ -11002,7 +11024,9 @@ restarts, as `NoStartOnLimited` and `NoRowIntoLimit`.
 its own bound. A call starts only while its bound fits before its deadline
 (`StartsInTime`, `Break_Inlet_StartLate`), and one still queued at its last start is answered
 busy while another runs, so every caller has its answer by its deadline
-(`AnsweredByDeadline`, `Break_Inlet_InProcess`).
+(`AnsweredByDeadline`, `Break_Inlet_InProcess`). `Inlet_Look` adds the looks that open the
+`unreadable` prompt (F-1095). Without them the agent waits and nobody is asked
+(`ToldAtTwoLooks`, `Break_Inlet_LookSilent`).
 `Stall.tla` (F-503b) is the whole tree's liveness: each delegate's waiting start, turn, screen,
 report, menu and mailbox, with the environment free to change rooms, garble screens and draw
 menus. `NoSilentStall` says a delegate that cannot move has a way out a parent or person can

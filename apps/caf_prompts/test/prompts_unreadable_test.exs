@@ -11,7 +11,7 @@ defmodule CodingAgentFramework.PromptsUnreadableTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Acts, Grants, Inlet, Intake, Mailbox, Prompts, ScreenStandIn}
-  alias CodingAgentFramework.{Sessions, SessionsSetup, Tmux, Watch}
+  alias CodingAgentFramework.{Registry, Sessions, SessionsSetup, Tmux, Watch}
 
   setup {SessionsSetup, :sessions}
 
@@ -235,6 +235,25 @@ defmodule CodingAgentFramework.PromptsUnreadableTest do
     assert {:refused, {:claimed, "main"}} = Prompts.answer(prompts, id, "end", "sam")
     refute_received {:fixing, _, _}
     assert {:ok, [%{id: ^id, status: "open"}]} = listed(prompts, &match?([_], &1))
+  end
+
+  # F-1095 (`Inlet.tla`'s LookUnread): the same card and ways out, with no message typed.
+  test "a dialog with an unknown hint is asked about from the looks alone", ctx do
+    prompts = prompts(ctx)
+    stand_in = [permission: {:hint, "n to add a note"}]
+    claude = ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), stand_in)
+    launch = SessionsSetup.launch(ctx, :at_start) |> Keyword.put(:claude, claude)
+    assert {:ok, _} = Sessions.start(ctx.sessions, "alpha", ctx.account, launch)
+    {:ok, _} = Registry.read(ctx.registry)
+
+    assert {:ok, [p]} = listed(prompts, &match?([_], &1))
+    assert %{status: "open", options: ~w(redraw interrupt end)} = p
+    assert p.text =~ "screen unreadable: the screen of alpha still reads unrecognized"
+    assert ScreenStandIn.redraws(ctx.dir) == 0
+
+    assert {:ok, :mended} = Prompts.answer(prompts, p.id, "interrupt", "sam")
+    assert ScreenStandIn.menu_answer(ctx.dir) == "esc"
+    assert {:ok, []} = listed(prompts, &(&1 == []))
   end
 
   # Look: the pane drawn whole again on its own closes the prompt, with no key from us.

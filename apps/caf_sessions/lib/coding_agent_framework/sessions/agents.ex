@@ -437,8 +437,9 @@ defmodule CodingAgentFramework.Sessions.Agents do
 
   @doc """
   The open unreadable prompt of a running row's screen (F-503c, `Inlet.tla`): `%{"at",
-  "start"}`, `at` when it opened and `start` the row's start it belongs to; nil when none is
-  open, the row is not running, or the field is from an earlier start.
+  "start"}`, `at` when it opened and `start` the row's start it belongs to, with `"by" => "look"`
+  while a look opened it and no typed write asked for it (F-1095, `Sessions.Unread`); nil when
+  none is open, the row is not running, or the field is from an earlier start.
 
       iex> row = %{status: "running", started_at: 5, unreadable: ~s({"at":9,"start":5})}
       iex> CodingAgentFramework.Sessions.Agents.unreadable(row)

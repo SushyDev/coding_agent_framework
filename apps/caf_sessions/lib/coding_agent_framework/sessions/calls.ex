@@ -57,6 +57,17 @@ defmodule CodingAgentFramework.Sessions.Calls do
     end
   end
 
+  @doc """
+  Whether `Intake` holds a request of `session` that waits on a person (`Intake.Table.waiting/2`),
+  so its dialog has a card whatever its screen shows (F-1095).
+  """
+  @spec held?(String.t(), session) :: {:ok, boolean} | {:unread, term}
+  def held?(path, {host, account, id}) do
+    read(path, false, fn db ->
+      Enum.any?(Table.waiting(db, host), &(&1.account == account and &1.session_id == id))
+    end)
+  end
+
   @doc "The id of the last row in the file at `path`: a place among the posts."
   @spec last(String.t()) :: {:ok, non_neg_integer} | {:unread, term}
   def last(path), do: read(path, 0, &Table.last_id/1)
