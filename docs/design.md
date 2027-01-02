@@ -1886,7 +1886,7 @@ by label, a default, a deadline, its owner and its status (`open`, `answering`, 
 | `startup` | `Sessions`, from a dialog read on the pane: trust, imports, a new account's onboarding screens (`theme`, `security_notes`, F-499, which the operator's rule presses), and a numbered menu no rule names before the session file, an onboarding menu say (`start_menu`, F-203, its options, no default); and any numbered menu no rule names on a running interactive session's screen (F-198), its options and `esc`, with no default and no deadline | `Sessions`' checked press; a menu's read back, the marker on the label before Enter |
 | `plan` | `Sessions`, from a held call of Claude Code's plan exit | `Intake`'s hold |
 | `elicitation` | `Sessions`, from an MCP server's request for input, held by its hook | `Intake`'s hold |
-| `limit` | the start's owner (`Delegates`, `Mains`), for a start or resume every usable account refuses at a usage limit: its row `waiting` for the soonest reset, `wait` (its default at its deadline, the reset plus a margin) or `leave` (F-196); `Sessions`, with no deadline, for a `limited` agent past its bound of go-ons, a menu still shown after a press whose outcome is unknown, or a wait still shown past its reset ("Usage limits"); for a main session limited past `move_after` with another account that has room, offering "move to <account>" beside "wait" (F-181), one prompt per account and limit for all its mains (`limit:account:<account>:<until>`, each main ticked; F-416c); for a main session whose account reached its weekly share, `limit:share:<agent>:<account>:<resets_at>`, offering `move` beside `stay` (F-1089) | the owner's row: it waits and picks its account again at its deadline, or is refused `left`; `Sessions`: go on now (the press cleared, the bound started again), move (a main's, only by this answer), or leave it; the account's: the mains to move, each once, or `wait` (none), with no deadline; the share's: one move to the account it named, or none in that weekly window, with no deadline |
+| `limit` | the start's owner (`Delegates`, `Mains`), for a start or resume every usable account refuses at a usage limit: its row `waiting` for the soonest reset, `wait` (its default at its deadline, the reset plus a margin) or `leave` (F-196); `Sessions`, with no deadline, for a `limited` agent past its bound of go-ons, a menu still shown after a press whose outcome is unknown, or a wait still shown past its reset ("Usage limits"); for a main session limited past `move_after` with another account that has room, offering "move to <account>" beside "wait" (F-181), one prompt per account and limit for all its mains (`limit:account:<account>:<until>`, each main ticked; F-416c); for a main session whose account reached its weekly share, `limit:share:<agent>:<account>:<resets_at>`, offering `move` beside `stay` (F-1089); `Mains`, for a resume whose own account is refused while another has room, `limit:start:main:<row>:<account>:<asked_at>`, offering `resume` beside `wait` (F-1093) | the owner's row: it waits and picks its account again at its deadline, or is refused `left`; `Sessions`: go on now (the press cleared, the bound started again), move (a main's, only by this answer), or leave it; the account's: the mains to move, each once, or `wait` (none), with no deadline; the share's: one move to the account it named, or none in that weekly window, with no deadline; the resume's: on the account it named, or the wait for its own, with no deadline |
 | `usage_credits` | `Sessions`, at Claude Code's limit menu, only where the account's record allows credits | `Sessions`' checked press of the label answered: "stop and wait" (its default at the deadline) or the credits |
 | `login` | `Logins`, from an account whose `claude auth status`, read before a start or a resume, says it is not logged in (F-181), or whose session's screen, or headless delegate's result (F-570), ended a turn on "Login expired" or "Not logged in" (F-563, `Login.tla`), or whose session's `StopFailure` names `authentication_failed` (F-857, `LoginEvents`); its text then says the plan may have lapsed, which draws the same line | a person, at `bin/caf-login` or from the panel (`login_start`, F-482), then `check`: the login is checked again, and the prompt closes once a check finds it logged in, and rows held to a session that shows the line then go in (F-582); it closes too at a later `Stop` of a session that failed under it, and at a check a person's `/login` in such a session's pane runs (F-857) |
 | `exit` | `Sessions`, from Claude Code's own exit prompt read on the pane | `Sessions`' checked press |
@@ -2839,7 +2839,7 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 |---|---|---|
 | `registry:<host>:<account>` | `Registry` | `Sessions`, `Mover` (a move's stop is asked again only on this cue and the stream's) |
 | `stream:<host>` | `Stream` | `Sessions`, `Delegates`, `Mailbox`, `Mover`, `Usage` (a headless session's windows and limit), `Limits` (a headless agent's limit), a node's `Sessions.Node` and `Prompts.Node` (F-891) |
-| `logins:<host>` | `Logins`; for another host, the link's transaction (F-891) | `Prompts` (a `login` prompt opened or closed), `Mailbox` (a mark cleared: rows held at a logged-out screen go in, F-582), a node's `Logins.Facts` (a login that changed is told to the instance, F-891) |
+| `logins:<host>` | `Logins`; for another host, the link's transaction (F-891) | `Prompts` (a `login` prompt opened or closed), `Mains` (the own account of a resume that asks, logged in again, F-1093), `Mailbox` (a mark cleared: rows held at a logged-out screen go in, F-582), a node's `Logins.Facts` (a login that changed is told to the instance, F-891) |
 | `links` | the instance's links to other hosts (`HostLinks`, F-891) | `StuckLinks` (F-925, F-958); `Scheduler`, which may grant a run its own host again; an app reads `host_links/1` again |
 | `host_agents:<host>` (no `ids` once `Sessions`, `Delegates`, `HostSeats.Moves` or the host's `Link` starts, and after a pass of `Moves` that ended early) | the link's transaction, for an agent on another host; `HostSeats.Moves`; `Delegates`, for a start there; `Delegates` and `Sessions`, for a name that starts here again (F-891) | the `Tracker` and `Ends` alone read the `ids`; `Mailbox`, `MCP.HostCaller`, `Prompts` (a give-up closes the agent's request) |
 | `host_prompts:<host>` | the link's transaction, when an agent there asks a person, its request is over, or an answer's outcome came (F-891) | `Prompts` |
@@ -5267,6 +5267,28 @@ declares the config's main sessions, so the app's start-or-resume finds a sessio
 through `Sessions` at the start, not by a call into the running app: the app runs no named
 node, and an import on a new host comes before its sessions ever run.
 
+**A main session changes its account only after a person's yes** (F-1093, decided by the
+operator). A resume whose own account is refused while another has room writes its start row
+`waiting` with a question (`Mains.Question`, in the row's `reason`) and answers at once with
+`asked:`, the account. The row is a `limit` prompt: `resume` there, or `wait`. Who asked for the
+resume makes no difference: `absent_main`, the word at a limit's reset, a start row at its reset,
+a person or an agent (`Move.tla`'s Asked; `AccountChangesOnYes`, which `Break_Move_NoYes`, the
+design before, fails).
+
+- Unanswered, or after `wait`, the row waits for the main's own account. It reads that account
+  again at its reset plus the margin, or for a refusal with no reset at each pass (a login's cue
+  brings one) and at least every `check_wait`, and resumes there (`WaitGoesOn`).
+- One question per refusal (`AskedOnce`). Another refusal of the own account, such as a later
+  reset, asks anew, under a new prompt id.
+- A yes goes to the account the prompt names. Its room is read again at the yes
+  (`Break_Move_StaleYes`). With none the row waits on and the prompt says why. No other is picked.
+- The row outlives a restart. It ends with the main: `running` once the main runs by another act,
+  `refused` `ended` once it ended. `Mains.end_main` is not refused while the resume asks.
+- It is not shown while a `limit` prompt of the main's own asks, or asked, about a move for the
+  same limit: one refusal is one question.
+- A person who names the account (`resume_main(…, account:)`) has said yes: that one alone is
+  tried. The tool `resume` takes no account, since an agent's call is no person's yes.
+
 **A resume** of a main session whose process ended (`Mains.resume_main/3`) is new work: it
 writes a start's row and asks the `Scheduler` for a lease of its own, class main session
 (always admitted), as a start does, then resumes it in the checkout with its session id and the
@@ -5276,14 +5298,15 @@ model its row keeps (F-141's new-5); its row in `main_starts` names the session 
 imported into, and `--resume <id>` on another finds none (`Break_Move_ResumeOnPicked` fails
 `TranscriptKept`). Only when that account is refused, not prepared, logged out
 (`Accounts.login/2`: Claude Code never ran there) or with a window spent (`allowance:`, the
-`Scheduler`'s own gate), does the resume go to the account with the most allowance left among
-the others not refused, in one act: the conversation copied there as the `Mover` copies a
+`Scheduler`'s own gate), and another is not, does the resume ask a person for the account with the
+most allowance left among those others (below). After the yes it goes there in one act: the
+conversation copied there as the `Mover` copies a
 move's (`Transcripts.Copy`: the transcript, the directory beside it and `session-env`, each
 whole), an act `copy` in `Acts`, then the resume under the same session id. A copy refused
 leaves the agent row stopped on its own account, the start refused `{:copy, reason}`; with no
 other account, the resume is refused `{:account, account, reason}`. A delegate's resume, after a
-kill and with its word to go on after a limit, chooses its account the same way by `usable`
-alone, the app's flag among it (F-209): a flagged own account moves the delegate, its
+kill and with its word to go on after a limit, chooses its account by `usable` alone and asks
+nobody, the app's flag among it (F-209): a flagged own account moves the delegate, its
 conversation copied to the account the pick finds; with none usable the resume is refused with
 its own account's reason, `{:app, reason}` for the app's. No resume runs on an account the app
 flags (`Move.tla`'s `NoResumeOnRefused`). The operator's `resume` tool of a main session claims its state in
@@ -9953,7 +9976,7 @@ removed only once every row that ended in it was released by its main, Breaks `S
      `SessionEnd` ends the session only when it names the session's current process.
    - The spec settles (F-177, `Resumes`, `Move_Resume`): a resume of the session once its
      process ended by itself runs on the account its row names, and on another only after a
-     copy there, in one act; a copy refused or cut leaves the row stopped on its own account.
+     person's yes (F-1093) and a copy there, in one act; a copy refused or cut leaves the row stopped on its own account.
      `TranscriptKept` is an action property: each new process, a move's or a resume's, starts
      from the whole transcript of the account the row named.
    - The spec settles (F-209, `Flags`, `Move_Flags`): the app's `usable` flags an account and

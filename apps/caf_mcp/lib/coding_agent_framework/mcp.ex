@@ -893,7 +893,9 @@ defmodule CodingAgentFramework.MCP do
         "Resumes a stopped agent: your delegate, another main session or its delegate. Once per state, under a claim. " <>
           "It runs on the model it had, or on the one that replaces it here. When a main session's " <>
           "own model is refused, model_refused, call it again with model. model_replaced names " <>
-          "the model you gave and then the id to use. A delegate takes no model here.",
+          "the model you gave and then the id to use. A delegate takes no model here. An answer " <>
+          "waits means it did not resume yet: it waits for its account, until a reset if one is " <>
+          "named, and asked names the account a person is asked to let it run on.",
       inputSchema: %{
         type: "object",
         properties: %{
@@ -4283,6 +4285,13 @@ defmodule CodingAgentFramework.MCP do
 
   defp worded(said), do: said
 
+  # A main's resume that waits has not resumed it: for a reset (F-196), or for a person's yes to
+  # the account `asked` (F-1093).
+  defp resumed(%{name: name, waiting: until} = start),
+    do: Map.merge(%{waits: name, until: until}, Map.take(start, [:asked]))
+
+  defp resumed(%{name: name}), do: %{resumed: name}
+
   # Who reads the target's state and acts: `Delegates` for a delegate, as its parent; `Mains`
   # for the operator's resume, answer and interrupt of a main session. Its end is not a fix:
   # `act/5`'s `end` sends a main session's to `Mains`.
@@ -4318,13 +4327,13 @@ defmodule CodingAgentFramework.MCP do
            state: fn -> mod.fix_state(server, agent) end,
            check: &mod.fix_check/2,
            fix: fn :resume, state ->
-             with {:ok, %{name: name}} <-
+             with {:ok, started} <-
                     mod.resume_main(server, agent,
                       model: model,
                       state: state,
                       timeout: @start_wait
                     ),
-                  do: {:ok, %{resumed: name}}
+                  do: {:ok, resumed(started)}
            end
          }}
 

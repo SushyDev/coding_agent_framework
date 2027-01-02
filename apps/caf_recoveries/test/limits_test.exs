@@ -12,7 +12,8 @@ defmodule CodingAgentFramework.LimitsTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Acts, Limits, Sessions, Watch}
+  alias CodingAgentFramework.{Acts, AskingMains, Limits, Mains, Sessions, Watch}
+  alias CodingAgentFramework.Mains.{Question, Starts}
   alias CodingAgentFramework.Sessions.{Agents, Share}
   alias CodingAgentFramework.Tmux.Fake
 
@@ -1634,5 +1635,29 @@ defmodule CodingAgentFramework.LimitsTest do
       assert {:ok, %{acted: [_]}} = Limits.check(healer)
       assert_received {:move, "sam", "app-a", "spare", _}
     end
+  end
+
+  # F-1093: at its reset a gone main's word is stored once, and its resume is the real `Mains`
+  # here: its own account is refused and another has room, so a person is asked, and the word
+  # waits with the main.
+  test "a gone main's resume at its reset asks before it leaves its account", ctx do
+    db = Path.join(ctx.dir, "caf.db")
+    mains = AskingMains.start!(ctx.dir, db)
+    agent!(ctx, "app-api", status: "stopped", reason: "exited", project: "app")
+    hit!(ctx, "app-api", "b1")
+    healer = healer!(ctx, resume: fn row -> Mains.resume_main(mains, row.name) end)
+    assert settle(healer, ctx, "app-api") == "idle"
+    past_reset!(ctx)
+    assert settle(healer, ctx, "app-api") == "word"
+    assert_received {:word, "app-api", _, _}
+
+    {:ok, starts} = Starts.open(db)
+    assert [%{status: "waiting", account: ""} = row] = Starts.rows(starts, "test")
+    assert %{"own" => "work", "to" => "spare"} = Question.of(row)
+    assert %{account: "work", status: "stopped"} = Agents.get(ctx.agents, "app-api")
+
+    assert settle(healer, ctx, "app-api") == "word"
+    refute_received {:word, "app-api", _, _}
+    assert [_] = Starts.rows(starts, "test")
   end
 end

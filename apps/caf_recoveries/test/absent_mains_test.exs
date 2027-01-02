@@ -11,7 +11,7 @@ defmodule CodingAgentFramework.AbsentMainsTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{AbsentMains, Acts, Mains, Sessions, Store, Watch}
+  alias CodingAgentFramework.{AbsentMains, Acts, AskingMains, Mains, Sessions, Store, Watch}
 
   doctest AbsentMains
 
@@ -381,5 +381,42 @@ defmodule CodingAgentFramework.AbsentMainsTest do
     assert {:ok, %{resumed: []}} = AbsentMains.check(healer)
     assert {:ok, %{outcome: "failed"}} = Acts.get(ctx.acts, last)
     assert [%{state: "absent_main:app-epic:3", reason: ~s(["waited","no_account"])}] = asked(ctx)
+  end
+
+  # F-1093: the healer's resume is the real `Mains` here. The main's own account is refused and
+  # another has room, so the resume asks a person; the healer acts no more, and takes the
+  # resume's outcome from its row.
+  test "an exited main whose own account is refused is asked about, not moved", ctx do
+    mains = AskingMains.start!(Path.dirname(ctx.db), ctx.db)
+    me = self()
+
+    told = fn name ->
+      send(me, {:resumed, name})
+      Mains.resume_main(mains, name)
+    end
+
+    healer = healer!(ctx, nil, resume: told)
+    Sessions.Table.update(ctx.table, ctx.id, project: "app", session_id: "s-epic")
+    exit!(ctx, 1)
+
+    assert {:ok, %{resumed: [id]}} = AbsentMains.check(healer)
+    assert_received {:resumed, "app-epic"}
+    {:ok, starts} = Mains.Starts.open(ctx.db)
+
+    assert [%{status: "waiting", account: "", until: nil} = row] =
+             Mains.Starts.rows(starts, "test")
+
+    assert %{"own" => "work", "to" => "spare"} = Mains.Question.of(row)
+    assert %{account: "work", status: "stopped"} = Sessions.Agents.get(ctx.agents, "app-epic")
+
+    assert {:ok, %{resumed: []}} = AbsentMains.check(healer)
+    refute_received {:resumed, _}
+    assert {:ok, %{status: "acted"}} = Acts.get(ctx.acts, id)
+    assert asked(ctx) == []
+
+    Mains.Starts.update(starts, row.id, status: "running", account: "work")
+    Sessions.Table.update(ctx.table, ctx.id, status: "running")
+    assert {:ok, _} = AbsentMains.check(healer)
+    assert {:ok, %{outcome: "verified"}} = Acts.get(ctx.acts, id)
   end
 end

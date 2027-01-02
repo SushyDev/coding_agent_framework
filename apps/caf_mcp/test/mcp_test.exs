@@ -96,7 +96,14 @@ defmodule CodingAgentFramework.MCPTest do
 
     def resume_main(test, name, opts) do
       send(test, {:resume_main, name, opts[:model]})
-      if opts[:model], do: {:ok, %{name: name}}, else: {:refused, {:model_refused, "m-old-1"}}
+      started = %{name: name, account: nil, session_id: nil, waiting: nil, asked: "spare"}
+
+      case opts[:model] do
+        nil -> {:refused, {:model_refused, "m-old-1"}}
+        # Its own account is refused: a person is asked for another (F-1093).
+        "opus" -> {:ok, started}
+        _model -> {:ok, %{name: name}}
+      end
     end
 
     # A `Mailbox` that stores every outcome's message (F-709).
@@ -1448,7 +1455,10 @@ defmodule CodingAgentFramework.MCPTest do
     refused = {:refused, {:model_refused, "m-old-1"}}
     assert Operator.resume(operator, "app-main") == refused
     assert Operator.resume(operator, "app-main") == refused
-    assert {:ok, _} = Operator.resume(operator, "app-main", model: "sonnet")
+
+    assert {:ok, %{done: %{resumed: "app-main"}}} =
+             Operator.resume(operator, "app-main", model: "sonnet")
+
     for model <- [nil, nil, "sonnet"], do: assert_received({:resume_main, "app-main", ^model})
 
     main = token(elem(MCP.issue(operator, "app-main"), 1))
@@ -1462,6 +1472,14 @@ defmodule CodingAgentFramework.MCPTest do
            }
 
     assert {:ok, []} = Acts.rows(acts, target: "app-fix")
+  end
+
+  # F-1093: its own account refused and another with room, the resume waits for a person's word.
+  test "a main's resume that asks for another account does not say it resumed", ctx do
+    operator = operating(ctx)
+
+    assert {:ok, %{done: done}} = Operator.resume(operator, "app-main", model: "opus")
+    assert done == %{waits: "app-main", until: nil, asked: "spare"}
   end
 
   # F-688: a parent's `end` with `unreported: true` reaches `Delegates` as `{:end, :unreported}`,

@@ -64,19 +64,26 @@
 (*   Mains    with Resumes (F-177): the resume of the session once its     *)
 (*            process ended by itself (`resume_main`), or once a move left *)
 (*            it with no process (F-692), on the account its               *)
-(*            row names, where its conversation is; only when that         *)
-(*            account is refused (its windows, or with Flags the app's     *)
-(*            `usable`, F-207; a login refused is the same refusal, left   *)
-(*            abstract) the conversation is first copied to the picked     *)
-(*            account, as the Mover's copy, and the resume runs there      *)
-(*            under the same session id. A copy refused, or cut by a       *)
-(*            restart, leaves the row stopped on its own account. With no  *)
-(*            account usable the resume is refused and the row stays       *)
-(*            stopped: no step of it is enabled;                           *)
+(*            row names, where its conversation is. When that account is   *)
+(*            refused (its windows, or with Flags the app's `usable`,      *)
+(*            F-207; a login refused is the same refusal, left abstract)   *)
+(*            and another has room, a prompt asks (F-1093): resume there,  *)
+(*            or wait. A yes, or a person who names the account in the     *)
+(*            resume, copies the conversation there first, as the Mover's  *)
+(*            copy, and the resume runs there under the same session id. A *)
+(*            copy refused, or cut by a restart, leaves the row stopped on *)
+(*            its own account. Unanswered, or after `wait`, it resumes on  *)
+(*            its own account once that is usable. Who asks for the resume *)
+(*            (AbsentMains, Limits, a start row at its reset, a person or  *)
+(*            an agent) is not told apart: each goes this way. The prompt  *)
+(*            is the waiting start's row, so a restart keeps it. A main    *)
+(*            that its operator ends meanwhile is not modeled;             *)
 (*   Delegates a delegate's resume (F-209): after a kill (`resume/4`) and  *)
 (*            with its word to go on after a limit (`went_on/4`), it       *)
 (*            chooses its account as Mains does, by `usable` alone (the    *)
-(*            login and the app's flag; its windows are Limit.tla's). Its  *)
+(*            login and the app's flag; its windows are Limit.tla's), and  *)
+(*            asks nobody: its steps are those of a resume that names the  *)
+(*            account (Named), and the rules about a yes are not its. Its  *)
 (*            first line is Delegate.tla's, so Resumes is played by an     *)
 (*            interactive session here;                                    *)
 (*   the agent with Endless (F-690), a background command it started may  *)
@@ -449,7 +456,11 @@ Breaks == {
     "BeginOnly",         \* a move asks the app's account check at its begin only, not at its stop
     "SameAccountUnchecked", \* a refresh on its own account does not ask the account check
     "BrokenIsYes",       \* a check that raised or passed its bound is read as a yes
-    "CheckAfterStop"     \* the resume and the way back ask the account check too
+    "CheckAfterStop",    \* the resume and the way back ask the account check too
+    "NoYes",             \* a main's resume goes to the picked account unasked (before F-1093)
+    "StaleYes",          \* a yes is followed with no second read of the named account's room
+    "AskAgain",          \* a person who answered `wait` is asked again for the same refusal
+    "WaitsForPerson"     \* a resume that waits goes on only when it is asked for again
 }
 
 ASSUME Break \in Breaks
@@ -594,7 +605,10 @@ VARIABLES
     beginPast,     \* the begin's deadline passed (the act's field)
     \* a stop with no answer (Unanswered, F-827)
     queued,        \* a stop request whose caller read unknown waits in Sessions' queue
-    twice          \* ghost: a stop was asked again after its SIGTERM went
+    twice,         \* ghost: a stop was asked again after its SIGTERM went
+    \* the question before a main's resume leaves its account (F-1093)
+    question,      \* its waiting start row's prompt: "none", "open", or "wait" once answered so
+    agreed         \* ghost: the account a person said yes to for this resume, or NoOne
 
 dvars == <<row, hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, dlost, wrong>>
 work == <<level, procs, nextPid, turn, bg, bgCount, delegates, prompts, msgs, crashes>>
@@ -627,21 +641,30 @@ hvars == <<prog, asked, refused, box, reasons, reported, verifyPast, copyTo, cop
 \* What only a stop with no answer changes.
 uvars == <<queued, twice>>
 
-vars == <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, hvars, uvars>>
+\* What only the question of a main's resume changes.
+qvars == <<question, agreed>>
+
+vars == <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, hvars, uvars,
+          qvars>>
 
 \* Every action but the limit's leaves the limit as it is, and only the app flags an account,
 \* only its check and its launch answer, only the clock passes a deadline, and only the call
 \* and the Mover's taking it change the call.
 \* With Endless each turn that begins has a name of its own (F-926).
-Kept(A) ==
+KeptButAsk(A) ==
     /\ A /\ UNCHANGED <<lvars, steady, cvars, wvars, svars, hvars, uvars>>
     /\ turnNo' = IF Endless /\ turn' # turn /\ turn' # 0 THEN turnNo + 1 ELSE turnNo
+Kept(A) == KeptButAsk(A) /\ UNCHANGED qvars
+
+\* A step that runs the session or ends its resume closes the question, and its yes is used up.
+NoOne == "no one"
+Closes(A) == KeptButAsk(A) /\ question' = "none" /\ agreed' = NoOne
 
 \* A step of the move's leaves the refresh's variables as they are.
-H(A) == A /\ UNCHANGED <<hvars, uvars>>
+H(A) == A /\ UNCHANGED <<hvars, uvars, qvars>>
 
 \* A step of the refresh's leaves a stop with no answer as it is.
-R(A) == A /\ UNCHANGED uvars
+R(A) == A /\ UNCHANGED <<uvars, qvars>>
 
 Live == {p \in procs : ~p.ending}
 Pids == {p.pid : p \in procs}
@@ -756,6 +779,7 @@ Init ==
     /\ drainPast = FALSE /\ escalated = FALSE
     /\ due = "none" /\ dueFor = 0 /\ turnNo = 0
     /\ check = [a \in Accounts |-> "ok"]
+    /\ question = "none" /\ agreed = NoOne
     /\ press = "none" /\ taken = FALSE /\ held = FALSE /\ callerPid = 0 /\ act = "none"
     /\ back = FALSE /\ told = FALSE /\ sid = TRUE
     /\ inflight = "none" /\ inflightTo = Home /\ unanswered = FALSE /\ stuck = FALSE
@@ -1348,13 +1372,39 @@ ResumeHere ==
     /\ NewProcOn(Here)
     /\ UNCHANGED dvars
 
-\* Its account refused: the picked account first takes a copy, in the same act.
+\* The picked account first takes a copy, in the same act. With two accounts it is the other.
+Away == CHOOSE a \in Accounts : a # Here
 CopyAsked ==
-    /\ Resuming /\ Refused(Here) /\ Break # "ResumeOnPicked"
-    /\ \E a \in Accounts \ {Here} : ~Refused(a) /\ target' = a
-    /\ phase' = "copying"
+    /\ Resuming /\ Break # "ResumeOnPicked"
+    /\ target' = Away /\ phase' = "copying"
     /\ UNCHANGED <<up, restarts, work, transcript, copied, resumedWith, record, readAt, ends,
                    lost, turned, dvars>>
+
+\* F-1093: its account refused and the other with room, a main's resume asks before the copy.
+\* `wait` is kept for this refusal (under AskAgain it is asked again).
+Asked ==
+    /\ Resuming /\ Refused(Here) /\ ~Refused(Away) /\ Break \notin {"ResumeOnPicked", "NoYes"}
+    /\ question = "none" \/ (Break = "AskAgain" /\ question = "wait")
+    /\ question' = "open"
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, agreed>>
+
+AnswerWait ==
+    /\ up /\ question = "open" /\ question' = "wait"
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, agreed>>
+
+\* A yes goes to the account the prompt names, whose room is read again now (under StaleYes it is
+\* not). With none the prompt stays as it is and says why: no step.
+AnswerYes ==
+    /\ question = "open" /\ (~Refused(Away) \/ Break = "StaleYes")
+    /\ CopyAsked /\ question' = "none" /\ agreed' = Away
+
+\* A person who names the account in the resume has said yes, whatever the prompt is at.
+Named == ~Refused(Away) /\ CopyAsked /\ question' = "none" /\ agreed' = Away
+
+\* Under NoYes the framework picks and goes, as before F-1093.
+Unasked ==
+    /\ Break = "NoYes" /\ Refused(Here) /\ ~Refused(Away)
+    /\ CopyAsked /\ UNCHANGED qvars
 
 \* The copy, as the Mover's: the whole transcript, the process being gone.
 ResumeCopy ==
@@ -1386,7 +1436,14 @@ ResumePicked ==
     /\ \E a \in Accounts : ~Refused(a) /\ NewProcOn(a)
     /\ UNCHANGED dvars
 
-Resume == ResumeHere \/ CopyAsked \/ ResumeCopy \/ ResumeCopied \/ CopyRefused \/ ResumePicked
+\* A resume that waits goes on by itself once its own account is usable: its reset, its login.
+WaitEnds == question # "none" /\ Break # "WaitsForPerson" /\ ResumeHere
+
+Resume ==
+    \/ Closes(ResumeHere) \/ Closes(ResumeCopied) \/ Closes(CopyRefused) \/ Closes(ResumePicked)
+    \/ Closes(PlainResume) \/ Kept(ResumeCopy)
+    \/ KeptButAsk(Asked) \/ KeptButAsk(AnswerWait) \/ KeptButAsk(AnswerYes)
+    \/ KeptButAsk(Named) \/ KeptButAsk(Unasked)
 
 \* The app flags an account, or lifts its flag, at any time; nothing else changes (F-207).
 AppFlags ==
@@ -1516,7 +1573,7 @@ Canceled ==
 (* A stop with no answer (Unanswered, F-827) *)
 
 \* A step of these leaves every variable of the other parts as it is.
-U(A) == A /\ UNCHANGED <<lvars, outer, cvars, wvars, svars, hvars>>
+U(A) == A /\ UNCHANGED <<lvars, outer, cvars, wvars, svars, hvars, qvars>>
 
 \* Sessions' stop answers unknown with its row still running: its first write met the busy
 \* store, so no SIGTERM went, or the Mover's bound passed with the request still in Sessions'
@@ -1997,7 +2054,6 @@ OldNext ==
     \/ \E s \in Senders : MessageSent(s)
     \/ Drain \/ Cleared \/ StopAsked \/ IdleRead \/ Term \/ Copied \/ Resumed
     \/ \E p \in procs : EndsAlone(p)
-    \/ Resume
     \/ \E pid \in ends : SessionEndArrives(pid)
     \/ Mailbox(D!Connects(Main)) \/ Mailbox(D!WaiterEnds(Main))
     \/ \E i \in Ids : \/ \E t \in {"waiter", "typed"} : Mailbox(D!Mark(i, t))
@@ -2012,11 +2068,11 @@ MoveNext ==
     \/ Kept(OldNext) \/ ((LimitNext \/ OwnWord) /\ UNCHANGED <<outer, cvars, wvars, svars>>)
     \/ (Back /\ UNCHANGED <<outer, cvars, back, told, svars>>)
     \/ AppFlags \/ CheckUnsure \/ LaunchUnsure \/ ResumeWaitEnds \/ CallNext \/ AppChecks
-    \/ MoveBack \/ Stranded \/ ResumeRowRefused \/ SlowNext \/ Kept(PlainResume)
+    \/ MoveBack \/ Stranded \/ ResumeRowRefused \/ SlowNext
     \/ DrainBoundPasses \/ Escalates \/ Kept(Canceled) \/ Kept(StopDeclined)
     \/ DeadlinePasses \/ TurnBound \/ TurnBoundPasses \/ TurnBoundEnds \/ Kept(DrainGivesUp)
 
-Next == H(MoveNext) \/ R(RefreshNext) \/ UnansweredNext
+Next == H(MoveNext) \/ R(RefreshNext) \/ UnansweredNext \/ Resume
 
 \* A move's resume is refused here only by the app's flag (MoveBack, Stranded); any other
 \* refusal sends Mover.ex back to the old account too, and a refused launch makes its row due
@@ -2040,13 +2096,13 @@ Fairness ==
     \* A start Sessions holds settles at its deadline, a call in its mailbox is taken, and a
     \* plain resume of a row left down is asked (F-687). A slow host does not lose every launch
     \* asked of it for ever: a resume enabled again and again starts at last.
-    /\ WF_vars(H(LateUp \/ LateFails)) /\ WF_vars(H(SessionsTakes)) /\ WF_vars(Kept(PlainResume))
+    /\ WF_vars(H(LateUp \/ LateFails)) /\ WF_vars(H(SessionsTakes)) /\ WF_vars(Closes(PlainResume))
     \* Sessions ends a start's steps, and the clock passes the bound of a start that stands
     \* (F-829).
     /\ WF_vars(H(Written)) /\ WF_vars(H(StartBound))
     /\ SF_vars(Kept(Slow /\ Resumed))
     /\ WF_vars(Kept(\E i \in Ids : LaunchMarked(i)))
-    /\ WF_vars(Kept(ResumeCopy)) /\ WF_vars(Kept(ResumeCopied))
+    /\ WF_vars(Kept(ResumeCopy)) /\ WF_vars(Closes(ResumeCopied)) /\ WF_vars(Closes(WaitEnds))
     /\ WF_vars(Kept(\E p \in procs : Exits(p, "term")))
     \* With Endless neither a turn nor a command need ever end.
     /\ ~Endless => WF_vars(Kept(\E p \in procs : TurnEnds(p)))
@@ -2055,9 +2111,9 @@ Fairness ==
     /\ WF_vars(H(DeadlinePasses)) /\ WF_vars(H(TurnBound)) /\ WF_vars(H(TurnBoundPasses))
     /\ WF_vars(H(TurnBoundEnds)) /\ WF_vars(Kept(DrainGivesUp))
     /\ WF_vars(Kept(Mailbox(D!Connects(Main))))
-    /\ WF_vars(WordStored /\ UNCHANGED <<outer, cvars, wvars, svars, hvars, uvars>>)
-    /\ WF_vars(LimitMove /\ UNCHANGED <<outer, cvars, wvars, svars, hvars, uvars>>)
-    /\ WF_vars(OwnWord /\ UNCHANGED <<outer, cvars, wvars, svars, hvars, uvars>>)
+    /\ WF_vars(H(WordStored /\ UNCHANGED <<outer, cvars, wvars, svars>>))
+    /\ WF_vars(H(LimitMove /\ UNCHANGED <<outer, cvars, wvars, svars>>))
+    /\ WF_vars(H(OwnWord /\ UNCHANGED <<outer, cvars, wvars, svars>>))
     /\ WF_vars(H(Taken)) /\ WF_vars(Kept(taken /\ Drain)) /\ WF_vars(H(ActSettles))
     \* A refresh's steps are the Mover's and Sessions' own, and the clock passes the verify
     \* deadline; the report is not fair, as a process may never report. The stop of a wrong new
@@ -2113,6 +2169,7 @@ TypeOK ==
     /\ stall \in BOOLEAN /\ lateRow \in BOOLEAN
     /\ settledAs \in {"none", "moved", "back", "failed"} /\ settledOn \in Accounts
     /\ queued \in BOOLEAN /\ twice \in BOOLEAN
+    /\ question \in {"none", "open", "wait"} /\ agreed \in Accounts \cup {NoOne}
     /\ D!TypeOK
 
 \* A session runs on one account at a time: never two processes of it.
@@ -2191,6 +2248,21 @@ NoResumeOnRefused ==
             ~Refused(IF phase' = "copying" THEN target' ELSE record'.account)
        /\ (phase \in {"stopping", "ending"} /\ phase' = "moved") =>
             record'.account \notin flagged]_vars
+
+\* F-1093: no main's resume changes its account without a person's yes for that account. Under
+\* NoYes, the design before, it does.
+AccountChangesOnYes ==
+    [][(phase \in {"stopped", "failed", "copying", "copied"} /\ record'.account # record.account)
+         => agreed = record'.account]_vars
+
+\* F-1093: one question per refusal: `wait` holds while the account is refused.
+AskedOnce == [][(question = "wait" /\ question' = "open") => ~Refused(Here)]_vars
+
+\* F-1093: the question stands only while the session is down, and no process starts beside it.
+AskedWhileDown == question # "none" => (procs = {} /\ phase \in {"stopped", "failed"})
+
+\* F-1093: a resume that waits, answered or not, goes on once its own account is usable.
+WaitGoesOn == (question # "none" /\ ~Refused(Here)) ~> (question = "none" \/ Refused(Here))
 
 \* A resume's copy ends: the session runs on the picked account, or the row
 \* stays stopped on its own.

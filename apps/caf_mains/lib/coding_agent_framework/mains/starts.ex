@@ -18,7 +18,9 @@ defmodule CodingAgentFramework.Mains.Starts do
   reset it waited for), `deadline` the time `Mains` picks again (the reset plus the margin),
   `start` its request as a term, `waited` the person who answered its prompt `wait` for this
   reset, and `tell` the start's sender, owed its outcome until told. A row a person left is
-  `refused` with reason `left`.
+  `refused` with reason `left`. A resume whose own account is refused while another has room
+  (F-1093) is `waiting` too: its `reason` keeps the question (`Mains.Question`), `until` its own
+  account's reset, or nil for a refusal with none, and `deadline` the next read of that account.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> {:ok, db} = CodingAgentFramework.Mains.Starts.open(path)
@@ -69,12 +71,13 @@ defmodule CodingAgentFramework.Mains.Starts do
 
   @doc """
   Writes a start refused at a usage limit as `waiting` (F-196), for the reset `until`, `Mains`
-  picking again at `deadline`, its request `start` kept as a term. Returns it.
+  picking again at `deadline`, its request `start` kept as a term, or a resume that asks (F-1093),
+  its question the `reason`. Returns it.
   """
   @spec waiting(db, map) :: map
   def waiting(db, start) do
     now = System.os_time(:millisecond)
-    keys = ~w(host project name brief_uuid deadline resume until tell)a
+    keys = ~w(host project name brief_uuid deadline resume until tell reason)a
     first = [status: "waiting", account: "", called_at: now, created_at: now, updated_at: now]
     blob = {:start, {:blob, :erlang.term_to_binary(start.start)}}
     fields = Enum.map(keys, &{&1, start[&1]}) ++ first ++ [blob]
