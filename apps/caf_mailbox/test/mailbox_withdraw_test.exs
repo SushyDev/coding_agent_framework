@@ -100,8 +100,9 @@ defmodule CodingAgentFramework.MailboxWithdrawTest do
     answer = Table.store(ctx.mtable, row)
     assert Mailbox.withdraw_message(m, "op", answer) == {:refused, :not_a_message}
 
+    # A `sending` row needs a real mark, as in the start's test below: a pass puts one that nothing
+    # hands on back to `queued`.
     for {status, refused} <- [
-          {"sending", {:already_sent, "sending"}},
           {"delivered", {:already_sent, "delivered"}},
           {"unknown", {:already_sent, "unknown"}},
           {"undelivered", {:not_waiting, "undelivered"}},
