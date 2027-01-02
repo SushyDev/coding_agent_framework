@@ -62,14 +62,16 @@ defmodule CodingAgentFramework.Delegates.Table do
 
   @columns ~w(id host name branch model brief_uuid resume_uuid status reason resumes report
               text called_at deadline created_at updated_at tell effort until waited start taken_by
-              seat seats asked_for keep start_id place)a
+              seat seats asked_for keep start_id place word_turn word_until report_until)a
 
   # What a feed of delegates sends (F-755), so a write that changes none of it stamps nothing.
   # Left out: `id`, the key; `updated_at`, the last write's time; `start`, the whole request as a
   # term, brief included, which no feed sends; `text`, a held report, a turn's text (rule 7);
   # `called_at`, which tells one call of `Sessions` from another and moves with `status`; `place`,
-  # where a finished delegate's later turns were read to (F-834), which moves with no fact of it.
-  @fed @columns -- [:id, :updated_at, :start, :text, :called_at, :place]
+  # where a finished delegate's later turns were read to (F-834), which moves with no fact of it;
+  # and the app's word that a turn's report may wait (F-1104), which no feed shows.
+  @fed @columns --
+         ~w(id updated_at start text called_at place word_turn word_until report_until)a
 
   @create """
   (id INTEGER PRIMARY KEY, host TEXT NOT NULL, name TEXT NOT NULL, branch TEXT NOT NULL,
@@ -78,7 +80,8 @@ defmodule CodingAgentFramework.Delegates.Table do
     called_at INTEGER NOT NULL, deadline INTEGER NOT NULL, created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL, tell TEXT, effort TEXT, until INTEGER, waited TEXT, start BLOB,
     taken_by TEXT, seat TEXT, seats INTEGER, asked_for INTEGER, keep INTEGER, start_id TEXT,
-    place BLOB, version INTEGER NOT NULL DEFAULT 0)
+    place BLOB, word_turn INTEGER, word_until INTEGER, report_until INTEGER,
+    version INTEGER NOT NULL DEFAULT 0)
   """
   # F-860c: each name's rows by id, so `latest/2` reads the index, not the table. An index
   # changes no row: an earlier build that opens the file reads and writes as before, and SQLite
@@ -90,7 +93,8 @@ defmodule CodingAgentFramework.Delegates.Table do
   @schema "CREATE TABLE IF NOT EXISTS delegates #{@create}; #{@index};" <> Clock.schema()
   # Added after a file's table may have been made (`tell`, F-170; `effort`, F-200; the wait at
   # a limit, F-196; `taken_by`, F-202; the seat, F-301; `keep`, F-437; `start_id`, F-593; the
-  # feed clock's `version`, F-755, 0 on a row an earlier build wrote; `place`, F-834).
+  # feed clock's `version`, F-755, 0 on a row an earlier build wrote; `place`, F-834; the word that
+  # a report may wait, F-1104).
   @added [
     delegates: [
       "tell TEXT",
@@ -105,7 +109,10 @@ defmodule CodingAgentFramework.Delegates.Table do
       "keep INTEGER",
       "start_id TEXT",
       "version INTEGER NOT NULL DEFAULT 0",
-      "place BLOB"
+      "place BLOB",
+      "word_turn INTEGER",
+      "word_until INTEGER",
+      "report_until INTEGER"
     ]
   ]
 

@@ -76,17 +76,24 @@ defmodule CodingAgentFramework.Delegates.Work do
   The latest `Delegates` row of agent `name`, as `Mailbox` reads it (its `delegate:` function):
   its `status`, its report's state `report` (`held`, `taken` or `unreported`), its `seat`, and
   `seated`, whether a row may go in to it now (F-301, `Delegate.tla`'s `Gated`): false while it
-  is finished and its seat is not held (`closing`, `free` or `asking`). Nil for a name that is
-  no delegate here. `Mailbox` reads it in the step that marks a row, and at a send (F-639).
+  is finished and its seat is not held (`closing`, `free` or `asking`). `waits` is the app's word
+  that a turn's replies may wait (F-1104): `{turn, until}`, the turn by when it began, or nil. Nil
+  for a name that is no delegate here. `Mailbox` reads it in the step that marks a row or stores a
+  headless delegate's reply, and at a send (F-639).
 
       Delegates.Work.delegate(work, "app-unit-review")
-      #=> %{status: "finished", report: "taken", seat: "free", seated: false}
+      #=> %{status: "finished", report: "taken", seat: "free", seated: false, waits: nil}
   """
   @spec delegate(t, String.t()) :: map | nil
   def delegate(%__MODULE__{} = work, name) do
     case Table.latest_of(work.db, work.host, name) do
-      nil -> nil
-      row -> %{status: row.status, report: row.report, seat: row.seat, seated: seated?(row)}
+      nil ->
+        nil
+
+      row ->
+        waits = if row.word_turn && row.word_until, do: {row.word_turn, row.word_until}
+        row = Map.put(row, :seated, seated?(row))
+        row |> Map.take([:status, :report, :seat, :seated]) |> Map.put(:waits, waits)
     end
   end
 

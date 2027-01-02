@@ -63,6 +63,8 @@
 (* And a word to a parent that a message of the delegate's own woke since  *)
 (* the message it answers went in. A word to a parent that heard nothing,  *)
 (* and each notice of a process gone or of work past the bound, wake.      *)
+(* The app may say of one turn that its rows wait too (F-1104,            *)
+(* ReportWaits.tla).                                                      *)
 (*                                                                         *)
 (* Models `Mailbox`'s store of a reply (`answered/5`, and a headless      *)
 (* delegate's from its Stream fold) and its write of the word, and        *)

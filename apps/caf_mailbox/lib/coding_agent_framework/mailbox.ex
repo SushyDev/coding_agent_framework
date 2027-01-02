@@ -127,7 +127,8 @@ defmodule CodingAgentFramework.Mailbox do
 
   **No row stays open for ever** (F-440, `Delivery.tla`'s `Expire`, `OpenSettles` and
   `ToldOnlyIfNotIn`). A row still `queued` `deliver_bound:` ms after it was stored (an hour by
-  default) is `undelivered` once no process of its addressee runs: the agent row is gone, not
+  default) is `undelivered` once no process of its addressee runs (one that the app let wait has that
+  hour from its latest time on, F-1104): the agent row is gone, not
   `running`, or names no process. While the addressee's process runs, its rows never expire
   (F-458, `AliveNeverExpires`): a turn that works for hours gets them by a tool call's context or
   at its end. A row `sending` shows a sign of going in, so it is never given up on: a launch
@@ -160,6 +161,11 @@ defmodule CodingAgentFramework.Mailbox do
   the end of that work is owed (`word/5`), and that word, when a message of the delegate's own has
   woken the parent since its request went in. News that stands for a waking row, by carrying or
   superseding it, is a waking row.
+
+  **News with its own latest time** (F-1104, `ReportWaits.tla`). The embedding app can say of a
+  delegate's turn that what it hands up may wait (`Delegates.report_waits/3`). The report, a reply
+  and a word of that turn are then news until the time the app gave, in place of `news_bound:`. An
+  error, a notice and the delegate's own message wake as always. `wake_news/4` takes the word back.
 
   **One turn for every row due** (F-638, `Delivery.tla`'s `AllInOneTurn`). A mark carries
   every other row due to its addressee the same way, waking or quiet, so N rows due cost the
@@ -692,7 +698,9 @@ defmodule CodingAgentFramework.Mailbox do
   one of those keys that is still `queued`, quiet and in no hand is written `undelivered`, with
   attempt `{:replaced, key}`, so no later turn takes it. One already riding a carrier settles
   with it. Answers `{:refused, {:bad, :drops}}` with no row for a value that is no list of
-  strings. Option `:timeout` (ms, default 5 000): how long the caller waits for the answer.
+  strings. Option `:until`: the report is news until then (wall-clock ms, F-1104), when it is no
+  error and no notice. Option `:timeout` (ms, default 5 000): how long the caller waits for the
+  answer.
 
       Mailbox.report(mailbox, "app-unit-review", "app-main", brief_uuid, {:reply, "Done.", %{}})
       #=> {:ok, {:queued, 5}}
@@ -708,6 +716,7 @@ defmodule CodingAgentFramework.Mailbox do
           |> Map.merge(%{is_error: result[:is_error], head: opts[:head], turn: result[:turn]})
           |> Map.merge(%{host_turn: result[:host_turn], since: opts[:since], tail: opts[:tail]})
           |> Map.put(:outside_of, result[:outside_of])
+          |> waits(from, opts[:until])
 
         {:notice, text} ->
           %{from: @framework, kind: "notice", text: text}
@@ -730,7 +739,7 @@ defmodule CodingAgentFramework.Mailbox do
   worktree has now, as for `report/6`; a reply is carried or supersedes as there, a row of
   `from`'s holding its text counting from when the message was delivered (F-642). Option
   `open: true`: background work of that turn is still open. The reply is then news (F-1033) while
-  the word that tells that work's end is owed.
+  the word that tells that work's end is owed. Option `:until` as for `report/6`.
 
       Mailbox.answered(mailbox, "app-unit-review", uuid, {:reply, "Yes, green."}, head: "9f3c")
       #=> {:ok, {:queued, 8}}
@@ -739,7 +748,7 @@ defmodule CodingAgentFramework.Mailbox do
     do:
       call(
         mailbox,
-        {:answered, from, uuid, answer, Map.new(Keyword.take(opts, [:head, :open]))},
+        {:answered, from, uuid, answer, Map.new(Keyword.take(opts, [:head, :open, :until]))},
         Keyword.take(opts, [:timeout])
       )
 
@@ -1095,7 +1104,7 @@ defmodule CodingAgentFramework.Mailbox do
   The row and the end of the debt are one write, and the end covers each older message. Options:
   `key:`, the notice's key; `rest: true` to refuse while a row to the delegate is open; and
   `since:`, when its last turn began, in wall-clock ms; with nil, when it is not known, the row is
-  neither `carried` nor quiet.
+  neither `carried` nor quiet. `until:`, as for `report/6`, for a reply that would wake.
 
   Answers `{:ok, {:queued, id}}`, `{:ok, :closed}`, `{:ok, :stored_before}` for a `key` taken, or
   `{:refused, reason}`: `:not_due`, `:not_answered`, or `{:open, ids}`.
@@ -1125,6 +1134,23 @@ defmodule CodingAgentFramework.Mailbox do
           {:ok, :carried | :left} | {:refused, term} | {:unknown, term}
   def word_had(mailbox, name, uuid, reply, key, opts \\ []),
     do: call(mailbox, {:word_had, name, uuid, reply, key}, Keyword.take(opts, [:timeout]))
+
+  @doc """
+  The app took back its word that what a turn of delegate `name` hands up may wait until `until`
+  (F-1104, `ReportWaits.tla`'s `Woken`): each row of it that waits is a waking row from now on.
+  Option `:since` (wall-clock ms, default 0): only the rows stored from then on. Answers
+  `{:ok, %{due: ids, in: in?}}`: the rows that go in now, and whether another one is in already or
+  goes in with another row. Called again it answers the same and changes nothing.
+
+      Mailbox.wake_news(mailbox, "app-unit-review", 1_785_000_000_000)
+      #=> {:ok, %{due: [5], in: false}}
+  """
+  @spec wake_news(GenServer.server(), String.t(), integer, keyword) ::
+          {:ok, %{due: [integer], in: boolean}} | {:refused, term} | {:unknown, term}
+  def wake_news(mailbox, name, until, opts \\ []) do
+    since = opts[:since] || 0
+    call(mailbox, {:wake_news, name, until, since}, Keyword.take(opts, [:timeout]))
+  end
 
   @doc """
   What was stored since row `above` (F-654): `{:ok, %{last: id, to: names}}`, `last` the newest
@@ -2089,7 +2115,12 @@ defmodule CodingAgentFramework.Mailbox do
 
       true ->
         row = m |> answer_row(sender(s, m), outcome(answer)) |> or_news(m, opts[:open] == true)
-        row = if row.kind == "reply", do: Map.put(row, :head, opts[:head]), else: row
+
+        row =
+          if row.kind == "reply",
+            do: row |> Map.put(:head, opts[:head]) |> waits(from, opts[:until]),
+            else: row
+
         stored(s, walk_put(s, row, m.delivered_at || m.created_at))
     end
   end
@@ -2282,6 +2313,13 @@ defmodule CodingAgentFramework.Mailbox do
     else
       _left -> {:reply, {:ok, :left}, s}
     end
+  end
+
+  defp handle_request({:wake_news, name, until, since}, _from, s) do
+    wake = fn -> Table.wake_news(s.db, name, until, since) end
+    {due, in?} = Store.transaction(s.db, wake)
+    for id <- due, do: announce(s, id)
+    {:reply, {:ok, %{due: due, in: in?}}, s, {:continue, :settle}}
   end
 
   defp handle_request({:held, at}, _from, s), do: {:reply, {:ok, held_now(s, at)}, s}
@@ -2516,6 +2554,14 @@ defmodule CodingAgentFramework.Mailbox do
 
   defp news(row), do: Map.put(row, :wake, :news)
 
+  # F-1104 (`ReportWaits.tla`'s Hand): the app said that what this turn of `name` hands up may wait
+  # until `until`. An error wakes, and a quiet row stays quiet.
+  defp waits(row, name, until) do
+    if until == nil or row[:wake] == false or failed?(row),
+      do: row,
+      else: row |> news() |> Map.merge(%{news_until: until, news_of: name})
+  end
+
   defp word_row(s, name, m, what, opts) do
     row = %{from: @framework, to: m.from, uuid: Stream.uuid(), kind: "notice"}
     row = Map.put(row, :reply_to, "key:" <> opts.key)
@@ -2528,6 +2574,7 @@ defmodule CodingAgentFramework.Mailbox do
         lead = "Delegate #{name} has ended the work your message #{m.id} asked for"
         text = if reply, do: ":\n\n" <> reply, else: ", with no reply in its last turn."
         row = Map.merge(Map.put(row, :text, lead <> text), said(s, name, m, reply, opts[:since]))
+        row = waits(row, name, opts[:until])
         if reply && row[:status] == nil, do: held(s, row, name, m, reply, lead), else: row
     end
   end
@@ -3376,7 +3423,7 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   # The deliver bound (F-440, `Delivery.tla`'s `Expire`): a row still `queued` `deliver_bound:`
-  # ms after it was stored is `undelivered` once no process of its addressee runs (F-458): a
+  # ms after `wakes_from/1` is `undelivered` once no process of its addressee runs (F-458): a
   # seat not held, a limit, no transport. A turn that works for hours keeps its rows, which go
   # in by a tool call's context or at its end. A `sessions` cue reads them again when the process
   # ends. A row `sending` has a sign of
@@ -3387,13 +3434,13 @@ defmodule CodingAgentFramework.Mailbox do
     {handing, now} = {handing(s), now()}
     # Before the pass picks a row: news past its bound is picked as any waking row (F-1033). No
     # write of a row tells of it, so it is cued: a free seat is asked for then (F-1081).
-    for id <- Table.news_due(s.db, now - s.news_bound), do: announce(s, id)
+    for id <- Table.news_due(s.db, now, s.news_bound), do: announce(s, id)
 
     expired =
       for %{status: "queued"} = m <- Table.open_rows(s.db),
           # A row that waits for a carrier, not for a turn, is never given up on (F-488).
           not rides?(m),
-          now >= m.created_at + s.deliver_bound,
+          now >= wakes_from(m) + s.deliver_bound,
           not MapSet.member?(handing, m.id),
           expirable?(s, m) do
         last = %{status: m.status, via: m.via, attempt: decoded(m.attempt)}
@@ -3467,15 +3514,15 @@ defmodule CodingAgentFramework.Mailbox do
     # A row whose addressee's process runs has no due: a cue of that process's end reads it.
     dues =
       for %{status: "queued"} = m <- Table.open_rows(s.db), not rides?(m), expirable?(s, m) do
-        due = m.created_at + s.deliver_bound
+        due = wakes_from(m) + s.deliver_bound
         if due <= now and MapSet.member?(handing, m.id), do: now + @held_again, else: due
       end
 
     # A held message not yet told wakes the pass at its held bound.
     dues = dues ++ for(m <- told_due(s, held_now(s, now)), do: m.created_at + s.held_bound)
     dues = dues ++ for(m <- away_due(s), do: m.updated_at + s.held_bound)
-    news = for %{status: "queued", wake: 2} = m <- Table.open_rows(s.db), do: m.created_at
-    dues = dues ++ Enum.map(news, &(&1 + s.news_bound))
+    news = for %{status: "queued", wake: 2} = m <- Table.open_rows(s.db), do: m
+    dues = dues ++ Enum.map(news, &(&1.news_until || &1.created_at + s.news_bound))
 
     case dues do
       [] -> %{s | expiry: nil}
@@ -3723,6 +3770,7 @@ defmodule CodingAgentFramework.Mailbox do
   # turn (F-1072, F-642's rule, as for an interactive delegate).
   defp reply_row(s, m, to, outcome, mates \\ [], open? \\ false) do
     row = m |> answer_row(to, outcome) |> or_news(m, open?)
+    row = waits(row, m.to_agent, until(s, m, outcome))
 
     twin =
       row.kind == "reply" && (Table.twin(s.db, mates, to, row.text) || said_twin(s, m, row))
@@ -3730,6 +3778,17 @@ defmodule CodingAgentFramework.Mailbox do
     row = if twin, do: Map.merge(row, %{status: "carried", replaced_by: twin}), else: row
     stored_quietly(s, put(s, row))
   end
+
+  # F-1104: the latest time the app gave with its word, when it said it of this result's turn. The
+  # word is read in the step that stores the row, so one taken back before it makes no news.
+  defp until(s, m, {:result, %{began: began}}) when is_integer(began) do
+    case delegate(s, m.to_agent) do
+      %{waits: {^began, until}} -> until
+      _none -> nil
+    end
+  end
+
+  defp until(_s, _m, _outcome), do: nil
 
   # No turn is listed, so only a message counts, never a reply (F-950). Since `m` went in: an
   # earlier message is another turn's. An error wakes.
@@ -3892,9 +3951,14 @@ defmodule CodingAgentFramework.Mailbox do
         not Enum.any?(rows, &(&1.status == "sending" and &1.via != "host")),
         oldest = Enum.min_by(rows, & &1.created_at),
         why = Enum.find_value(rows, &way_cause/1) || hold_cause(s, to, oldest, at),
+        since = min(wakes_from(oldest), at),
         into: %{},
-        do: {to, %{why: why, since: oldest.created_at, id: oldest.id, from: oldest.from_agent}}
+        do: {to, %{why: why, since: since, id: oldest.id, from: oldest.from_agent}}
   end
+
+  # From when a waking row is waited for. One that the app let wait (F-1104) may be hours old as it
+  # wakes, and has its whole bound from its latest time on.
+  defp wakes_from(m), do: max(m.created_at, m.news_until || 0)
 
   # F-503b (`Stall.tla`'s ShowHeld): each message held past `held_bound:` tells its sender why,
   # once, under a key of its own; a restart that tells it again stores nothing.

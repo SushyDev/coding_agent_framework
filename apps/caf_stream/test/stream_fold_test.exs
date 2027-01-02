@@ -87,7 +87,7 @@ defmodule CodingAgentFramework.StreamFoldTest do
     end
   end
 
-  @empty %{text: "", subtype: nil, is_error: nil, error: nil}
+  @empty %{text: "", subtype: nil, is_error: nil, error: nil, began: nil}
 
   test "a message's outcome: its result only once delivered and named by a result" do
     fold = Fold.mark(Fold.new(), {:message, "m1", "hi"}, "", 0)
@@ -114,10 +114,18 @@ defmodule CodingAgentFramework.StreamFoldTest do
       |> named(["m2"], %{"subtype" => "error_during_execution", "is_error" => true})
 
     assert Fold.outcome(fold, "m1") ==
-             {:result, %{text: "yes", subtype: "success", is_error: false, error: nil}}
+             {:result,
+              %{text: "yes", subtype: "success", is_error: false, error: nil, began: nil}}
 
     assert Fold.outcome(fold, "m2") ==
-             {:result, %{text: "", subtype: "error_during_execution", is_error: true, error: nil}}
+             {:result,
+              %{
+                text: "",
+                subtype: "error_during_execution",
+                is_error: true,
+                error: nil,
+                began: nil
+              }}
 
     assert fold.last_result.subtype == "error_during_execution"
   end
@@ -237,7 +245,7 @@ defmodule CodingAgentFramework.StreamFoldTest do
     assert own.idle
 
     assert Fold.outcome(own, "b1") ==
-             {:result, %{text: "report", subtype: nil, is_error: nil, error: nil}}
+             {:result, %{text: "report", subtype: nil, is_error: nil, error: nil, began: nil}}
 
     assert [%{uuid: "r-own", text: "the command ended"}] = own.own
   end

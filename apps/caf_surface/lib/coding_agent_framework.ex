@@ -1076,6 +1076,55 @@ defmodule CodingAgentFramework do
   end
 
   @doc """
+  Says that what delegate `agent`'s running turn hands up needs nothing from its parent (F-1104):
+  for an app that lets the delegate end its turn while the app itself finishes the work, such as
+  a test run that lands the work when it is green. The turn's report and its replies are then news.
+  They go in, with their full text, with the next message that wakes the parent, or by themselves
+  at `until:` (wall-clock ms, at most 7 days from now). Only the app can say it: no MCP tool does.
+
+  It counts for the turn that runs now and no other, so a later turn's report wakes as always.
+  These wake also in this turn: a `message` of the delegate's, an `ask`, a turn that ended with an
+  error, a process that is gone, a stall and every notice of a failure. The word and its time are
+  stored, so a restart loses neither. Said again in the same turn, the new time replaces the old.
+
+  Answers `{:ok, :waits}`; `{:refused, :no_turn}` when no turn of its runs; `{:refused,
+  {:no_delegate, agent}}`, also for a delegate on another host; `{:refused, {:bad, :until}}`;
+  `{:refused, :no_instance}`; or `{:unknown, reason}`: nothing is known to be stored, so say it
+  again or let the report wake.
+
+      until = System.system_time(:millisecond) + 6 * 3_600_000
+      CodingAgentFramework.report_waits("a", "app-unit-review", until: until)
+      #=> {:ok, :waits}
+  """
+  @spec report_waits(String.t(), String.t(), until: integer) ::
+          {:ok, :waits} | {:refused, term} | {:unknown, term}
+  def report_waits(instance, agent, opts) when is_binary(agent) do
+    with {:ok, delegates} <- tree_part(instance, :delegates),
+         do: Delegates.report_waits(delegates, agent, opts[:until])
+  end
+
+  @doc """
+  Takes `report_waits/3`'s word for `agent` back (F-1104), such as when the run ended red or never
+  started. Answers:
+
+    * `{:ok, :wakes}`: nothing of the turn was stored yet, so its report wakes as always;
+    * `{:ok, {:due, ids}}`: these messages waited, and go in now as waking ones;
+    * `{:refused, :already_in}`: they went in before, or go in with another message;
+    * `{:refused, :no_word}`: there is no word, or it was taken back before;
+    * `{:refused, {:no_delegate, agent}}` or `{:refused, :no_instance}`;
+    * `{:unknown, reason}`: call it again. It changes nothing twice.
+
+      CodingAgentFramework.report_wakes("a", "app-unit-review")
+      #=> {:ok, {:due, [51]}}
+  """
+  @spec report_wakes(String.t(), String.t()) ::
+          {:ok, :wakes | {:due, [integer]}} | {:refused, term} | {:unknown, term}
+  def report_wakes(instance, agent) when is_binary(agent) do
+    with {:ok, delegates} <- tree_part(instance, :delegates),
+         do: Delegates.report_wakes(delegates, agent)
+  end
+
+  @doc """
   One tidy pass over the worktrees of the running instance named `instance` (F-689,
   `Sessions.tidy/2`, whose options it takes): a dry run by default, which lists each tree it
   would remove and each it keeps, with the reason; `dry: false` removes. `scope: :all` reads

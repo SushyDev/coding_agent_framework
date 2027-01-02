@@ -250,6 +250,9 @@ defmodule CodingAgentFramework.Delegates do
   @wake_slack 10
   # What a fix's read leaves of the caller's bound, for the answer to reach it in time.
   @room 500
+  # F-1104: the furthest time a report may wait to. A run can wait for hours; a time in another unit
+  # than ms is years away.
+  @waits_most 7 * 86_400_000
   # After a usage limit's reset, before a waiting start picks again (F-196), as the healer's.
   @margin 120_000
   @check_wait 300_000
@@ -613,6 +616,50 @@ defmodule CodingAgentFramework.Delegates do
     bound = 3 * @step
     ends = now() + bound - @room
     busy(call(delegates, {:open_work, parent, name, ends}, [], bound))
+  end
+
+  @doc """
+  The embedding app says that what delegate `name`'s running turn hands up needs nothing from its
+  parent (F-1104, `model/tla/ReportWaits.tla`). The turn's report, its replies and the word of a
+  work's end are then news: they go in with the next row that wakes the parent, or by themselves at
+  `until` (wall-clock ms, at most #{div(@waits_most, 86_400_000)} days from now). A later turn
+  wakes as always unless it is said again, and so do an error, a notice, a process that is gone and
+  a message of the delegate's own. It is stored with the delegate's row, and saying it again in the
+  same turn replaces the time.
+
+  Answers `{:ok, :waits}`; `{:refused, {:no_delegate, name}}`, also for a delegate of another host;
+  `{:refused, :no_turn}` when no turn of its runs; `{:refused, {:bad, :until}}` for a time that is
+  past or too far; or `{:unknown, reason}`, `:turn_not_read` when its turn could not be read, with
+  nothing stored.
+
+      Delegates.report_waits(delegates, "app-unit-review", System.system_time(:millisecond) + 7_200_000)
+      #=> {:ok, :waits}
+  """
+  @spec report_waits(GenServer.server(), String.t(), integer) ::
+          {:ok, :waits} | {:refused, term} | {:unknown, term}
+  def report_waits(delegates, name, until), do: word_call(delegates, {:report_waits, name, until})
+
+  @doc """
+  The app takes `report_waits/3`'s word for delegate `name` back (F-1104). Answers:
+
+    * `{:ok, :wakes}`: nothing of the turn was stored yet, so its report wakes as always;
+    * `{:ok, {:due, ids}}`: these messages waited, and go in now as waking ones;
+    * `{:refused, :already_in}`: they went in before, or go in with another message;
+    * `{:refused, :no_word}`: there is no word, or it was taken back before;
+    * `{:refused, {:no_delegate, name}}`;
+    * `{:unknown, reason}`: call it again. It changes nothing twice.
+
+      Delegates.report_wakes(delegates, "app-unit-review")
+      #=> {:ok, {:due, [51]}}
+  """
+  @spec report_wakes(GenServer.server(), String.t()) ::
+          {:ok, :wakes | {:due, [integer]}} | {:refused, term} | {:unknown, term}
+  def report_wakes(delegates, name), do: word_call(delegates, {:report_wakes, name})
+
+  defp word_call(delegates, request) do
+    bound = 3 * @step
+    ends = now() + bound - @room
+    busy(call(delegates, Tuple.insert_at(request, tuple_size(request), ends), [], bound))
   end
 
   # F-738: a state read's reads end within its bound, so a read that runs out waited behind
@@ -1471,6 +1518,8 @@ defmodule CodingAgentFramework.Delegates do
   # naming a read that never waited.
   defp late({:fix_state, _parent, _name, ends}), do: late(ends)
   defp late({:open_work, _parent, _name, ends}), do: late(ends)
+  defp late({:report_waits, _name, _until, ends}), do: late(ends)
+  defp late({:report_wakes, _name, ends}), do: late(ends)
   defp late({:fix, _parent, _name, _fix, _state, ends}), do: late(ends)
 
   defp late(ends) when is_integer(ends) do
@@ -1683,6 +1732,53 @@ defmodule CodingAgentFramework.Delegates do
       end
 
     {:reply, reply, s}
+  end
+
+  # `ReportWaits.tla`'s Say: the word names the turn that runs now.
+  defp handle_request({:report_waits, name, until, ends}, _from, s) do
+    now = s.clock.()
+
+    reply =
+      with true <- is_integer(until) and until > now and until <= now + @waits_most,
+           {:ok, row, turn} <- running_turn(%{s | ends: ends}, name, now) do
+        write(s, row, word_turn: turn, word_until: until)
+        {:ok, :waits}
+      else
+        false -> {:refused, {:bad, :until}}
+        none -> none
+      end
+
+    {:reply, reply, s}
+  end
+
+  # `ReportWaits.tla`'s Back and Woken. The word goes first: a row stored from then on wakes, and
+  # the rows stored before are found after it. Its time stays, so a call cut between the two is
+  # made again.
+  defp handle_request({:report_wakes, name, ends}, _from, s) do
+    case Table.latest_of(s.db, s.host, name) do
+      nil ->
+        {:reply, {:refused, {:no_delegate, name}}, s}
+
+      %{word_until: nil} ->
+        {:reply, {:refused, :no_word}, s}
+
+      row ->
+        said? = row.word_turn != nil or row.report_until != nil
+        if said?, do: write(s, row, word_turn: nil, report_until: nil)
+
+        wake =
+          &Mailbox.wake_news(s.mailbox, name, row.word_until, since: row.word_turn, timeout: &1)
+
+        reply =
+          case bounded(%{s | ends: ends}, :mailbox_wake, wake) do
+            {:ok, %{due: [_ | _] = ids}} -> {:ok, {:due, ids}}
+            {:ok, %{in: true}} -> {:refused, :already_in}
+            {:ok, _none} -> if said?, do: {:ok, :wakes}, else: {:refused, :no_word}
+            unread -> unread
+          end
+
+        {:reply, reply, s}
+    end
   end
 
   # The act only while the claimed state is the delegate's, read again in this step, and needs
@@ -3983,7 +4079,8 @@ defmodule CodingAgentFramework.Delegates do
   defp headless_state({:open, chain}), do: {said(chain.reply.text), names(chain)}
 
   defp headless_report(s, row, {:finished, r}) do
-    s = finish(s, row, "finished", {:reply, headless_text(r), r}, "result")
+    report = {:reply, headless_text(r), Map.merge(r, Turn.ran(r))}
+    s = finish(s, row, "finished", report, "result")
     %{s | open_work: Map.delete(s.open_work, row.id)}
   end
 
@@ -3991,8 +4088,12 @@ defmodule CodingAgentFramework.Delegates do
   defp headless_gone(s, row, r, fold) do
     with {:ok, rows} <- gone_rows(s, row, Turn.uuid(row)) do
       case Turn.ends(row, fold, r, rows) do
-        {{:open, chain}, _untaken} -> open_work(s, row, headless_cut(row, chain), [])
-        {finished, _untaken} -> headless_report(s, row, finished)
+        {{:open, chain}, _untaken} ->
+          open_work(s, row, headless_cut(row, chain), [])
+
+        # A process that is gone wakes its parent, whatever the app said (F-1104).
+        {{:finished, r}, _untaken} ->
+          headless_report(s, row, {:finished, Map.put(r, :began, nil)})
       end
     else
       _unread -> unheard(s)
@@ -4270,6 +4371,7 @@ defmodule CodingAgentFramework.Delegates do
       marks: marks,
       report: row.brief_uuid in marks or row.resume_uuid in marks or closes?(row, fold, at),
       began: result[:began],
+      until: word_until(row, Turn.ran(result)),
       turn: {own && own.uuid, marks},
       own: own && "turn:#{s.host}:#{own.uuid}",
       text: fn _s -> if(result.text != "", do: result.text) end,
@@ -4426,11 +4528,14 @@ defmodule CodingAgentFramework.Delegates do
     word = owed_word(s, row)
     told = if word, do: closed, else: closed ++ open
     s = tell_turns(s, row, agent, Enum.filter(told, &(placed_own?(&1, place.at) and &1.text)))
-    if at_end?, do: settle_word(s, row, agent, word, placed_last(s, agent, read, place)), else: s
+
+    if at_end?,
+      do: settle_word(s, row, agent, word, placed_last(s, row, agent, read, place)),
+      else: s
   end
 
   # What `settle_word/5` asks of an interactive delegate's last turn, or nil before the mark.
-  defp placed_last(s, agent, {path, chunk}, place) do
+  defp placed_last(s, row, agent, {path, chunk}, place) do
     with %{} = t <- Fold.open_turn(place) do
       state =
         case interactive_state(s, agent) do
@@ -4443,6 +4548,7 @@ defmodule CodingAgentFramework.Delegates do
       last = %{state: state, marks: t.marks, report: t.i <= (place.at || 0), began: t.began}
       own = if t.own and is_binary(t.uuid), do: "turn:#{s.host}:#{t.uuid}"
       act = &acted(&1, agent, :unmoved, &2)
+      last = Map.put(last, :until, word_until(row, t))
       Map.merge(last, %{turn: t.uuid || t.i, own: own, text: text, act: act})
     end
   end
@@ -4464,7 +4570,8 @@ defmodule CodingAgentFramework.Delegates do
   # `word` is the message (`owed_word/2`), and `last` the last turn there is, nil when it could not
   # be read: its `state` (`:rest`, ended with nothing of its own open; `:work`, ended with
   # background work open; `:busy`), `marks`, whether it is the `report`'s, when it `began`, the
-  # notice key of a turn of its `own`, else nil, what tells it apart (`turn`), a reader of its
+  # notice key of a turn of its `own`, else nil, what tells it apart (`turn`), `until`, the latest
+  # time of the app's word when it was said in that turn (`word_until/2`), a reader of its
   # `text`, and `act`, which acts only while nothing of the delegate moved since.
   defp settle_word(s, row, agent, %{answer: answer} = word, last) when answer != nil do
     gone? = Agents.free?(agent)
@@ -4526,7 +4633,7 @@ defmodule CodingAgentFramework.Delegates do
           row,
           word,
           {:reply, text},
-          word_key(word, last) ++ [rest: true, since: last.began]
+          word_key(word, last) ++ [rest: true, since: last.began, until: last.until]
         )
     end
   end
@@ -4783,21 +4890,23 @@ defmodule CodingAgentFramework.Delegates do
           answer != nil,
           mark <- t.marks,
           mark not in reports and not MapSet.member?(done, mark),
-          do: {mark, answer, not t.closed}
+          do: {mark, answer, t}
 
     # F-642: one read of its head for the replies stored now, and none when nothing is due.
     head = if due != [], do: head_now(s, agent)
 
     # F-1033: whether the last turn left background work open; only a turn no other closed can.
     open? =
-      Enum.any?(due, fn {_mark, _answer, last?} -> last? end) and not Agents.free?(agent) and
+      Enum.any?(due, fn {_mark, _answer, t} -> not t.closed end) and not Agents.free?(agent) and
         interactive_state(s, agent) == {:ok, :background}
 
     # F-842: within the step's reserve (`telling/3`); a mark is done only once answered.
     {done, s} =
-      for {mark, answer, last?} <- due, reduce: {done, s} do
+      for {mark, answer, t} <- due, reduce: {done, s} do
         {done, s} ->
-          opts = [head: head, open: last? and open?]
+          # F-1104: the last turn of a process that is gone wakes, whatever the app said of it.
+          until = if t.closed or not Agents.free?(agent), do: word_until(row, t)
+          opts = [head: head, open: not t.closed and open?, until: until]
           answered = &Mailbox.answered(s.mailbox, row.name, mark, answer, [timeout: &1] ++ opts)
           {reply, s} = telling(s, :mailbox_answered, answered)
           if settled?(reply), do: {MapSet.put(done, mark), s}, else: {done, s}
@@ -4996,7 +5105,8 @@ defmodule CodingAgentFramework.Delegates do
     drops = report_keys(s, turn)
 
     acted(s, agent, how, fn s ->
-      report = {:reply, Turn.chain_reply(turn), quoted_of(turn)}
+      of = turn |> Map.take([:began, :over]) |> Map.merge(quoted_of(turn))
+      report = {:reply, Turn.chain_reply(turn), of}
       s = finish(s, row, "finished", report, "turn_end", drops)
       %{s | open_work: Map.delete(s.open_work, row.id)}
     end)
@@ -5274,10 +5384,13 @@ defmodule CodingAgentFramework.Delegates do
   # F-960: `ends` are the notices of ends that a turn has (`Fold.reply/2`).
   defp turn_of(s, row, agent, uuid, ends \\ []) do
     case reading_of(s, row, agent, uuid) do
-      {{:ok, reading}, s} -> {{:ok, Fold.reply(reading, ends)}, s}
+      {{:ok, reading}, s} -> {{:ok, with_times(Fold.reply(reading, ends), reading)}, s}
       unread -> unread
     end
   end
+
+  defp with_times({:ok, turn}, reading), do: {:ok, Map.merge(turn, Fold.ran(reading, turn.at))}
+  defp with_times(:absent, _reading), do: :absent
 
   defp reading_of(s, row, %{session_id: sid} = agent, uuid) when is_binary(sid) do
     with {:ok, _path} <- transcript(s, agent) do
@@ -6218,9 +6331,43 @@ defmodule CodingAgentFramework.Delegates do
   # chain's progress the report replaces (F-644). A report handed again later, still `held`,
   # names none: a notice of it still queued then goes in with it, ahead of it, as before.
   defp finish(s, row, status, answer, taken_by \\ nil, drops \\ []) do
-    write(s, row, status: status, report: "held", text: elem(answer, 1), taken_by: taken_by)
+    held = [status: status, report: "held", text: elem(answer, 1), taken_by: taken_by]
+    # F-1104: whether it waits is decided once, here, so a report handed again waits the same.
+    until = with {:reply, _text, of} <- answer, do: word_until(row, of), else: (_notice -> nil)
+    write(s, row, [report_until: until] ++ held)
     hand(s, row_now(s, row.id), answer, drops)
   end
+
+  # F-1104 (`ReportWaits.tla`'s OneTurn): the latest time the app gave with its word, when it was
+  # said in the turn that ran from `began` until `over`. A turn whose start is not known wakes.
+  defp word_until(%{word_turn: said, word_until: until}, %{began: began, over: over})
+       when is_integer(said) and is_integer(began) and began <= said,
+       do: if(over == nil or said < over, do: until)
+
+  defp word_until(_row, _of), do: nil
+
+  # The turn of `name` that runs now, by what the word names it: a headless one by when it began,
+  # as its result will say; an interactive one by `now`, which its transcript's times enclose.
+  defp running_turn(s, name, now) do
+    row = Table.latest_of(s.db, s.host, name)
+    agent = row && agent(s, row)
+
+    cond do
+      row == nil -> {:refused, {:no_delegate, name}}
+      agent == nil or not Agents.running?(agent) -> {:refused, :no_turn}
+      not Agents.since?(agent, row.created_at) -> {:refused, :no_turn}
+      Agents.headless?(agent) -> with {:ok, fold} <- streamed(s, agent), do: fold_turn(row, fold)
+      true -> file_turn(row, interactive_state(s, agent), now)
+    end
+  end
+
+  defp fold_turn(_row, %{gone: gone, idle: idle}) when gone or idle, do: {:refused, :no_turn}
+  defp fold_turn(row, %{began: began}) when is_integer(began), do: {:ok, row, began}
+  defp fold_turn(_row, _fold), do: {:unknown, :turn_not_read}
+
+  defp file_turn(row, {:ok, state}, now) when state in [:running, :waiting], do: {:ok, row, now}
+  defp file_turn(_row, {:ok, state}, _now) when state != :unread, do: {:refused, :no_turn}
+  defp file_turn(_row, _unread, _now), do: {:unknown, :turn_not_read}
 
   # KillSeen as a fact (F-202, from F-199's new-6): the kill is one row in `Acts`, act `killed`,
   # actor `delegates:<host>`, keyed by the delegate's row and its resumes, recorded before the
@@ -6259,7 +6406,7 @@ defmodule CodingAgentFramework.Delegates do
     case agent(s, row) do
       %{parent: parent} = agent when is_binary(parent) ->
         head = if(match?({:reply, _, _}, answer), do: head_now(s, agent))
-        opts = [head: head, drops: drops]
+        opts = [head: head, drops: drops, until: row.report_until]
 
         report =
           &Mailbox.report(

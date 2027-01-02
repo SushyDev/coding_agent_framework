@@ -309,6 +309,116 @@ defmodule CodingAgentFramework.MailboxNewsTest do
     end
   end
 
+  # F-1104 (`ReportWaits.tla`): the app said that what one turn hands up may wait until its time.
+  describe "a turn whose report may wait" do
+    setup do
+      {:ok, until: System.os_time(:millisecond) + 7_200_000}
+    end
+
+    test "hands up its report, a reply and a word as news until then", ctx do
+      report = report(ctx, "Done.", until: ctx.until)
+      reply = reply(ctx, "Yes.", until: ctx.until)
+      m = asked(ctx)
+      {:ok, _} = answered(ctx, m, {:reply, "It runs."}, [])
+      word = word(ctx, m, {:reply, "Landed."}, until: ctx.until)
+      until = ctx.until
+
+      for id <- [report, reply, word] do
+        row = row(ctx, id)
+        assert %{status: "queued", wake: 2, news_until: ^until, news_of: "d1"} = row
+      end
+
+      assert row(ctx, report).text == "Done."
+    end
+
+    # `Break_ReportWaits_FailureWaits` and `Break_ReportWaits_GoneWaits`.
+    test "wakes with an error, a notice, an end with no reply and its own message", ctx do
+      opts = [until: ctx.until]
+
+      for {result, n} <- Enum.with_index([%{is_error: true}, %{subtype: "error_max_turns"}]) do
+        key = "brief-#{n}"
+        reply = {:reply, "Stopped #{n}.", result}
+        {:ok, {:queued, id}} = Mailbox.report(ctx.mailbox, "d1", "main", key, reply, opts)
+        assert %{wake: 1, news_until: nil} = row(ctx, id)
+      end
+
+      notice = {:notice, "It was killed twice."}
+      {:ok, {:queued, id}} = Mailbox.report(ctx.mailbox, "d1", "main", ctx.brief, notice, opts)
+      assert %{wake: 1, news_until: nil} = row(ctx, id)
+      {:ok, {:queued, id}} = answered(ctx, asked(ctx), :ended, opts)
+      assert %{kind: "notice", wake: 1} = row(ctx, id)
+      {:ok, {:queued, id}} = Mailbox.message(ctx.mailbox, "d1", "main", "Look at this.")
+      assert %{wake: 1} = row(ctx, id)
+    end
+
+    # `Break_ReportWaits_CommonBound`: the report waits past the bound of all other news.
+    test "wakes its parent at its own time, not at the common bound, after a restart too", ctx do
+      report = report(ctx, "Done.", until: ctx.until)
+      news = reply(ctx, "It runs.", open: true)
+      for id <- [report, news], do: :ok = Table.update(ctx.mtable, id, created_at: 1)
+      cue(ctx)
+      assert {:ok, _} = await(fn -> if row(ctx, news).wake == 1, do: {:ok, news} end)
+      assert %{status: "queued", wake: 2} = row(ctx, report)
+
+      :ok = stop_supervised(:mailbox)
+      soon = System.os_time(:millisecond) + @subject_news_bound
+      :ok = Table.update(ctx.mtable, report, news_until: soon)
+      ctx = %{ctx | mailbox: start(ctx.mopts)}
+      assert {:ok, _} = await(fn -> if row(ctx, report).wake == 1, do: {:ok, report} end)
+      # It is older than the deliver bound, which counts from its latest time.
+      cue(ctx)
+      assert %{status: "queued"} = row(ctx, report)
+      :ok = Table.update(ctx.mtable, report, news_until: 1)
+      cue(ctx)
+      assert {:ok, _} = await(fn -> ok?(row(ctx, report).status == "undelivered") end)
+    end
+
+    test "wakes its parent at once when the word is taken back, and answers the same again",
+         ctx do
+      [report, reply] = [
+        report(ctx, "Done.", until: ctx.until),
+        reply(ctx, "Yes.", until: ctx.until)
+      ]
+
+      other = reply(ctx, "It runs.", open: true)
+      later = reply(ctx, "Later.", until: ctx.until + 1)
+      taken = {:ok, %{due: [report, reply], in: false}}
+      for _ <- 1..2, do: assert(taken == Mailbox.wake_news(ctx.mailbox, "d1", ctx.until))
+      for id <- [report, reply], do: assert(%{status: "queued", wake: 1} = row(ctx, id))
+      for id <- [other, later], do: assert(%{status: "queued", wake: 2} = row(ctx, id))
+    end
+
+    test "says of a word taken back late that its rows are in, or that there are none", ctx do
+      wake = &Mailbox.wake_news(ctx.mailbox, "d1", ctx.until, &1)
+      assert {:ok, %{due: [], in: false}} = wake.([])
+      report = report(ctx, "Done.", until: ctx.until)
+      :ok = Table.update(ctx.mtable, report, status: "delivered")
+      assert {:ok, %{due: [], in: true}} = wake.([])
+      assert {:ok, %{due: [], in: false}} = wake.(since: row(ctx, report).created_at + 1)
+      assert {:ok, %{due: [], in: false}} = Mailbox.wake_news(ctx.mailbox, "d2", ctx.until)
+    end
+
+    # `Break_ReportWaits_EndDrops`: the parent's end takes it in its answer, once.
+    test "gives its waiting report to the parent's end", ctx do
+      report = report(ctx, "Done.", until: ctx.until)
+      assert {:ok, %{id: ^report, text: "Done."}} = Mailbox.take_report(ctx.mailbox, "main", "d1")
+      assert {:ok, :delivered} = Mailbox.told(ctx.mailbox, report, :written)
+      assert %{status: "delivered"} = row(ctx, report)
+      assert {:ok, %{due: [], in: true}} = Mailbox.wake_news(ctx.mailbox, "d1", ctx.until)
+    end
+
+    # What another row carries goes in with that one, which then wakes.
+    test "wakes the row that carries its report when the word is taken back", ctx do
+      news = reply(ctx, "Built.", open: true)
+      :ok = Table.update(ctx.mtable, news, created_at: System.os_time(:millisecond) + 1)
+      report = report(ctx, "Built.", until: ctx.until)
+      assert %{status: "carried", replaced_by: ^news, wake: 2} = row(ctx, report)
+      assert %{wake: 2} = row(ctx, news)
+      assert {:ok, %{due: [], in: true}} = Mailbox.wake_news(ctx.mailbox, "d1", ctx.until)
+      assert %{status: "queued", wake: 1} = row(ctx, news)
+    end
+  end
+
   # A row that wakes is never hidden in one that waits.
   describe "news that stands for a waking row wakes" do
     test "when it carries the report's text", ctx do
@@ -356,6 +466,9 @@ defmodule CodingAgentFramework.MailboxNewsTest do
     do: start_supervised!(Supervisor.child_spec({Mailbox, mopts}, id: :mailbox))
 
   defp row(ctx, id), do: Table.get(ctx.mtable, id)
+
+  defp ok?(true), do: {:ok, true}
+  defp ok?(false), do: nil
 
   defp cue(ctx) do
     Mailbox.cue(ctx.mailbox, %{topic: "sessions:test", ids: []})
@@ -409,8 +522,8 @@ defmodule CodingAgentFramework.MailboxNewsTest do
   defp had(ctx, reply),
     do: Mailbox.word_had(ctx.mailbox, "d1", ctx.m.uuid, reply, "word:#{ctx.m.id}")
 
-  defp word(ctx, m, what) do
-    opts = [key: "word:#{m.id}", since: System.os_time(:millisecond) + 60_000]
+  defp word(ctx, m, what, more \\ []) do
+    opts = [key: "word:#{m.id}", since: System.os_time(:millisecond) + 60_000] ++ more
     {:ok, {:queued, id}} = Mailbox.word(ctx.mailbox, "d1", m.uuid, what, opts)
     id
   end

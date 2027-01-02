@@ -363,7 +363,8 @@ defmodule CodingAgentFramework.Transcripts.FoldPlaceTest do
     ]
 
     whole = IO.iodata_to_binary(lines)
-    assert Enum.map(Fold.turns(whole, &marks/1), &Map.delete(&1, :closed)) == expected
+    turns = Fold.turns(whole, &marks/1)
+    assert Enum.map(turns, &Map.take(&1, [:marks, :own, :uuid, :text])) == expected
 
     # Compacted and with no reply yet, the brief's turn is open: no settle finds an end there.
     {:ok, chain} = Fold.reply_to(IO.iodata_to_binary(Enum.take(lines, 5)), @mark)

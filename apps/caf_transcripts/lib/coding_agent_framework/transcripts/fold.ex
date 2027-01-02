@@ -628,7 +628,11 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     `<task-notification>`, with no mark in it, a quoted one included. A person's prompt begins a turn that is not its
     own, and a turn a row went into is that row's;
   - `uuid` and `text`: its last reply's line uuid (an own turn's key) and text, or nil for none;
-  - `closed`: whether a later turn began; a turn not closed may still be running.
+  - `closed`: whether a later turn began; a turn not closed may still be running;
+  - `began` and `over`: when it began and when the next one did, by the timestamps of their first
+    lines, in wall-clock ms. Nil for a line with none, and `over` for the last turn (F-1104).
+    `turns/1` and `fold_place/4` answer `began` nil too for a turn with an API error in it, whose
+    reply is never one that may wait.
 
       iex> alias CodingAgentFramework.Transcripts.Fold
       iex> brief = ~s({"type":"user","message":{"content":"Look. [delivery b-1]"}}\\n)
@@ -641,7 +645,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       iex> marks = &List.flatten(marks.(&1))
       iex> [_report, own] = Fold.turns(brief <> reply <> wake <> reply, marks)
       iex> own
-      %{marks: [], own: true, uuid: "r-1", text: "It passed.", closed: false}
+      %{marks: [], own: true, uuid: "r-1", text: "It passed.", closed: false, began: nil, over: nil}
       iex> [_report, answer] = Fold.turns(brief <> reply <> wake <> queued <> reply, marks)
       iex> {answer.marks, answer.own}
       {["m-1"], false}
@@ -652,7 +656,9 @@ defmodule CodingAgentFramework.Transcripts.Fold do
             own: boolean,
             uuid: String.t() | nil,
             text: String.t() | nil,
-            closed: boolean
+            closed: boolean,
+            began: integer | nil,
+            over: integer | nil
           }
         ]
   def turns(bytes, marks) do
@@ -670,6 +676,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       |> Enum.reverse()
 
     count = length(turns)
+    began = Enum.map(turns, &began(hd(&1)))
 
     # A mark is the first line's that carries it (F-865): a later line carrying it again quotes
     # it, and gives it to no other turn. A turn whose lines carry a mark is never its own.
@@ -685,7 +692,9 @@ defmodule CodingAgentFramework.Transcripts.Fold do
            own: carried == [] and Enum.any?(line_texts(first), &notification/1),
            uuid: reply && reply.uuid,
            text: reply && reply.text,
-           closed: i < count - 1
+           closed: i < count - 1,
+           began: Enum.at(began, i),
+           over: Enum.at(began, i + 1)
          }, Enum.into(carried, seen)}
       end)
 
@@ -752,7 +761,11 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     do: if(carries?(e, r.mark), do: begin(%{r | at: r.to}, e), else: r)
 
   defp read_line(r, e),
-    do: if(begins?(e), do: begin(%{r | closed: [closed(r) | r.closed]}, e), else: in_turn(r, e))
+    do:
+      if(begins?(e),
+        do: begin(%{r | closed: [closed(r, at(e)) | r.closed]}, e),
+        else: in_turn(r, e)
+      )
 
   # Each turn has a reply of its own. `fold` goes on over all turns, as `reply_to/3`'s does, for the
   # work they leave open; the turn's own begins anew, as `turns/2`'s does.
@@ -761,14 +774,18 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     first = Enum.flat_map(texts, &marks/1)
     notice = Enum.any?(texts, &notification/1)
     turn = %{first: first, notice: notice, marks: [], ended: false, fold: light(new())}
+    turn = Map.put(turn, :began, at(e))
     in_turn(Map.merge(r, %{turn: turn, fold: %{r.fold | last_reply: nil}}), e)
   end
 
   defp in_turn(%{turn: t} = r, e) do
     marks = e |> entry_texts() |> Enum.flat_map(&marks/1)
     t = %{t | marks: t.marks ++ marks, ended: ended?(e, t.ended), fold: spoken(t.fold, e, r.to)}
+    t = if api_error?(e), do: %{t | began: nil}, else: t
     %{r | turn: t, fold: entry(r.fold, e, r.to, nil)}
   end
+
+  defp api_error?(e), do: match?({:ok, %{"isApiErrorMessage" => true}}, e)
 
   # Of a turn's own fold only its last reply is asked, which an assistant line's texts give.
   defp spoken(fold, {:ok, %{"type" => "assistant", "message" => %{"content" => c}} = e}, at)
@@ -779,8 +796,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
   defp spoken(fold, _e, _at), do: fold
 
-  defp closed(%{turn: t, fold: fold}) do
-    turn = Map.take(t, [:first, :notice, :marks, :ended])
+  defp closed(%{turn: t, fold: fold}, over) do
+    turn = t |> Map.take([:first, :notice, :marks, :ended, :began]) |> Map.put(:over, over)
     own_bytes(Map.merge(turn, %{open: open_work(fold), last: said(fold), own: said(t.fold)}))
   end
 
@@ -797,7 +814,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
   # Its turns, oldest first, the open one last.
   defp all_turns(%{turn: nil}), do: []
-  defp all_turns(r), do: Enum.reverse(r.closed, [closed(r)])
+  defp all_turns(r), do: Enum.reverse(r.closed, [closed(r, nil)])
 
   @doc "What `reply_to/3` answers over the whole text, of a reading (`reading/2`)."
   @spec reply(map, [[String.t()]]) :: :absent | {:ok, map}
@@ -849,11 +866,32 @@ defmodule CodingAgentFramework.Transcripts.Fold do
            own: t.marks == [] and t.notice,
            uuid: t.own && t.own.uuid,
            text: t.own && t.own.text,
-           closed: i < count
+           closed: i < count,
+           began: t.began,
+           over: t.over
          }, Enum.into(t.marks, seen)}
       end)
 
     turns
+  end
+
+  @doc """
+  When the turn at index `at` of a reading ran, or with nil its last one: `began` and `over`, as
+  `turns/1` has them (F-1104). `reply/2`'s `at` is the report's turn.
+
+      iex> alias CodingAgentFramework.Transcripts.Fold
+      iex> line = ~s({"type":"user","timestamp":"1970-01-01T00:00:05Z",) <>
+      ...>   ~s("message":{"content":"Look. [delivery b-1]"}}\\n)
+      iex> reading = Fold.read_on(Fold.reading("[delivery b-1]"), line)
+      iex> {Fold.ran(reading, 0), Fold.ran(Fold.reading("x"), nil)}
+      {%{began: 5000, over: nil}, %{began: nil, over: nil}}
+  """
+  @spec ran(map, non_neg_integer | nil) :: %{began: integer | nil, over: integer | nil}
+  def ran(reading, at) do
+    case Enum.at(all_turns(reading), at || -1) do
+      nil -> %{began: nil, over: nil}
+      turn -> Map.take(turn, [:began, :over])
+    end
   end
 
   @doc """
@@ -896,9 +934,9 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   @doc """
   Folds `bytes`, whole lines of the transcript from byte `from`, into `place` (`place/1`).
   Answers the place and the turns these lines closed, oldest first, each `%{i, marks, own,
-  uuid, reply}`: its index among the turns from the mark, its marks (`marks` reads them as
-  for `turns/2`), whether it is its own, its last reply's uuid, and that reply's bytes
-  `%{uuid, from, to}`, or nil for none. A turn's class is final once it closes: no later line
+  uuid, reply, began, over}`: its index among the turns from the mark, its marks (`marks` reads
+  them as for `turns/2`), whether it is its own, its last reply's uuid, that reply's bytes
+  `%{uuid, from, to}`, or nil for none, and when it ran (`turns/2`). A turn's class is final once it closes: no later line
   changes it.
   """
   @spec fold_place(map, binary, non_neg_integer, (String.t() -> [String.t()])) :: {map, [map]}
@@ -916,12 +954,11 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   end
 
   @doc """
-  The turn open at the place, as `fold_place/4` answers a closed one, or nil before the mark. It
-  has `began` too, the timestamp of its first line in wall-clock ms, or nil for none.
+  The turn open at the place, as `fold_place/4` answers a closed one, or nil before the mark.
   """
   @spec open_turn(map) :: map | nil
   def open_turn(%{turn: nil}), do: nil
-  def open_turn(%{turn: turn}), do: turn |> closed_turn() |> Map.put(:began, turn.began)
+  def open_turn(%{turn: turn}), do: closed_turn(turn, nil)
 
   @doc """
   The text of the reply in `bytes`, the whole lines a turn's `reply` names: `{:ok, text}` when
@@ -1007,7 +1044,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
         seen = Enum.take(Enum.uniq(p.turn.marks ++ p.seen), @kept_seen)
 
         {%{p | turn: turn_at(p.turn.i + 1, l, at, marks, seen), seen: seen},
-         [closed_turn(p.turn)]}
+         [closed_turn(p.turn, began(l))]}
       else
         {%{p | turn: turn_line(p.turn, l, at, marks, p.seen)}, []}
       end
@@ -1039,9 +1076,11 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     )
   end
 
+  defp began(l), do: at(JSON.decode(l))
+
   # Wall-clock ms, or nil for a line with no timestamp.
-  defp began(l),
-    do: with({:ok, %{} = e} <- JSON.decode(l), do: ms(e["timestamp"]), else: (_ -> nil))
+  defp at({:ok, %{"timestamp" => at}}), do: ms(at)
+  defp at(_line), do: nil
 
   # A reply's text joins its API message's lines (`read/4`), so its bytes start at the line
   # that began that message.
@@ -1056,6 +1095,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
         do: %{uuid: fold.last_reply.uuid, from: from, to: at + byte_size(l) + 1},
         else: t.reply
 
+    failed? = String.contains?(l, "isApiErrorMessage") and api_error?(JSON.decode(l))
+    t = if failed?, do: %{t | began: nil}, else: t
     marks = Enum.uniq(t.marks ++ found)
     %{t | fold: fold, marks: marks, carried: t.carried or carried != [], from: from, reply: reply}
   end
@@ -1063,13 +1104,15 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   defp message_id(%{message: %{id: id}}), do: id
   defp message_id(_fold), do: nil
 
-  defp closed_turn(t) do
+  defp closed_turn(t, over) do
     %{
       i: t.i,
       marks: t.marks,
       own: not t.carried and t.notice,
       uuid: t.reply && t.reply.uuid,
-      reply: t.reply
+      reply: t.reply,
+      began: t.began,
+      over: over
     }
   end
 
