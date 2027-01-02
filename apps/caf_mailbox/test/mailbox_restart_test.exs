@@ -14,7 +14,7 @@ defmodule CodingAgentFramework.MailboxRestartTest do
 
   alias CodingAgentFramework.{Accounts, Grants, Inlet, Intake, Mailbox, ScreenStandIn}
   alias CodingAgentFramework.Sessions
-  alias CodingAgentFramework.{SessionsSetup, Stream, Transcripts, WaiterStandIn}
+  alias CodingAgentFramework.{SessionsSetup, Stream, Tmux, Transcripts, WaiterStandIn}
   alias CodingAgentFramework.Mailbox.{Table, Transport}
 
   setup {SessionsSetup, :sessions}
@@ -119,6 +119,10 @@ defmodule CodingAgentFramework.MailboxRestartTest do
     wake = wake(ctx, one)
     assert {:ok, [^wake]} = submitted(ctx, 1)
 
+    # The stand-in logs a line before it draws its empty box. A row typed between the two is refused
+    # by the screen and waits for its bound (F-240).
+    assert {:ok, :drawn} = await(fn -> if not shows?(ctx, wake), do: {:ok, :drawn} end)
+
     assert {:ok, %{text: ^long}} =
              await(fn ->
                case Mailbox.withdraw_message(mailbox, "main", one) do
@@ -196,6 +200,13 @@ defmodule CodingAgentFramework.MailboxRestartTest do
   end
 
   defp wake(ctx, id), do: Transport.Typed.wake(Table.get(ctx.mtable, id).uuid)
+
+  defp shows?(ctx, line) do
+    {:ok, panes} = Tmux.list_panes(ctx.server)
+    pane = Enum.find_value(panes, &(&1.tag == "d1" && &1.pane))
+    {:ok, %{text: text}} = Tmux.capture(ctx.server, pane, "d1")
+    text =~ line
+  end
 
   # An Intake behind Bandit, its cues to the Mailbox of the moment, and a Sessions that puts the
   # waiter hook into a session's overlay, as `MailboxWaiterTest` sets them up.
