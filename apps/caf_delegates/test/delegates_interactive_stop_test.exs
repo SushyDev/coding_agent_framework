@@ -172,7 +172,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveStopTest do
   # Another sender's: the parent's own is settled by its end (F-1102).
   test "a parent's unreported stop is refused naming the message open to the delegate", ctx do
     {id, name, _u, _path} = answered_by_message(ctx)
-    {:ok, {:queued, open}} = Mailbox.notify(ctx.mailbox, name, "A run ended.", key: "run:1")
+    opts = [key: "run:1", mode: :now]
+    {:ok, {:queued, open}} = Mailbox.notify(ctx.mailbox, name, "A run ended.", opts)
     assert {:ok, %{status: status, from: from}} = Mailbox.status(ctx.mailbox, open)
     assert status in ~w(queued sending)
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)

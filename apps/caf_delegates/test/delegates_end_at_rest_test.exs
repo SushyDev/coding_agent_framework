@@ -8,7 +8,6 @@ defmodule CodingAgentFramework.DelegatesEndAtRestTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.DelegatesInteractiveSetup
-  import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, Acts, Delegates, Mailbox, Sessions, SessionsSetup}
   alias CodingAgentFramework.Transcripts
@@ -19,7 +18,9 @@ defmodule CodingAgentFramework.DelegatesEndAtRestTest do
   setup {SessionsSetup, :sessions}
   setup {CodingAgentFramework.DelegatesInteractiveSetup, :interactive}
 
-  @press [after: 100, every: 100, times: 3]
+  @press 60_000
+  # Of a reader that answers nothing: each read of the end runs out of it.
+  @subject_read_bound 500
   # `Delegates`' own default.
   @open_bound 14_400_000
 
@@ -53,7 +54,7 @@ defmodule CodingAgentFramework.DelegatesEndAtRestTest do
     test "is not settled beside another sender's, which refuses the end", ctx do
       {_id, name} = finished(ctx)
       {:ok, {:queued, mine}} = Mailbox.message(ctx.mailbox, "main", name, "One more thing.")
-      {:ok, {:queued, other}} = Mailbox.notify(ctx.mailbox, name, "A run ended.", key: "run:1")
+      {:ok, {:queued, other}} = run_ended(ctx, name)
 
       assert {:refused, {:open, [^other]}} = end_it(ctx, name)
 
@@ -156,8 +157,8 @@ defmodule CodingAgentFramework.DelegatesEndAtRestTest do
     # NoReplyLost: a read that did not come in time says nothing of a reply. The parent's word that
     # no report is owed ends it all the same.
     test "answers a plain end unknown while its transcript is not read", ctx do
-      ctx = unread(ctx)
       {id, name} = gone(ctx, [reply("m1", "Done: all green."), turn_end()], false)
+      ctx = restart_with(ctx, Keyword.put(ctx.dopts, :read_bound, @subject_read_bound))
       assert {:unknown, {:turn_unread, _why}} = end_it(ctx, name)
       assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
 
@@ -168,7 +169,7 @@ defmodule CodingAgentFramework.DelegatesEndAtRestTest do
     test "is not ended past another sender's message", ctx do
       ctx = undecided(ctx)
       {id, name} = gone(ctx)
-      {:ok, {:queued, other}} = Mailbox.notify(ctx.mailbox, name, "A run ended.", key: "run:1")
+      {:ok, {:queued, other}} = run_ended(ctx, name)
       assert {:refused, {:open, [^other]}} = end_it(ctx, name)
       assert %{status: "running"} = Table.get(ctx.dtable, id)
     end
@@ -206,7 +207,7 @@ defmodule CodingAgentFramework.DelegatesEndAtRestTest do
   defp message_turn, do: [user("Is it green?"), reply("m2", "Green."), turn_end()]
 
   # As a move that failed on both accounts leaves it: its process gone, its agent row `stopped`, and
-  # its worktree removed since. `read?` false leaves its transcript unread.
+  # its worktree removed since. With `read?` false its transcript's reader answers nothing more.
   defp gone(ctx, entries \\ message_turn(), read? \\ true) do
     {id, sid} = idle_delegate(ctx, "unit/one")
     %{name: name} = Table.get(ctx.dtable, id)
@@ -215,7 +216,8 @@ defmodule CodingAgentFramework.DelegatesEndAtRestTest do
     :ok = :sys.suspend(ctx.delegates)
     lines(transcript_path(ctx, sid), entries)
     assert {:ok, _} = Sessions.stop(ctx.dopts[:sessions], name, press: @press)
-    if read?, do: Transcripts.read(ctx.dopts[:transcripts])
+    reader = ctx.dopts[:transcripts]
+    if read?, do: Transcripts.read(reader), else: :sys.suspend(reader)
     agent = Agents.get(ctx.agents, name)
     assert %{status: "stopped", move: nil, session_id: ^sid} = agent
     File.rm_rf!(agent.cwd)
@@ -238,13 +240,9 @@ defmodule CodingAgentFramework.DelegatesEndAtRestTest do
     Map.put(restart_with(%{ctx | dopts: dopts}, dopts), :told, told)
   end
 
-  # The transcripts' reader answers no read.
-  defp unread(ctx) do
-    hold = start_supervised!({Hold, {ctx.dopts[:transcripts], self()}})
-    :ok = Hold.lose(hold, &match?({:by, _, {:read, [_ | _]}}, &1), :unsent)
-    dopts = Keyword.put(ctx.dopts, :transcripts, hold)
-    restart_with(%{ctx | dopts: dopts}, dopts)
-  end
+  # Another sender's message, which wakes.
+  defp run_ended(ctx, name),
+    do: Mailbox.notify(ctx.mailbox, name, "A run ended.", key: "run:1", mode: :now)
 
   defp with_acts(ctx) do
     spec = [db: Path.join(ctx.dir, "acts.db"), start_id: "s1", host: "test", instance: "t"]
