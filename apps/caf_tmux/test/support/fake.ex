@@ -110,10 +110,15 @@ defmodule CodingAgentFramework.Tmux.Fake do
         {{:refused, :no_server}, st}
 
       st ->
-        client = %{tty: tty, session: session, created: st.ticks + 1}
+        client = %{tty: tty, session: session, created: st.ticks + 1, quiet: 0}
         {:ok, %{st | ticks: st.ticks + 1, clients: Map.put(st.clients, tty, client)}}
     end)
   end
+
+  @doc "Test aid: the last input of the terminal at `tty` was `seconds` ago."
+  @spec quiet(t, String.t(), non_neg_integer) :: :ok
+  def quiet(%__MODULE__{} = s, tty, seconds),
+    do: Agent.update(s.pid, &put_in(&1, [:clients, tty, :quiet], seconds), s.timeout)
 
   @doc "Test aid: the terminal at `tty` detaches."
   @spec detach(t, String.t()) :: :ok
