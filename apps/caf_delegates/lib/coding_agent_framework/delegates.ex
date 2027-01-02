@@ -681,7 +681,9 @@ defmodule CodingAgentFramework.Delegates do
     goes on to Sessions. A forced stop skips the report checks too (F-516): a delegate whose
     report will never come is ended, its row `finished` with report `unreported` when it had
     none, once its turn reads ended (else `{:refused, {:not_idle, "busy"}}`); a held report
-    stays held and is delivered as before. A last reply whose report still waited for open work
+    stays held and is delivered as before. An interactive one that waits at a dialog is ended too
+    (F-1092): `{:ok, {:stopped, at}}`, `at` the map of `Sessions.stop/3`, with `report:` what was
+    written of its report, if anything. A last reply whose report still waited for open work
     goes to the parent in a notice that names the work, `{:ok, {:stopped, :last_reply}}`; one
     that could not be read is told as such, `{:ok, {:stopped, :reply_unread}}` (F-975). A
     headless delegate that lives while its event log lost its end (F-974) answers each stop
@@ -6714,21 +6716,26 @@ defmodule CodingAgentFramework.Delegates do
   # The stop's report check: what lets a stop go on, `{:ok, %{status: "delivered"}}`, or the
   # report that refuses it. A forced stop skips it (F-516). Its row with no report is written
   # `unreported` before Sessions ends it, so it reads the turn ended first: a turn that runs
-  # keeps its row as it is, and Sessions would refuse it anyway.
+  # keeps its row as it is, and Sessions would refuse it anyway. An interactive one that stands
+  # at a dialog is one Sessions ends (F-1092).
   defp reported(s, row, agent, fold, :force, _took) do
-    case row.report == "none" and ended_turn(s, agent, fold) do
-      {:ok, false} -> {:refused, {:not_idle, "busy"}}
+    case row.report == "none" and turn_state(s, agent, fold) do
+      {:ok, :waiting} -> if Agents.headless?(agent), do: running_turn(), else: delivered()
+      {:ok, turn} when turn != :ended -> running_turn()
       :unread -> {:unknown, :turn_unread}
-      _ended_or_reported -> {:ok, %{status: "delivered"}}
+      _ended_or_reported -> delivered()
     end
   end
 
   # F-641: a report this stop took is stored in `Mailbox` and is delivered as any other; the
   # agent row ends only once it is, as after a forced stop.
-  defp reported(_s, _row, _agent, _fold, _how, :report_taken), do: {:ok, %{status: "delivered"}}
+  defp reported(_s, _row, _agent, _fold, _how, :report_taken), do: delivered()
 
   defp reported(s, row, agent, _fold, how, nil),
     do: report(s, row) |> unreported(s, row, agent, how == :unreported)
+
+  defp running_turn, do: {:refused, {:not_idle, "busy"}}
+  defp delivered, do: {:ok, %{status: "delivered"}}
 
   # F-641 (`Delegate.tla`'s StopTakes): a parent's stop of an interactive delegate idle with its
   # report not read yet. Its turn ended and nothing is due to it (`idle_state/4`), but the walk
@@ -6754,6 +6761,11 @@ defmodule CodingAgentFramework.Delegates do
   # The stop says what it wrote of the report: one it took (F-641), or none (`unreported`); or
   # that a report may be in lines of its log that were lost (F-974).
   defp stopped({:ok, :stopped}, said) when said != nil, do: {:ok, {:stopped, said}}
+
+  # A forced end at a dialog has its own word (F-1092); what was written of the report goes in it.
+  defp stopped({:ok, {:stopped, at}}, said) when said != nil,
+    do: {:ok, {:stopped, Map.put(at, :report, said)}}
+
   defp stopped(reply, _said), do: reply
 
   defp report(s, row) do

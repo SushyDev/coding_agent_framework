@@ -425,13 +425,14 @@ defmodule CodingAgentFramework.Mains do
   `ended`, so the app's end of an owner's services ends every one it owns, kept ones too. Its
   name never starts again. Answers `{:ok, :ended}` or what `Sessions.end_main/3` answers.
   Options: `:timeout`, and `force: true` (F-170), the operator's forced end, whose stop does not
-  wait for the rows to the session (`Sessions.stop/3`).
+  wait for the rows to the session (`Sessions.stop/3`). Forced, it ends a session that stands at a
+  dialog too, with whatever runs beside the dialog, and answers `{:ok, {:ended, at}}` (F-1092).
 
       Mains.end_main(mains, "app-epic")
       #=> {:ok, :ended}
       #=> {:refused, {:delegates, ["app-epic-api"]}}
   """
-  @spec end_main(GenServer.server(), String.t(), keyword) :: outcome(:ended)
+  @spec end_main(GenServer.server(), String.t(), keyword) :: outcome(:ended | {:ended, map})
   def end_main(mains, name, opts \\ []) do
     force = Keyword.get(opts, :force, false)
 

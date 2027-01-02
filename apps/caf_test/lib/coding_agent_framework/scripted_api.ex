@@ -23,6 +23,7 @@ defmodule CodingAgentFramework.ScriptedApi do
   - `{:text, text}`: an answer, ended `end_turn`; `{:text, text, tokens}` reports that many
     input tokens, so the CLI takes its context to be that large;
   - `{:tool, name, input}`: a short text and one `tool_use`, ended `tool_use`;
+  - `{:tools, [{name, input}]}`: as `:tool`, with one `tool_use` for each, in one answer;
   - `{:limit, window, seconds}`: a 429 with the unified `rejected` headers for `window`
     (`"five_hour"`, `"seven_day"`, `"seven_day_opus"` or `"seven_day_sonnet"`), its reset that
     many seconds after the server starts. Until that reset every request of the step gets the
@@ -393,6 +394,10 @@ defmodule CodingAgentFramework.ScriptedApi do
 
       {:tool, tool, input} ->
         reply([{:text, "Calling #{tool}."}, {:tool, tool, input}], "tool_use", script, now)
+
+      {:tools, calls} ->
+        tools = for {tool, input} <- calls, do: {:tool, tool, input}
+        reply([{:text, "Calling #{length(calls)} tools."} | tools], "tool_use", script, now)
 
       {:usage, tokens, {:text, text}} ->
         reply([{:text, text}], "end_turn", script, now, tokens)

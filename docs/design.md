@@ -7818,7 +7818,7 @@ Before F-644 each progress notice woke the parent, a whole turn that read it and
 
 
 **Ending a session** is SIGTERM to its pid, by the row's pid and start time, once its session
-file says `idle` and no `Mailbox` row to the session is `sending`; once its row is `stopping`,
+file says `idle` (or `waiting`, for the operator's forced end: F-1092) and no `Mailbox` row to the session is `sending`; once its row is `stopping`,
 `Mailbox` neither marks nor hands on a row to it (F-122's new-1; `Delivery.tla`'s `IdleRead`,
 `Open`). The mark and the hand-on are two steps, and an answer takes a moment to become a turn,
 so refusing a new mark alone lets a row marked before the stop start a turn the SIGTERM cuts.
@@ -8547,13 +8547,34 @@ answer is not framed: its JSON names the delegate.
 `ForcedByOperator`). An end waits for every row in flight to the session to settle (`{:sending,
 ids}`), and a session that never takes a turn (one not logged in, say) never settles one. The
 operator's `end` takes `force: true`, of either kind: the session is ended as usual, SIGTERM once
-its file reads idle, but whatever row to it is in flight. Once its process is gone, each row
+its file reads idle, or `waiting` at a dialog (F-1092, below), but whatever row to it is in
+flight. Once its process is gone, each row
 still `sending` to it settles `unknown` with reason `ended_while_sending`
 (`Mailbox.ended_while_sending/3`, and `Mailbox`'s own settle, F-172): never resent, never
 counted delivered, and no later evidence
 changes it (`UnknownStays`). The forced end is the operator's alone; an agent's is refused
 `{:operator_only, :force}`. The act is a row in `Acts` before it acts, and each row's settle is
 a row of its own (`settle`, outcome `unknown`, detail the row's id).
+
+**A forced end at a dialog** (F-1092; `StopClaim.tla`'s DialogIsForced and ForcedStops;
+`Break_StopClaim_ForceCutsBusy`, `Break_StopClaim_ForceWaitsAtDialog`,
+`Break_StopClaim_ParentCutsDialog`). An agent at a dialog that nobody can answer, such as one
+`Screen` does not read, never reads idle, so no end could reach it. The operator's forced end, and
+only that, sends SIGTERM at `waiting` as it does at `idle`, never at `busy` or `shell`.
+
+- It reads the session file alone, not the screen, so it is the same for a dialog that is read
+  and one that is not. It presses no key. An open permission request closes as its hook's
+  connection does when the process ends (`lost`), and no answer is recorded.
+- It cuts the open turn, and any tool, subagent or background command beside the dialog. Claude
+  Code 2.1.358 writes `waiting` with one and without, so the answer claims neither. Refusing
+  when something may run would leave a hung tool beside a dialog with no way out.
+- The answer is `{:stopped, at}` or `{:ended, at}`, `at` what the file said: `session_file`
+  `waiting`, `waiting_for` as its `waitingFor`, and `cut`, what was lost.
+- The read and the SIGTERM are one step of `Sessions`, as at `idle`. A person may still answer
+  the dialog between the two, and that turn is cut. No read closes that gap, so the answer says
+  what was read, not what the turn did after.
+- Every other stop is refused `{:not_idle, "waiting"}`: a plain end, a parent's, a move's and a
+  refresh's.
 
 **A delegate whose agent row another start took** (F-542, `Delegate.tla`'s NameTaken,
 OrphanSettled and OrphanSettles; `Break_Delegate_NoOrphanSettle`). A name has one agent row,
@@ -8591,7 +8612,8 @@ not be stopped by anyone, so the operator's forced stop ends it whatever its rep
 - It skips the check for rows open to the delegate, and an unsettled agent row (`not_settled`).
 - It keeps the rest: a move under way refuses it, an already stopped delegate answers
   `already_stopped`, a headless stop still compares the log's offset, and the session is ended
-  only once its turn reads ended. A forced stop never cuts a turn (`NoCutTurn`). The exception is a
+  only once its turn reads ended. A forced stop never cuts a turn that runs (`NoCutTurn`). There
+  are two exceptions. One is an interactive delegate at a dialog (F-1092, above). The other is a
   live headless delegate whose turn nobody can read: its event log was cut (F-974,
   `StreamCut.tla`), or its stored row can't be read (F-978).
 - A row with no report and no reply held is written `finished` with report `unreported`, as a

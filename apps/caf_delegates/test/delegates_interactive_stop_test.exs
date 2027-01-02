@@ -9,8 +9,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveStopTest do
   import CodingAgentFramework.DelegatesInteractiveSetup
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Accounts, Delegates, Mailbox}
-  alias CodingAgentFramework.ScreenStandIn
+  alias CodingAgentFramework.{Accounts, Delegates, Intake, Mailbox}
+  alias CodingAgentFramework.{ScreenStandIn, Store}
   alias CodingAgentFramework.{SessionsSetup, Transcripts}
   alias CodingAgentFramework.Transcripts.Fold
   alias CodingAgentFramework.Delegates.Table
@@ -60,6 +60,88 @@ defmodule CodingAgentFramework.DelegatesInteractiveStopTest do
     assert text =~ "The suite is still running"
     assert text =~ "Green: all 12 tests pass."
     assert {:ok, %{kind: "reply", from: ^name}} = Mailbox.answer_to(ctx.mailbox, u)
+  end
+
+  # F-1092, `StopClaim.tla`'s DialogIsForced and ForcedStops: the delegate waits at a permission
+  # dialog, its request held for an answer. Its parent can't end it. The operator's forced end
+  # does, and the request closes as its hook's connection does, with no decision written.
+  test "the operator's forced end alone ends a delegate at a dialog, its request open", ctx do
+    {id, sid} = idle_delegate(ctx, "unit/one")
+    name = Table.get(ctx.dtable, id).name
+    pid = Agents.get(ctx.agents, name).pid
+    me = self()
+
+    body = %{"hook_event_name" => "PermissionRequest", "session_id" => sid, "tool_name" => "Bash"}
+    body = Map.merge(body, %{"tool_use_id" => "t1", "tool_input" => %{"command" => "ls"}})
+
+    # The hook's connection, as `Intake.Plug` is: it lives as long as the process that made it.
+    hook =
+      spawn(fn ->
+        {:ok, {:held, held, ref, _wait}} = Intake.post(ctx.intake, "work", JSON.encode!(body))
+        send(me, {:held, held})
+
+        receive do
+          {^ref, decided} -> send(me, {:decided, decided})
+          :process_ended -> :ok
+        end
+      end)
+
+    assert_receive {:held, held}, scaled(5_000)
+    shell!(ctx, sid, "waiting", %{"waitingFor" => "permission prompt"})
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+
+    for fix <- [:end, {:end, :unreported}] do
+      assert {:refused, _} = Delegates.fix(ctx.delegates, "main", name, fix, state)
+      assert alive?(pid)
+      assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    end
+
+    assert :ok = Delegates.fix_check({:end, :force}, state)
+
+    assert {:ok, {:stopped, at}} =
+             Delegates.fix(ctx.delegates, "main", name, {:end, :force}, state)
+
+    assert %{session_file: "waiting", waiting_for: "permission prompt", report: :unreported} = at
+    refute alive?(pid)
+    assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
+
+    send(hook, :process_ended)
+    {:ok, db} = Store.open_read_only(ctx.dopts[:intake_db])
+    sql = "SELECT hold, decision FROM intake_events WHERE id = ?1"
+
+    {:ok, row} =
+      await(fn ->
+        case Store.query(db, sql, [held]) do
+          [["held", _]] -> nil
+          [row] -> {:ok, row}
+        end
+      end)
+
+    assert ["lost", nil] = row
+    refute_received {:decided, _}
+    assert ScreenStandIn.escapes(ctx.dir) == 0
+  end
+
+  # F-1092, `StopClaim.tla`'s NoCutTurn: the same end is refused while the turn runs, and its row
+  # keeps its report. Once the file says `waiting`, it goes through.
+  test "a forced end is refused while the turn runs, and goes through at its dialog", ctx do
+    {id, sid} = idle_delegate(ctx, "unit/one")
+    name = Table.get(ctx.dtable, id).name
+    shell!(ctx, sid, "busy")
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+    force = fn -> Delegates.fix(ctx.delegates, "main", name, {:end, :force}, state) end
+
+    assert {:refused, {:not_idle, "busy"}} = force.()
+    assert alive?(Agents.get(ctx.agents, name).pid)
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+
+    shell!(ctx, sid, "waiting", %{}, "busy")
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+
+    assert {:ok, {:stopped, %{session_file: "waiting", report: :unreported}}} =
+             Delegates.fix(ctx.delegates, "main", name, {:end, :force}, state)
+
+    assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
   end
 
   # F-688, `StopClaim.tla`'s UnreportedChecks and UnreportedStops. The brief's turn ended with

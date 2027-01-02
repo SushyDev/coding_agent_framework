@@ -110,6 +110,17 @@ defmodule CodingAgentFramework.Operator do
 
       Operator.end(mcp, "app-epic", force: true)
       #=> {:ok, %{done: :ended, act: 12, unknown: [7]}}
+
+  A forced end also ends an interactive agent that waits at a dialog, read or not (F-1092). It
+  presses no key, and the dialog gets no answer. It cuts the open turn, and any tool, subagent or
+  background command beside the dialog. The session file does not say whether one runs, so a panel
+  says this in its confirm. `done` then names what the file said just before the end: `{:stopped,
+  at}` for a delegate, `{:ended, at}` for a main session. A turn that runs still refuses it
+  (`{:not_idle, "busy"}`).
+
+      Operator.end(mcp, "app-unit-api", force: true)
+      #=> {:ok, %{done: {:stopped, %{session_file: "waiting", waiting_for: "permission prompt",
+      #=>   cut: "the open turn, and any tool, …", report: :unreported}}, …}}
   """
   # `end` is a reserved word, so the definition quotes it; a caller writes `Operator.end(…)`.
   @spec unquote(:end)(GenServer.server(), String.t(), keyword) :: answer
