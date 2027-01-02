@@ -216,9 +216,13 @@ defmodule CodingAgentFramework.SessionsUnreadWaitTest do
     body = %{"hook_event_name" => "PermissionRequest", "session_id" => row(ctx).session_id}
     call = %{"tool_use_id" => "t1", "tool_name" => "Bash", "tool_input" => %{"command" => "ls"}}
     body = Map.merge(body, call)
-    assert {:ok, {:held, held, _ref, _wait}} = Intake.post(intake, "work", JSON.encode!(body))
+    assert {:ok, {:held, held, ref, _wait}} = Intake.post(intake, "work", JSON.encode!(body))
     silent(ctx)
-    assert {:ok, _} = Intake.answer(intake, held, :allow, by: "sam")
+    answer = Task.async(fn -> Intake.answer(intake, held, :allow, by: "sam") end)
+    # This process posted, so it is the holder that writes the decision, as the hook's plug does.
+    assert_receive {^ref, {:decision, _allow}}, scaled(5_000)
+    Intake.written(intake, held, ref)
+    assert {:ok, _} = Task.await(answer, scaled(10_000))
     assert {_start, _ms} = look(ctx)
 
     for {on, off} <- [
