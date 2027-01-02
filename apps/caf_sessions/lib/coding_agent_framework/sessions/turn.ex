@@ -8,8 +8,8 @@ defmodule CodingAgentFramework.Sessions.Turn do
     in order and a `result` closes a turn, so one read of the fold decides. A background command
     of its own that still runs (the fold's `tasks`) keeps it `:running` after its `result`: the
     command's end wakes it (F-171).
-  - **An interactive session** (`interactive/3`): its session file's `status`, as `Registry`
-    reads it, and whether `Intake` holds its waiter (`Intake.waiter?/4`). The file alone is one
+  - **An interactive session** (`interactive/4`): its session file's `status`, as `Registry`
+    reads it and `behind/3` takes it beside the row, and whether `Intake` holds its waiter (`Intake.waiter?/4`). The file alone is one
     read, and one read is never the only sign that a turn has ended when it decides a write
     (F-113's new-2): only the two together are `:ended`. The file alone that reads idle is
     `:idle`, which a write must check again by a second reading of its own (R8's box check).
@@ -42,9 +42,9 @@ defmodule CodingAgentFramework.Sessions.Turn do
       iex> alias CodingAgentFramework.Sessions.Turn
       iex> row = %{status: "running", role: "parent", pid: 7, proc_start: "Tue Nov 17 09:00:00 2026"}
       iex> files = [%{pid: 7, proc_start: "Tue Nov 17  09:00:00 2026", alive: :live, status: "idle"}]
-      iex> Turn.interactive(row, files, true)
+      iex> Turn.interactive(row, files, true, 1_795_000_000_000)
       :ended
-      iex> Turn.interactive(row, files, false)
+      iex> Turn.interactive(row, files, false, 1_795_000_000_000)
       :idle
       iex> Turn.headless(%{status: "running", role: "delegate"}, %{idle: false, gone: false})
       :running
@@ -70,13 +70,17 @@ defmodule CodingAgentFramework.Sessions.Turn do
 
   @doc """
   The turn state of `row` by its kind: `headless/2` with `evidence.fold` for a headless
-  session, `interactive/3` with `evidence.files` and `evidence.waiter` for the others.
+  session, `interactive/4` with `evidence.files`, `evidence.waiter` and `evidence.now` for the
+  others.
   """
   @spec of(map, map) :: t
   def of(row, evidence) do
-    if Agents.headless?(row),
-      do: headless(row, evidence[:fold]),
-      else: interactive(row, evidence[:files] || [], Map.get(evidence, :waiter, :unread))
+    if Agents.headless?(row) do
+      headless(row, evidence[:fold])
+    else
+      waiter = Map.get(evidence, :waiter, :unread)
+      interactive(row, evidence[:files] || [], waiter, Map.fetch!(evidence, :now))
+    end
   end
 
   @doc """
@@ -147,23 +151,23 @@ defmodule CodingAgentFramework.Sessions.Turn do
 
   @doc """
   An interactive session's turn: `:dialog` while its row waits on a dialog, `:not_running` for
-  any other row that is not `running`, `:limited` while it is; then its session file among `files` (`file/2`) and
-  `waiter`, `true` when `Intake` holds the session's waiter,
+  any other row that is not `running`, `:limited` while it is; then its session file among `files`
+  (`file/2`, as `behind/3` takes it at `now`, wall-clock ms) and `waiter`, `true` when `Intake` holds the session's waiter,
   `false` when it does not, `:unread` when it was not read. Only a file that reads idle, or
   `shell` (`:background`), with a waiter held is `:ended`; a waiter held while the file reads
   busy is a turn a person's prompt started, `:running`.
 
-      iex> CodingAgentFramework.Sessions.Turn.interactive(%{status: "dialog"}, [], false)
+      iex> CodingAgentFramework.Sessions.Turn.interactive(%{status: "dialog"}, [], false, 0)
       :dialog
   """
-  @spec interactive(map, [map], boolean | :unread) :: t
-  def interactive(row, files, waiter) do
+  @spec interactive(map, [map], boolean | :unread, integer) :: t
+  def interactive(row, files, waiter, now) do
     cond do
       Agents.running?(row) and Agents.limit(row) != nil ->
         :limited
 
       Agents.running?(row) ->
-        case file_state(file(row, files)) do
+        case file_state(behind(row, file(row, files), now)) do
           ended when ended in [:idle, :background] and waiter == true -> :ended
           state -> state
         end
@@ -182,6 +186,8 @@ defmodule CodingAgentFramework.Sessions.Turn do
   turn ended and a background command of it still runs, measured on Claude Code 2.1.322),
   `:waiting`, `:idle`, `:gone` for a file whose process is not live, `:unread` with no file or
   a status this build does not know (the field is not documented, and is checked per release).
+  `:waiting` may be the framework's own side question: a caller that has the agent's row takes
+  the file through `behind/3` first.
 
   Who reads `:background` how (F-406): `Mailbox`'s delivery as an ended turn, since Claude Code
   takes a typed line then (`Delivery.tla`'s `Ended`, `IntoShell`); the `Tracker` shows it as
@@ -204,6 +210,46 @@ defmodule CodingAgentFramework.Sessions.Turn do
   def file_state(%{alive: :live, status: "idle"}), do: :idle
   def file_state(%{alive: alive}) when alive in [:gone, :replaced], do: :gone
   def file_state(_), do: :unread
+
+  @doc """
+  Whether `file` says that a panel or dialog is open over the session (`waitingFor` `dialog open`):
+  a side question's, the exit menu's. A turn's permission prompt says `permission prompt`.
+
+      iex> file = %{status: "waiting", extra: %{"waitingFor" => "dialog open"}}
+      iex> CodingAgentFramework.Sessions.Turn.panel?(file)
+      true
+      iex> CodingAgentFramework.Sessions.Turn.panel?(%{file | extra: nil})
+      false
+  """
+  @spec panel?(map | nil) :: boolean
+  def panel?(%{status: "waiting", extra: %{"waitingFor" => "dialog open"}}), do: true
+  def panel?(_file), do: false
+
+  @doc """
+  `row`'s session file `file` as it reads behind the framework's own side question at `now` (F-1105,
+  `model/tla/Aside.tla`'s Ours): with the status it had before the panel opened. Any other file is
+  answered as it is, and so is one that waits at anything but an open panel, or that was written
+  before the row's `aside`: that dialog is a person's to answer.
+
+      iex> alias CodingAgentFramework.Sessions.Turn
+      iex> row = %{started_at: 5, aside: ~s({"start":5,"status":"shell","at":10,"until":20})}
+      iex> open = %{"waitingFor" => "dialog open"}
+      iex> file = %{alive: :live, status: "waiting", status_updated_at: 12, extra: open}
+      iex> Turn.file_state(Turn.behind(row, file, 15))
+      :background
+      iex> Turn.file_state(Turn.behind(row, file, 20))
+      :waiting
+  """
+  @spec behind(map, map | nil, integer) :: map | nil
+  def behind(row, file, now) do
+    with true <- panel?(file),
+         %{"status" => status, "at" => at} <- Agents.aside(row, now),
+         written when is_integer(written) and written >= at <- file[:status_updated_at] do
+      %{file | status: status}
+    else
+      _ -> file
+    end
+  end
 
   @doc """
   The session file among `files` (`Registry`'s rows) that names `row`'s process: its pid and

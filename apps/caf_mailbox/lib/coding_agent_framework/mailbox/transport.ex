@@ -368,7 +368,7 @@ defmodule CodingAgentFramework.Mailbox.Transport.Typed do
   def seen(bytes, uuid), do: Waiter.seen(bytes, uuid)
 
   @doc """
-  The `Inlet`'s turn check, from `Sessions.Turn.interactive/3` read in the write's step: `:ok`
+  The `Inlet`'s turn check, from `Sessions.Turn.interactive/4` read in the write's step: `:ok`
   for `:idle` (the file reads idle, and no waiter is held) and for `:background` (the file
   reads `shell`: the turn ended with a background command still running, which takes a typed
   line as an idle one does; F-406, `Delivery.tla`'s `Ended`), when the row's process is still

@@ -449,6 +449,35 @@ defmodule CodingAgentFramework.Tracker.TreeTest do
              Tree.agents(%{{"h", "agents"} => agents})
   end
 
+  # F-1105: the view tells the framework's own side question from a dialog, by the `waitingFor`
+  # the fold keeps and the clock its caller gives.
+  test "the framework's own side question is no wait on a screen" do
+    start = "Tue Nov 17 09:00:00 2026"
+    aside = ~s({"start":5,"question":"Say OK.","status":"idle","at":10,"until":20})
+    m = Map.merge(@main, %{status: "running", session_id: "s0", pid: 7, proc_start: start})
+    m = Map.merge(m, %{started_at: 5, aside: aside})
+    file = %{id: 1, host: "h", account: "w", pid: 7, proc_start: start, alive: :live}
+    file = Map.merge(file, %{status: "waiting", status_updated_at: 12})
+
+    state = fn waiting_for, opts ->
+      rows = [Map.put(file, :extra, %{"waitingFor" => waiting_for})]
+
+      {fold, _} =
+        Fold.new()
+        |> Fold.source("registry:h:w", {"h", "w"}, :sessions)
+        |> Fold.read("registry:h:w", :all, {:ok, %{read_at: 1, rows: rows}})
+
+      view = Map.put(Fold.view(fold, 2), {"h", "agents"}, %{agents: [%{key: 1, row: m}]})
+      %{agents: [%{state: state}]} = Tree.agents(view, opts)
+      state
+    end
+
+    assert state.("dialog open", now: 15) == "idle"
+    assert state.("dialog open", now: 20) == "waiting"
+    assert state.("dialog open", []) == "waiting"
+    assert state.("permission prompt", now: 15) == "waiting"
+  end
+
   # F-180: no session file exists while a startup dialog is shown, so a builder on one read as
   # `unread`; its row says `dialog`, and the view says so, with the dialog it waits on.
   test "a session on a startup dialog is `dialog`, never idle, and names the dialog" do

@@ -403,7 +403,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveStartTest do
         end
       end)
 
-    assert SessionsTurn.of(row, %{files: [], waiter: false}) == :dialog
+    assert SessionsTurn.of(row, %{files: [], waiter: false, now: 0}) == :dialog
 
     # Past the bound, nothing tells the parent it is idle.
     for _ <- 1..2 do

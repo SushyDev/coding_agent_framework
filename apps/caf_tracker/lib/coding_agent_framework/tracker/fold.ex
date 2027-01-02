@@ -40,6 +40,9 @@ defmodule CodingAgentFramework.Tracker.Fold do
               {k, &is_binary/1}
             end)
 
+  # What of a file's other fields the tree reads: whether an open panel is what it waits on (F-1105).
+  @extra ["waitingFor"]
+
   @doc "An empty fold."
   @spec new() :: t
   def new, do: %__MODULE__{}
@@ -498,13 +501,14 @@ defmodule CodingAgentFramework.Tracker.Fold do
     Map.merge(fields, %{
       key: key,
       alive: if(alive in @alive, do: alive, else: :unknown),
+      extra: if(is_map(row[:extra]), do: Map.take(row.extra, @extra), else: %{}),
       problems: if(own, do: [own], else: []) ++ wrong
     })
   end
 
   defp entry(:sessions, key, _row) do
     fields = Map.new(@fields, fn {k, _} -> {k, nil} end)
-    Map.merge(fields, %{key: key, alive: :unknown, problems: [:not_a_map]})
+    Map.merge(fields, %{key: key, alive: :unknown, extra: %{}, problems: [:not_a_map]})
   end
 
   defp entry(_kind, key, row), do: %{key: key, row: row}

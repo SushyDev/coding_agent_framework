@@ -103,6 +103,10 @@ defmodule CodingAgentFramework.Sessions.Table do
   interactive session's pane was last read in, as JSON (`Sessions.Compaction`), NULL when none.
   It names the start it was read of, so a later one reads none.
 
+  **A side question of the framework's own** (F-1105; `model/tla/Aside.tla`): `aside` says, as JSON,
+  that the panel over an interactive session is the framework's, and until when
+  (`CodingAgentFramework.Sessions.Agents.aside/2`), NULL when none. It names its start too.
+
   **The app's metadata** (F-154): `meta` is a map of the embedding app's own keys as JSON
   (`meta_text/1`), given at a start (`Sessions.start/5`'s `meta:`) or set since
   (`Sessions.put_meta/4`), NULL for none. The app reads it back through
@@ -151,7 +155,7 @@ defmodule CodingAgentFramework.Sessions.Table do
               dialog answers end_asked ended_at meta usage_limit menu title trust effort
               effort_source model_id claude session_name name_source unreadable logged_out
               released_at move_waits mcp move_program launch_settings expects compacting
-              start_order ran_on share_ask)a
+              start_order ran_on share_ask aside)a
 
   # What a feed of agents sends (F-755), so a write that changes none of it stamps nothing. Left
   # out: `id`, the key; `updated_at`, the last write's time; `proc_start`, which only tells one
@@ -174,7 +178,7 @@ defmodule CodingAgentFramework.Sessions.Table do
     claude TEXT, session_name TEXT, name_source TEXT, unreadable TEXT, logged_out TEXT,
     released_at INTEGER, move_waits TEXT, mcp TEXT, move_program TEXT,
     launch_settings TEXT, expects TEXT, compacting TEXT, start_order TEXT, ran_on TEXT,
-    share_ask TEXT, version INTEGER NOT NULL DEFAULT 0, UNIQUE (host, name));
+    share_ask TEXT, aside TEXT, version INTEGER NOT NULL DEFAULT 0, UNIQUE (host, name));
   CREATE INDEX IF NOT EXISTS agents_status ON agents (host, status);
   CREATE INDEX IF NOT EXISTS agents_cwd ON agents (host, cwd);
   CREATE INDEX IF NOT EXISTS agents_parent ON agents (host, parent);
@@ -203,7 +207,8 @@ defmodule CodingAgentFramework.Sessions.Table do
   # the MCP config files its launch named (F-781c), a refresh's programs (F-788), the live settings
   # a start's own file held (F-895), what a headless start's init should show (F-893), a compaction
   # that runs (F-884), the order a start carries out (F-891), the accounts a
-  # conversation ran on (F-1066), and the feed clock's version (F-755): 0 on a row an earlier build wrote,
+  # conversation ran on (F-1066), the framework's own side question (F-1105), and the feed clock's
+  # version (F-755): 0 on a row an earlier build wrote,
   # before any stamped change.
   @added [
     agents: [
@@ -241,6 +246,7 @@ defmodule CodingAgentFramework.Sessions.Table do
       "start_order TEXT",
       "ran_on TEXT",
       "share_ask TEXT",
+      "aside TEXT",
       "version INTEGER NOT NULL DEFAULT 0"
     ]
   ]
@@ -375,7 +381,8 @@ defmodule CodingAgentFramework.Sessions.Table do
                :compacting,
                :start_order,
                :ran_on,
-               :share_ask
+               :share_ask,
+               :aside
              ])
 
       Store.transaction(db, fn ->
@@ -595,7 +602,7 @@ defmodule CodingAgentFramework.Sessions.Table do
   @doc """
   Sets `fields` (status, reason, viewer, pid, session_id, proc_start, deadline, worktree,
   parent, project, dialog, answers, end_asked, meta, usage_limit, menu, unreadable, logged_out,
-  effort,
+  aside, effort,
   effort_source,
   model, model_id, release (a start's read again, F-410),
   and a move's `move`, `move_from`, `move_to`, `move_act`, `move_deadline`, `move_waits`,

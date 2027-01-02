@@ -4723,7 +4723,9 @@ defmodule CodingAgentFramework do
     with %{} = row <- Sessions.Agents.get(w.agents, name),
          true <- Sessions.Agents.running?(row),
          {:ok, %{rows: files}} <- Registry.rows(pid.(:registry), row.account) do
-      case Sessions.Turn.file(row, files) do
+      file = Sessions.Turn.file(row, files)
+
+      case Sessions.Turn.behind(row, file, System.os_time(:millisecond)) do
         nil -> {:ok, nil}
         file -> {:ok, Map.put(file, :account, row.account)}
       end
