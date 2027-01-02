@@ -417,6 +417,37 @@
 (* NoEstimateShort (a request with no estimate is taken as short) fails    *)
 (* ReservesApart.                                                          *)
 (*                                                                         *)
+(* A kept slot lent to a short heavy run (F-1101, `lend:` in the option;   *)
+(* shapes "Lend": a long heavy run, two short ones and a landing, and      *)
+(* "LendLong": two long ones, a short one and a landing, and "LendTurn": a *)
+(* long one, a short one and two landings, each on two slots with one kept; *)
+(* "LendBoth": on the three slots of "Reserves", with a run that is long for *)
+(* the short slot and short for a loan). Nothing can land before its tests *)
+(* passed, and the tests are heavy runs, which waited behind the empty slot. *)
+(* A heavy run whose estimate is under the option's bound (LendShort) may  *)
+(* take a kept slot (MayLend) while no request of a class it serves waits  *)
+(* and the run fits no ordinary slot; its row says `lent`. At most         *)
+(* LandingReserve slots are lent (LoansWithin), and a lent lease is in no  *)
+(* share of the other classes, so a long run finds the room it had         *)
+(* (LongFindsSlot). A loan takes no turn: the rotation and the streaks stay *)
+(* as they were, and every other heavy grant goes to the first of its      *)
+(* module's queue (LoanTakesNoTurn). So short runs that keep coming take a *)
+(* long run's place in nothing.                                            *)
+(* A landing that asks while the slot is lent waits (WaitsLent) for the    *)
+(* loans then under way at most: no new one is made while it waits         *)
+(* (NoLoanWhileWaits), and the first slot that ends goes to it before any  *)
+(* heavy run (LandingNext, LentGoesFirst). With none lent it is granted at *)
+(* once, as before (LandingFindsSlot). It still counts as a landing in the *)
+(* kept slots, so no turn holds it back and it adds nothing to a streak; a *)
+(* long run then waits for that loan's end, the one price. A loan is never *)
+(* taken back, so an estimate that was wrong is waited out. Breaks:        *)
+(* LendsPastLanding (a loan reads no landing that waits) fails             *)
+(* NoLoanWhileWaits; LendsToLong fails LentIsShort; LendsSecond (a short run *)
+(* takes a loan beside another, with an ordinary slot free) fails          *)
+(* LoansWithin; FreedToHeavy (a landing waits for the lent slot alone) fails *)
+(* LandingNext; LoanTakesTurn (a loan moves the rotation and ends the      *)
+(* streaks, as any heavy grant) fails LoanTakesNoTurn.                     *)
+(*                                                                         *)
 (* Neither Claim nor Hold is instanced. A lease is not a claim: a claim is *)
 (* one per state of a target, acted on once while current, while a lease  *)
 (* is units of a resource counted against a capacity, held as long as a    *)
@@ -469,7 +500,7 @@ CONSTANTS
                       \* "Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool", "Turn",
                       \* "TurnFree", "TurnPool", "Streak", "TurnRestart", "Reserve", "ReserveTurn",
                       \* "ReserveMain", "ReserveClasses", "ReserveClassesTurn", "Reserves",
-                      \* "ReservesLand" or "ReservesPool"
+                      \* "ReservesLand", "ReservesPool", "Lend", "LendLong", "LendTurn" or "LendBoth"
     QueueBound,       \* the most requests one class's queue holds
     MaxWait,          \* a queued request's deadline, in ticks
     MaxCrashes,       \* the most restarts of the scheduler in one behavior
@@ -533,6 +564,11 @@ Breaks == {
     "NoRoomCheck",        \* the reserves may keep every slot: two slots, both kept (F-680)
     "PoolAlwaysLong",     \* a pool grant on this workstation is long whatever its estimate (F-747)
     "NoEstimateShort",    \* a request with no estimate is taken as short (F-747)
+    "LendsPastLanding",   \* a loan does not read the landings that wait (F-1101)
+    "LendsToLong",        \* a loan does not read the run's estimate (F-1101)
+    "LendsSecond",        \* a short run takes a loan beside another and with an ordinary slot free (F-1101)
+    "FreedToHeavy",       \* a landing waiting for a lent slot takes and holds no other slot (F-1101)
+    "LoanTakesTurn",      \* a loan moves the rotation and ends every streak (F-1101)
     "KeptRefused",        \* a kept place is refused at the queue's bound, as before F-765
     "AnyPlacePasses",     \* any ask passes the bound while some place is kept (F-765)
     "OneKeyBound"         \* the queue's bound is taken as QueueBound plus one (F-765)
@@ -543,7 +579,8 @@ ASSUME Shape \in {"Safety", "Mains", "Liveness", "Hold", "Fence", "Native", "Bar
                   "Gone", "Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool", "Turn",
                   "TurnFree", "TurnPool", "Streak", "TurnRestart", "Reserve", "ReserveTurn",
                   "ReserveMain", "ReserveClasses", "ReserveClassesTurn", "Reserves", "ReservesLand",
-                  "ReservesPool", "Reopen", "PlaceBound"}
+                  "ReservesPool", "Reopen", "PlaceBound"} \cup
+                 {"Lend", "LendLong", "LendTurn", "LendBoth"}
 ASSUME QueueBound \in Nat \ {0} /\ MaxWait \in Nat \ {0} /\ MaxCrashes \in Nat
 
 Main == 1
@@ -554,9 +591,12 @@ Classes == {Main, Landing, Delegate, Heavy}
 
 \* The shapes with a slot kept for landings (F-672), and those with a slot
 \* kept for short runs on the same pool too (F-680, F-747).
-Both == {"Reserves", "ReservesLand", "ReservesPool"}
+Both == {"Reserves", "ReservesLand", "ReservesPool", "LendBoth"}
+\* Those whose kept slot is lent to a short heavy run (F-1101).
+Lending == Shape \in {"Lend", "LendLong", "LendTurn", "LendBoth"}
 Classed == {"ReserveClasses", "ReserveClassesTurn"}
-Reserving == {"Reserve", "ReserveTurn", "ReserveMain"} \cup Classed \cup Both
+Reserving == {"Reserve", "ReserveTurn", "ReserveMain", "Lend", "LendLong", "LendTurn"}
+             \cup Classed \cup Both
 
 Resources == {"seat", "slot", "lock"}
 Need(seat, slot, lock) == [seat |-> seat, slot |-> slot, lock |-> lock]
@@ -699,6 +739,33 @@ Table ==
               [class |-> Heavy,   module |-> 3, account |-> "a1", units |-> Need(0, 1, 0)],
               [class |-> Heavy,   module |-> 3, account |-> "a1", units |-> Need(0, 1, 0)],
               [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
+      \* "Lend" (F-1101): a long heavy run takes the one ordinary slot, a short one
+      \* (LendShort) the kept slot, and a second short one and a landing wait.
+      [] Shape = "Lend" ->
+           << [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Heavy,   module |-> 3, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
+      \* "LendLong" (F-1101): the same with a second long run, which the short one
+      \* passes for the loan alone.
+      [] Shape = "LendLong" ->
+           << [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Heavy,   module |-> 3, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
+      \* "LendTurn" (F-1101): a second landing, past the kept slot.
+      [] Shape = "LendTurn" ->
+           << [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Heavy,   module |-> 3, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
+      \* "LendBoth" (F-1101): a long heavy run, one long for the short slot and short
+      \* for a loan, a short one and a long landing, on three slots as "Reserves".
+      [] Shape = "LendBoth" ->
+           << [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Heavy,   module |-> 3, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
       \* "PlaceBound" (F-765): five heavy runs of one module that each need two
       \* slots of the one, so none is granted and the queue changes only by asks
       \* and ends. The first and fourth ask under one key, the second and fifth
@@ -730,6 +797,13 @@ ShortReserve == IF Shape \in Both THEN 1 ELSE 0
 ShortReqs == CASE Shape = "Reserves" -> {3}
                [] Shape = "ReservesLand" -> {2}
                [] Shape = "ReservesPool" -> {2}
+               [] Shape = "LendBoth" -> {3}
+               [] OTHER -> {}
+\* The requests whose estimate is under the loan's own bound (F-1101).
+LendShort == CASE Shape = "Lend" -> {2, 3}
+               [] Shape = "LendLong" -> {3}
+               [] Shape = "LendTurn" -> {2}
+               [] Shape = "LendBoth" -> {2, 3}
                [] OTHER -> {}
 \* The requests whose key has no times and that declare no bound (F-747): no
 \* estimate, so long.
@@ -825,8 +899,9 @@ NModules == LET ms == {Table[r].module : r \in Reqs} IN CHOOSE m \in ms : \A k \
 Answers == {"idle", "asking", "queued", "granted", "refused", "retry", "gone"}
 
 VARIABLES
-    leases,     \* durable: the rows, by id, [req, units, n (ghost: its releases), seen, held (ghost)]
-                \* (F-675: the heavy runs a landing's grant passed, Seen and HeldPast)
+    leases,     \* durable: the rows, by id, [req, units, n (ghost: its releases), seen, held (ghost), lent]
+                \* (F-675: the heavy runs a landing's grant passed, Seen and HeldPast;
+                \* F-1101: whether it is a loan of a kept slot)
     queue,      \* in memory: class -> its queued requests, in the order they came
     rot,        \* in memory: class -> the module whose turn it is
     wait,       \* in memory: r -> the ticks left before its deadline, while queued
@@ -957,6 +1032,11 @@ TakenOther(r) ==
       [] Break = "KeptForLanding" -> Table[r].class # Landing
       [] OTHER -> NotServed(r)
 TakenLongOther(r) == TakenLong(r) /\ TakenOther(r)
+\* r holds a kept slot as a loan (F-1101), as its row says: it is in no share
+\* of the other classes. Ordinary: a run that they do count.
+IsLent(r) == Lending /\ \E i \in Ids : leases[i].req = r /\ ~Released(i) /\ leases[i].lent
+Ordinary(r) == NotServed(r) /\ ~IsLent(r)
+LongOrdinary(r) == LongOther(r) /\ ~IsLent(r)
 \* r, of a served class, fits in the kept slots (F-672): the served classes'
 \* leases, with it, hold no more than LandingReserve, so it takes no slot
 \* another class could take.
@@ -975,16 +1055,23 @@ KeepsReserve(r) ==
     LET u == Table[r].units["slot"]
     IN  /\ (ShortReserve > 0 /\ TakenLong(r) /\ ~(Break = "LandingTakesShort" /\ IsServed(r)))
              => HeldBy("slot", TakenLong) + u <= Capacity["slot"] - ShortReserve
-        /\ TakenOther(r) => HeldBy("slot", TakenOther) + u <= Capacity["slot"] - LandingReserve
+        /\ TakenOther(r) => HeldBy("slot", LAMBDA q : TakenOther(q) /\ ~IsLent(q)) + u <= Capacity["slot"] - LandingReserve
         /\ (ShortReserve > 0 /\ TakenLongOther(r) /\ Break # "TwoChecks")
-             => HeldBy("slot", TakenLongOther) + u <= Capacity["slot"] - ShortReserve - LandingReserve
+             => HeldBy("slot", LAMBDA q : TakenLongOther(q) /\ ~IsLent(q)) + u <= Capacity["slot"] - ShortReserve - LandingReserve
 \* r, a short run, fits in the short slots (F-680): the short runs' leases,
 \* with it, hold no more than ShortReserve.
 InShort(r) ==
     /\ ShortReserve > 0 /\ IsShort(r)
     /\ HeldBy("slot", IsShort) + Table[r].units["slot"] <= ShortReserve
-\* No heavy run was granted after row i (F-675): a heavy grant ends a streak.
-SinceHeavy(i) == \A j \in (i + 1)..Len(leases) : Table[leases[j].req].class # Heavy
+\* r fits in the kept slots, but for the slots of them that are lent (F-1101).
+WaitsLent(r) ==
+    /\ Lending /\ InReserve(r)
+    /\ HeldBy("slot", IsServed) + HeldBy("slot", IsLent) + Table[r].units["slot"] > LandingReserve
+\* No heavy run was granted after row i (F-675): a heavy grant ends a streak,
+\* but a loan does not (F-1101).
+SinceHeavy(i) ==
+    \A j \in (i + 1)..Len(leases) :
+        Table[leases[j].req].class # Heavy \/ (leases[j].lent /\ Break # "LoanTakesTurn")
 \* h's streak, as the Scheduler reads it in the rows (F-668, F-675): the
 \* landing grants here since the last heavy grant that came after h's first
 \* ask. Under RestartResetsStreak only the rows of this run count.
@@ -1010,7 +1097,9 @@ TurnBars(r) ==
     /\ TurnOwed
     /\ ~InReserve(r) \/ Break \in {"TurnHoldsReserve", "TurnHoldsServed"}
     /\ ~(Break = "KeptPassesTurn" /\ LandingReserve > 0)
-HeldBack(r) == TurnBars(r) /\ Break # "LandingStarves"
+HeldBack(r) ==
+    \/ TurnBars(r) /\ Break # "LandingStarves"
+    \/ Break = "FreedToHeavy" /\ WaitsLent(r)
 \* r, queued, waited half its deadline or more (its timer counts down).
 Aged(r) == InQueue(r) /\ wait[r] > 0 /\ 2 * wait[r] <= MaxWait
 \* `high` from the cpu line alone does not bar a heavy run so aged.
@@ -1048,6 +1137,22 @@ Leaves(r, held(_)) ==
 \* The design's own reading of whether r may be granted now: its units fit,
 \* and it leaves the landings' kept slots (F-672).
 Fits(r) == Leaves(r, Held) /\ KeepsReserve(r)
+\* A request the kept slots serve waits for a slot here (F-1101): a landing, or
+\* a delegate they serve, whatever holds it.
+ServedWaits ==
+    \E q \in Queued : IsServed(q) /\ caller[q] = "waits" /\ Table[q].units["slot"] > 0
+\* The grant may lend heavy run r a kept slot (F-1101). A run long by the short
+\* reserve's bound still leaves the short slots.
+MayLend(r) ==
+    LET u == Table[r].units["slot"]
+    IN  /\ Lending /\ Table[r].class = Heavy
+        /\ r \in LendShort \/ Break = "LendsToLong"
+        /\ ~ServedWaits \/ Break = "LendsPastLanding"
+        /\ \/ ~Fits(r) /\ HeldBy("slot", IsLent) + u <= LandingReserve
+           \/ Break = "LendsSecond"
+        /\ (ShortReserve > 0 /\ TakenLong(r))
+             => HeldBy("slot", TakenLong) + u <= Capacity["slot"] - ShortReserve
+        /\ Leaves(r, Held) \/ (Break = "LendsPastLanding" /\ Held("slot") + u <= Capacity["slot"])
 \* A landing passes `severe` too: a memory stall never refuses it (F-648).
 SevereBars(r) == pressure = "severe" /\ Table[r].class \notin {Main, Landing}
 HighBars(r) == pressure = "high" /\ Table[r].class = Heavy /\ ~CpuPass(r)
@@ -1064,7 +1169,7 @@ GrantFits(r) ==
       [] Break = "Piecemeal" ->
            \E x \in Resources : Table[r].units[x] > 0 /\ Held(x) + Table[r].units[x] <= Capacity[x]
       [] Break = "PoolIgnoresReserve" /\ WsPool(r) -> Leaves(r, Held)
-      [] OTHER -> Fits(r)
+      [] OTHER -> Fits(r) \/ MayLend(r)
 
 \* What the grant takes: all of r's units, or under Piecemeal what is free now.
 Taken(r) ==
@@ -1366,22 +1471,26 @@ HeldPast(r) == IF Passing(r) THEN {h \in Queued : Table[h].class = Heavy} ELSE {
 \* grants none to a caller gone. Under GrantAfterCaller it does not read it;
 \* under NoCallerDeadline it takes a call read after its caller went as waiting.
 \* A landing's row keeps the heavy runs it passed (F-668, F-675; Seen and
-\* HeldPast), and a heavy run's grant ends every streak (SinceHeavy).
+\* HeldPast), and a heavy run's grant ends every streak (SinceHeavy). A loan
+\* (F-1101) says so in its row, and moves neither the rotation nor a streak.
 Insert(r) ==
     LET c == Table[r].class
         id == Len(leases) + 1
     IN  /\ InQueue(r)
         /\ caller[r] = "waits" \/ Break = "GrantAfterCaller" \/ (Break = "NoCallerDeadline" /\ late[r])
         /\ CanInsert(r)
-        /\ ~HigherWaits(r) \/ Break = "NoClassOrder"
+        /\ \/ ~HigherWaits(r) \/ Break = "NoClassOrder"
+           \/ Break = "LendsPastLanding" /\ MayLend(r)
         /\ NextInClass(r)
         /\ leases' = Append(leases, [req |-> r, units |-> Taken(r), n |-> 0,
-                                     seen |-> Seen(r), held |-> HeldPast(r)])
+                                     seen |-> Seen(r), held |-> HeldPast(r),
+                                     lent |-> MayLend(r)])
         /\ queue' = [queue EXCEPT ![c] = Remove(@, r)]
         /\ wait' = [wait EXCEPT ![r] = 0]
         /\ pending' = [pending EXCEPT ![r] = "granted"]
         /\ monitored' = monitored \cup {id}
-        /\ rot' = [rot EXCEPT ![c] = (Table[r].module % NModules) + 1]
+        /\ rot' = IF MayLend(r) /\ Break # "LoanTakesTurn" THEN rot
+                  ELSE [rot EXCEPT ![c] = (Table[r].module % NModules) + 1]
         /\ UNCHANGED <<ans, work, run, fence, pressure, budgetOk, crashes, caller, before, inbox, late>>
 
 \* The answer owed reaches the requester: one message.
@@ -1798,6 +1907,7 @@ TypeOK ==
     /\ \A i \in Ids : /\ leases[i].req \in Reqs
                       /\ leases[i].units \in [Resources -> 0..1]
                       /\ leases[i].n \in Nat
+                      /\ leases[i].lent \in BOOLEAN
                       /\ leases[i].seen \subseteq Reqs /\ leases[i].held \subseteq leases[i].seen
     /\ \A c \in Classes : \A k \in 1..Len(queue[c]) : Table[queue[c][k]].class = c
     /\ rot \in [Classes -> 1..NModules]
@@ -1905,9 +2015,10 @@ TurnFromHere ==
                  Table[leases[j].req].class = Landing /\ ~Away(leases[j].req)]_vars
 
 \* The kept slots are kept (F-672): the leases of every class they do not
-\* serve, a pool grant on this workstation's among them, never hold more
+\* serve, a pool grant on this workstation's among them and a loan (F-1101)
+\* left out, never hold more
 \* slots than the capacity less LandingReserve.
-ReserveKept == HeldBy("slot", NotServed) <= Capacity["slot"] - LandingReserve
+ReserveKept == HeldBy("slot", Ordinary) <= Capacity["slot"] - LandingReserve
 
 \* A landing that asks while a kept slot is free is granted at once (F-672):
 \* while a landing waits here and fits in the kept slots, some landing here
@@ -1917,20 +2028,68 @@ ReserveKept == HeldBy("slot", NotServed) <= Capacity["slot"] - LandingReserve
 \* higher class that can be granted now goes first (F-676, shape
 \* "ReserveMain"): it leaves the kept slots, so the landing still fits after it.
 \* The same holds for a delegate they serve (F-970), after a waiting landing.
+\* One that a lent slot is in the way of waits for it (F-1101, below).
 LandingFindsSlot ==
     \A l \in Queued :
-        (~Away(l) /\ caller[l] = "waits" /\ InReserve(l))
+        (~Away(l) /\ caller[l] = "waits" /\ InReserve(l) /\ ~WaitsLent(l))
             => \E k \in Queued : Table[k].class <= Table[l].class /\ GrantNow(k)
+
+\* A landing that waits for a lent slot takes the first slot that ends, the lent
+\* one or another that it may take (F-1101): while one is free, it is granted
+\* before time passes, as LandingFindsSlot says.
+LentGoesFirst ==
+    \A l \in Queued :
+        (/\ ~Away(l) /\ caller[l] = "waits" /\ WaitsLent(l) /\ KeepsReserve(l)
+         /\ Held("slot") + Table[l].units["slot"] <= Capacity["slot"])
+            => \E k \in Queued : Table[k].class <= Table[l].class /\ GrantNow(k)
+
+\* No heavy run is granted, by a loan or not, while such a landing could take
+\* the slot (F-1101): not even one with its turn.
+LandingNext ==
+    [][NewLease /\ Table[NewReq].class = Heavy
+         => ~\E l \in Queued : ~Away(l) /\ caller[l] = "waits" /\ InReserve(l) /\ KeepsReserve(l)]_vars
+
+\* No slot is lent from the moment a request it is kept for waits (F-1101). So
+\* the loans a landing waits for are those under way when it asked, at most.
+NoLoanWhileWaits == [][(NewLease /\ leases'[Len(leases')].lent) => ~ServedWaits]_vars
+
+\* Only a heavy run with a short estimate holds a loan (F-1101), and the loans
+\* hold no more slots than are kept.
+LentIsShort ==
+    \A i \in Ids : leases[i].lent => Table[leases[i].req].class = Heavy /\ leases[i].req \in LendShort
+LoansWithin == HeldBy("slot", IsLent) <= LandingReserve
+
+\* The room of the long runs is what it was without loans (F-1101): a heavy run
+\* that waits while the ordinary leases leave it a slot, and one is free, can
+\* be granted now, or one before it can. Only a waiting landing goes first.
+LongFindsSlot ==
+    \A h \in Queued :
+        (/\ Table[h].class = Heavy /\ caller[h] = "waits" /\ ~ServedWaits /\ KeepsReserve(h)
+         /\ Held("slot") + Table[h].units["slot"] <= Capacity["slot"])
+            => \E k \in Queued : GrantNow(k) /\ ~MayLend(k)
+
+\* A loan takes nothing from the queue (F-1101): the modules' turns and every
+\* waiting run's streak stay as they were, and each heavy grant that is no loan
+\* goes to the run its module asked first. So a short run passes a long one
+\* for a lent slot alone, however many short ones keep coming.
+LoanTakesNoTurn ==
+    [][NewLease /\ Table[NewReq].class = Heavy =>
+         IF leases'[Len(leases')].lent
+         THEN rot' = rot /\ \A h \in Queued \ {NewReq} : Passes(h)' = Passes(h)
+         ELSE \A k \in 1..Len(queue[Heavy]) :
+                Table[queue[Heavy][k]].module = Table[NewReq].module
+                  => \E j \in 1..k : queue[Heavy][j] = NewReq]_vars
 
 \* The two reserves stay apart (F-680): the leases always fit on the slots
 \* with the short slots holding only short runs and the kept slots only
 \* landings. By Hall's rule that is the three shares within their parts and
 \* every lease within the capacity: the long runs leave the short slots, the
-\* other classes leave the kept slots, and their long runs leave both.
+\* other classes leave the kept slots, and their long runs leave both. A loan
+\* (F-1101) is in a kept slot, and if it is long it leaves the short slots.
 ReservesApart ==
     /\ HeldBy("slot", IsLong) <= Capacity["slot"] - ShortReserve
-    /\ HeldBy("slot", NotServed) <= Capacity["slot"] - LandingReserve
-    /\ HeldBy("slot", LongOther) <= Capacity["slot"] - ShortReserve - LandingReserve
+    /\ HeldBy("slot", Ordinary) <= Capacity["slot"] - LandingReserve
+    /\ HeldBy("slot", LongOrdinary) <= Capacity["slot"] - ShortReserve - LandingReserve
     /\ Held("slot") <= Capacity["slot"]
 
 \* A short run that asks while a short slot is free is granted at once

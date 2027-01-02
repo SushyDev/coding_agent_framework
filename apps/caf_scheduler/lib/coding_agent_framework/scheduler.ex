@@ -283,13 +283,37 @@ defmodule CodingAgentFramework.Scheduler do
   (F-970, `Schedule.tla`'s `KeptFor`) the kept units serve delegates as they serve landings, a
   waiting landing first; `[:landing]` when left out.
 
+  **The kept slot lent to a short heavy run** (F-1101, `Schedule.tla`'s `MayLend` and the shapes
+  `Lend…`). With `lend: %{under: 600_000}` in `landing_reserve:` (off when left out), a kept unit
+  that is free may be lent to a heavy run whose estimate is under `under` ms: the estimate of
+  `Scheduler.Short`, read with `short:` or without it. None is long, so a key's first run on this
+  host takes no loan unless it declares a `bound:`.
+
+    * A loan is made only when nothing else can be granted, so a run that fits an ordinary unit
+      takes that one. At most `reserve` units are lent (`LoansWithin`).
+    * None is made while a request of a class the kept units serve waits here
+      (`NoLoanWhileWaits`). A lander row whose holder is gone does not wait: it can't be granted.
+    * The loan is in no share of the other classes, so a long run finds the room it had
+      (`LongFindsSlot`). It moves neither the modules' turns nor a streak, so short runs that keep
+      coming take nothing from a long run that waits (`LoanTakesNoTurn`).
+    * A landing that asks while the unit is lent waits for the loans then under way at most, and
+      takes the first unit that ends, before any heavy run (`LandingNext`, `LentGoesFirst`). It
+      counts as a landing in the kept units. If it took an ordinary unit, a long run has one less
+      until the loan ends.
+
+  A lent run is never ended for passing its estimate. **The landing's wait is then bounded only by
+  the run's own bound**, such as its timeout. The overrun makes the key's next ask long at once, as
+  with `short:`. The lease row says `lent`, so a restart keeps it. A pool grant on the
+  workstation is lent a unit by the same rules, only when no other member can take the run now.
+
   **Both reserves on one resource** (F-680, `Schedule.tla`'s shapes `Reserves` and
   `ReservesLand`). With `short:` and `landing_reserve:` on the same resource, the short units
   are for short runs of any class and the landing units for landings, short or long. A long
   run of any class but landing is checked a third time, against the capacity less both
   reserves (`{:long_not_landing, r}`, `Reserve.check/3`). So a short run that asks while the
   short runs' leases hold fewer than `short.reserve` is granted at once (`ShortFindsSlot`), and
-  so is a landing while the landings' leases hold fewer than `landing_reserve`.
+  so is a landing while the landings' leases hold fewer than `landing_reserve`. A loan (F-1101) to a
+  run that is long by `short.under` leaves the short units.
 
   **A pool grant on the workstation** (F-747, `Schedule.tla`'s shape `ReservesPool`) is
   estimated as a local heavy run is, when this host is checked as its member: by its `key:`'s
@@ -480,7 +504,8 @@ defmodule CodingAgentFramework.Scheduler do
   stops it `{:bad, :landing_reserve}` when out of shape, naming a resource not declared,
   keeping every unit of it, or, beside `short:` on the same resource, leaving no unit beside
   both reserves (F-680: a long heavy run needs one), or naming `classes` that lack `:landing`,
-  hold one twice or one unknown, or are all of them (F-970). And `unknown_bound:` (F-442, "The sweep" above: ms, one hour by
+  hold one twice or one unknown, or are all of them (F-970), or a `lend` that is not `%{under: ms}`
+  or stands beside a served `:heavy` (F-1101). And `unknown_bound:` (F-442, "The sweep" above: ms, one hour by
   default, or nil for none), which stops it `{:bad, :unknown_bound}` when it is not a positive
   integer or nil. And `place_grace:` (F-451, ms, 1 800 000 by default), which stops it
   `{:bad, :place_grace}` when it is not a positive integer, and `place_keeps:` (24 by default,
@@ -880,20 +905,25 @@ defmodule CodingAgentFramework.Scheduler do
     * `leases`, the unreleased rows, oldest first: `fence` (its id), `request`, `run`, `class`,
       `owner` (the request's `module`, the agent a run's wrapper asks for), `holder`, `pid` (a
       run's, from its holder `"<pid> <start>"`), `host`, `units`, `age` (ms since its grant),
-      `lost_at`, `end_asked` and `waits_for`: `{:host, name}` for a lease that is marked lost and
+      `lost_at`, `end_asked`, `lent` (true for a heavy run in a unit kept for landings, F-1101) and
+      `waits_for`: `{:host, name}` for a lease that is marked lost and
       never released `host_lost` (F-891). Only that host's word, or its removal by a person, frees
       it. nil for any other. A class a later build wrote is `{:unknown, text}` (F-982);
     * `waiting`, the queued requests by class, then first ask: `id`, `class`, `owner`, `place`
       (its key), `age`, `to` (the hosts it may go to: its own, or each pool member) and `why`,
       `Queue.why_not/6` with the grant's own gates: `{:turn, id}`, `{:full, keys}`, this host's
       `{:pressure, level, reading}` or `{:memory, reading}`, a named host's `{:held, why}`, this host's
-      own under a hold with `own: true`, or
+      own under a hold with `own: true`, one of a loan's (below), or
       `{:members, [{host, why}]}`,
       each member's `Pool.Place.why_not/2` (`{:held, why}`, `{:quiet, until}`, `:no_beat`,
       `:no_reply`, `:refused`, `:no_link`,
       `:busy`, `{:lacks, what}`, `{:vetoed, veto}`, `{:pressure, veto}`, `:full`, `{:full, :kept}`,
       `{:full, :kept_landing}`, `{:kept, id}`). A lander row
-      whose holder is gone says `:no_holder`, and one in a stop's drain `:stopping`;
+      whose holder is gone says `:no_holder`, and one in a stop's drain `:stopping`. With `lend:`
+      (F-1101), here and for this host as a member: `{:full, {:lent, fences}}`, a landing that waits
+      only for the leases lent; and for a heavy run that a free kept unit is refused,
+      `{:full, :long}`, its estimate is not under the bound or it has none, or
+      `{:full, {:waits, id}}`, request `id`, which the unit is kept for, waits;
     * `left`, how many leases and waiting requests the `limit:` left out.
 
   Options: `host:` (that host's entry, the leases on it, and the requests that may go to it),
@@ -1407,7 +1437,7 @@ defmodule CodingAgentFramework.Scheduler do
     hold_rows = Map.new(Table.held_hosts(s.db), &{&1.host, &1})
     r = reading(s, %{beats: beats, hold_rows: Map.values(hold_rows), lifts: lifts(s)})
     w = shown(s, r)
-    %{held: held, t: t} = p = weigh(w)
+    {w, %{held: held, t: t} = p} = lend(w, weigh(w))
     rows = r.leases
     quiet = quiet_now(w, t)
     lifted = Map.take(r.lifts, Map.keys(windows_now(s, t)))
@@ -2055,9 +2085,18 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp serve_next(s, r) do
     w = seat(s, r)
-    %{held: held, t: t, turn: turn, waiting: waiting, why: why} = p = weigh(w)
+    p = weigh(w)
 
-    case Queue.next(waiting, w.rot, held, w.capacity, why, t, w.age, turn) do
+    # A loan only when nothing is granted without one (F-1101).
+    {w, %{held: held, t: t} = p, next} =
+      with :none <- next(w, p) do
+        {w, p} = lend(w, p)
+        {w, p, if(w.lend, do: next(w, p), else: :none)}
+      else
+        grant -> {w, p, grant}
+      end
+
+    case next do
       :none ->
         settle(s, w, p)
 
@@ -2078,6 +2117,66 @@ defmodule CodingAgentFramework.Scheduler do
         end
     end
   end
+
+  defp next(w, %{held: held, t: t, turn: turn, waiting: waiting, why: why}),
+    do: Queue.next(waiting, w.rot, held, w.capacity, why, t, w.age, turn)
+
+  # F-1101, `Schedule.tla`'s MayLend: the seat with the kept units open for loans, weighed again,
+  # or both as they are when nothing may be lent.
+  defp lend(%{landing_reserve: %{lend: _}} = w, p) do
+    if served_waits(w) do
+      {w, p}
+    else
+      w = %{w | lend: true, entries: Enum.map(w.entries, &loaned(&1, w, p))}
+      {w, weigh(w)}
+    end
+  end
+
+  defp lend(w, p), do: {w, p}
+
+  # A heavy request of this host that fits no ordinary unit, checked as a loan. A pool request is
+  # by `on_member/3`.
+  defp loaned(%{req: %{host: host, lendable: true} = req} = e, %{host: host} = w, p) do
+    with {:full, _} <- Queue.why_not(e, p.waiting, p.held, w.capacity, p.why, p.turn),
+         %{} = loan <- Reserve.loan(req, w.landing_reserve),
+         do: %{e | req: Map.merge(req, %{check: loan, lent: true})},
+         else: (_ -> e)
+  end
+
+  defp loaned(e, _w, _p), do: e
+
+  # The id of a request the kept units serve that waits for one here, or nil (F-1101, ServedWaits):
+  # a pool request does where the workstation may take it.
+  defp served_waits(%{landing_reserve: %{resource: r} = keep} = w) do
+    member = if w.pool && w.pool.workstation, do: w.pool.workstation.units, else: %{}
+
+    Enum.find_value(w.entries, fn %{req: req} = e ->
+      takes? = is_map_key(req.units, r) or (req.host == :pool and is_map_key(member, r))
+      if req.class in Reserve.served(keep) and takes? and waits?(w, e), do: req.id
+    end)
+  end
+
+  # F-1101: why request `req`, which its units `check` keep out, is refused a kept unit, or nil when
+  # the loans have no part in it.
+  defp kept_why(%{landing_reserve: %{lend: _} = keep} = w, req, check, leases, held, reserved) do
+    loan = Reserve.loan(%{class: req.class, check: check}, keep)
+    lent = for %{lent: true} = l <- leases, do: l.id
+
+    cond do
+      loan != nil and Queue.fits?(loan, held, %{}, w.capacity) ->
+        id = served_waits(w)
+        if req[:lendable], do: id && {:waits, id}, else: :long
+
+      req.class in Reserve.served(keep) and lent != [] ->
+        left = Table.units(Enum.reject(leases, &(&1.id in lent)), w.capacity, kept_for(w))
+        if Queue.fits?(check, left, reserved, w.capacity), do: {:lent, lent}
+
+      true ->
+        nil
+    end
+  end
+
+  defp kept_why(_w, _req, _check, _leases, _held, _reserved), do: nil
 
   # Every fact of others and every row a pass decides by, each read once for all the requests
   # that wait (F-941), beside those being `asked` now. `known` holds what the caller read
@@ -2139,7 +2238,7 @@ defmodule CodingAgentFramework.Scheduler do
     s
     |> Map.take(@declared)
     |> Map.merge(own_facts(s))
-    |> Map.merge(%{pool: pool, clock: fn -> r.t end, read: r})
+    |> Map.merge(%{pool: pool, clock: fn -> r.t end, read: r, lend: false})
     |> then(fn w -> %{w | entries: Enum.reject(w.entries, &own_held(w, &1.req))} end)
     |> with_turn(r.leases, r.holds)
   end
@@ -2462,7 +2561,7 @@ defmodule CodingAgentFramework.Scheduler do
         req = %{req | needs: taken(req, Enum.filter(members, &(&1.name == name)))}
 
         if !faster(s, e, members, beats, read, t),
-          do: Map.put(on(s, req, name), :needs, req.needs)
+          do: Map.put(on(s, req, name, room), :needs, req.needs)
     end
   end
 
@@ -2471,27 +2570,28 @@ defmodule CodingAgentFramework.Scheduler do
 
   # F-959, `Pool.tla`'s WsIsLast: a whole run takes the workstation, however fast, only when no
   # remote member can take it now, since every landing here waits for its end. So does a run whose
-  # wrapper is on another host (F-891), and any run while this host is under pressure (F-1035,
-  # PressedIsLast).
+  # wrapper is on another host (F-891), any run while this host is under pressure (F-1035,
+  # PressedIsLast), and one that would take it by a loan (F-1101).
   defp ranked(s, req, members, history) do
     ranked = Place.rank(req.needs, members, history)
 
-    if match?(%{whole: true}, req.needs) or from_other_host?(req) or pressed?(s),
-      do: Enum.sort_by(ranked, fn {name, _estimate} -> name == s.host end),
-      else: ranked
+    if match?(%{whole: true}, req.needs) or from_other_host?(req) or pressed?(s) or
+         Enum.any?(members, & &1[:lent]),
+       do: Enum.sort_by(ranked, fn {name, _estimate} -> name == s.host end),
+       else: ranked
   end
 
   defp from_other_host?(req), do: is_map(req.local)
 
   defp pressed?(s), do: s.pressure.level != :ok
 
-  defp on(%{host: host} = s, req, host), do: on_member(s, req)
+  defp on(%{host: host} = s, req, host, room), do: on_member(s, req, room)
 
   # `Pool.tla`'s OwnIsHome (F-891): on its own host the wrapper holds the lease, not the job.
-  defp on(_s, %{local: %{host: host, holder: holder}} = req, host),
+  defp on(_s, %{local: %{host: host, holder: holder}} = req, host, _room),
     do: %{host: host, units: req.units, holder: holder}
 
-  defp on(_s, req, name), do: %{host: name, units: req.units, holder: req.holder}
+  defp on(_s, req, name, _room), do: %{host: name, units: req.units, holder: req.holder}
 
   # Every member, the pool hosts and this host when it is one (F-619), each marked `out` where
   # the grant passes it over before `Pool.Place.why_not/2` reads its fit and room (F-635): held
@@ -2613,7 +2713,7 @@ defmodule CodingAgentFramework.Scheduler do
   # for a run that it refused (F-891).
   defp member(%{pool: %{workstation: nil}}, _req, _leases, _own, _room, _quiet), do: []
 
-  defp member(s, req, leases, own, {held, reserved}, quiet) do
+  defp member(s, req, leases, own, {held, reserved} = room, quiet) do
     ws = s.pool.workstation
 
     cond do
@@ -2624,10 +2724,11 @@ defmodule CodingAgentFramework.Scheduler do
         [%{name: s.host, has: ws.has, out: {:lacks, [:local]}}]
 
       true ->
-        placed = on_member(s, req)
+        placed = on_member(s, req, room)
 
         veto = if bars?(s, %{req | host: s.host}), do: [barred(s)]
         member = Pool.member(s.host, ws, veto, leases, own)
+        member = if placed[:lent], do: Map.put(member, :lent, true), else: member
 
         since? = &(&1 != nil and now(s) < &1 + s.pool.interval)
 
@@ -2635,12 +2736,21 @@ defmodule CodingAgentFramework.Scheduler do
           cond do
             since?.(s.away[s.host]) -> :no_reply
             since?.(own.refused[s.host]) -> :refused
-            not Queue.fits?(placed.check, held, reserved, s.capacity) -> :full
-            true -> nil
+            Queue.fits?(placed.check, held, reserved, s.capacity) -> nil
+            why = ws_full(s, req, placed, leases, room) -> {:full, why}
+            true -> :full
           end
 
         if out, do: [Map.put_new(member, :out, out)], else: [member]
     end
+  end
+
+  # A whole run takes every unit, so no loan is in its way alone.
+  defp ws_full(_s, %{needs: %{whole: true}}, _placed, _leases, _room), do: nil
+
+  defp ws_full(s, req, placed, leases, {held, reserved}) do
+    req = %{class: req.class, lendable: placed[:lendable]}
+    kept_why(s, req, placed.check, leases, held, reserved)
   end
 
   # F-635, `Pool.tla`'s NoMember: at each pass a waiting pool request that no member can take
@@ -2712,7 +2822,9 @@ defmodule CodingAgentFramework.Scheduler do
   # F-959, `Pool.tla`'s WsNeeds: a whole run takes every unit of what the member's units name, so
   # it is alone among the leases that take one. It is checked by those units, not by the share
   # of a kept resource (`Short`, `Reserve`), which is never all of it.
-  defp on_member(%{read: %{times: times}} = s, req) do
+  #
+  # F-1101: where the seat lends and its units fit no ordinary one, it is checked as a loan.
+  defp on_member(%{read: %{times: times}} = s, req, {held, reserved}) do
     whole? = match?(%{whole: true}, req.needs)
     member = s.pool.workstation.units
     # The ask's own `check`, made before a member was known, does not name the member's units.
@@ -2729,8 +2841,15 @@ defmodule CodingAgentFramework.Scheduler do
 
     holder = if from_other_host?(req), do: req.holder, else: req.local
 
-    %{host: s.host, units: units, holder: holder, check: check}
-    |> Map.merge(Map.take(placed, [:estimate, :short]))
+    placed =
+      %{host: s.host, units: units, holder: holder, check: check}
+      |> Map.merge(Map.take(placed, [:estimate, :short, :lent, :lendable]))
+
+    with true <- s.lend and not whole? and placed[:lendable] == true,
+         false <- Queue.fits?(check, held, reserved, s.capacity),
+         %{} = loan <- Reserve.loan(%{class: req.class, check: check}, s.landing_reserve),
+         do: %{placed | check: loan, lent: true},
+         else: (_ -> placed)
   end
 
   # F-1022: one line for each act on a host's hold or window. The reason and the name come from
@@ -2906,7 +3025,8 @@ defmodule CodingAgentFramework.Scheduler do
     meta = %{class: e.req.class, module: e.req.module, account: e.req[:account], lease: lease.id}
     :telemetry.execute([:coding_agent_framework, :scheduler, :grant], %{wait: lease.waited}, meta)
     announce(s, lease.id)
-    s = %{s | rot: Map.put(s.rot, e.req.class, e.req.module)}
+    # `Schedule.tla`'s LoanTakesNoTurn (F-1101).
+    s = if lease.lent, do: s, else: %{s | rot: Map.put(s.rot, e.req.class, e.req.module)}
 
     # A lander's lease ends by its row's steps alone, never by an owner's answer.
     case e do
@@ -2928,6 +3048,8 @@ defmodule CodingAgentFramework.Scheduler do
     end
   end
 
+  # A loan (F-1101) takes no place from a run that waits, so its streak stays.
+  defp passed(s, :heavy, %{lent: true}), do: s
   defp passed(s, :heavy, _lease), do: %{s | landings: []}
   defp passed(s, _class, _lease), do: s
 
@@ -3323,25 +3445,44 @@ defmodule CodingAgentFramework.Scheduler do
     end
   end
 
-  defp short_estimated(%{units: units} = req, %{short: %{resource: r} = short} = s, rows)
-       when is_map_key(units, r) do
-    estimate = Short.estimate(req[:bound], rows, now(s))
-    req = Map.merge(req, %{estimate: estimate, short: Short.short?(short, estimate)})
-    Map.put(req, :check, Short.check(req, short))
+  #
+  # F-1101: the one estimate says too whether a heavy run is short enough for a loan
+  # (`lendable`). A run found long stays so while it waits, by either bound.
+  defp short_estimated(req, s, rows) do
+    {short, lend} = {s.short, lending(s)}
+    short? = short != nil and is_map_key(req.units, short.resource)
+    lend? = lend != nil and req.class == :heavy and is_map_key(req.units, lend.resource)
+
+    if short? or lend? do
+      estimate = Short.estimate(req[:bound], rows, now(s))
+      under? = &(req[&1] != false and Short.short?(&2, estimate))
+      req = Map.put(req, :estimate, estimate)
+
+      req =
+        if lend?,
+          do: Map.merge(req, %{lendable: under?.(:lendable, lend.lend), lent: false}),
+          else: req
+
+      req = if short?, do: Map.put(req, :short, under?.(:short, short)), else: req
+      if short?, do: Map.put(req, :check, Short.check(req, short)), else: req
+    else
+      req
+    end
   end
 
-  defp short_estimated(req, _s, _rows), do: req
+  defp lending(%{landing_reserve: %{lend: _} = keep}), do: keep
+  defp lending(_s), do: nil
 
   # The keys whose leases' times a pass estimates by: a request waiting as short (`reestimate/2`),
-  # and a pool request that this host as a member would take a kept unit for (`on_member/2`).
-  defp estimated_keys(%{short: nil}, _reqs), do: []
-
-  defp estimated_keys(%{short: %{resource: r}, pool: pool}, reqs) do
-    member? = pool != nil and pool.workstation != nil and is_map_key(pool.workstation.units, r)
+  # and a pool request that this host as a member would take a kept unit for (`on_member/3`).
+  defp estimated_keys(%{pool: pool} = s, reqs) do
+    units = if pool && pool.workstation, do: pool.workstation.units, else: %{}
+    kept = for %{resource: r} <- [s.short, lending(s)], do: r
+    member? = Enum.any?(kept, &is_map_key(units, &1))
 
     for req <- reqs,
         req[:key] != nil,
-        req[:short] == true or (member? and req.host == :pool),
+        short?(req) or (member? and req.host == :pool),
         uniq: true,
         do: req.key
   end
@@ -3350,20 +3491,19 @@ defmodule CodingAgentFramework.Scheduler do
   # short is estimated again, so once a lease of its key passed its estimate it waits as long,
   # and several asks of a key that queued together are not each a wrong guess. Only short
   # ones: a long request never turns short while it waits.
-  defp reestimate(%{short: nil} = s, _r), do: s
-
   defp reestimate(s, r) do
     entries =
-      Enum.map(s.entries, fn
-        %{req: %{short: true} = req} = e ->
-          %{e | req: estimated(req, s, Map.get(r.times, req[:key], []))}
-
-        e ->
-          e
-      end)
+      for %{req: req} = e <- s.entries do
+        if short?(req),
+          do: %{e | req: estimated(req, s, Map.get(r.times, req[:key], []))},
+          else: e
+      end
 
     %{s | entries: entries}
   end
+
+  # Taken as short by a bound: `short:`'s, or a loan's (F-1101).
+  defp short?(req), do: req[:short] == true or req[:lendable] == true
 
   defp unknown_bound(nil), do: {:ok, nil}
   defp unknown_bound(ms) when is_integer(ms) and ms > 0, do: {:ok, ms}
@@ -3536,9 +3676,23 @@ defmodule CodingAgentFramework.Scheduler do
 
     cond do
       held -> held
-      waits?(s, e) -> Queue.why_not(e, p.waiting, p.held, s.capacity, p.why, p.turn)
+      waits?(s, e) -> queue_why(s, e, p)
       s.draining -> :stopping
       true -> :no_holder
+    end
+  end
+
+  # The grant's own reason, a loan's where the units kept for landings have a part in it (F-1101).
+  # A pool request's is its member's (`ws_full/5`).
+  defp queue_why(s, e, p) do
+    %{req: req} = e = if s.lend, do: loaned(e, s, p), else: e
+
+    with {:full, keys} <- Queue.why_not(e, p.waiting, p.held, s.capacity, p.why, p.turn) do
+      check = Map.get(req, :check, req.units)
+      reserved = Queue.reserved(p.waiting, req.class, p.held, s.capacity, p.turn)
+      leases = s.read.leases
+      why = req.host == s.host && kept_why(s, req, check, leases, p.held, reserved)
+      {:full, why || keys}
     end
   end
 
@@ -3575,6 +3729,7 @@ defmodule CodingAgentFramework.Scheduler do
       age: t - row.decided_at,
       lost_at: row.lost_at,
       end_asked: row.end_asked,
+      lent: row.lent == true,
       waits_for: if(row.lost_at && Pool.own?(row), do: {:host, row.host})
     }
   end

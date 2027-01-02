@@ -1296,6 +1296,10 @@ defmodule CodingAgentFramework.ConfigTest do
     # A person's main session takes a seat, so delegates may be served there.
     assert {:ok, _} = new(parts: parts.(%{resource: "seat", classes: [:landing, :delegate]}))
     assert new(parts: parts.(%{resource: "slot", classes: [:delegate]})) == refused
+
+    # F-1101: a kept unit lent to short heavy runs.
+    assert {:ok, _} = new(parts: parts.(%{resource: "slot", lend: %{under: 600_000}}))
+    assert new(parts: parts.(%{resource: "slot", lend: %{under: 0}})) == refused
   end
 
   # Each option of each part: a value of its type is passed over the tree's wiring, none

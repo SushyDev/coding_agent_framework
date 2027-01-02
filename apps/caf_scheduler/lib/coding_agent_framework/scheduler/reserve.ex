@@ -27,6 +27,13 @@ defmodule CodingAgentFramework.Scheduler.Reserve do
   A landing that fits in the kept units (`kept?/3`) takes no unit another class could take. So a
   heavy run's turn holds it back from none, and its grant leaves the streak as it is.
 
+  **A kept unit lent** (F-1101, `Schedule.tla`'s `MayLend`). With `lend: %{under: 600_000}` a
+  heavy run whose estimate (`Scheduler.Short.estimate/3`) is under `under` ms may take a free
+  kept unit, while no request of a served class waits and the run fits no ordinary unit. A loan is
+  checked by `loan/2`'s units: the other classes' shares left out, `{:lent, resource}` beside
+  the resource, whose capacity is `reserve`. So its lease takes nothing of the other classes'
+  room. Left out, nothing is lent.
+
       iex> alias CodingAgentFramework.Scheduler.Reserve
       iex> keep = %{resource: "slot", reserve: 1}
       iex> {:ok, ^keep} = Reserve.new(keep, %{"slot" => 2}, nil)
@@ -43,7 +50,8 @@ defmodule CodingAgentFramework.Scheduler.Reserve do
   @type t :: %{
           required(:resource) => String.t(),
           required(:reserve) => pos_integer,
-          optional(:classes) => [atom]
+          optional(:classes) => [atom],
+          optional(:lend) => %{under: pos_integer}
         }
 
   @doc """
@@ -65,9 +73,12 @@ defmodule CodingAgentFramework.Scheduler.Reserve do
   every unit of it. Beside a `short:` option on the same resource, the two reserves together
   must leave a unit for a long run of another class (F-680, `Schedule.tla`'s `RoomLeft`).
   `classes` (F-970) names `:landing`, each class once, only classes of `Queue.classes/0`, and
-  not all of them.
+  not all of them. `lend` (F-1101) is `%{under: ms}`, and `classes` then leaves out `:heavy`,
+  whose runs it lends to.
 
       iex> alias CodingAgentFramework.Scheduler.Reserve
+      iex> Reserve.new(%{resource: "slot", reserve: 1, lend: %{under: 0}}, %{"slot" => 2}, nil)
+      :bad
       iex> Reserve.new(%{resource: "slot", reserve: 2}, %{"slot" => 2}, nil)
       :bad
       iex> short = %{resource: "slot", reserve: 1, under: 60_000}
@@ -83,8 +94,8 @@ defmodule CodingAgentFramework.Scheduler.Reserve do
 
   def new(%{resource: r, reserve: n} = keep, capacity, short)
       when is_binary(r) and is_integer(n) and n > 0 do
-    if Map.keys(keep) -- [:resource, :reserve, :classes] == [] and classes?(served(keep)) and
-         is_integer(capacity[r]) and n + shorts(keep, short) < capacity[r],
+    if Map.keys(keep) -- [:resource, :reserve, :classes, :lend] == [] and classes?(served(keep)) and
+         lend?(keep) and is_integer(capacity[r]) and n + shorts(keep, short) < capacity[r],
        do: {:ok, keep},
        else: :bad
   end
@@ -97,6 +108,11 @@ defmodule CodingAgentFramework.Scheduler.Reserve do
   end
 
   defp classes?(_classes), do: false
+
+  defp lend?(%{lend: %{under: under} = lend} = keep),
+    do: map_size(lend) == 1 and is_integer(under) and under > 0 and :heavy not in served(keep)
+
+  defp lend?(keep), do: not is_map_key(keep, :lend)
 
   @doc """
   Whether `keep` leaves its resource a class it does not serve (F-970), among `leases`, each
@@ -150,7 +166,8 @@ defmodule CodingAgentFramework.Scheduler.Reserve do
   @doc """
   The capacities with the other classes' share of the kept resource, `{:not_landing,
   resource}`. With `short` on the same resource (F-680), also the share of the long runs of
-  the other classes, `{:long_not_landing, resource}`: the capacity less both reserves.
+  the other classes, `{:long_not_landing, resource}`: the capacity less both reserves. With
+  `lend` (F-1101), also the loans' share, `{:lent, resource}`: the reserve.
 
       iex> alias CodingAgentFramework.Scheduler.Reserve
       iex> short = %{resource: "slot", reserve: 1, under: 60_000}
@@ -163,6 +180,7 @@ defmodule CodingAgentFramework.Scheduler.Reserve do
 
   def capacity(capacity, %{resource: r, reserve: n} = keep, short) do
     capacity = Map.put(capacity, {:not_landing, r}, capacity[r] - n)
+    capacity = if keep[:lend], do: Map.put(capacity, {:lent, r}, n), else: capacity
 
     case shorts(keep, short) do
       0 -> capacity
@@ -202,10 +220,32 @@ defmodule CodingAgentFramework.Scheduler.Reserve do
   def check(check, _class, _keep), do: check
 
   @doc """
+  The units a loan to `req` is checked by (F-1101), from its `check`: a heavy run that takes the
+  resource `keep` lends, else nil. The long runs' share `{:long, resource}` stays, so a run long
+  by `short:` takes no short unit by a loan. Whether `req` may have the loan is not asked here.
+
+      iex> alias CodingAgentFramework.Scheduler.Reserve
+      iex> keep = %{resource: "slot", reserve: 1, lend: %{under: 600_000}}
+      iex> check = Reserve.check(%{"slot" => 1}, :heavy, keep)
+      iex> Reserve.loan(%{class: :heavy, check: check}, keep)
+      %{"slot" => 1, {:lent, "slot"} => 1}
+      iex> Reserve.loan(%{class: :delegate, check: check}, keep)
+      nil
+  """
+  @spec loan(map, t | nil) :: map | nil
+  def loan(%{class: :heavy, check: check}, %{resource: r, lend: _}) when is_map_key(check, r) do
+    check
+    |> Map.drop([{:not_landing, r}, {:long_not_landing, r}])
+    |> Map.put({:lent, r}, check[r])
+  end
+
+  def loan(_req, _keep), do: nil
+
+  @doc """
   Whether landing `req` fits in the kept units (`Schedule.tla`'s `InReserve`): it takes a kept
   resource, and for each one the served classes' leases, with it, hold no more than the reserve.
   Read from `held` and `capacity` alone: the served classes hold what every lease holds less
-  what the others hold, and the reserve is the capacity less the others' share. It is asked to
+  what the others hold and what is lent (F-1101), and the reserve is the capacity less the others' share. It is asked to
   say whether a turn holds a landing back and whether its grant counts in a streak. Neither
   touches any other class, a served delegate among them (F-970), so any other request is not.
 
@@ -225,6 +265,7 @@ defmodule CodingAgentFramework.Scheduler.Reserve do
     kept != [] and
       Enum.all?(kept, fn {r, share} ->
         served = Map.get(held, r, 0) - Map.get(held, {:not_landing, r}, 0)
+        served = served - Map.get(held, {:lent, r}, 0)
         served + units[r] <= capacity[r] - share
       end)
   end
