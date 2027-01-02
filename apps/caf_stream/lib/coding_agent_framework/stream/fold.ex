@@ -945,7 +945,7 @@ defmodule CodingAgentFramework.Stream.Fold do
       ...>   "subtype" => "success", "user_message_uuids" => ["u1"]})
       iex> fold = Fold.event(fold, %{"type" => "result", "result" => "a turn of its own"})
       iex> {Fold.outcome(fold, "u1"), Fold.outcome(fold, "u2")}
-      {{:result, %{text: "ok", subtype: "success", is_error: nil, error: nil}}, :none}
+      {{:result, %{text: "ok", subtype: "success", is_error: nil, error: nil, began: nil}}, :none}
   """
   @spec outcome(t | map, String.t()) ::
           :none | :writing | :undelivered | :delivered | :exited | {:result, map}
@@ -965,8 +965,11 @@ defmodule CodingAgentFramework.Stream.Fold do
   def limited?(%{api_error: "usage_limit_reached"}), do: true
   def limited?(_result), do: false
 
-  defp result(r),
-    do: %{text: r[:text] || "", subtype: r[:subtype], is_error: r[:is_error], error: r[:error]}
+  # `began` is its turn's start, which tells the turn apart (F-1104).
+  defp result(r) do
+    kept = %{text: r[:text] || "", subtype: r[:subtype], is_error: r[:is_error]}
+    Map.merge(kept, %{error: r[:error], began: r[:began]})
+  end
 
   # The lines Claude Code ends a turn on when the account's login is lost, as the screen's
   # reading table holds them for 2.1.322: F-545's fixtures `login-expired` and `not-logged-in`,
@@ -1028,7 +1031,7 @@ defmodule CodingAgentFramework.Stream.Fold do
       iex> old = %{Fold.new() | messages: %{"u1" => %{state: :delivered}},
       ...>   last_result: %{text: "ok", user_message_uuids: ["u1"]}}
       iex> Fold.outcome(Fold.upgrade(old), "u1")
-      {:result, %{text: "ok", subtype: nil, is_error: nil, error: nil}}
+      {:result, %{text: "ok", subtype: nil, is_error: nil, error: nil, began: nil}}
   """
   @spec upgrade(t) :: t
   def upgrade(%{messages: messages, last_result: last} = fold) when is_map(messages) do

@@ -1117,6 +1117,36 @@ defmodule CodingAgentFramework.SurfaceTest do
              await(fn -> ok(from.("app-unit-one")) end, scaled(20_000))
   end
 
+  # F-1104: the word is the app's, and no agent's.
+  test "the app says that a running turn's report may wait, and takes it back", ctx do
+    parts = start(ctx.config)
+
+    assert {:ok, %{delegate: name}} =
+             Operator.start_delegate(parts.mcp, "app-main", "app", "unit/one", "opus", "ask: Go.")
+
+    {:ok, _} =
+      await(
+        fn -> Delegates.fix_state(parts.delegates, "app-main", name) end,
+        &match?(%{held: [_]}, &1),
+        scaled(20_000)
+      )
+
+    until = System.system_time(:millisecond) + 86_400_000
+    assert {:ok, :waits} = CodingAgentFramework.report_waits(ctx.i, name, until: until)
+    assert {:ok, :wakes} = CodingAgentFramework.report_wakes(ctx.i, name)
+    assert {:refused, :no_word} = CodingAgentFramework.report_wakes(ctx.i, name)
+    assert {:refused, {:bad, :until}} = CodingAgentFramework.report_waits(ctx.i, name, [])
+
+    assert {:refused, {:no_delegate, "x"}} =
+             CodingAgentFramework.report_waits(ctx.i, "x", until: until)
+
+    assert {:refused, :no_instance} =
+             CodingAgentFramework.report_waits("none", name, until: until)
+
+    assert {:refused, :no_instance} = CodingAgentFramework.report_wakes("none", name)
+    refute Enum.any?(MCP.tools(["low"]), &(&1.name =~ "report"))
+  end
+
   # F-138: a delegate asks through its tool, which answers at once; the app reads the open ask
   # and answers it once; the answer goes to the delegate as a row it takes.
   test "a delegate asks a person; the app answers once, and the delegate takes it", ctx do

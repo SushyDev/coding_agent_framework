@@ -79,7 +79,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   @columns ~w(id from_agent to_agent text uuid status session_id attempt reply_to subtype
               is_error kind via at again sent_at from_byte answer created_at updated_at
               delivered_at woke_at ref quiet answered_by mode wake head replaced_by host fence run
-              hand owed word_due host_turn)a
+              hand owed word_due host_turn news_until news_of)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS messages (
@@ -101,7 +101,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   ]
 
   # Added after a file's table may have been made (F-79, F-81, R7, F-142, F-202, F-240, F-449,
-  # F-458, F-468, F-488, F-642, F-929, F-931, F-938), so each is added if missing.
+  # F-458, F-468, F-488, F-642, F-929, F-931, F-938, F-1104), so each is added if missing.
   @added [
     "reply_to TEXT",
     "subtype TEXT",
@@ -128,7 +128,9 @@ defmodule CodingAgentFramework.Mailbox.Table do
     "hand INTEGER NOT NULL DEFAULT 0",
     "owed INTEGER",
     "word_due INTEGER NOT NULL DEFAULT 0",
-    "host_turn INTEGER"
+    "host_turn INTEGER",
+    "news_until INTEGER",
+    "news_of TEXT"
   ]
   # F-767: a settle pass reads the open rows about ten times, and the rides once per fold.
   # Without these, each such read scans every row the store keeps. F-900: nor does a read of the
@@ -149,6 +151,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
   CREATE INDEX IF NOT EXISTS messages_brief ON messages (to_agent) WHERE kind = 'brief';
   CREATE INDEX IF NOT EXISTS messages_pair ON messages (from_agent, to_agent, created_at);
   CREATE INDEX IF NOT EXISTS messages_host_turn ON messages (host_turn) WHERE host_turn IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS messages_news ON messages (news_of, news_until)
+    WHERE news_of IS NOT NULL;
   CREATE INDEX IF NOT EXISTS messages_word ON messages (to_agent) WHERE word_due = 1;
   CREATE INDEX IF NOT EXISTS messages_told ON messages (to_agent, id) WHERE from_agent = 'framework';
   """
@@ -235,7 +239,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
   stored already. `row` holds `from`, `to`, `text`, `uuid` and `kind`, and may hold `ref`,
   `quiet`, `mode`, `wake`, `status`, `reply_to`, `again`, `answer`, `answered_by`, `head`,
   `replaced_by`, `word_due` (`words/2`) and a result's `subtype` and `is_error`. `wake` is true
-  (the default), false for a quiet row, or `:news` (F-1033). A waking row that the row
+  (the default), false for a quiet row, or `:news` (F-1033), which may name its own latest time
+  `news_until` and the delegate `news_of` whose turn handed it up (F-1104). A waking row that the row
   `replaced_by` carries is not to wait in it, so that one wakes, if it was news.
   """
   @spec store(db, map) :: integer | nil
@@ -266,6 +271,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
       replaced_by: row[:replaced_by],
       word_due: if(row[:word_due], do: 1, else: 0),
       host_turn: row[:host_turn],
+      news_until: row[:news_until],
+      news_of: row[:news_of],
       created_at: now,
       updated_at: now
     ]
@@ -277,16 +284,38 @@ defmodule CodingAgentFramework.Mailbox.Table do
   end
 
   @doc """
-  Each `queued` news row stored at or before `at` (wall-clock ms) is a waking row from now on
-  (F-1033, `Delivery.tla`'s `NewsDue`). One that rides is on its way: it is read again once it is due.
-  Answers the ids of the rows it changed.
+  Each `queued` news row that is due at `now` (wall-clock ms) is a waking row from now on
+  (F-1033, `Delivery.tla`'s `NewsDue`): at its own `news_until`, else `bound` ms after its store.
+  One that rides is on its way: it is read again once it is due. Answers the ids of the rows it
+  changed.
   """
-  @spec news_due(db, integer) :: [integer]
-  def news_due(db, at) do
+  @spec news_due(db, integer, integer) :: [integer]
+  def news_due(db, now, bound) do
     sql =
-      "UPDATE messages SET wake = 1 WHERE status = 'queued' AND wake = 2 AND created_at <= ?1 RETURNING id"
+      "UPDATE messages SET wake = 1 WHERE status = 'queued' AND wake = 2 AND " <>
+        "coalesce(news_until, created_at + ?2) <= ?1 RETURNING id"
 
-    for [id] <- Store.query(db, sql, [at]), do: id
+    for [id] <- Store.query(db, sql, [now, bound]), do: id
+  end
+
+  @doc """
+  The rows that delegate `name`'s turn handed up as news until `until`, stored at or after `since`:
+  each still waiting wakes from now on (F-1104, `ReportWaits.tla`'s `Woken`). One that another
+  row carries wakes by that row. Answers `{ids, in?}`: the ids now `queued`, and whether any other
+  is there, which went in or goes in with another row.
+  """
+  @spec wake_news(db, String.t(), integer, integer) :: {[integer], boolean}
+  def wake_news(db, name, until, since) do
+    sql = "news_of = ?1 AND news_until = ?2 AND created_at >= ?3 ORDER BY id"
+    rows = select(db, sql, [name, until, since])
+
+    for %{wake: 2, status: status} = m when status in ~w(queued carried) <- rows do
+      Store.query(db, "UPDATE messages SET wake = 1 WHERE id = ?1", [m.id])
+      if status == "carried", do: hand_wake(db, 1, m.replaced_by)
+    end
+
+    {queued, others} = Enum.split_with(rows, &(&1.status == "queued"))
+    {Enum.map(queued, & &1.id), others != []}
   end
 
   # Row `id` stands for a row whose `wake` is given: news that stands for a waking one wakes.

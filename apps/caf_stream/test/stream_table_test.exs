@@ -192,8 +192,10 @@ defmodule CodingAgentFramework.StreamTableTest do
 
     assert %{load_problems: []} = row(db)
 
+    kept = Map.delete(old.last_result, :user_message_uuids)
+
     assert Fold.outcome(writers_fold(db), "u1") ==
-             {:result, old.last_result |> Map.delete(:user_message_uuids) |> Map.put(:error, nil)}
+             {:result, Map.merge(kept, %{error: nil, began: nil})}
 
     assert %{result: nil, exited: false} = writers_fold(db).messages["u2"]
   end

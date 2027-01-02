@@ -13,7 +13,7 @@ defmodule CodingAgentFramework.Delegates.Turn do
       iex> fold = %{gone: false, idle: true, last_result: nil,
       ...>   messages: %{"b1" => %{state: :delivered, result: %{text: "done"}}}}
       iex> Turn.next(row, fold)
-      {:finished, %{text: "done", subtype: nil, is_error: nil, error: nil}}
+      {:finished, %{text: "done", subtype: nil, is_error: nil, error: nil, began: nil}}
   """
 
   alias CodingAgentFramework.Delegates.Table
@@ -231,6 +231,22 @@ defmodule CodingAgentFramework.Delegates.Turn do
     {state, Enum.reverse(untaken)}
   end
 
+  @doc """
+  When the turn of a headless result ran, as `Transcripts.Fold.ran/2` says it of an interactive
+  one: `began`, which tells the turn apart, and `over`, the ms after it. Both nil for a result
+  that is an error, whose report never waits (F-1104), or whose start was not read.
+
+      iex> alias CodingAgentFramework.Delegates.Turn
+      iex> {Turn.ran(%{text: "Done.", began: 5}), Turn.ran(%{is_error: true, began: 5})}
+      {%{began: 5, over: 6}, %{began: nil, over: nil}}
+  """
+  @spec ran(map) :: %{began: integer | nil, over: integer | nil}
+  def ran(result) do
+    failed? = result[:is_error] == true or result[:subtype] not in [nil, "success"]
+    began = if not failed?, do: result[:began]
+    %{began: began, over: began && began + 1}
+  end
+
   # A row stored before the turn the report is read from is in no turn of its chain.
   defp took(_fold, %{status: status}) when status != "delivered", do: :untaken
   defp took(_fold, %{later: false}), do: :before
@@ -262,6 +278,7 @@ defmodule CodingAgentFramework.Delegates.Turn do
 
       Enum.any?(result[:user_message_uuids] || [], &(&1 not in ours)) ->
         outside = %{outside: result.text, outside_of: result.user_message_uuids}
+        outside = Map.put(outside, :began, ran(result).began)
         {:finished, before |> Map.merge(outside) |> Map.put(:turn, nil)}
 
       true ->
@@ -274,7 +291,8 @@ defmodule CodingAgentFramework.Delegates.Turn do
   # `outside_of`: the messages of the turn that `outside` answers, for `Mailbox.report/6` (F-1070).
   defp chained(%{closed: closed, outside: outside} = chain, _fold) when closed != false do
     of = %{outside: outside && outside.text, outside_of: outside && outside[:uuids]}
-    {:finished, Map.merge(chain.reply, of)}
+    began = ran(outside || chain.reply).began
+    {:finished, chain.reply |> Map.merge(of) |> Map.put(:began, began)}
   end
 
   defp chained(chain, fold) do

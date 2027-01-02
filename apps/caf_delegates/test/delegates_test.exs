@@ -1497,7 +1497,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     {id, name} = bare(ctx)
     :ok = __MODULE__.DeafStream.deafen(ctx.mopts[:stream])
     {:ok, {:queued, _}} = Mailbox.message(ctx.mailbox, "main", name, "News.", wake: :news)
-    Mailbox.Table.news_due(ctx.mtable, System.system_time(:millisecond))
+    Mailbox.Table.news_due(ctx.mtable, System.system_time(:millisecond), 0)
     assert {:stall, _} = stall_read(ctx, id)
     assert [%{to_agent: "main", text: text}] = notices(ctx)
     assert text =~ "1 row(s) to it wait to go in"
@@ -6771,6 +6771,181 @@ defmodule CodingAgentFramework.DelegatesTest do
     restart(ctx)
     cue(ctx, current(ctx))
     assert [_] = for(r <- Mailbox.Table.open_rows(ctx.mtable), r.reply_to == u, do: r)
+  end
+
+  # F-1104 (`ReportWaits.tla`): the app's word that the running turn's report may wait.
+  describe "the word that a running turn's report may wait" do
+    setup ctx do
+      hold(ctx)
+      assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
+      stream_row(ctx, id, &(is_integer(&1.began) and &1.requests["req-" <> u] != nil))
+      {:ok, id: id, name: name, brief: u, until: Agent.get(ctx.clock, & &1) + 7_200_000}
+    end
+
+    test "makes its report news until then, and no later turn's", ctx do
+      assert {:ok, :waits} = waits(ctx)
+      until = ctx.until
+      assert %{status: "queued", wake: 2, news_until: ^until} = reports(ctx)
+      assert reports(ctx).text == "done #{ctx.brief}"
+      # The work ended red: the app wakes the delegate, and nothing of the word is undone.
+      assert %{status: "queued", wake: 1, news_until: nil} = asks(ctx, "It is red.")
+    end
+
+    # `Break_ReportWaits_MemoryWord` and `Break_ReportWaits_MemoryTime`.
+    test "holds after a restart, before its turn ends and while its report is held", ctx do
+      assert {:ok, :waits} = waits(ctx)
+      standin = {__MODULE__.UnansweredMailbox, {mailbox(ctx), :report, self()}}
+      restart(ctx, mailbox: start_supervised!(standin))
+      allow(ctx, ctx.id, ctx.brief)
+      {:ok, %{report: "held"}} = cue_until(ctx, ctx.id, &(&1.status == "finished"))
+      restart(ctx)
+      until = ctx.until
+      assert %{status: "queued", wake: 2, news_until: ^until} = reports(ctx)
+    end
+
+    test "counts for the reply to a message in its turn too", ctx do
+      reports(ctx)
+      hold(ctx)
+      {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", ctx.name, "Go on.")
+      {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+      # Claude Code begins each turn with an `init`. The stand-in writes its first one only.
+      %{session_id: sid} = session_row(ctx, ctx.name)
+      init = JSON.encode!(%{type: "system", subtype: "init", session_id: sid})
+      File.write!(Path.join([ctx.dir, "streams", sid, "events.jsonl"]), [init, "\n"], [:append])
+      stream_row(ctx, ctx.id, &(is_integer(&1.began) and &1.requests["req-" <> mu] != nil))
+      assert {:ok, :waits} = waits(ctx)
+      allow(ctx, ctx.id, mu)
+      until = ctx.until
+      assert %{status: "queued", wake: 2, news_until: ^until} = answer_to(ctx, mu)
+    end
+
+    # `Break_ReportWaits_FailureWaits`.
+    test "does not hold for a turn that ends with an error", ctx do
+      assert {:ok, :waits} = waits(ctx)
+      {:ok, state} = Delegates.fix_state(current(ctx), "main", ctx.name)
+      {:ok, _} = Delegates.fix(current(ctx), "main", ctx.name, :interrupt, state)
+      {:ok, _} = cue_until(ctx, ctx.id, &(&1.report == "taken"))
+      row = answer_to(ctx, ctx.brief)
+      assert %{subtype: "error_during_execution", wake: 1, news_until: nil} = row
+    end
+
+    # `Break_ReportWaits_GoneWaits`: the resumed process runs a turn of its own.
+    test "does not hold for the turn of a resumed process", ctx do
+      assert {:ok, :waits} = waits(ctx)
+      File.rm!(Path.join(ctx.dir, "hold"))
+      kill_delegate(ctx, ctx.id, [])
+      {:ok, _} = resumed(ctx, ctx.id)
+      {:ok, _} = cue_until(ctx, ctx.id, &(&1.report == "taken"))
+      assert %{wake: 1, news_until: nil} = answer_to(ctx, ctx.brief)
+    end
+
+    test "taken back while the turn runs leaves its report to wake", ctx do
+      assert {:refused, :no_word} = Delegates.report_wakes(current(ctx), ctx.name)
+      assert {:ok, :waits} = waits(ctx)
+      assert {:ok, :wakes} = Delegates.report_wakes(current(ctx), ctx.name)
+      assert {:refused, :no_word} = Delegates.report_wakes(current(ctx), ctx.name)
+      assert %{status: "queued", wake: 1, news_until: nil} = reports(ctx)
+    end
+
+    # `Break_ReportWaits_BackLeaves`.
+    test "taken back while the report waits makes it due, and says so again", ctx do
+      assert {:ok, :waits} = waits(ctx)
+      %{id: id} = reports(ctx)
+
+      for _ <- 1..2,
+          do: assert({:ok, {:due, [^id]}} = Delegates.report_wakes(current(ctx), ctx.name))
+
+      assert %{status: "queued", wake: 1} = answer_to(ctx, ctx.brief)
+      :ok = Mailbox.Table.update(ctx.mtable, id, status: "delivered")
+      assert {:refused, :already_in} = Delegates.report_wakes(current(ctx), ctx.name)
+    end
+
+    # `Break_ReportWaits_HeldKeeps`.
+    test "taken back while its report is held leaves the report to wake", ctx do
+      assert {:ok, :waits} = waits(ctx)
+      standin = {__MODULE__.UnansweredMailbox, {mailbox(ctx), :report, self()}}
+      restart(ctx, mailbox: start_supervised!(standin))
+      allow(ctx, ctx.id, ctx.brief)
+      {:ok, _} = cue_until(ctx, ctx.id, &(&1.report == "held"))
+      # No cue came since this restart, so the report is still held.
+      restart(ctx)
+      answer = Delegates.report_wakes(current(ctx), ctx.name)
+      assert match?({:ok, :wakes}, answer) or match?({:ok, {:due, [_]}}, answer)
+      assert %{status: "queued", wake: 1} = reports(ctx)
+    end
+
+    test "is refused for a bad time, an unknown name, and with no turn running", ctx do
+      now = Agent.get(ctx.clock, & &1)
+      says = &Delegates.report_waits(current(ctx), &1, &2)
+      bad = [now, now + 8 * 86_400_000, div(now, 1000), nil]
+      for until <- bad, do: assert({:refused, {:bad, :until}} = says.(ctx.name, until))
+      assert {:ok, :waits} = says.(ctx.name, now + 86_400_000)
+      assert {:refused, {:no_delegate, "app-none"}} = says.("app-none", ctx.until)
+
+      assert {:refused, {:no_delegate, "app-none"}} =
+               Delegates.report_wakes(current(ctx), "app-none")
+
+      reports(ctx)
+      stream_row(ctx, ctx.id, & &1.idle)
+      assert {:refused, :no_turn} = says.(ctx.name, ctx.until)
+    end
+
+    # `Break_ReportWaits_EndDrops` and `Break_ReportWaits_EndTwice`.
+    test "leaves the report to an end, which takes it once, and then the delegate goes", ctx do
+      assert {:ok, :waits} = waits(ctx)
+      %{id: id, text: text} = reports(ctx)
+      assert {:ok, %{id: ^id, text: ^text}} = Mailbox.take_report(ctx.mailbox, "main", ctx.name)
+      assert {:ok, _} = Mailbox.told(ctx.mailbox, id, :written)
+      assert %{status: "delivered"} = Mailbox.Table.get(ctx.mtable, id)
+      assert {:refused, :already_in} = Delegates.report_wakes(current(ctx), ctx.name)
+    end
+
+    defp waits(ctx), do: Delegates.report_waits(current(ctx), ctx.name, ctx.until)
+
+    # The held turn ends, and its report is stored.
+    defp reports(ctx) do
+      if Table.get(ctx.dtable, ctx.id).status == "running", do: allow(ctx, ctx.id, ctx.brief)
+      {:ok, _} = cue_until(ctx, ctx.id, &(&1.report == "taken"))
+      answer_to(ctx, ctx.brief)
+    end
+
+    # The reply to a message of the parent's in a turn of its own.
+    defp asks(ctx, text) do
+      File.rm!(Path.join(ctx.dir, "hold"))
+      {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", ctx.name, text)
+      {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+      answer_to(ctx, mu)
+    end
+
+    defp answer_to(ctx, uuid) do
+      {:ok, row} =
+        await(fn ->
+          cue(ctx, current(ctx))
+          ok(Mailbox.Table.answer(ctx.mtable, uuid))
+        end)
+
+      row
+    end
+  end
+
+  # `Break_ReportWaits_CleanEarly`: a seat is freed once the report is delivered.
+  test "a delegate whose report waits keeps its seat until the report is delivered", ctx do
+    ctx = with_seats(ctx, 1)
+    hold(ctx)
+    {:ok, %{id: id, name: name, brief_uuid: u}} = begin(ctx, "unit/one")
+    stream_row(ctx, id, &(is_integer(&1.began) and &1.requests["req-" <> u] != nil))
+    until = Agent.get(ctx.clock, & &1) + 7_200_000
+    assert {:ok, :waits} = Delegates.report_waits(current(ctx), name, until)
+    allow(ctx, id, u)
+    {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
+    mailbox_cued(ctx)
+    cue(ctx, current(ctx))
+    assert %{status: "queued", wake: 2, id: row} = Mailbox.Table.answer(ctx.mtable, u)
+    assert %{seat: nil} = Table.get(ctx.dtable, id)
+    assert %{status: "running"} = session_row(ctx, name)
+    :ok = Mailbox.Table.update(ctx.mtable, row, status: "delivered")
+    mailbox_cued(ctx)
+    {:ok, _} = cue_until(ctx, id, &(&1.seat == "free"))
   end
 
   # F-975: with no answer to whether an end is still to come, no report is taken. The result stays

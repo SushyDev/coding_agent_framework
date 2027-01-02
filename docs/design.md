@@ -2539,7 +2539,8 @@ One config and one supervisor in; a few calls and one stream of cues out.
   `revoke`, a symptom's `clear`. `answer(caf, prompt, choice)` answers any prompt, in place of
   `answer_startup`, an ask's answer and a request's answer. `hide(caf, prompt, who)` and
   `unhide(caf, prompt, who)` set an open prompt aside for a person's console and bring it back
-  (F-254). `prompts(caf, filter)`, `answered(caf, page)` (the prompts that closed, F-254),
+  (F-254). `report_waits(caf, agent, until: ms)` and `report_wakes(caf, agent)` say that the report of
+  a delegate's running turn may wait, and take that back (F-1104). `prompts(caf, filter)`, `answered(caf, page)` (the prompts that closed, F-254),
   `view(caf, scope)`, `metrics(caf, query)`, `digest(caf, window)`, `query(caf, filter)` and
   `holds(caf, opts)` (the leases, their jobs, the copies and the pressure, F-266) read.
 - **Cues.** `subscribe(caf, topics)`: one stream of `{topic, ids}` for every write, from the
@@ -7883,6 +7884,41 @@ reply has the same text as the second part.
 A report that is news is still the answer to the brief. So it holds its delegate's end and seat until it
 is delivered, `news_bound:` after its store at the latest when its addressee takes rows.
 
+**The app says that a turn's report may wait** (F-1104, `ReportWaits.tla`). An app may let a delegate
+end its turn while the app finishes the work, such as a test run that lands the work when it is green.
+That turn's report asks nothing of the parent. So the app, and no agent, says
+`report_waits(instance, agent, until: ms)` while the turn runs. The turn's report and its replies are
+then news, with their full text. They go in with the next row that wakes the parent, or wake it
+themselves at `until:`. That time is at most 7 days away, and `news_bound:` does not count for them.
+
+- **One turn.** The word names the turn by when it began, so it needs no end. A later turn's report
+  wakes, unless the app says the word again (OneTurn, `Break_ReportWaits_Outlives`). So does that of a
+  turn that was over before the word (`Break_ReportWaits_Backdated`), or whose start is not known.
+- **A failure wakes.** So a turn that ended with an error is not held back
+  (FailureWakes, `Break_ReportWaits_FailureWaits`). Nor is anything that is read once the process is gone
+  (GoneWakes, `Break_ReportWaits_GoneWaits`). A `message` of the delegate's, an `ask` and every notice of
+  the framework wake too, since none of them asks for the word.
+- **It is stored.** The word and its time are in the delegate's row, and the time is in each row that
+  waits (`news_until`), so a restart loses neither (`Break_ReportWaits_MemoryWord`,
+  `Break_ReportWaits_MemoryTime`). `deliver_bound:` counts from that time too. A row that waited for
+  hours would otherwise be given up as it becomes due.
+- **The app takes it back** with `report_wakes(instance, agent)`, such as when the run ended red. A turn
+  that still runs then wakes the parent as always. Rows that wait are due at once (BackWakes,
+  `Break_ReportWaits_BackLeaves`, `Break_ReportWaits_HeldKeeps`). When they are in already, or there is no
+  word, the answer says so, and nothing changes. An answer `{:unknown, reason}` is asked again.
+- **Nothing is lost or told twice.** The parent's `end` takes the report in its answer
+  (`Break_ReportWaits_EndDrops`, `Break_ReportWaits_EndTwice`). The delegate keeps its seat and its process until
+  the report is delivered or taken (CleanAfter, `Break_ReportWaits_CleanEarly`). So a long wait costs a
+  seat for as long.
+
+While a report waits, the tools show this:
+
+- `end` of the delegate by its parent answers at once with the text as `report`, and then ends it.
+- `look` at the parent lists the row in `pending`, with `wake: true`, since it wakes the parent in the
+  end. The text is not shown.
+- `look` at the delegate and `agents` show an idle delegate whose process runs, as before its report is
+  delivered. They do not say that the report waits.
+
 **Every row due rides one mark** (F-638, `Delivery.tla`'s `AllInOneTurn`;
 `Break_Delivery_OnePerTurn`). A waking row's mark carries every other row due to its addressee,
 waking or quiet, the same way a quiet row rides: so N rows due cost the agent one turn, not N.
@@ -10644,6 +10680,12 @@ only what the framework declared a wait, stored first as a held one. Breaks: `Le
 `KeepForever`, `TermOnly`, `StopInMemory`, `HooksOnly`, `RowsGoWithSession`, `RecordOnly`,
 `GuessFromText`, `WaitsHold`, `EndBeforeStore` and `PidAlone`. The shape of both parts is in
 `docs/build-notes/F-888.md`.
+
+`ReportWaits.tla` (F-1104, `Delegates.report_waits/3` and `Mailbox.wake_news/4`) models the app's word that what
+one turn hands up may wait: the word, its time, its take-back in two writes, the store of each row, a
+restart between them, the parent's `end` and the cleanup. Breaks: `Outlives`, `Backdated`,
+`FailureWaits`, `GoneWaits`, `MemoryWord`, `MemoryTime`, `NoLatest`, `CommonBound`, `BackLeaves`, `HeldKeeps`,
+`EndDrops`, `EndTwice` and `CleanEarly`.
 
 `BackgroundStop.tla` (F-888, `Backgrounds.Stop` and `Backgrounds.Tree`) models that stop down to the processes, since a command can
 run its work in several groups and sessions. Each round reads the command's processes, stores the new
