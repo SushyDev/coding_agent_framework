@@ -104,6 +104,28 @@
 (* `Sessions.end_main/3` and `stop/3` of a row on a dialog, and            *)
 (* `Mains.end_main/3`, which asks it of a start that waits on a dialog.    *)
 (*                                                                         *)
+(* An end of an unconfirmed row (F-841; with EndsUnconfirmed): a stop of   *)
+(* an interactive delegate whose start is starting or unknown, no dialog   *)
+(* the row's. In the ask's own step (AskEnd, EndHeld) the held program's   *)
+(* record, its pid and start time, is read by the row's own socket, and    *)
+(* the end answers: the code reads `held/2` inside the stop's call, before *)
+(* the name is put in `pending`. Nothing is pressed. Read, the process     *)
+(* gets SIGTERM, or is gone and gets nothing, and the end goes on as       *)
+(* EndTerm's. Unread, the end is refused, `unread`, and holds the name for *)
+(* no step, so ends asked without end never keep a start from being        *)
+(* confirmed (GoesOn); it may be asked again: a record may fail to read    *)
+(* and read again (RecordChanges, with no fairness); a start still in its  *)
+(* worktree or setup holds none yet. That refusal comes only so            *)
+(* (UnreadOnlyUnread), and no other (NeverRefused). A starting row's own   *)
+(* call may be under way: the end joins it, and the start's Deadline, a    *)
+(* Read and the rule go on under the end, as `late/3` does under a joined  *)
+(* stop; Confirm does not. No process its record does not name gets a      *)
+(* signal (TermsOnlyHeld), and a row stopped has no live process           *)
+(* (EndedIsGone). A settle and a look skip a name a call holds, so the row *)
+(* is not confirmed running under its end (NoTurnAfterEnd). Models         *)
+(* `stop/3` of a starting or unknown row (`stop_unconfirmed/5`), its       *)
+(* `held/2`, a start's check with a stop joined, and `settling/3`'s skip.  *)
+(*                                                                         *)
 (* The operator's rule (F-286; with Trusted): the folder trust dialog and  *)
 (* the imports dialog (F-313) of a folder the rule names, a worktree the   *)
 (* framework made or a main session's checkout the app configured, are    *)
@@ -196,6 +218,7 @@ CONSTANTS
     ScreenStrange, \* whether a dialog may be drawn so that Screen does not recognize it (F-426)
     MaxBusy,      \* the times the store may be busy (F-792); 0 leaves it free
     MaxAsks,      \* answers a person gives under a caller's deadline (F-828); 0: no deadline
+    EndsUnconfirmed, \* whether an end may be asked of a starting or unknown row (F-841)
     Break        \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -219,7 +242,11 @@ Breaks == {
     "PressUnmarked", \* a take whose mark met the busy store presses all the same, with no mark
     "NoFree",        \* a take whose mark met the busy store leaves its claim, freed by nothing
     "KeepLostFree",  \* adopt frees no claim, so a free a restart lost is never made
-    "NoPressDeadline" \* Sessions takes an answer read past its caller's deadline (before F-828)
+    "NoPressDeadline", \* Sessions takes an answer read past its caller's deadline (before F-828)
+    "UnconfirmedRefused", \* an end of a starting or unknown row is refused, as before F-841
+    "TermsUnproven", \* an end of a starting or unknown row signals with its record unread
+    "EndConfirms",   \* a look confirms such a row running while its end is under way
+    "UnreadWhenRead" \* an end of such a row is refused `unread` with its record read
 }
 
 ASSUME Break \in Breaks
@@ -232,6 +259,7 @@ ASSUME Trusted \in BOOLEAN
 ASSUME ReleaseFails \in BOOLEAN
 ASSUME ViewerFails \in BOOLEAN
 ASSUME ScreenStrange \in BOOLEAN
+ASSUME EndsUnconfirmed \in BOOLEAN
 
 \* A new account's first-run screens (F-499): the theme picker, then the security notes. The
 \* rule answers them in any folder.
@@ -272,10 +300,18 @@ Whys == {"none", "release", "viewer", "screen", "no_session_file"}
 \* or the Inlet's read answered a failure).
 Viewers == {"open", "none"}
 
+\* Whether a read of the held program's record, its pid and start time by the row's own socket,
+\* succeeds now (F-841).
+Records == {"read", "unread"}
+
+\* The statuses of a row whose start is not confirmed and shows no dialog the row's (F-841).
+Unconfirmed == {"starting", "unknown"}
+
 \* The end's own steps: asked, its exit press under way, its TERM owed or sent; then ended,
-\* refused (EndRefused only), unknown (the process outlived the TERM) or cut (a restart).
+\* refused (EndRefused, UnconfirmedRefused), unknown (the process outlived the TERM), cut (a
+\* restart) or unread (a starting or unknown row's held record did not read, F-841).
 Ending == {"asked", "pressed", "term", "termed"}
-EndStates == {"none", "ended", "refused", "unknown", "cut"} \cup Ending
+EndStates == {"none", "ended", "refused", "unknown", "cut", "unread"} \cup Ending
 
 ASSUME Auto \subseteq Kinds
 
@@ -318,12 +354,15 @@ VARIABLES
     adopting,  \* in memory: a restart's adopt, which frees the claims no mark names, is owed
     unmarked,  \* Acts and the row: the claims whose row no mark names, left by a busy take
     asks,      \* F-828: the answers a person gave, numbered; the last is the latest
-    stale      \* ghost: answers taken that were not the person's latest
+    stale,     \* ghost: answers taken that were not the person's latest
+    record,    \* whether the held program's record reads (F-841): one of Records
+    stray,     \* ghost: a signal went to a process no read record named
+    endAsk     \* ghost: flips at each end asked (with EndsUnconfirmed), so each ask is a step
 
 pRow == <<pst, pep, pclaims, pending, pdone, pacted, ptwice, pcut, pwrong>>
 askVars == <<asks, stale>>
-endVars == <<ending, endRead>>
-relVars == <<release, why, viewer, strange>>
+endVars == <<ending, endRead, stray, endAsk>>
+relVars == <<release, why, viewer, strange, record>>
 busyVars == <<busy, busies, owed, adopting, unmarked>>
 
 vars == <<at, live, status, shown, up, restarts, call, pRow, results, cleared, lease,
@@ -552,11 +591,13 @@ Stop ==
 
 \* Past the dialogs the session file names the process: the start goes on, as before.
 \* A row whose end is under way is never confirmed: its call holds the row (F-231). An unknown
-\* row is confirmed the same way, at a settle.
+\* row is confirmed the same way, at a settle; not one whose end is under way, since a settle
+\* and a look skip a name a call holds, and a start's check with a stop joined never confirms
+\* (F-841). Under EndConfirms a starting or unknown row is confirmed under its end.
 Confirm ==
     /\ up /\ live /\ at = N + 1
     /\ status \in {"starting", "dialog", "unknown"}
-    /\ ending \notin Ending
+    /\ ending \notin Ending \/ (Break = "EndConfirms" /\ status \in Unconfirmed)
     /\ status' = "running" /\ shown' = 0
     /\ UNCHANGED <<at, live, up, restarts, call, pRow, results, cleared, lease, sent, asked, wrong,
                    unasked, killedOn>>
@@ -585,7 +626,7 @@ Deadline ==
                ELSE status' = "orphan" /\ shown' = shown /\ UNCHANGED pRow
             /\ UNCHANGED why
     /\ UNCHANGED <<at, live, up, restarts, call, results, cleared, lease, sent, asked, wrong,
-                   unasked, killedOn, release, viewer, strange>>
+                   unasked, killedOn, release, viewer, strange, record>>
 
 \* A read of the pane fails, or succeeds again (F-424): the viewer did not open, or was lost and
 \* reopened (Recoveries), or the Inlet's read answered a failure. No fairness: it may fail for
@@ -593,16 +634,25 @@ Deadline ==
 ViewerChanges ==
     /\ ViewerFails
     /\ viewer' = IF viewer = "open" THEN "none" ELSE "open"
-    /\ UNCHANGED <<release, why, strange, at, live, status, shown, up, restarts, call, pRow,
-                   results, cleared, lease, sent, asked, wrong, unasked, killedOn>>
+    /\ UNCHANGED <<release, why, strange, record, at, live, status, shown, up, restarts, call,
+                   pRow, results, cleared, lease, sent, asked, wrong, unasked, killedOn>>
+
+\* A read of the held program's record fails, or reads again (F-841, with EndsUnconfirmed): the
+\* record of the hold's process, its pid and start time, from the row's own socket. No
+\* fairness: it may fail for good.
+RecordChanges ==
+    /\ EndsUnconfirmed
+    /\ record' = IF record = "read" THEN "unread" ELSE "read"
+    /\ UNCHANGED <<release, why, viewer, strange, at, live, status, shown, up, restarts, call,
+                   pRow, results, cleared, lease, sent, asked, wrong, unasked, killedOn>>
 
 \* The release read again while it is not known: by the start's check, and its late answer once
 \* the row is unknown. A read may fail each time, so it never has to come: no fairness.
 ReadRelease ==
     /\ up /\ release = "none" /\ status \in {"starting", "unknown"}
     /\ release' = "read"
-    /\ UNCHANGED <<why, viewer, strange, at, live, status, shown, up, restarts, call, pRow,
-                   results, cleared, lease, sent, asked, wrong, unasked, killedOn>>
+    /\ UNCHANGED <<why, viewer, strange, record, at, live, status, shown, up, restarts, call,
+                   pRow, results, cleared, lease, sent, asked, wrong, unasked, killedOn>>
 
 \* Recoveries ends an orphan's process.
 Kill ==
@@ -632,7 +682,7 @@ Release ==
 \* unknown. A person may ask it again.
 CutEnd ==
     /\ ending' = IF ending \in Ending THEN "cut" ELSE ending
-    /\ UNCHANGED endRead
+    /\ UNCHANGED <<endRead, stray, endAsk>>
 
 \* A restart: the call under way, the answers not pressed (their claims, Prompt's Cut) and
 \* the tasks' answers not taken are lost (a task ends with Sessions); the row stays. So are
@@ -721,13 +771,42 @@ Adopt ==
 Others == <<at, live, status, shown, up, restarts, call, pRow, results, cleared, lease, sent,
             asked, wrong, unasked, killedOn>>
 
+\* The end of a starting or unknown row (F-841), in the ask's own step: no dialog is the row's,
+\* so nothing is pressed. The held program's record is read by the row's own socket. Read, its
+\* process gets SIGTERM by pid and start time, or is gone and gets nothing, and the end goes on
+\* as EndTerm's. Unread, the end is refused, and says so (`unread`): no process that is not
+\* proven the row's gets a signal. The code reads `held/2` and answers inside the stop's own
+\* call, before the name is put in `pending` (`stop_unconfirmed/5`), so no other message runs
+\* between the ask and the read, and a refused end holds the name for no step: a start is
+\* confirmed between two ends however many come. Under UnconfirmedRefused the end is refused
+\* `{:not_running, status}`, as before F-841. Under TermsUnproven the signal goes with the
+\* record unread. Under UnreadWhenRead the end is refused `unread` with the record read.
+EndHeld ==
+    /\ up
+    /\ CASE Break = "UnconfirmedRefused" ->
+              ending' = "refused" /\ UNCHANGED <<live, stray>>
+         [] Break = "UnreadWhenRead" ->
+              ending' = "unread" /\ UNCHANGED <<live, stray>>
+         [] record = "read" \/ Break = "TermsUnproven" ->
+              /\ ending' = "termed" /\ live' \in {FALSE, live}
+              /\ stray' = (stray \/ (live /\ record = "unread"))
+         [] OTHER ->
+              ending' = "unread" /\ UNCHANGED <<live, stray>>
+
 \* The operator's end of the main session, or a stop, asked of the row on a dialog; again
 \* after a restart cut one. One whose process outlived its TERM is left, as a stop's
 \* `no_exit` is, to a person: asked again and again it would TERM a process that ignores it.
+\* With EndsUnconfirmed, an end of a starting or unknown row too (F-841), and again after one
+\* refused for its unread record: that record may read now. Each ask flips `endAsk`, so a
+\* refusal after a refusal is a step of its own.
 AskEnd ==
-    /\ Ends /\ status = "dialog" /\ ending \in {"none", "cut"}
-    /\ ending' = "asked" /\ endRead' = 0
-    /\ UNCHANGED Others
+    /\ Ends /\ ending \in {"none", "cut", "unread"}
+    /\ \/ status = "dialog" /\ ending' = "asked" /\ UNCHANGED <<live, stray>>
+       \/ EndsUnconfirmed /\ status \in Unconfirmed /\ EndHeld
+    /\ endRead' = 0
+    /\ endAsk' = IF EndsUnconfirmed THEN ~endAsk ELSE endAsk
+    /\ UNCHANGED <<at, status, shown, up, restarts, call, pRow, results, cleared, lease, sent,
+                   asked, wrong, unasked, killedOn>>
 
 \* The trust dialog shown, its answer open: its exit option, as a person's answer, marked and
 \* its press checked as any. Anything else gets SIGTERM. Under EndRefused it is refused, as
@@ -739,43 +818,44 @@ HasExit(i) == i # 0 /\ Dialogs[i] = "trust" /\ P!Answerable(i) /\ P!Claimable(i)
 EndPress ==
     /\ up /\ ending = "asked" /\ status = "dialog"
     /\ IF Break = "EndRefused"
-       THEN ending' = "refused" /\ UNCHANGED <<endRead, Others, busyVars>>
+       THEN ending' = "refused" /\ UNCHANGED <<endRead, stray, endAsk, Others, busyVars>>
        ELSE IF HasExit(shown)
        THEN /\ Takes(shown, "person", "no")
             /\ asked' = asked \cup {shown}
-            /\ IF busy THEN ending' = "cut" /\ UNCHANGED endRead
-                       ELSE ending' = "pressed" /\ endRead' = shown
+            /\ IF busy THEN ending' = "cut" /\ UNCHANGED <<endRead, stray, endAsk>>
+                       ELSE /\ ending' = "pressed" /\ endRead' = shown
+                            /\ UNCHANGED <<stray, endAsk>>
             /\ UNCHANGED <<at, live, status, shown, up, restarts, call, results, cleared, lease,
                            sent, wrong, unasked, killedOn, busy, busies, adopting>>
-       ELSE ending' = "term" /\ UNCHANGED <<endRead, Others, busyVars>>
+       ELSE ending' = "term" /\ UNCHANGED <<endRead, stray, endAsk, Others, busyVars>>
 
 \* The press answered, and the process still lives: it pressed nothing, or not in time.
 EndAfterPress ==
     /\ up /\ ending = "pressed" /\ pst[endRead] # "answering" /\ live
     /\ ending' = "term"
-    /\ UNCHANGED <<endRead, Others>>
+    /\ UNCHANGED <<endRead, stray, endAsk, Others>>
 
 \* SIGTERM to the held program's record: the process exits, or outlives it.
 EndTerm ==
     /\ up /\ ending = "term"
     /\ ending' = "termed" /\ live' \in {FALSE, live}
-    /\ UNCHANGED <<endRead, at, status, shown, up, restarts, call, pRow, results, cleared,
-                   lease, sent, asked, wrong, unasked, killedOn>>
+    /\ UNCHANGED <<endRead, stray, endAsk, at, status, shown, up, restarts, call, pRow, results,
+                   cleared, lease, sent, asked, wrong, unasked, killedOn>>
 
 \* The stop's deadline with the process alive: the end answers unknown, and the row waits on
 \* its dialog as before.
 EndOutlived ==
     /\ up /\ ending = "termed" /\ live
     /\ ending' = "unknown"
-    /\ UNCHANGED <<endRead, Others>>
+    /\ UNCHANGED <<endRead, stray, endAsk, Others>>
 
 \* The process gone, its press answered: the row is ended, its name never starts again.
 EndDone ==
     /\ up /\ ending \in Ending /\ status = "stopped"
     /\ ending = "pressed" => pst[endRead] # "answering"
     /\ status' = "ended" /\ ending' = "ended"
-    /\ UNCHANGED <<endRead, at, live, shown, up, restarts, call, pRow, results, cleared, lease,
-                   sent, asked, wrong, unasked, killedOn>>
+    /\ UNCHANGED <<endRead, stray, endAsk, at, live, shown, up, restarts, call, pRow, results,
+                   cleared, lease, sent, asked, wrong, unasked, killedOn>>
 
 \* EndPress takes a dialog's answer, so it keeps the store's state itself.
 EndSteps ==
@@ -803,6 +883,8 @@ Init ==
     /\ strange \in IF ScreenStrange THEN SUBSET Reads ELSE {{}}
     /\ busy = FALSE /\ busies = 0 /\ owed = {} /\ adopting = FALSE /\ unmarked = {}
     /\ asks = 0 /\ stale = {}
+    /\ record \in IF EndsUnconfirmed THEN Records ELSE {"read"}
+    /\ stray = FALSE /\ endAsk = FALSE
 
 \* The steps before F-231 and F-410 leave the end and the release as they are; a restart cuts
 \* the end. Those before F-792 leave the store's state too.
@@ -830,7 +912,8 @@ Next ==
     \/ Asked
     \/ (Restart \/ RestartAgent \/ (AskEnd /\ UNCHANGED busyVars) \/ EndSteps)
        /\ UNCHANGED <<relVars, askVars>>
-    \/ (Deadline \/ ReadRelease \/ ViewerChanges) /\ UNCHANGED <<endVars, busyVars, askVars>>
+    \/ (Deadline \/ ReadRelease \/ ViewerChanges \/ RecordChanges)
+       /\ UNCHANGED <<endVars, busyVars, askVars>>
 
 \* A step before F-231, the end, the release and the store left as they are.
 K(A) == A /\ UNCHANGED <<endVars, relVars, busyVars, askVars>>
@@ -873,6 +956,7 @@ TypeOK ==
     /\ release \in Releases /\ why \in Whys /\ viewer \in Viewers /\ strange \subseteq Reads
     /\ busy \in BOOLEAN /\ busies \in 0..MaxBusy /\ adopting \in BOOLEAN
     /\ unmarked \subseteq pclaims
+    /\ record \in Records /\ stray \in BOOLEAN /\ endAsk \in BOOLEAN
 
 \* A claim no mark names (F-792) was never pressed, and no call holds it to press: so adopt,
 \* which frees each, frees no claim whose press went or can still go.
@@ -948,7 +1032,29 @@ RulePasses ==
 NoTurnAfterEnd == ending \in Ending \cup {"ended"} => status # "running"
 
 \* An asked end ends: the row ended, or the end answered unknown (the process outlived its
-\* TERM, or a restart cut the call). Never refused (F-231).
-EndEnds == ending = "asked" ~> ending \in {"ended", "unknown", "cut"}
+\* TERM, or a restart cut the call). Never refused (F-231), but `unread` as UnreadOnlyUnread
+\* allows (F-841). An end of a starting or unknown row signals in its ask's own step, so its
+\* SIGTERM sent (`termed`) ends the same way.
+EndEnds == ending \in {"asked", "termed"} ~> ending \in {"ended", "unknown", "cut", "unread"}
+
+\* An end is never refused (F-231), but `unread` as UnreadOnlyUnread allows (F-841). An end of
+\* a starting or unknown row answers in its ask's own step, so this says it of that answer.
+NeverRefused == ending # "refused"
+
+\* An end is refused `unread` only at its own ask, of a starting or unknown row whose held
+\* record does not read at that step (F-841): never of a row whose record reads, nor of a row
+\* on a dialog. Each ask flips `endAsk`, so a refusal after a refusal is judged too.
+UnreadOnlyUnread ==
+    [][ending' = "unread" /\ <<ending, endAsk>>' # <<ending, endAsk>>
+         => endAsk' # endAsk /\ status \in Unconfirmed /\ record = "unread"]_vars
+
+\* A signal goes only to a process its held record names, read by the row's own socket with
+\* its start time (F-841): never one not proven the row's.
+TermsOnlyHeld == ~stray
+
+\* An end ends the process, not only its row (F-841): a row stopped or ended has no live
+\* process. With NoTurnAfterEnd, a look that would confirm the row while its end is under way
+\* does not, so the process the end signals is the one the row would have run.
+EndedIsGone == status \in {"stopped", "ended"} => ~live
 
 =============================================================================

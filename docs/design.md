@@ -10181,7 +10181,23 @@ dialog, so the row is an orphan) breaks `NotEndedOnDialog`. F-426's `Dialog_Scre
 `Screen` may not recognize (`ScreenStrange`, the set `strange` fixed at the start): such a
 dialog is never read, and a start whose deadline reads one is `unknown`, reason `screen`;
 `Break_Dialog_ScreenUnread` (an unrecognized screen taken as no dialog) breaks
-`NotEndedOnDialog`. `Claim.tla`'s `Free` lets a claim let go with no act free its state,
+`NotEndedOnDialog`. F-841's `Dialog_EndsUnconfirmed` adds the end of a starting or unknown row
+(`EndsUnconfirmed`): it presses nothing, and in the ask's own step it reads the held program's
+record by the row's own socket (`EndHeld`) and answers. The record may fail to read and read
+again (`RecordChanges`, with no fairness). Read, the process gets SIGTERM by pid and start
+time; unread, the end is refused `unread`, and the action property `UnreadOnlyUnread` allows
+that answer only then. The code must keep the read and the answer inside the stop's own call,
+before the name is put in `pending`: a refused end then holds the name for no step, so ends
+asked over and over never keep the start from being confirmed (`GoesOn`). A starting row's own
+steps go on under the end, but for its confirm. `EndEnds` covers it, from `termed` too, with
+the invariants `NeverRefused`, `TermsOnlyHeld` (no signal to a process no read record names)
+and `EndedIsGone` (a row stopped or ended has no live process).
+`Break_Dialog_UnconfirmedRefused` (the end refused `{:not_running, status}`, as before F-841)
+breaks `NeverRefused`, `Break_Dialog_TermsUnproven` (a signal with the record unread) breaks
+`TermsOnlyHeld`, `Break_Dialog_EndConfirms` (the row confirmed running under its end) breaks
+`NoTurnAfterEnd`, and `Break_Dialog_UnreadWhenRead` (`unread` with the record read) breaks
+`UnreadOnlyUnread`.
+`Claim.tla`'s `Free` lets a claim let go with no act free its state,
 and `Break_Claim_FreeActed` (a row that acted freed too) breaks `OneActPerState`.
 `Break_Claim_NoClaim` (F-561: a caller acts with no claim, as the inbox's `end` of a delegate
 did) breaks `OneActPerState` too. `DelegateClaim.tla` (F-569) models the paths that act on one

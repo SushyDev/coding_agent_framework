@@ -568,6 +568,14 @@ defmodule CodingAgentFramework.Sessions do
   "waiting", waiting_for: what, cut: text}}}`, `waiting_for` the file's own word (`"permission
   prompt"`, `"dialog open"`) or nil. It says what the file said when it was read, just before the
   SIGTERM: a turn that an answer let go on in between is cut. `busy` and `shell` are refused.
+  A delegate's start never confirmed, headless or interactive, its row `starting` or `unknown`
+  with no dialog on its pane (F-152, F-841; `Dialog.tla`'s EndHeld): its held program's record
+  is read by the row's own socket within this call. Read, its process gets SIGTERM by pid and
+  start time, or nothing when it is gone, and the row is `refused`, reason `stopped`, once the
+  process is gone and its socket dead. Unread, nothing is signaled, the name is not held, and
+  the stop is refused `{:unread, why}`: a start still in its worktree or setup holds no record
+  yet (`why` is `{:not_held, kind}`), or the holder did not answer. Stop it again once its
+  hold is there. A second stop while one is under way is refused `:stopping`.
   A stop that meets a busy store at its first write answers `{:unknown, :store_busy}`, with
   nothing written. One whose deadline comes while a write is owed answers `{:unknown,
   :deadline}`: its row was written `stopping`, or a key was pressed or a signal sent, and the
@@ -612,6 +620,7 @@ defmodule CodingAgentFramework.Sessions do
       Sessions.stop(sessions, "main", press: 71_040)
       #=> {:ok, :stopped}
       #=> {:refused, {:not_idle, "busy"}}
+      #=> {:refused, {:unread, {:unknown, :no_reading}}}
   """
   @spec stop(GenServer.server(), String.t(), keyword) :: outcome(:stopped | {:stopped, map})
   def stop(sessions, name, opts \\ []),
@@ -2286,8 +2295,9 @@ defmodule CodingAgentFramework.Sessions do
 
       # F-152: a delegate's start never confirmed (its init never came) has no turn to read
       # idle from either: its held program's record takes the SIGTERM, and the start is
-      # refused once its process is gone.
-      %{status: status, role: "delegate"} = row
+      # refused once its process is gone. F-841: an interactive delegate's too (role
+      # `parent`), whose pane shows no dialog `Dialog` takes (Dialog.tla's EndHeld).
+      %{status: status, kind: "delegate"} = row
       when status in ~w(starting unknown) and how in [:end, :now] ->
         stop_unconfirmed(state, name, row, from, deadline)
 
@@ -2306,6 +2316,11 @@ defmodule CodingAgentFramework.Sessions do
   # The start's own call, when under way and past its hold, waits for the exit and answers
   # refused; with no call under way (after a restart, or an unknown answer), the stop waits for
   # it and writes the row refused. A start still in its worktree or setup holds nothing yet.
+  # The record is read and the stop answered here, in this call, before the name is put in
+  # `pending`: a refused stop holds the name for no step, so the start's `{:check, name}` and
+  # the settle run between any two stops, and stops asked again and again never keep a start
+  # from its confirm. Dialog.tla takes the ask and the read as one step for that reason
+  # (AskEnd, GoesOn); a read moved into a task would need the model split again (F-841).
   defp stop_unconfirmed(state, name, row, from, deadline) do
     pending = state.pending[name]
 
@@ -2339,7 +2354,9 @@ defmodule CodingAgentFramework.Sessions do
   defp stoppable(nil), do: :ok
   defp stoppable(%{kind: :start, stop: _}), do: {:refused, :stopping}
   defp stoppable(%{kind: :start}), do: :ok
-  defp stoppable(%{kind: kind}), do: {:refused, {:not_held, kind}}
+  # Another call of the start holds the name (its worktree or setup task): no record to read
+  # yet, so the stop is refused `unread`, as an end Dialog.tla's EndHeld refuses.
+  defp stoppable(%{kind: kind}), do: {:not_held, kind}
 
   # What a main session's end may do with its row: nothing more, write it ended, or stop it
   # first; refused while a delegate of it has not ended, a move or a call is under way, or a
